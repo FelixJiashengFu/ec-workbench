@@ -25,7 +25,7 @@
               <circle cx="12" cy="12" r="3"></circle>
             </svg>
           </span>
-          <span class="brand-text"><h1 data-i18n="brand.name">ZAO 分子工作台</h1><small class="brand-sub" data-i18n="brand.sub">MOLECULAR WORKBENCH</small></span>
+          <div class="brand-text"><h1 data-i18n="brand.name">ZAO 分子工作台</h1><small class="brand-sub" data-i18n="brand.sub">MOLECULAR WORKBENCH</small></div>
           <span class="version-pill" id="zao-version-pill" hidden></span>
         </div>
 
@@ -102,7 +102,7 @@
       <!-- Left Sidebar -->
       <aside class="sidebar">
         <nav class="nav-list" role="tablist" aria-orientation="vertical" aria-label="工作台功能模块" data-i18n-aria-label="nav.aria">
-          <div class="nav-eyebrow" role="presentation" data-i18n="nav.group.workflow">工作流 · Workflow</div>
+          <div class="nav-eyebrow" aria-hidden="true" data-i18n="nav.group.workflow">工作流 · Workflow</div>
           <button type="button" class="nav-item active" role="tab" id="tab-btn-encode" aria-selected="true" aria-controls="panel-encode" tabindex="0">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
               <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"></path>
@@ -133,7 +133,7 @@
             </svg>
             <span data-i18n="nav.scaffold">骨架划分工具</span>
           </button>
-          <div class="nav-eyebrow" role="presentation" data-i18n="nav.group.extensions">拓展 · Extensions</div>
+          <div class="nav-eyebrow" aria-hidden="true" data-i18n="nav.group.extensions">拓展 · Extensions</div>
           <button type="button" class="nav-item" role="tab" id="tab-btn-egmof" aria-selected="false" aria-controls="panel-egmof" tabindex="-1">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
               <path d="M12 2l7 4v8l-7 4-7-4V6l7-4z"></path>
@@ -141,7 +141,7 @@
             </svg>
             <span data-i18n="nav.egmof">MOF 逆向生成</span>
           </button>
-          <div class="nav-eyebrow" role="presentation" data-i18n="nav.group.records">记录 · Records</div>
+          <div class="nav-eyebrow" aria-hidden="true" data-i18n="nav.group.records">记录 · Records</div>
           <button type="button" class="nav-item" role="tab" id="tab-btn-history" aria-selected="false" aria-controls="panel-history" tabindex="-1">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5V12l3 2"></path></svg>
             <span data-i18n="nav.history">任务与历史</span><span class="nav-badge hidden" id="nav-queue-badge">0</span>
@@ -231,7 +231,7 @@
             <label for="encode-smiles-input" class="field-label" data-i18n-html="encode.smiles_label_html">SMILES 列表（每行一个，支持 <code>名称,SMILES</code> 或 <code>SMILES 名称</code>）</label>
             <textarea id="encode-smiles-input" class="code-textarea" rows="6" placeholder="例如：&#10;Aspirin,CC(=O)Oc1ccccc1C(=O)O&#10;Caffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C" data-i18n-placeholder="encode.smiles_placeholder"></textarea>
 
-            <div id="encode-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+            <div id="encode-rec-card" class="rec-card hidden" role="region" aria-labelledby="encode-rec-title" aria-live="polite">
               <div class="rec-header">
                 <div class="rec-title-wrap">
                   <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -303,7 +303,7 @@
               </div>
             </div>
             <div id="encode-progress-meta" class="job-progress-wrap hidden">
-              <div class="job-progress-track"><div id="encode-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+              <div class="job-progress-track"><div id="encode-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="分子编码进度" data-i18n-aria-label="a11y.progress_encode" style="width: 0%"></div></div>
               <div id="encode-progress-text" class="job-progress-caption"></div>
             </div>
             <pre id="encode-log-box" class="log-box" tabindex="0"></pre>
@@ -356,7 +356,7 @@
                 <h3 data-i18n="encode.table_title">编码明细表</h3>
                 <div class="pagination-bar hidden" id="encode-pagination">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-prev" data-i18n="common.prev_page">上一页</button>
-                  <span class="muted-text pagination-info" id="encode-page-info"></span>
+                  <span class="muted-text pagination-info" id="encode-page-info" role="status" aria-live="polite"></span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-next" data-i18n="common.next_page">下一页</button>
                 </div>
               </div>
@@ -410,7 +410,7 @@
                 </span>
               </div>
 
-              <div id="train-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div id="train-rec-card" class="rec-card hidden" role="region" aria-labelledby="train-rec-title" aria-live="polite">
                 <div class="rec-header">
                   <div class="rec-title-wrap">
                     <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -497,7 +497,7 @@
                   </div>
                 </div>
                 <div id="train-progress-meta" class="job-progress-wrap hidden">
-                  <div class="job-progress-track"><div id="train-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+                  <div class="job-progress-track"><div id="train-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="模型训练进度" data-i18n-aria-label="a11y.progress_train" style="width: 0%"></div></div>
                   <div id="train-progress-text" class="job-progress-caption"></div>
                 </div>
                 <pre id="train-log-box" class="log-box" tabindex="0"></pre>
@@ -569,12 +569,12 @@
                 <div class="card-header-row">
                   <span class="field-label" data-i18n="predict.log_label">预测日志</span>
                   <div class="job-header-actions">
-                    <span class="badge badge-running" id="pred-status-badge">运行中</span>
+                    <span class="badge badge-running" id="pred-status-badge" role="status" aria-live="polite">运行中</span>
                     <button type="button" class="btn btn-danger-outline btn-sm hidden" id="btn-cancel-predict" data-i18n="common.cancel_job">取消任务</button>
                   </div>
                 </div>
                 <div id="pred-progress-meta" class="job-progress-wrap hidden">
-                  <div class="job-progress-track"><div id="pred-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+                  <div class="job-progress-track"><div id="pred-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="性质预测进度" data-i18n-aria-label="a11y.progress_predict" style="width: 0%"></div></div>
                   <div id="pred-progress-text" class="job-progress-caption"></div>
                 </div>
                 <pre id="pred-log-box" class="log-box" tabindex="0"></pre>
@@ -857,7 +857,7 @@
                 <span class="badge badge-running" id="egmof-gen-status-badge" role="status" aria-live="polite">运行中</span>
               </div>
               <div id="egmof-gen-progress-meta" class="job-progress-wrap hidden">
-                <div class="job-progress-track"><div id="egmof-gen-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+                <div class="job-progress-track"><div id="egmof-gen-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="EG-MOF 生成进度" data-i18n-aria-label="a11y.progress_egmof_gen" style="width: 0%"></div></div>
                 <div id="egmof-gen-progress-text" class="job-progress-caption"></div>
               </div>
               <pre id="egmof-gen-log-box" class="log-box" tabindex="0"></pre>
@@ -892,7 +892,7 @@
                   <span id="egmof-cif-status-badge" class="badge" role="status" aria-live="polite"></span>
                 </div>
                 <div id="egmof-cif-progress-meta" class="job-progress-wrap hidden">
-                  <div class="job-progress-track"><div id="egmof-cif-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+                  <div class="job-progress-track"><div id="egmof-cif-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="MOF CIF 组装进度" data-i18n-aria-label="a11y.progress_egmof_cif" style="width: 0%"></div></div>
                   <div id="egmof-cif-progress-text" class="job-progress-caption"></div>
                 </div>
                 <pre id="egmof-cif-log-box" class="log-box" tabindex="0"></pre>
@@ -1065,7 +1065,7 @@
               </div>
             </div>
             <div id="search-progress-meta" class="job-progress-wrap hidden">
-              <div class="job-progress-track"><div id="search-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+              <div class="job-progress-track"><div id="search-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="相似性检索进度" data-i18n-aria-label="a11y.progress_search" style="width: 0%"></div></div>
               <div id="search-progress-text" class="job-progress-caption"></div>
             </div>
             <pre id="search-log-box" class="log-box" tabindex="0"></pre>
@@ -1114,7 +1114,7 @@
           </div>
 
           <div class="card">
-            <div id="cluster-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+            <div id="cluster-rec-card" class="rec-card hidden" role="region" aria-labelledby="cluster-rec-title" aria-live="polite">
               <div class="rec-header">
                 <div class="rec-title-wrap">
                   <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1169,7 +1169,7 @@
               </div>
             </div>
             <div id="cluster-progress-meta" class="job-progress-wrap hidden">
-              <div class="job-progress-track"><div id="cluster-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+              <div class="job-progress-track"><div id="cluster-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="聚类与挑选进度" data-i18n-aria-label="a11y.progress_cluster" style="width: 0%"></div></div>
               <div id="cluster-progress-text" class="job-progress-caption"></div>
             </div>
             <pre id="cluster-log-box" class="log-box" tabindex="0"></pre>
@@ -1197,8 +1197,8 @@
                   </span>
                 </div>
                 <div class="segmented segmented-sm" role="group" aria-label="下游分子来源" data-i18n-aria-label="cluster.bridge_source_aria">
-                  <button type="button" class="active" id="cluster-bridge-src-picked" data-src="picked" data-i18n="cluster.bridge_src_picked">MaxMin 挑选</button>
-                  <button type="button" id="cluster-bridge-src-reps" data-src="reps" data-i18n="cluster.bridge_src_reps">簇代表分子</button>
+                  <button type="button" class="active" id="cluster-bridge-src-picked" data-src="picked" aria-pressed="true" data-i18n="cluster.bridge_src_picked">MaxMin 挑选</button>
+                  <button type="button" id="cluster-bridge-src-reps" data-src="reps" aria-pressed="false" data-i18n="cluster.bridge_src_reps">簇代表分子</button>
                 </div>
               </div>
               <div class="toolbar-group">
@@ -1313,14 +1313,14 @@
             </div>
           </div>
 
-          <div class="theory-legend card" aria-label="读图说明" data-i18n-aria-label="theory.legend_aria">
-            <strong data-i18n="theory.legend_title">读图说明 · 每个公式右上角的徽章表明它的来源</strong>
+          <section class="theory-legend card" aria-labelledby="theory-legend-title">
+            <strong id="theory-legend-title" data-i18n="theory.legend_title">读图说明 · 每个公式右上角的徽章表明它的来源</strong>
             <div class="theory-legend-row">
               <span class="kind-badge kind-impl" data-i18n="theory.badge_impl">与代码一致</span><span data-i18n="theory.badge_impl_desc">与本仓库源码逐项对应，可在每节「源码定位」中核对。</span>
               <span class="kind-badge kind-std" data-i18n="theory.badge_std">标准形式</span><span data-i18n="theory.badge_std_desc">教科书 / 原论文的标准写法，ZAO 或第三方库按此思路实现。</span>
               <span class="kind-badge kind-est" data-i18n="theory.badge_est">依架构图整理</span><span data-i18n="theory.badge_est_desc">依据官方 2D 架构图与文档整理的示意形式，非 zao 源码的逐行转写。</span>
             </div>
-          </div>
+          </section>
 
           <div class="theory-layout">
             <nav id="theory-toc" class="theory-toc" aria-label="原理章节目录" data-i18n-aria-label="theory.toc_aria"></nav>

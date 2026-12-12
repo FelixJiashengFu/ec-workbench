@@ -499,13 +499,13 @@
       <div class="demo" id="demo-boltzmann">
         <div class="demo-head"><strong>交互演示 · 拖动温度 T，看 10 个构象的权重如何变化</strong><span class="muted-text">能量为演示用的虚构数值（kcal/mol，已按能量升序）</span></div>
         <div class="demo-controls">
-          <label for="demo-boltzmann-t">T =</label>
-          <input id="demo-boltzmann-t" type="range" min="0.05" max="10" step="0.05" value="1" />
+          <label for="demo-boltzmann-t">温度 T (kcal/mol) =</label>
+          <input id="demo-boltzmann-t" type="range" min="0.05" max="10" step="0.05" value="1" aria-valuetext="1.00 kcal/mol" />
           <span class="demo-t">1.00</span>
           <button type="button" class="btn btn-secondary btn-sm demo-reset">重置为 ZAO 默认 T = 1.0</button>
         </div>
         <div class="demo-bars"></div>
-        <div class="demo-stat"></div>
+        <div class="demo-stat" role="status" aria-live="polite"></div>
       </div>
 
       ${eq(
@@ -1109,7 +1109,9 @@
       const w = energies.map((e) => Math.exp(-(e - eMin) / T));
       const z = w.reduce((a, b) => a + b, 0);
       const p = w.map((x) => x / z);
-      tOut.textContent = T.toFixed(2);
+      const tFormatted = T.toFixed(2);
+      tOut.textContent = tFormatted;
+      slider.setAttribute("aria-valuetext", `${tFormatted} kcal/mol`);
       bars.innerHTML = p
         .map(
           (v, i) => `<div class="demo-bar">
@@ -1263,7 +1265,12 @@
           entries.forEach((entry) => {
             if (!entry.isIntersecting) return;
             const id = entry.target.id.replace(/^th-/, "");
-            toc.querySelectorAll(".toc-item").forEach((a) => a.classList.toggle("active", a.dataset.toc === id));
+            toc.querySelectorAll(".toc-item").forEach((a) => {
+              const isActive = a.dataset.toc === id;
+              a.classList.toggle("active", isActive);
+              if (isActive) a.setAttribute("aria-current", "location");
+              else a.removeAttribute("aria-current");
+            });
           });
         },
         { root: scroller, rootMargin: "-10% 0px -75% 0px", threshold: 0 }
