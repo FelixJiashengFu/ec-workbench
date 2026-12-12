@@ -34,8 +34,11 @@
     lastTrainResult: null,
     lastPredictResult: null,
     predictSelected: new Set(),
+    predictPage: 1,
+    predictFilterTimer: null,
     lastScaffoldResult: null,
     scaffoldSelected: new Set(),
+    scaffoldPage: 1,
     searchSelected: new Set(),
     clusterPickedSelected: new Set(),
     clusterRepsSelected: new Set(),
@@ -3299,68 +3302,124 @@
     }
   }
 
+  const PREDICT_PAGE_SIZE = 100;
+  const PREDICT_FILTER_DEBOUNCE_MS = 150;
+  let predictVisibleCache = null;
+
   function isPredictNaN(val) {
     if (val === null || val === undefined || val === "") return true;
     if (typeof val === "number") return !Number.isFinite(val);
     return String(val).trim().toLowerCase() === "nan";
   }
 
+  function ensurePredictRowMeta(res) {
+    if (!res || res._predMetaReady) return;
+    const rows = res.rows || [];
+    let sortedByIndex = true;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const nan = isPredictNaN(r.prediction);
+      r._isNaN = nan;
+      const num = nan ? NaN : Number(r.prediction);
+      r._num = num;
+      r._isNum = !nan && Number.isFinite(num);
+      if (i > 0 && r.index < rows[i - 1].index) {
+        sortedByIndex = false;
+      }
+    }
+    res._isSortedByIndex = sortedByIndex;
+    res._predMetaReady = true;
+  }
+
   function getVisiblePredictRows() {
-    const rows = state.lastPredictResult?.rows || [];
+    const res = state.lastPredictResult;
+    const rows = res?.rows || [];
     const sortMode = $("pred-sort-select")?.value || "raw";
     const excludeNaN = Boolean($("pred-filter-exclude-nan")?.checked);
     const rawMin = ($("pred-filter-min")?.value ?? "").trim();
     const rawMax = ($("pred-filter-max")?.value ?? "").trim();
     const rawTopN = ($("pred-filter-top-n")?.value ?? "").trim();
+
+    if (
+      predictVisibleCache &&
+      predictVisibleCache.rowsRef === rows &&
+      predictVisibleCache.sortMode === sortMode &&
+      predictVisibleCache.excludeNaN === excludeNaN &&
+      predictVisibleCache.rawMin === rawMin &&
+      predictVisibleCache.rawMax === rawMax &&
+      predictVisibleCache.rawTopN === rawTopN
+    ) {
+      return predictVisibleCache.visibleRows;
+    }
+
+    if (res) ensurePredictRowMeta(res);
+
     const minVal = rawMin !== "" && Number.isFinite(Number(rawMin)) ? Number(rawMin) : null;
     const maxVal = rawMax !== "" && Number.isFinite(Number(rawMax)) ? Number(rawMax) : null;
     const topNVal = rawTopN !== "" && Number.isFinite(Number(rawTopN)) && Math.floor(Number(rawTopN)) > 0
       ? Math.floor(Number(rawTopN))
       : null;
 
-    let filtered = rows.filter((r) => {
-      const nan = isPredictNaN(r.prediction);
-      if (excludeNaN && nan) return false;
-      if (minVal !== null || maxVal !== null) {
-        if (nan) return false;
-        const num = Number(r.prediction);
-        if (!Number.isFinite(num)) return false;
-        if (minVal !== null && num < minVal) return false;
-        if (maxVal !== null && num > maxVal) return false;
-      }
-      return true;
-    });
+    let filtered;
+    if (!excludeNaN && minVal === null && maxVal === null) {
+      filtered = rows;
+    } else {
+      filtered = rows.filter((r) => {
+        const nan = r._isNaN !== undefined ? r._isNaN : isPredictNaN(r.prediction);
+        if (excludeNaN && nan) return false;
+        if (minVal !== null || maxVal !== null) {
+          if (nan) return false;
+          const isNum = r._isNum !== undefined ? r._isNum : Number.isFinite(Number(r.prediction));
+          if (!isNum) return false;
+          const num = r._num !== undefined ? r._num : Number(r.prediction);
+          if (minVal !== null && num < minVal) return false;
+          if (maxVal !== null && num > maxVal) return false;
+        }
+        return true;
+      });
+    }
 
     if (sortMode === "pred_desc" || sortMode === "pred_asc") {
       const dir = sortMode === "pred_desc" ? -1 : 1;
       filtered = filtered.slice().sort((a, b) => {
-        const aNaN = isPredictNaN(a.prediction);
-        const bNaN = isPredictNaN(b.prediction);
+        const aNaN = a._isNaN;
+        const bNaN = b._isNaN;
         if (aNaN && bNaN) return a.index - b.index;
         if (aNaN) return 1;
         if (bNaN) return -1;
-        const aNum = Number(a.prediction);
-        const bNum = Number(b.prediction);
-        if (Number.isFinite(aNum) && Number.isFinite(bNum)) {
-          if (aNum !== bNum) return (aNum - bNum) * dir;
+        if (a._isNum && b._isNum) {
+          if (a._num !== b._num) return (a._num - b._num) * dir;
           return a.index - b.index;
         }
         const cmp = String(a.prediction).localeCompare(String(b.prediction));
         return cmp !== 0 ? cmp * dir : a.index - b.index;
       });
-    } else {
+    } else if (!res?._isSortedByIndex) {
       filtered = filtered.slice().sort((a, b) => a.index - b.index);
     }
 
-    if (topNVal !== null) {
+    if (topNVal !== null && filtered.length > topNVal) {
       filtered = filtered.slice(0, topNVal);
     }
+
+    predictVisibleCache = {
+      rowsRef: rows,
+      sortMode,
+      excludeNaN,
+      rawMin,
+      rawMax,
+      rawTopN,
+      visibleRows: filtered,
+    };
     return filtered;
   }
 
   function updatePredictSelectionUi(visibleRows = null) {
     const rows = visibleRows || getVisiblePredictRows();
-    const selCount = rows.filter((r) => state.predictSelected.has(r.index)).length;
+    let selCount = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (state.predictSelected.has(rows[i].index)) selCount++;
+    }
     const metaEl = $("pred-bridge-meta");
     if (metaEl) {
       metaEl.textContent = t("predict.bridge_meta", { sel: selCount, total: rows.length });
@@ -3374,14 +3433,20 @@
 
   function renderPredictTable() {
     const visibleRows = getVisiblePredictRows();
+    const total = visibleRows.length;
+    const totalPages = Math.max(1, Math.ceil(total / PREDICT_PAGE_SIZE));
+    state.predictPage = Math.max(1, Math.min(state.predictPage, totalPages));
+    const start = (state.predictPage - 1) * PREDICT_PAGE_SIZE;
+    const slice = visibleRows.slice(start, start + PREDICT_PAGE_SIZE);
+
     const tbody = $("pred-result-tbody");
-    if (!visibleRows.length) {
+    if (!total) {
       tbody.innerHTML = `<tr><td colspan="5" class="muted-text" style="text-align:center;padding:16px;">${escapeHtml(t("predict.empty_filtered"))}</td></tr>`;
     } else {
-      tbody.innerHTML = visibleRows
+      tbody.innerHTML = slice
         .map((r) => {
           const checked = state.predictSelected.has(r.index) ? " checked" : "";
-          const predTxt = isPredictNaN(r.prediction) ? "NaN" : escapeHtml(r.prediction);
+          const predTxt = (r._isNaN !== undefined ? r._isNaN : isPredictNaN(r.prediction)) ? "NaN" : escapeHtml(r.prediction);
           return `<tr>
             <td class="col-check"><input type="checkbox" class="pred-row-check" data-idx="${r.index}" aria-label="${escapeHtml(t("predict.select_row_aria", { name: r.name }))}"${checked} /></td>
             <td>${r.index + 1}</td>
@@ -3392,11 +3457,52 @@
         })
         .join("");
     }
+
+    const bar = $("pred-pagination");
+    if (bar) {
+      bar.classList.toggle("hidden", total <= PREDICT_PAGE_SIZE);
+      $("pred-page-info").textContent = t("encode.page_info", {
+        page: state.predictPage,
+        pages: totalPages,
+        total,
+      });
+      $("btn-pred-prev").disabled = state.predictPage <= 1;
+      $("btn-pred-next").disabled = state.predictPage >= totalPages;
+    }
+
     updatePredictSelectionUi(visibleRows);
   }
 
-  function renderPredictResults(res, { preserveSelection = false } = {}) {
+  $("btn-pred-prev")?.addEventListener("click", () => {
+    if (state.predictPage > 1) {
+      state.predictPage -= 1;
+      renderPredictTable();
+    }
+  });
+
+  $("btn-pred-next")?.addEventListener("click", () => {
+    const total = getVisiblePredictRows().length;
+    const totalPages = Math.max(1, Math.ceil(total / PREDICT_PAGE_SIZE));
+    if (state.predictPage < totalPages) {
+      state.predictPage += 1;
+      renderPredictTable();
+    }
+  });
+
+  function renderPredictResults(res, { preserveSelection = false, resetPage = true } = {}) {
+    if (state.predictFilterTimer) {
+      clearTimeout(state.predictFilterTimer);
+      state.predictFilterTimer = null;
+    }
+    const isNewResult = res !== state.lastPredictResult;
     state.lastPredictResult = res;
+    ensurePredictRowMeta(res);
+    if (isNewResult) {
+      predictVisibleCache = null;
+    }
+    if (resetPage) {
+      state.predictPage = 1;
+    }
     if (!preserveSelection) {
       state.predictSelected = new Set((res.rows || []).map((r) => r.index));
     }
@@ -3435,15 +3541,41 @@
     }
   }
 
+  function applyPredictFilterNow() {
+    if (state.predictFilterTimer) {
+      clearTimeout(state.predictFilterTimer);
+      state.predictFilterTimer = null;
+    }
+    if (!state.lastPredictResult) return;
+    state.predictPage = 1;
+    renderPredictTable();
+  }
+
   ["pred-sort-select", "pred-filter-exclude-nan"].forEach((id) => {
-    $(id)?.addEventListener("change", () => {
-      if (state.lastPredictResult) renderPredictTable();
-    });
+    $(id)?.addEventListener("change", applyPredictFilterNow);
   });
   ["pred-filter-min", "pred-filter-max", "pred-filter-top-n"].forEach((id) => {
-    $(id)?.addEventListener("input", () => {
-      if (state.lastPredictResult) renderPredictTable();
+    const el = $(id);
+    el?.addEventListener("input", () => {
+      if (!state.lastPredictResult) return;
+      if (state.predictFilterTimer) {
+        clearTimeout(state.predictFilterTimer);
+        state.predictFilterTimer = null;
+      }
+      const totalRows = state.lastPredictResult.rows?.length || 0;
+      if (totalRows <= PREDICT_PAGE_SIZE) {
+        state.predictPage = 1;
+        renderPredictTable();
+      } else {
+        state.predictFilterTimer = setTimeout(() => {
+          state.predictFilterTimer = null;
+          if (!state.lastPredictResult) return;
+          state.predictPage = 1;
+          renderPredictTable();
+        }, PREDICT_FILTER_DEBOUNCE_MS);
+      }
     });
+    el?.addEventListener("change", applyPredictFilterNow);
   });
 
   $("pred-result-tbody").addEventListener("change", (e) => {
@@ -3452,27 +3584,42 @@
     const idx = Number(cb.dataset.idx);
     if (cb.checked) state.predictSelected.add(idx);
     else state.predictSelected.delete(idx);
-    updatePredictSelectionUi();
+    updatePredictSelectionUi(getVisiblePredictRows());
   });
 
   $("pred-select-all").addEventListener("change", (e) => {
     const checked = e.target.checked;
     const visibleRows = getVisiblePredictRows();
-    visibleRows.forEach((r) => {
-      if (checked) state.predictSelected.add(r.index);
-      else state.predictSelected.delete(r.index);
+    for (let i = 0; i < visibleRows.length; i++) {
+      if (checked) state.predictSelected.add(visibleRows[i].index);
+      else state.predictSelected.delete(visibleRows[i].index);
+    }
+    $("pred-result-tbody").querySelectorAll(".pred-row-check").forEach((cb) => {
+      cb.checked = checked;
     });
-    renderPredictTable();
+    updatePredictSelectionUi(visibleRows);
   });
 
   $("btn-pred-select-all").addEventListener("click", () => {
-    getVisiblePredictRows().forEach((r) => state.predictSelected.add(r.index));
-    renderPredictTable();
+    const visibleRows = getVisiblePredictRows();
+    for (let i = 0; i < visibleRows.length; i++) {
+      state.predictSelected.add(visibleRows[i].index);
+    }
+    $("pred-result-tbody").querySelectorAll(".pred-row-check").forEach((cb) => {
+      cb.checked = true;
+    });
+    updatePredictSelectionUi(visibleRows);
   });
 
   $("btn-pred-clear").addEventListener("click", () => {
-    getVisiblePredictRows().forEach((r) => state.predictSelected.delete(r.index));
-    renderPredictTable();
+    const visibleRows = getVisiblePredictRows();
+    for (let i = 0; i < visibleRows.length; i++) {
+      state.predictSelected.delete(visibleRows[i].index);
+    }
+    $("pred-result-tbody").querySelectorAll(".pred-row-check").forEach((cb) => {
+      cb.checked = false;
+    });
+    updatePredictSelectionUi(visibleRows);
   });
 
   $("btn-pred-to-encode").addEventListener("click", () => sendPredictTo("encode"));
@@ -3664,11 +3811,22 @@
     showToast(t("scaffold.preset_toast"));
   });
 
+  const SCAFFOLD_PAGE_SIZE = 100;
+  let scaffoldVisibleCache = null;
+
   function getVisibleScaffoldRows() {
     const rows = state.lastScaffoldResult?.rows || [];
     const splitVal = $("scaffold-split-filter")?.value || "";
-    if (!splitVal) return rows;
-    return rows.filter((r) => r.split === splitVal);
+    if (
+      scaffoldVisibleCache &&
+      scaffoldVisibleCache.rowsRef === rows &&
+      scaffoldVisibleCache.splitVal === splitVal
+    ) {
+      return scaffoldVisibleCache.visibleRows;
+    }
+    const visibleRows = splitVal ? rows.filter((r) => r.split === splitVal) : rows;
+    scaffoldVisibleCache = { rowsRef: rows, splitVal, visibleRows };
+    return visibleRows;
   }
 
   function hasNonEmptyTarget(val) {
@@ -3677,19 +3835,26 @@
 
   function updateScaffoldSelectionUi(visibleRows = null) {
     const rows = visibleRows || getVisibleScaffoldRows();
-    const selectedRows = rows.filter((r) => state.scaffoldSelected.has(r.index));
+    let selCount = 0;
+    let hasTargets = false;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (state.scaffoldSelected.has(r.index)) {
+        selCount++;
+        if (!hasTargets && hasNonEmptyTarget(r.target)) hasTargets = true;
+      }
+    }
     const metaEl = $("scaffold-bridge-meta");
     if (metaEl) {
-      metaEl.textContent = t("scaffold.bridge_meta", { sel: selectedRows.length, total: rows.length });
+      metaEl.textContent = t("scaffold.bridge_meta", { sel: selCount, total: rows.length });
     }
     const headerCb = $("scaffold-select-all");
     if (headerCb) {
-      headerCb.checked = rows.length > 0 && selectedRows.length === rows.length;
-      headerCb.indeterminate = selectedRows.length > 0 && selectedRows.length < rows.length;
+      headerCb.checked = rows.length > 0 && selCount === rows.length;
+      headerCb.indeterminate = selCount > 0 && selCount < rows.length;
     }
     const trainBtn = $("btn-scaffold-to-train");
     if (trainBtn) {
-      const hasTargets = selectedRows.some((r) => hasNonEmptyTarget(r.target));
       trainBtn.disabled = !hasTargets;
       if (!hasTargets) {
         trainBtn.title = t("scaffold.send_train_disabled");
@@ -3709,7 +3874,13 @@
       targetTh.textContent = hasTargetCol ? res.target_col : t("scaffold.col_target");
     }
     const visibleRows = getVisibleScaffoldRows();
-    $("scaffold-result-tbody").innerHTML = visibleRows
+    const total = visibleRows.length;
+    const totalPages = Math.max(1, Math.ceil(total / SCAFFOLD_PAGE_SIZE));
+    state.scaffoldPage = Math.max(1, Math.min(state.scaffoldPage, totalPages));
+    const start = (state.scaffoldPage - 1) * SCAFFOLD_PAGE_SIZE;
+    const slice = visibleRows.slice(start, start + SCAFFOLD_PAGE_SIZE);
+
+    $("scaffold-result-tbody").innerHTML = slice
       .map((r) => {
         const checked = state.scaffoldSelected.has(r.index) ? " checked" : "";
         const targetCell = hasTargetCol
@@ -3726,11 +3897,47 @@
         </tr>`;
       })
       .join("");
+
+    const bar = $("scaffold-pagination");
+    if (bar) {
+      bar.classList.toggle("hidden", total <= SCAFFOLD_PAGE_SIZE);
+      $("scaffold-page-info").textContent = t("encode.page_info", {
+        page: state.scaffoldPage,
+        pages: totalPages,
+        total,
+      });
+      $("btn-scaffold-prev").disabled = state.scaffoldPage <= 1;
+      $("btn-scaffold-next").disabled = state.scaffoldPage >= totalPages;
+    }
+
     updateScaffoldSelectionUi(visibleRows);
   }
 
-  function renderScaffoldResults(res, { preserveSelection = false } = {}) {
+  $("btn-scaffold-prev")?.addEventListener("click", () => {
+    if (state.scaffoldPage > 1) {
+      state.scaffoldPage -= 1;
+      renderScaffoldTable();
+    }
+  });
+
+  $("btn-scaffold-next")?.addEventListener("click", () => {
+    const total = getVisibleScaffoldRows().length;
+    const totalPages = Math.max(1, Math.ceil(total / SCAFFOLD_PAGE_SIZE));
+    if (state.scaffoldPage < totalPages) {
+      state.scaffoldPage += 1;
+      renderScaffoldTable();
+    }
+  });
+
+  function renderScaffoldResults(res, { preserveSelection = false, resetPage = true } = {}) {
+    const isNewResult = res !== state.lastScaffoldResult;
     state.lastScaffoldResult = res;
+    if (isNewResult) {
+      scaffoldVisibleCache = null;
+    }
+    if (resetPage) {
+      state.scaffoldPage = 1;
+    }
     const rows = res.rows || [];
     if (!preserveSelection) {
       state.scaffoldSelected = new Set(rows.map((r) => r.index));
@@ -3793,7 +4000,9 @@
   }
 
   $("scaffold-split-filter").addEventListener("change", () => {
-    if (state.lastScaffoldResult) renderScaffoldTable();
+    if (!state.lastScaffoldResult) return;
+    state.scaffoldPage = 1;
+    renderScaffoldTable();
   });
 
   $("scaffold-result-tbody").addEventListener("change", (e) => {
@@ -3802,26 +4011,42 @@
     const idx = Number(cb.dataset.idx);
     if (cb.checked) state.scaffoldSelected.add(idx);
     else state.scaffoldSelected.delete(idx);
-    updateScaffoldSelectionUi();
+    updateScaffoldSelectionUi(getVisibleScaffoldRows());
   });
 
   $("scaffold-select-all").addEventListener("change", (e) => {
     const checked = e.target.checked;
-    getVisibleScaffoldRows().forEach((r) => {
-      if (checked) state.scaffoldSelected.add(r.index);
-      else state.scaffoldSelected.delete(r.index);
+    const visibleRows = getVisibleScaffoldRows();
+    for (let i = 0; i < visibleRows.length; i++) {
+      if (checked) state.scaffoldSelected.add(visibleRows[i].index);
+      else state.scaffoldSelected.delete(visibleRows[i].index);
+    }
+    $("scaffold-result-tbody").querySelectorAll(".scaffold-row-check").forEach((cb) => {
+      cb.checked = checked;
     });
-    renderScaffoldTable();
+    updateScaffoldSelectionUi(visibleRows);
   });
 
   $("btn-scaffold-select-all").addEventListener("click", () => {
-    getVisibleScaffoldRows().forEach((r) => state.scaffoldSelected.add(r.index));
-    renderScaffoldTable();
+    const visibleRows = getVisibleScaffoldRows();
+    for (let i = 0; i < visibleRows.length; i++) {
+      state.scaffoldSelected.add(visibleRows[i].index);
+    }
+    $("scaffold-result-tbody").querySelectorAll(".scaffold-row-check").forEach((cb) => {
+      cb.checked = true;
+    });
+    updateScaffoldSelectionUi(visibleRows);
   });
 
   $("btn-scaffold-clear").addEventListener("click", () => {
-    getVisibleScaffoldRows().forEach((r) => state.scaffoldSelected.delete(r.index));
-    renderScaffoldTable();
+    const visibleRows = getVisibleScaffoldRows();
+    for (let i = 0; i < visibleRows.length; i++) {
+      state.scaffoldSelected.delete(visibleRows[i].index);
+    }
+    $("scaffold-result-tbody").querySelectorAll(".scaffold-row-check").forEach((cb) => {
+      cb.checked = false;
+    });
+    updateScaffoldSelectionUi(visibleRows);
   });
 
   $("btn-scaffold-to-train").addEventListener("click", () => sendScaffoldTo("train"));
@@ -6721,10 +6946,10 @@
         renderTrainDatasetStatus();
       }
       if (state.lastTrainResult) renderTrainResults(state.lastTrainResult);
-      if (state.lastPredictResult) renderPredictResults(state.lastPredictResult, { preserveSelection: true });
+      if (state.lastPredictResult) renderPredictResults(state.lastPredictResult, { preserveSelection: true, resetPage: false });
     } else if (panelId === "panel-scaffold") {
       updateScaffoldParamLabel();
-      if (state.lastScaffoldResult) renderScaffoldResults(state.lastScaffoldResult, { preserveSelection: true });
+      if (state.lastScaffoldResult) renderScaffoldResults(state.lastScaffoldResult, { preserveSelection: true, resetPage: false });
     } else if (panelId === "panel-egmof") {
       if (state.egmofStatus) renderEgmofStatus(state.egmofStatus);
       if (state.egmofExtracted) {

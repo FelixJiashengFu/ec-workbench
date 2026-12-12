@@ -618,6 +618,11 @@
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-search" data-i18n="handoff.send_search">送入相似检索</button>
                   </div>
                 </div>
+                <div class="pagination-bar pagination-bar-right hidden" id="pred-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="pred-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-next" data-i18n="common.next_page">下一页</button>
+                </div>
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
@@ -726,6 +731,11 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                 </div>
+              </div>
+              <div class="pagination-bar pagination-bar-right hidden" id="scaffold-pagination">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-prev" data-i18n="common.prev_page">上一页</button>
+                <span class="muted-text pagination-info" id="scaffold-page-info"></span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-next" data-i18n="common.next_page">下一页</button>
               </div>
               <div class="table-wrap" tabindex="0">
                 <table class="data-table">

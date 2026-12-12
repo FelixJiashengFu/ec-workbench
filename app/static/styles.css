@@ -2211,6 +2211,12 @@ math {
   flex-wrap: wrap;
 }
 
+.pagination-bar-right {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 10px;
+}
+
 .pagination-info {
   font-family: var(--font-mono);
   font-size: 12px;
