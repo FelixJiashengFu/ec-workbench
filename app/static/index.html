@@ -477,6 +477,16 @@
                 </div>
               </div>
 
+              <div class="library-reuse-box" id="train-library-reuse-box">
+                <div class="param-field">
+                  <label for="tr-library-select" data-i18n="train.reuse_library">复用已保存的表征库（可选）</label>
+                  <select id="tr-library-select" class="input-select">
+                    <option value="" data-i18n="train.reuse_library_none">不使用（重新计算 4D 表征）</option>
+                  </select>
+                </div>
+                <div id="tr-library-match-status" class="library-match-status muted-text" aria-live="polite" data-i18n="train.reuse_library_hint">匹配的 SMILES 将跳过 3D 构象编码，直接复用 .npy 向量</div>
+              </div>
+
               <fieldset class="checkbox-row">
                 <legend class="sr-only" data-i18n="train.features_legend">特征选项</legend>
                 <label class="check-item"><input type="checkbox" id="tr-use-zao" checked /> <span data-i18n="train.use_zao">启用 ZAO 4D 表征</span></label>
@@ -534,6 +544,14 @@
                 <select id="pred-model-select" class="input-select">
                   <option value="" data-i18n="predict.no_models">暂无已保存模型，请先在左侧训练</option>
                 </select>
+              </div>
+
+              <div class="param-field" style="margin-bottom: 10px;">
+                <label for="pred-library-select" data-i18n="predict.reuse_library">复用已保存的表征库（可选）</label>
+                <select id="pred-library-select" class="input-select">
+                  <option value="" data-i18n="predict.reuse_library_none">不使用（重新计算 4D 表征）</option>
+                </select>
+                <div id="pred-library-match-status" class="library-match-status muted-text" aria-live="polite" data-i18n="predict.reuse_library_hint">匹配的 SMILES 将直接从 .npy 读取</div>
               </div>
 
               <div class="toolbar-row">

@@ -642,6 +642,39 @@ code {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+.library-reuse-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-default));
+}
+
+.library-reuse-box .param-field {
+  margin: 0;
+}
+
+.library-reuse-box label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.library-match-status {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.library-match-status.is-matched {
+  color: var(--ok, #006d30);
+  font-weight: 500;
+}
+
+.library-match-status.is-partial {
+  color: var(--accent);
+  font-weight: 500;
+}
+
 .status-pills-row {
   display: flex;
   flex-wrap: wrap;

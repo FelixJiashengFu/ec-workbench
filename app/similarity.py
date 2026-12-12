@@ -317,6 +317,119 @@ def valid_row_mask(mat):
     return ~np.isnan(mat).any(axis=1)
 
 
+def finite_row_mask(mat):
+    """Rows whose embedding values are all finite (excludes NaN and Inf)."""
+    import numpy as np
+
+    if hasattr(np, "isfinite"):
+        return np.isfinite(mat).all(axis=1)
+    return valid_row_mask(mat)
+
+
+def match_library_smiles(
+    lib_smiles: list[str],
+    valid_mask: Any,
+    query_smiles: list[str],
+) -> dict[str, Any]:
+    """Match ``query_smiles`` against a library's index and validity mask without loading vectors."""
+    valid_lookup: dict[str, int] = {}
+    all_seen: set[str] = set()
+    for idx, raw_smi in enumerate(lib_smiles):
+        smi = raw_smi.strip() if isinstance(raw_smi, str) else ""
+        if not smi:
+            continue
+        all_seen.add(smi)
+        if bool(valid_mask[idx]) and smi not in valid_lookup:
+            valid_lookup[smi] = idx
+
+    matched_indices: dict[str, int] = {}
+    unmatched_smiles: list[str] = []
+    unmatched_seen: set[str] = set()
+    matched_count = 0
+    invalid_hits = 0
+
+    for raw_q in query_smiles:
+        q = raw_q.strip() if isinstance(raw_q, str) else ""
+        row_idx = valid_lookup.get(q) if q else None
+        if row_idx is not None:
+            matched_count += 1
+            matched_indices[raw_q] = row_idx
+            if q != raw_q and q not in matched_indices:
+                matched_indices[q] = row_idx
+        else:
+            if q and q in all_seen:
+                invalid_hits += 1
+            key = q or raw_q
+            if key not in unmatched_seen:
+                unmatched_seen.add(key)
+                unmatched_smiles.append(raw_q)
+
+    total = len(query_smiles)
+    return {
+        "matched": matched_count,
+        "total": total,
+        "unmatched": total - matched_count,
+        "invalid_hits": invalid_hits,
+        "matched_indices": matched_indices,
+        "unmatched_smiles": unmatched_smiles,
+    }
+
+
+def load_raw_library_embeddings_from_paths(
+    npy_path: Path,
+    csv_path: Path,
+    query_smiles: list[str],
+    *,
+    stem: str | None = None,
+) -> dict[str, Any]:
+    """Load raw unnormalized embeddings for ``query_smiles`` from an explicit ``.npy`` + CSV pair.
+
+    Never L2-normalizes vectors. Rows containing NaN or non-finite values are
+    excluded from the matched map so callers can fall back cleanly to fresh
+    encoding.
+    """
+    label = stem or npy_path.stem
+    _names, lib_smiles = read_library_index(csv_path)
+    matrix = load_matrix(npy_path)
+    if matrix.shape[0] != len(lib_smiles):
+        raise LibraryError(
+            f"{label}: .npy 有 {matrix.shape[0]} 行，.csv 有 {len(lib_smiles)} 行，两者不匹配"
+        )
+    mask = finite_row_mask(matrix)
+    valid_count = int(mask.sum()) if hasattr(mask, "sum") else sum(1 for v in mask if v)
+    if valid_count == 0:
+        raise LibraryError(f"{label}: 没有成功编码的分子（全部为 NaN）")
+
+    match_info = match_library_smiles(lib_smiles, mask, query_smiles)
+    embeddings: dict[str, Any] = {}
+    for smi_key, row_idx in match_info["matched_indices"].items():
+        row = matrix[row_idx]
+        embeddings[smi_key] = row.copy() if hasattr(row, "copy") else list(row)
+
+    return {
+        "stem": label,
+        "dim": int(matrix.shape[1]),
+        "library_rows": int(matrix.shape[0]),
+        "library_valid_rows": valid_count,
+        "matched": match_info["matched"],
+        "total": match_info["total"],
+        "unmatched": match_info["unmatched"],
+        "invalid_hits": match_info["invalid_hits"],
+        "unmatched_smiles": match_info["unmatched_smiles"],
+        "embeddings": embeddings,
+    }
+
+
+def load_raw_library_embeddings(
+    outputs_dir: Path,
+    stem: str,
+    query_smiles: list[str],
+) -> dict[str, Any]:
+    """Resolve ``outputs/<stem>.npy`` and return raw unnormalized embeddings for matched SMILES."""
+    npy_path, csv_path = resolve_library(outputs_dir, stem)
+    return load_raw_library_embeddings_from_paths(npy_path, csv_path, query_smiles, stem=stem)
+
+
 def valid_row_mask_chunked(npy_path: Path, chunk_rows: int = 4096):
     """Compute row validity from a ``.npy`` matrix in bounded mmap chunks."""
     import numpy as np
