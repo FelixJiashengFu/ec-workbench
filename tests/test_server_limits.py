@@ -383,6 +383,7 @@ class ServerLimitsTests(unittest.TestCase):
             loop_thread_id = threading.get_ident()
             ticks = 0
             health_codes: list[int] = []
+            telemetry_codes: list[int] = []
             done = False
 
             async def _heartbeat():
@@ -396,34 +397,126 @@ class ServerLimitsTests(unittest.TestCase):
                 resp = await self.client.async_get("/api/health")
                 health_codes.append(resp.status_code)
 
+            async def _probe_telemetry():
+                await asyncio.sleep(0)
+                resp = await self.client.async_get("/api/system/telemetry")
+                telemetry_codes.append(resp.status_code)
+
             hb_task = asyncio.create_task(_heartbeat())
             health_task = asyncio.create_task(_probe_health())
+            telemetry_task = asyncio.create_task(_probe_telemetry())
             result = await parse_coro
             done = True
-            await asyncio.gather(hb_task, health_task)
-            return result, ticks, health_codes
+            await asyncio.gather(hb_task, health_task, telemetry_task)
+            return result, ticks, health_codes, telemetry_codes
 
         with (
             mock.patch.object(self.server, "_parse_csv_payload", side_effect=_spy_parse_csv),
             mock.patch.object(self.server, "_parse_egmof_csv_payload", side_effect=_spy_parse_mof),
+            mock.patch.object(self.server, "get_gpu_info", return_value={"available": False}),
+            mock.patch.object(self.server, "get_ram_info", return_value={"total_gb": 16.0, "avail_gb": 8.0}),
         ):
-            csv_res, csv_ticks, csv_health = asyncio.run(
+            csv_res, csv_ticks, csv_health, csv_telemetry = asyncio.run(
                 _run_concurrent(self.server.parse_csv(_AsyncUpload(mol_csv, "bulk.csv")))
             )
             self.assertEqual(csv_res["row_count"], n_rows)
             self.assertEqual(csv_health, [200])
+            self.assertEqual(csv_telemetry, [200])
             self.assertGreaterEqual(csv_ticks, 1)
             self.assertIn("csv", worker_threads)
             self.assertNotEqual(worker_threads["csv"], loop_thread_id)
 
-            mof_res, mof_ticks, mof_health = asyncio.run(
+            mof_res, mof_ticks, mof_health, mof_telemetry = asyncio.run(
                 _run_concurrent(self.server.egmof_parse_mof_csv(_AsyncUpload(mof_csv, "bulk_mof.csv")))
             )
             self.assertEqual(mof_res["row_count"], n_rows)
             self.assertEqual(mof_health, [200])
+            self.assertEqual(mof_telemetry, [200])
             self.assertGreaterEqual(mof_ticks, 1)
             self.assertIn("mof", worker_threads)
             self.assertNotEqual(worker_threads["mof"], loop_thread_id)
+
+    def test_egmof_parse_mof_csv_rejects_rows_over_max_egmof_mofs(self):
+        limit = 10
+        with mock.patch.object(self.server, "MAX_EGMOF_MOFS", limit):
+            ok_csv = (
+                "filename,wmse,pred_value\n"
+                + "\n".join(f"pcu+N101+E{i},0.1,25.0" for i in range(limit))
+                + "\n"
+            ).encode("utf-8")
+            resp_ok = self.client.post(
+                "/api/egmof/parse-mof-csv", files={"file": ("ok_mof.csv", ok_csv, "text/csv")}
+            )
+            self.assertEqual(resp_ok.status_code, 200)
+            self.assertEqual(resp_ok.json()["row_count"], limit)
+
+            too_many_csv = (
+                "filename,wmse,pred_value\n"
+                + "\n".join(f"pcu+N101+E{i},0.1,25.0" for i in range(limit + 1))
+                + "\n"
+            ).encode("utf-8")
+            resp_err = self.client.post(
+                "/api/egmof/parse-mof-csv", files={"file": ("too_many.csv", too_many_csv, "text/csv")}
+            )
+            self.assertEqual(resp_err.status_code, 400)
+            self.assertIn(str(limit), resp_err.json()["detail"])
+
+    def test_inspect_single_molecule_render_svg_false_skips_mol_to_svg(self):
+        fake_mol = types.SimpleNamespace(GetNumAtoms=lambda: 12)
+        with (
+            mock.patch.object(self.server.Chem, "MolFromSmiles", return_value=fake_mol),
+            mock.patch.object(self.server.Chem, "AddHs", return_value=fake_mol, create=True),
+            mock.patch.object(self.server.Descriptors, "MolWt", return_value=250.0, create=True),
+            mock.patch.object(
+                self.server.rdMolDescriptors, "CalcMolFormula", return_value="C10H12O2", create=True
+            ),
+            mock.patch.object(self.server, "standardize_smiles", return_value="CCO"),
+            mock.patch.object(
+                self.server.AllChem, "MMFFGetMoleculeProperties", return_value=object(), create=True
+            ),
+            mock.patch.object(self.server, "mol_to_svg", return_value="<svg/>") as spy_svg,
+        ):
+            without_svg = self.server.inspect_single_molecule("CCO", "Ethanol", render_svg=False)
+            self.assertTrue(without_svg["eligible"])
+            self.assertIsNone(without_svg["svg"])
+            self.assertEqual(without_svg["mw"], 250.0)
+            self.assertEqual(spy_svg.call_count, 0)
+
+            with_svg = self.server.inspect_single_molecule("CCO", "Ethanol", render_svg=True)
+            self.assertTrue(with_svg["eligible"])
+            self.assertEqual(with_svg["svg"], "<svg/>")
+            self.assertEqual(spy_svg.call_count, 1)
+
+    def test_egmof_extract_linkers_passes_max_svg_render(self):
+        captured: dict[str, object] = {}
+
+        def _fake_extract(mofs, **kwargs):
+            captured.update(kwargs)
+            return {
+                "capping_mode": kwargs.get("capping_mode", "auto"),
+                "deduplicate": kwargs.get("deduplicate", True),
+                "summary": {
+                    "total_mofs": len(mofs),
+                    "unique_linkers": 0,
+                    "known_linkers": 0,
+                    "novel_linkers": 0,
+                    "zao_eligible_count": 0,
+                    "low_confidence_count": 0,
+                    "error_count": 0,
+                },
+                "mofs": [],
+                "linkers": [],
+                "errors": [],
+            }
+
+        with mock.patch.object(self.server, "extract_organic_linkers", side_effect=_fake_extract):
+            resp = self.client.post(
+                "/api/egmof/extract-linkers",
+                json={"mofs": ["pcu+N101+E1"], "save_csv": False},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(captured.get("max_svg_render"), self.server.MAX_EGMOF_SVG_RENDER)
+        self.assertIs(captured.get("inspect_fn"), self.server.inspect_single_molecule)
 
     # -- Requirement 2: schema list caps ------------------------------------
 

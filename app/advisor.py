@@ -215,11 +215,13 @@ def infer_target_profile(values: Sequence[Any], column: str = "") -> dict[str, A
 def infer_csv_target_profiles(
     rows: Sequence[dict[str, Any]],
     target_candidates: Sequence[str],
+    max_rows: int | None = 5000,
 ) -> dict[str, dict[str, Any]]:
     """Infer target profiles for every candidate target column in parsed CSV rows."""
+    sample_rows = rows if max_rows is None else rows[: max(0, max_rows)]
     profiles: dict[str, dict[str, Any]] = {}
     for col in target_candidates:
-        vals = [r.get(col) for r in rows]
+        vals = [r.get(col) for r in sample_rows]
         profiles[col] = infer_target_profile(vals, column=col)
     return profiles
 

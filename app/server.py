@@ -549,7 +549,7 @@ def mol_to_svg(mol: Chem.Mol, width: int = 190, height: int = 125, label: str | 
     return annotate_svg_label(drawer.GetDrawingText(), label=label)
 
 
-def inspect_single_molecule(smi: str, name: str) -> dict[str, Any]:
+def inspect_single_molecule(smi: str, name: str, render_svg: bool = True) -> dict[str, Any]:
     raw_mol = Chem.MolFromSmiles(smi)
     if raw_mol is None:
         return {
@@ -564,7 +564,7 @@ def inspect_single_molecule(smi: str, name: str) -> dict[str, Any]:
             "svg": None,
         }
 
-    svg = mol_to_svg(raw_mol, label=name or smi)
+    svg = mol_to_svg(raw_mol, label=name or smi) if render_svg else None
     mw_raw = Descriptors.MolWt(raw_mol)
     formula = rdMolDescriptors.CalcMolFormula(raw_mol)
     std = standardize_smiles(smi)
@@ -1289,6 +1289,7 @@ class EgmofConfigRequest(BaseModel):
 MAX_EGMOF_MOFS = 5000
 MAX_EGMOF_CIF_MOFS = 500
 MAX_EGMOF_NAME_LEN = 4096
+MAX_EGMOF_SVG_RENDER = 36
 
 
 class EgmofGenerateRequest(BaseModel):
@@ -3265,9 +3266,11 @@ def _parse_egmof_csv_payload(raw_bytes: bytes) -> dict[str, Any]:
     text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
     if not text:
         raise HTTPException(status_code=400, detail="上传文件为空")
-    mofs = parse_egmof_csv(text)
+    mofs = parse_egmof_csv(text, max_rows=MAX_EGMOF_MOFS + 1)
     if not mofs:
         raise HTTPException(status_code=400, detail="未能从文件中解析出任何 MOF 序列")
+    if len(mofs) > MAX_EGMOF_MOFS:
+        raise HTTPException(status_code=400, detail=f"MOF 数量超过单次上限（{MAX_EGMOF_MOFS}）")
     return {"row_count": len(mofs), "mofs": mofs}
 
 
@@ -3290,6 +3293,7 @@ def egmof_extract_linkers(req: EgmofExtractRequest):
             capping_mode=req.capping_mode,
             deduplicate=req.deduplicate,
             inspect_fn=inspect_single_molecule,
+            max_svg_render=MAX_EGMOF_SVG_RENDER,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3399,7 +3403,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
 
                 _check_cancelled(cancel_event)
                 _set_job_progress(job_id, "extracting", req.num_samples, req.num_samples, 90.0)
-                mofs = parse_egmof_csv(mof_csv) if mof_csv.is_file() else []
+                mofs = parse_egmof_csv(mof_csv, max_rows=MAX_EGMOF_MOFS) if mof_csv.is_file() else []
                 metrics = parse_egmof_stdout_metrics("\n".join(stdout_lines))
                 metrics.setdefault("wall_sec", round(elapsed, 2))
                 extracted = extract_organic_linkers(
@@ -3407,6 +3411,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     capping_mode=req.capping_mode,
                     deduplicate=req.deduplicate,
                     inspect_fn=inspect_single_molecule,
+                    max_svg_render=MAX_EGMOF_SVG_RENDER,
                 )
                 linkers_csv_name = None
                 if extracted["linkers"]:
