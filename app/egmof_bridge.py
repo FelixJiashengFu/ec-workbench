@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import functools
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -1000,6 +1001,16 @@ def _source_rank_key(src: dict[str, Any]) -> tuple[int, float, str]:
     return (1 if wmse is None else 0, float(wmse) if wmse is not None else 0.0, src.get("filename", ""))
 
 
+def _inspect_fn_accepts_include_svg(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if "include_svg" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 def extract_organic_linkers(
     mof_rows: list[Any],
     *,
@@ -1008,7 +1019,8 @@ def extract_organic_linkers(
     catalog: dict[str, Any] | None = None,
     cap_fn: Callable[[str, str], dict[str, Any]] | None = None,
     decode_fn: Callable[[str], str] | None = None,
-    inspect_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    inspect_fn: Callable[..., dict[str, Any]] | None = None,
+    svg_preview_limit: int | None = None,
 ) -> dict[str, Any]:
     """Extract, cap, deduplicate, and optionally ZAO-inspect organic linkers from MOFs."""
     if capping_mode not in CAPPING_MODES:
@@ -1138,6 +1150,11 @@ def extract_organic_linkers(
     novel_count = 0
     zao_eligible_count = 0
     low_confidence_count = 0
+    svg_preview_count = 0
+    inspect_cache: dict[str, dict[str, Any]] = {}
+    inspect_supports_svg_flag = (
+        inspect_fn is not None and svg_preview_limit is not None and _inspect_fn_accepts_include_svg(inspect_fn)
+    )
 
     for idx, key in enumerate(ordered_keys):
         grp = linker_groups[key]
@@ -1159,10 +1176,25 @@ def extract_organic_linkers(
         grp["mean_pred_value"] = round(sum(preds) / len(preds), 4) if preds else None
 
         if inspect_fn is not None:
-            inspection = inspect_fn(grp["capped_smiles"], grp["linker_id"])
+            want_svg = svg_preview_limit is None or idx < svg_preview_limit
+            capped_smi = grp["capped_smiles"]
+            cached_inspection = inspect_cache.get(capped_smi)
+            if cached_inspection is None:
+                if inspect_supports_svg_flag:
+                    cached_inspection = inspect_fn(capped_smi, grp["linker_id"], include_svg=want_svg)
+                else:
+                    cached_inspection = inspect_fn(capped_smi, grp["linker_id"])
+                inspect_cache[capped_smi] = cached_inspection
+            inspection = dict(cached_inspection)
+            if "name" in inspection:
+                inspection["name"] = grp["linker_id"]
+            if not want_svg and "svg" in inspection:
+                inspection["svg"] = None
             grp["inspection"] = inspection
             if inspection.get("eligible"):
                 zao_eligible_count += 1
+            if inspection.get("svg"):
+                svg_preview_count += 1
         else:
             grp["inspection"] = None
 
@@ -1172,18 +1204,23 @@ def extract_organic_linkers(
             known_count += 1
         linkers.append(grp)
 
+    summary: dict[str, Any] = {
+        "total_mofs": len(normalized_rows),
+        "unique_linkers": len(linkers),
+        "known_linkers": known_count,
+        "novel_linkers": novel_count,
+        "zao_eligible_count": zao_eligible_count,
+        "low_confidence_count": low_confidence_count,
+        "error_count": len(errors),
+    }
+    if svg_preview_limit is not None:
+        summary["svg_preview_limit"] = svg_preview_limit
+        summary["svg_preview_count"] = svg_preview_count
+
     return {
         "capping_mode": capping_mode,
         "deduplicate": deduplicate,
-        "summary": {
-            "total_mofs": len(normalized_rows),
-            "unique_linkers": len(linkers),
-            "known_linkers": known_count,
-            "novel_linkers": novel_count,
-            "zao_eligible_count": zao_eligible_count,
-            "low_confidence_count": low_confidence_count,
-            "error_count": len(errors),
-        },
+        "summary": summary,
         "mofs": mof_records,
         "linkers": linkers,
         "errors": errors,

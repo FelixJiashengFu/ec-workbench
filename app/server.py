@@ -549,7 +549,10 @@ def mol_to_svg(mol: Chem.Mol, width: int = 190, height: int = 125, label: str | 
     return annotate_svg_label(drawer.GetDrawingText(), label=label)
 
 
-def inspect_single_molecule(smi: str, name: str) -> dict[str, Any]:
+EGMOF_SVG_PREVIEW_LIMIT = 36
+
+
+def inspect_single_molecule(smi: str, name: str, *, include_svg: bool = True) -> dict[str, Any]:
     raw_mol = Chem.MolFromSmiles(smi)
     if raw_mol is None:
         return {
@@ -564,7 +567,7 @@ def inspect_single_molecule(smi: str, name: str) -> dict[str, Any]:
             "svg": None,
         }
 
-    svg = mol_to_svg(raw_mol, label=name or smi)
+    svg = mol_to_svg(raw_mol, label=name or smi) if include_svg else None
     mw_raw = Descriptors.MolWt(raw_mol)
     formula = rdMolDescriptors.CalcMolFormula(raw_mol)
     std = standardize_smiles(smi)
@@ -1679,6 +1682,24 @@ def _write_egmof_linkers_csv(linkers: list[dict[str, Any]], csv_path: Path) -> N
                     ]
                 )
             )
+
+
+def _trim_egmof_payload(
+    extracted: dict[str, Any], *, svg_preview_limit: int = EGMOF_SVG_PREVIEW_LIMIT
+) -> dict[str, Any]:
+    """Trim EGMOF JSON payload after full CSV export: keep top source_mofs[:1] and SVG cap metadata."""
+    svg_count = 0
+    for item in extracted.get("linkers", []):
+        sources = item.get("source_mofs")
+        if isinstance(sources, list) and len(sources) > 1:
+            item["source_mofs"] = sources[:1]
+        insp = item.get("inspection")
+        if isinstance(insp, dict) and insp.get("svg"):
+            svg_count += 1
+    summary = extracted.setdefault("summary", {})
+    summary["svg_preview_limit"] = svg_preview_limit
+    summary["svg_preview_count"] = svg_count
+    return extracted
 
 
 # ---------------------------------------------------------------------------
@@ -3290,6 +3311,7 @@ def egmof_extract_linkers(req: EgmofExtractRequest):
             capping_mode=req.capping_mode,
             deduplicate=req.deduplicate,
             inspect_fn=inspect_single_molecule,
+            svg_preview_limit=EGMOF_SVG_PREVIEW_LIMIT,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3299,6 +3321,8 @@ def egmof_extract_linkers(req: EgmofExtractRequest):
         out_csv = OUTPUTS_DIR / f"egmof_linkers_{req.capping_mode}_{_output_stamp()}.csv"
         _write_egmof_linkers_csv(extracted["linkers"], out_csv)
         csv_name = out_csv.name
+
+    _trim_egmof_payload(extracted, svg_preview_limit=EGMOF_SVG_PREVIEW_LIMIT)
 
     return {
         "ok": True,
@@ -3407,11 +3431,14 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     capping_mode=req.capping_mode,
                     deduplicate=req.deduplicate,
                     inspect_fn=inspect_single_molecule,
+                    svg_preview_limit=EGMOF_SVG_PREVIEW_LIMIT,
                 )
                 linkers_csv_name = None
                 if extracted["linkers"]:
                     _write_egmof_linkers_csv(extracted["linkers"], linkers_csv)
                     linkers_csv_name = linkers_csv.name
+
+                _trim_egmof_payload(extracted, svg_preview_limit=EGMOF_SVG_PREVIEW_LIMIT)
 
                 _set_job_progress(job_id, "done", req.num_samples, req.num_samples, 100.0)
                 append_job_log(
@@ -3427,7 +3454,6 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                         "mofs_count": len(mofs),
                         "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
                         "output_linkers_csv_name": linkers_csv_name,
-                        "raw_mofs": mofs,
                         **extracted,
                     },
                 )

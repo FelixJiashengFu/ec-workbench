@@ -263,6 +263,37 @@ class CsvExportApiTests(unittest.TestCase):
         self.assertEqual(rows[1][pred_idx], "-24.850000")
         self.assertEqual(rows[1][wmse_idx], "0.142100")
 
+    def test_egmof_extract_csv_keeps_all_source_mofs_while_json_trims_and_caps_svgs(self):
+        mofs = [
+            {"filename": f"pcu+N101+E1", "wmse": 0.10, "pred_value": 25.0},
+            {"filename": f"pcu+N102+E1", "wmse": 0.20, "pred_value": 24.0},
+            {"filename": f"pcu+N103+E1", "wmse": 0.30, "pred_value": 23.0},
+        ] + [
+            {"filename": f"pcu+N101+E{i}", "wmse": 0.15, "pred_value": 20.0}
+            for i in range(2, 42)
+        ]
+        resp = self.client.post(
+            "/api/egmof/extract-linkers",
+            json={"mofs": mofs, "capping_mode": "auto", "deduplicate": True, "save_csv": True},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertEqual(data["summary"]["svg_preview_limit"], 36)
+        self.assertEqual(data["summary"]["svg_preview_count"], 36)
+        with_svg = [l for l in data["linkers"] if (l.get("inspection") or {}).get("svg")]
+        self.assertEqual(len(with_svg), 36)
+        e1 = next(l for l in data["linkers"] if l["linker_id"] == "E1")
+        self.assertEqual(e1["mof_count"], 3)
+        self.assertEqual(len(e1["source_mofs"]), 1)
+        self.assertEqual(e1["source_mofs"][0]["filename"], "pcu+N101+E1")
+
+        rows = self._download_csv_rows(data["output_linkers_csv_name"])
+        header = rows[0]
+        id_idx = header.index("linker_id")
+        src_idx = header.index("source_mofs")
+        e1_row = next(r for r in rows[1:] if r[id_idx] == "E1")
+        self.assertEqual(e1_row[src_idx], "pcu+N101+E1; pcu+N102+E1; pcu+N103+E1")
+
     def test_wsl_worker_encode_and_predict_csv_sanitization(self):
         from app import wsl_worker
         from app.model_io import save_signed_model
