@@ -55,6 +55,36 @@ class WorkbenchUxWiringTests(unittest.TestCase):
         self.assertIn('id="session-save-status"', self.index)
         self.assertIn('STATE_STORAGE_KEY = "zao-workbench-state"', self.app_js)
         self.assertIn("MAX_TEXTAREA_BYTES = 200 * 1024", self.app_js)
+        self.assertIn('SNAPSHOT_DB_NAME = "zao-workbench-snapshots"', self.app_js)
+        self.assertIn("MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024", self.app_js)
+        self.assertIn("function syncTrainScoringOptions(", self.app_js)
+        self.assertIn("async function hydrateSnapshots(", self.app_js)
+        for control_id in (
+            "pred-sort-select",
+            "pred-filter-min",
+            "pred-filter-max",
+            "pred-filter-top-n",
+            "pred-filter-exclude-nan",
+            "egmof-target",
+            "egmof-num-samples",
+            "egmof-sampler",
+            "egmof-steps",
+            "egmof-topk",
+            "egmof-wmse-target",
+            "egmof-device",
+            "egmof-seed",
+            "egmof-timeout",
+            "egmof-cif-opt",
+            "egmof-cap-mode",
+            "egmof-dedup",
+            "egmof-only-eligible",
+            "egmof-mof-input",
+            "search-library",
+            "search-query-index",
+            "search-query-smiles",
+            "cluster-library",
+        ):
+            self.assertIn(f'"{control_id}"', self.app_js, f"{control_id} missing from persisted IDs")
         self.assertIn('document.addEventListener("keydown"', self.app_js)
 
     def test_primary_run_buttons_keep_kbd_hint_outside_data_i18n(self):

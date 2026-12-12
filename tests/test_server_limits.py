@@ -653,6 +653,57 @@ class ServerLimitsTests(unittest.TestCase):
             # Active cancellable job still has its cancel event; finished ones do not
             self.assertEqual(set(self.server._cancel_events.keys()), {running_id})
 
+    # -- Requirement 7: training scoring compatibility validation
+
+    def test_train_rejects_incompatible_scoring_with_400_without_queuing(self):
+        srv = self.server
+        base_payload = {
+            "smiles": ["CCO", "c1ccccc1", "CC(=O)O", "CCN", "CCOC"],
+            "y": [1, 0, 1, 0, 1],
+            "cv": 2,
+            "n_trials": 5,
+        }
+        invalid_cases = [
+            ("classification", "r2"),
+            ("classification", "neg_root_mean_squared_error"),
+            ("regression", "roc_auc"),
+            ("regression", "average_precision"),
+            ("regression", "f1_macro"),
+            ("regression", "nonexistent_metric"),
+            ("classification", "nonexistent_metric"),
+        ]
+        with mock.patch.object(srv, "_start_job_worker") as start_worker:
+            for task_type, scoring in invalid_cases:
+                resp = self.client.post(
+                    "/api/train",
+                    json={**base_payload, "task_type": task_type, "scoring": scoring},
+                )
+                self.assertEqual(
+                    resp.status_code,
+                    400,
+                    f"expected 400 for task_type={task_type!r}, scoring={scoring!r}, got {resp.status_code}: {resp.json()!r}",
+                )
+            start_worker.assert_not_called()
+            self.assertEqual(srv.get_queue()["active_total"], 0)
+            self.assertEqual(len(srv._jobs), 0)
+
+    def test_train_accepts_compatible_and_auto_scoring(self):
+        srv = self.server
+        self.assertIsNone(srv.validate_train_scoring("regression", None))
+        self.assertIsNone(srv.validate_train_scoring("regression", "auto"))
+        self.assertIsNone(srv.validate_train_scoring("classification", "auto"))
+        self.assertEqual(srv.validate_train_scoring("regression", " r2 "), "r2")
+        self.assertEqual(
+            srv.validate_train_scoring("regression", "neg_root_mean_squared_error"),
+            "neg_root_mean_squared_error",
+        )
+        self.assertEqual(srv.validate_train_scoring("classification", "roc_auc"), "roc_auc")
+        self.assertEqual(
+            srv.validate_train_scoring("classification", "average_precision"),
+            "average_precision",
+        )
+        self.assertEqual(srv.validate_train_scoring("classification", "f1_macro"), "f1_macro")
+
 
 if __name__ == "__main__":
     unittest.main()
