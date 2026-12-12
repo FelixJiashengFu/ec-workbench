@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from app.advisor import (
     ALLOWED_SCORING_VALUES,
@@ -11,6 +12,7 @@ from app.advisor import (
     build_hardware_profile,
     infer_csv_target_profiles,
     infer_target_profile,
+    inspect_smiles_eligibility,
     recommend_cluster_params,
 )
 
@@ -375,6 +377,200 @@ class PreflightAuditTests(unittest.TestCase):
         self.assertTrue(res["sampled"])
         self.assertEqual(res["recommended_cv"], 5)
 
+    def test_include_indices_without_groups_and_empty_scaffolds(self):
+        smiles = ["BAD", "A.Cl", "A.Na", "B"]
+        scaffold_calls: list[tuple[list[str], str]] = []
+
+        def fake_inspect(smi: str):
+            if smi == "BAD":
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append((list(parents), kind))
+            return [f"{kind}_{p}" for p in parents]
+
+        res = audit_dataset(
+            smiles,
+            include_indices=True,
+            include_groups=False,
+            scaffolds=(),
+            inspect_fn=fake_inspect,
+            scaffold_fn=spy_scaffolds,
+        )
+        self.assertEqual(scaffold_calls, [])
+        self.assertEqual(res["dedup_indices"], [1, 3])
+        self.assertEqual(res["ineligible_indices"], [0])
+        self.assertEqual(res["generic_scaffolds"], 0)
+        self.assertEqual(res["murcko_scaffolds"], 0)
+        self.assertFalse(res["cv_feasible"])
+        for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
+            self.assertNotIn(omitted, res)
+
+    def test_include_indices_with_generic_scaffold_only(self):
+        smiles = ["BAD", "A.Cl", "A.Na", "B", "C", "D"]
+        scaffold_calls: list[str] = []
+
+        def fake_inspect(smi: str):
+            if smi == "BAD":
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append(kind)
+            mapping = {"A": "S1", "B": "S1", "C": "S2", "D": "S3"}
+            return [mapping[p] for p in parents]
+
+        res = audit_dataset(
+            smiles,
+            include_indices=True,
+            include_groups=False,
+            scaffolds=("generic",),
+            inspect_fn=fake_inspect,
+            scaffold_fn=spy_scaffolds,
+        )
+        self.assertEqual(scaffold_calls, ["generic"])
+        self.assertEqual(res["generic_scaffolds"], 3)
+        self.assertEqual(res["murcko_scaffolds"], 0)
+        self.assertEqual(res["max_scaffold_count"], 2)
+        self.assertEqual(res["max_scaffold_pct"], 50.0)
+        self.assertTrue(res["dominant_scaffold_warning"])
+        self.assertEqual(res["recommended_cv"], 3)
+        self.assertTrue(res["cv_feasible"])
+        self.assertEqual(res["dedup_indices"], [1, 3, 4, 5])
+        self.assertEqual(res["ineligible_indices"], [0])
+        for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
+            self.assertNotIn(omitted, res)
+
+    def test_include_groups_default_backward_compatibility(self):
+        smiles = ["BAD", "A.Cl", "B"]
+        scaffold_calls: list[str] = []
+
+        def fake_inspect(smi: str):
+            if smi == "BAD":
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append(kind)
+            return [f"{kind}_{p}" for p in parents]
+
+        res = audit_dataset(
+            smiles,
+            include_groups=True,
+            inspect_fn=fake_inspect,
+            scaffold_fn=spy_scaffolds,
+        )
+        self.assertEqual(scaffold_calls, ["generic", "murcko"])
+        self.assertEqual(res["generic_scaffolds"], 2)
+        self.assertEqual(res["murcko_scaffolds"], 2)
+        self.assertEqual(res["dedup_indices"], [1, 2])
+        self.assertEqual(res["ineligible_indices"], [0])
+        self.assertEqual(res["dedup_parents"], ["A", "B"])
+        self.assertEqual(res["gen_groups"], ["generic_A", "generic_B"])
+        self.assertEqual(res["mur_groups"], ["murcko_A", "murcko_B"])
+
+
+class InspectSmilesEligibilityTests(unittest.TestCase):
+    def _make_fake_deps(self):
+        mol_from_smiles_calls: list[str] = []
+        mol_wt_calls: list[str] = []
+
+        class _FakeMol:
+            def __init__(self, tag: str, atoms: int, mw: float, mmff: bool = True) -> None:
+                self.tag = tag
+                self.atoms = atoms
+                self.mw = mw
+                self.mmff = mmff
+
+            def GetNumAtoms(self) -> int:
+                return self.atoms
+
+        catalog = {
+            "CANON_OK": _FakeMol("CANON_OK", atoms=25, mw=220.0, mmff=True),
+            "SALT.Cl": _FakeMol("SALT.Cl", atoms=30, mw=260.0, mmff=True),
+            "SALT": _FakeMol("SALT", atoms=25, mw=220.0, mmff=True),
+            "STD_FAIL_LOW_MW": _FakeMol("STD_FAIL_LOW_MW", atoms=8, mw=46.0, mmff=True),
+            "STD_FAIL_MID_MW": _FakeMol("STD_FAIL_MID_MW", atoms=25, mw=250.0, mmff=True),
+            "STD_UNPARSEABLE_RAW": _FakeMol("STD_UNPARSEABLE_RAW", atoms=25, mw=250.0, mmff=True),
+            "TOO_HEAVY": _FakeMol("TOO_HEAVY", atoms=80, mw=1200.0, mmff=True),
+            "TOO_MANY_ATOMS": _FakeMol("TOO_MANY_ATOMS", atoms=101, mw=500.0, mmff=True),
+            "NO_MMFF": _FakeMol("NO_MMFF", atoms=25, mw=250.0, mmff=False),
+        }
+        std_map = {
+            "CANON_OK": "CANON_OK",
+            "SALT.Cl": "SALT",
+            "STD_FAIL_LOW_MW": None,
+            "STD_FAIL_MID_MW": None,
+            "STD_UNPARSEABLE_RAW": "BROKEN_STD",
+            "TOO_HEAVY": "TOO_HEAVY",
+            "TOO_MANY_ATOMS": "TOO_MANY_ATOMS",
+            "NO_MMFF": "NO_MMFF",
+        }
+
+        class _FakeChem:
+            @staticmethod
+            def MolFromSmiles(smi: str):
+                mol_from_smiles_calls.append(smi)
+                return catalog.get(smi)
+
+            @staticmethod
+            def AddHs(mol: _FakeMol) -> _FakeMol:
+                return _FakeMol(f"{mol.tag}+H", atoms=mol.atoms, mw=mol.mw, mmff=mol.mmff)
+
+        class _FakeDescriptors:
+            @staticmethod
+            def MolWt(mol: _FakeMol) -> float:
+                mol_wt_calls.append(mol.tag)
+                return mol.mw
+
+        class _FakeAllChem:
+            @staticmethod
+            def MMFFGetMoleculeProperties(mol: _FakeMol):
+                return object() if mol.mmff else None
+
+        def _fake_standardize(smi: str):
+            return std_map.get(smi)
+
+        return (
+            (_FakeChem, _FakeAllChem, _FakeDescriptors, _fake_standardize),
+            mol_from_smiles_calls,
+            mol_wt_calls,
+        )
+
+    def test_all_seven_reason_codes_and_skips_redundant_parses(self):
+        deps, parse_calls, wt_calls = self._make_fake_deps()
+        with mock.patch("app.advisor._get_eligibility_deps", return_value=deps):
+            self.assertEqual(inspect_smiles_eligibility(""), (False, "empty_smiles", None))
+            self.assertEqual(inspect_smiles_eligibility("NOT_A_MOL"), (False, "invalid_smiles", None))
+            self.assertEqual(inspect_smiles_eligibility("STD_FAIL_LOW_MW"), (False, "mw_out_of_range", None))
+            self.assertEqual(inspect_smiles_eligibility("STD_FAIL_MID_MW"), (False, "standardize_failed", None))
+            self.assertEqual(inspect_smiles_eligibility("STD_UNPARSEABLE_RAW"), (False, "standardize_failed", None))
+            self.assertEqual(inspect_smiles_eligibility("TOO_HEAVY"), (False, "mw_out_of_range", "TOO_HEAVY"))
+            self.assertEqual(inspect_smiles_eligibility("TOO_MANY_ATOMS"), (False, "atoms_gt_100", "TOO_MANY_ATOMS"))
+            self.assertEqual(inspect_smiles_eligibility("NO_MMFF"), (False, "missing_mmff94", "NO_MMFF"))
+
+            # Already-canonical SMILES skips second MolFromSmiles and skips raw MolWt
+            parse_calls.clear()
+            wt_calls.clear()
+            self.assertEqual(inspect_smiles_eligibility("CANON_OK"), (True, "ok", "CANON_OK"))
+            self.assertEqual(parse_calls, ["CANON_OK"])
+            self.assertEqual(wt_calls, ["CANON_OK+H"])
+
+            # Non-canonical SMILES parses std once, still skips raw MolWt
+            parse_calls.clear()
+            wt_calls.clear()
+            self.assertEqual(inspect_smiles_eligibility("SALT.Cl"), (True, "ok", "SALT"))
+            self.assertEqual(parse_calls, ["SALT.Cl", "SALT"])
+            self.assertEqual(wt_calls, ["SALT+H"])
+
+            # Failed standardization computes raw MolWt once
+            parse_calls.clear()
+            wt_calls.clear()
+            self.assertEqual(inspect_smiles_eligibility("STD_FAIL_LOW_MW"), (False, "mw_out_of_range", None))
+            self.assertEqual(parse_calls, ["STD_FAIL_LOW_MW"])
+            self.assertEqual(wt_calls, ["STD_FAIL_LOW_MW"])
+
 
 class StaticWiringTests(unittest.TestCase):
     def test_server_and_cli_use_shared_advisor(self):
@@ -383,6 +579,8 @@ class StaticWiringTests(unittest.TestCase):
         self.assertIn("from .advisor import", server_src)
         self.assertIn('@app.post("/api/preflight")', server_src)
         self.assertIn("include_groups: bool = False", server_src)
+        self.assertIn("include_indices: bool = False", server_src)
+        self.assertIn('scaffolds: list[Literal["generic", "murcko"]] | None = None', server_src)
         self.assertIn("full_audit: bool = False", server_src)
         self.assertIn('"hardware_profile": build_hardware_profile', server_src)
         self.assertIn('"target_profiles": target_profiles', server_src)
@@ -409,6 +607,11 @@ class StaticWiringTests(unittest.TestCase):
         ):
             self.assertIn(f'id="{btn_id}"', html)
         self.assertIn('"/api/preflight"', js)
+        self.assertIn("include_indices: true", js)
+        self.assertIn("include_groups: false", js)
+        self.assertIn("scaffolds: []", js)
+        self.assertIn('scaffolds: ["generic"]', js)
+        self.assertNotIn("include_groups: true", js)
         self.assertIn("dirtyFields", js)
 
 

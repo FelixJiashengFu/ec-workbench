@@ -1632,10 +1632,11 @@
 
   const btnCleanTrain = $("btn-clean-train-dataset");
   if (btnCleanTrain) {
-    btnCleanTrain.addEventListener("click", () => {
+    btnCleanTrain.addEventListener("click", async () => {
       const ds = state.trainDataset;
       if (!ds || !ds.smiles || !ds.smiles.length) return;
-      return runPendingAction(
+      let shouldRerenderRecs = false;
+      await runPendingAction(
         btnCleanTrain,
         async () => {
           try {
@@ -1646,7 +1647,9 @@
                 smiles: ds.smiles,
                 y: ds.y || null,
                 names: ds.names || null,
-                include_groups: true,
+                include_indices: true,
+                include_groups: false,
+                scaffolds: ["generic"],
                 full_audit: true,
               }),
             });
@@ -1657,7 +1660,7 @@
             }
             if (dedup.length >= ds.smiles.length) {
               state.trainPreflight = res;
-              renderTrainRecommendations();
+              shouldRerenderRecs = true;
               showToast(t("clean.toast_already_clean"), "info");
               return;
             }
@@ -1686,9 +1689,38 @@
                 count: state.trainDataset.smiles.length,
               };
             }
+            const cleanCount = dedup.length;
+            state.trainPreflightSeq += 1;
+            state.trainPreflightLoading = false;
+            state.trainPreflightError = null;
+            state.trainPreflight = {
+              total_rows: cleanCount,
+              evaluated_rows: cleanCount,
+              sampled: false,
+              valid_rdkit: cleanCount,
+              eligible_count: cleanCount,
+              pass_rate: 100,
+              failure_breakdown: {},
+              unique_parents: cleanCount,
+              salt_collision_groups: 0,
+              salt_collision_rows: 0,
+              salt_collision_examples: [],
+              target_conflicts: 0,
+              generic_scaffolds: res.generic_scaffolds ?? 0,
+              murcko_scaffolds: res.murcko_scaffolds ?? 0,
+              max_scaffold_count: res.max_scaffold_count ?? 0,
+              max_scaffold_pct: res.max_scaffold_pct ?? 0,
+              dominant_scaffold_warning: Boolean(res.dominant_scaffold_warning),
+              recommended_cv: res.recommended_cv ?? 0,
+              cv_feasible: Boolean(res.cv_feasible),
+              elapsed_ms: res.elapsed_ms ?? 0,
+            };
+            if (!state.trainTargetProfile && res.target_profile) {
+              state.trainTargetProfile = res.target_profile;
+            }
+            shouldRerenderRecs = true;
             renderTrainDatasetStatus();
             saveWorkbenchState();
-            runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
             showToast(
               t("clean.train_done", {
                 invalid: ineligibleCount,
@@ -1707,6 +1739,9 @@
         },
         { busyKey: "pending.cleaning" }
       );
+      if (shouldRerenderRecs) {
+        renderTrainRecommendations();
+      }
     });
   }
 
@@ -2435,7 +2470,9 @@
               body: JSON.stringify({
                 smiles,
                 names,
-                include_groups: true,
+                include_indices: true,
+                include_groups: false,
+                scaffolds: [],
                 full_audit: true,
               }),
             });
@@ -2968,7 +3005,12 @@
       const res = await apiJson("/api/preflight", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles, y: y || null, names: names || null }),
+        body: JSON.stringify({
+          smiles,
+          y: y || null,
+          names: names || null,
+          scaffolds: ["generic"],
+        }),
       });
       if (seq !== state.trainPreflightSeq) return;
       state.trainPreflight = res;
@@ -3853,7 +3895,9 @@
           body: JSON.stringify({
             smiles,
             names,
-            include_groups: true,
+            include_indices: true,
+            include_groups: false,
+            scaffolds: [],
             full_audit: true,
           }),
         });
