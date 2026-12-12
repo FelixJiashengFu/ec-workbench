@@ -46,6 +46,8 @@ class FrontendBrowserTests(unittest.TestCase):
         self.parse_csv_handler = None
         self.preflight_handler = None
         self.scaffold_handler = None
+        self.presets_response = {}
+        self.libraries_response = None
         self.queue = {"running": None, "queued": [], "background": [], "total": 0, "active_total": 0}
         self.records = []
         self.hold_molecule_page = False
@@ -70,7 +72,9 @@ class FrontendBrowserTests(unittest.TestCase):
                                        "ram": {"avail_gb": 8, "total_gb": 16}})
         if path == "/api/system/telemetry":
             return route.fulfill(json={"windows": {"zao": "0.1.0"}, "ram": {"avail_gb": 8, "total_gb": 16}})
-        if path in ("/api/presets", "/api/egmof/status"):
+        if path == "/api/presets":
+            return route.fulfill(json=self.presets_response)
+        if path == "/api/egmof/status":
             return route.fulfill(json={})
         if path == "/api/queue":
             return route.fulfill(json=self.queue)
@@ -109,6 +113,8 @@ class FrontendBrowserTests(unittest.TestCase):
                 return self.scaffold_handler(route, payload)
             return route.fulfill(status=404, json={"detail": "Absent in browser test"})
         if path == "/api/libraries":
+            if self.libraries_response is not None:
+                return route.fulfill(json={"libraries": self.libraries_response})
             return route.fulfill(json={"libraries": [
                 {"stem": stem, "usable": True, "n_molecules": 401, "dim": 2, "size_kb": 1, "mtime": ""}
                 for stem in ("first", "second")
@@ -694,6 +700,184 @@ class FrontendBrowserTests(unittest.TestCase):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
+
+    def test_inline_field_validation_all_panels_and_hint_linking(self):
+        # Reload with presets available and empty libraries so all 7 panels can hit empty-state validation
+        self.presets_response = {
+            "encode_presets": {
+                "classic_drugs": {
+                    "label": "Classic Drugs",
+                    "items": [{"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"}],
+                }
+            },
+            "train_demo_esol": [
+                {"name": "Ethanol", "smiles": "CCO", "logS": 0.4},
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "logS": -1.6},
+            ],
+            "scaffold_preset": [{"name": "Benzene", "smiles": "c1ccccc1"}],
+        }
+        self.libraries_response = []
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # 1. Encode: empty SMILES -> inline error, aria-invalid, focus, single alert, no duplicate toast
+        encode_input = self.page.locator("#encode-smiles-input")
+        encode_input.fill("")
+        self.page.locator("#btn-run-encode").click()
+        encode_err = self.page.locator("#encode-smiles-input-error")
+        expect(encode_err).to_be_visible()
+        expect(encode_err).to_contain_text("Please enter at least one SMILES first")
+        expect(encode_input).to_have_attribute("aria-invalid", "true")
+        expect(encode_input).to_have_attribute("aria-describedby", "encode-smiles-input-error")
+        expect(encode_input).to_be_focused()
+        expect(self.page.locator("#a11y-alert-announcer")).to_contain_text("Please enter at least one SMILES first")
+        expect(self.page.locator("#global-toast")).to_have_class(re.compile(r"\bhidden\b"))
+
+        # Language switch EN -> ZH -> EN updates visible inline error without stale strings
+        self.page.locator("#btn-lang-toggle").click()
+        expect(encode_err).to_contain_text("请先输入至少一个 SMILES")
+        self.page.locator("#btn-lang-toggle").click()
+        expect(encode_err).to_contain_text("Please enter at least one SMILES first")
+
+        # Typing clears the inline error
+        encode_input.fill("CCO")
+        expect(encode_err).to_have_count(0)
+        self.assertIsNone(encode_input.get_attribute("aria-invalid"))
+        self.assertIsNone(encode_input.get_attribute("aria-describedby"))
+
+        # Preset loader also clears the inline error
+        encode_input.fill("")
+        self.page.locator("#btn-run-encode").click()
+        expect(encode_err).to_be_visible()
+        self.page.locator("#btn-load-encode-preset").click()
+        expect(encode_err).to_have_count(0)
+        self.assertIsNone(encode_input.get_attribute("aria-invalid"))
+
+        # 2. Train: missing dataset -> flags #train-file-input, import label, and #train-dataset-status
+        self.page.locator("#tab-btn-train").click()
+        train_input = self.page.locator("#train-file-input")
+        self.page.locator("#btn-run-train").click()
+        train_err = self.page.locator("#train-file-input-error")
+        expect(train_err).to_be_visible()
+        expect(train_err).to_contain_text("Load the ESOL demo or import a training CSV first")
+        expect(train_input).to_have_attribute("aria-invalid", "true")
+        expect(train_input).to_have_attribute("aria-describedby", "train-file-input-error")
+        expect(train_input).to_be_focused()
+        expect(self.page.locator('label[for="train-file-input"]')).to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(self.page.locator("#train-dataset-status")).to_have_class(re.compile(r"\bfield-status-invalid\b"))
+
+        # Loading ESOL demo clears Train error
+        self.page.locator("#btn-load-esol-demo").click()
+        expect(train_err).to_have_count(0)
+        self.assertIsNone(train_input.get_attribute("aria-invalid"))
+        expect(self.page.locator('label[for="train-file-input"]')).not_to_have_class(re.compile(r"\bis-invalid\b"))
+
+        # 3. Predict: missing model then missing SMILES
+        pred_model = self.page.locator("#pred-model-select")
+        pred_smiles = self.page.locator("#pred-smiles-input")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-model-select-error")).to_be_visible()
+        expect(pred_model).to_have_attribute("aria-invalid", "true")
+        expect(pred_model).to_be_focused()
+
+        # Select a model -> clears model error, then empty SMILES flags #pred-smiles-input
+        self.page.evaluate(
+            """() => {
+                const sel = document.getElementById('pred-model-select');
+                sel.innerHTML = '<option value="demo_model">demo_model</option>';
+                sel.value = 'demo_model';
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+            }"""
+        )
+        expect(self.page.locator("#pred-model-select-error")).to_have_count(0)
+        pred_smiles.fill("")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-smiles-input-error")).to_be_visible()
+        expect(pred_smiles).to_have_attribute("aria-invalid", "true")
+        expect(pred_smiles).to_be_focused()
+        pred_smiles.fill("CCO")
+        expect(self.page.locator("#pred-smiles-input-error")).to_have_count(0)
+
+        # 4. Scaffold: empty SMILES
+        self.page.locator("#tab-btn-scaffold").click()
+        scaf_input = self.page.locator("#scaffold-smiles-input")
+        scaf_input.fill("")
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-smiles-input-error")).to_be_visible()
+        expect(scaf_input).to_have_attribute("aria-invalid", "true")
+        expect(scaf_input).to_be_focused()
+        scaf_input.fill("c1ccccc1")
+        expect(self.page.locator("#scaffold-smiles-input-error")).to_have_count(0)
+
+        # 5. EG-MOF: empty MOF list
+        self.page.locator("#tab-btn-egmof").click()
+        egmof_input = self.page.locator("#egmof-mof-input")
+        egmof_input.fill("")
+        self.page.locator("#btn-extract-linkers").click()
+        expect(self.page.locator("#egmof-mof-input-error")).to_be_visible()
+        expect(egmof_input).to_have_attribute("aria-invalid", "true")
+        expect(egmof_input).to_be_focused()
+        egmof_input.fill("pcu+N1+E1")
+        expect(self.page.locator("#egmof-mof-input-error")).to_have_count(0)
+
+        # 6. Search: empty library preserves search-library-meta in aria-describedby
+        self.page.locator("#tab-btn-search").click()
+        search_lib = self.page.locator("#search-library")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-library-error")).to_be_visible()
+        expect(search_lib).to_have_attribute("aria-invalid", "true")
+        expect(search_lib).to_have_attribute("aria-describedby", "search-library-meta search-library-error")
+        expect(search_lib).to_be_focused()
+
+        # Selecting a library clears error while keeping search-library-meta
+        self.libraries_response = [
+            {"stem": "first", "usable": True, "n_molecules": 10, "dim": 2, "size_kb": 1, "mtime": ""}
+        ]
+        self.page.locator("#btn-refresh-libraries").click()
+        expect(self.page.locator("#search-library-error")).to_have_count(0)
+        self.assertIsNone(search_lib.get_attribute("aria-invalid"))
+        expect(search_lib).to_have_attribute("aria-describedby", "search-library-meta")
+
+        # Search: new SMILES mode empty submit
+        self.page.locator("#search-mode-new").click()
+        search_smi = self.page.locator("#search-query-smiles")
+        search_smi.fill("")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-query-smiles-error")).to_be_visible()
+        expect(search_smi).to_have_attribute("aria-invalid", "true")
+        expect(search_smi).to_be_focused()
+        search_smi.fill("CCO")
+        expect(self.page.locator("#search-query-smiles-error")).to_have_count(0)
+
+        # 7. Cluster: empty library preserves cluster-library-meta in aria-describedby
+        self.page.locator("#tab-btn-cluster").click()
+        cluster_lib = self.page.locator("#cluster-library")
+        self.page.evaluate(
+            """() => {
+                const sel = document.getElementById('cluster-library');
+                sel.innerHTML = '<option value="">None</option>';
+                sel.value = '';
+            }"""
+        )
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-library-error")).to_be_visible()
+        expect(cluster_lib).to_have_attribute("aria-invalid", "true")
+        expect(cluster_lib).to_have_attribute("aria-describedby", "cluster-library-meta cluster-library-error")
+        expect(cluster_lib).to_be_focused()
+
+        # Verify all five hint aria-describedby links resolve to DOM elements
+        hint_pairs = [
+            ("btn-save-egmof-config", "egmof-config-hint"),
+            ("btn-run-egmof-gen", "egmof-gen-note"),
+            ("egmof-timeout", "egmof-gen-note"),
+            ("search-library", "search-library-meta"),
+            ("cluster-library", "cluster-library-meta"),
+            ("btn-run-cluster", "cluster-kmeans-hint"),
+        ]
+        for control_id, hint_id in hint_pairs:
+            tokens = (self.page.locator(f"#{control_id}").get_attribute("aria-describedby") or "").split()
+            self.assertIn(hint_id, tokens, f"#{control_id} missing #{hint_id} in aria-describedby")
+            expect(self.page.locator(f"#{hint_id}")).to_have_count(1)
 
 
 if __name__ == "__main__":

@@ -248,6 +248,152 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Shared inline field validation helper (WCAG 2.2 3.3.1 / 1.3.1 / 3.3.3)
+  // ---------------------------------------------------------------------------
+  const activeFieldErrors = new Map();
+  const fieldErrorListenersBound = new WeakSet();
+  let fieldErrorSeq = 0;
+  const FIELD_ERROR_ICON_SVG =
+    '<svg class="field-error-icon" aria-hidden="true" viewBox="0 0 20 20" fill="currentColor" width="15" height="15">' +
+    '<path fill-rule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clip-rule="evenodd"/>' +
+    "</svg>";
+
+  function resolveFieldControl(controlOrId) {
+    if (!controlOrId) return null;
+    return typeof controlOrId === "string" ? $(controlOrId) : controlOrId;
+  }
+
+  function updateDescribedByToken(control, token, add) {
+    if (!control || !token) return;
+    const tokens = (control.getAttribute("aria-describedby") || "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    const idx = tokens.indexOf(token);
+    if (add && idx === -1) {
+      tokens.push(token);
+    } else if (!add && idx !== -1) {
+      tokens.splice(idx, 1);
+    }
+    if (tokens.length) {
+      control.setAttribute("aria-describedby", tokens.join(" "));
+    } else {
+      control.removeAttribute("aria-describedby");
+    }
+  }
+
+  function clearFieldError(controlOrId) {
+    const control = resolveFieldControl(controlOrId);
+    if (!control) return;
+    const entry = activeFieldErrors.get(control);
+    const errorId = entry ? entry.errorId : control.id ? `${control.id}-error` : null;
+    control.removeAttribute("aria-invalid");
+    if (errorId) {
+      updateDescribedByToken(control, errorId, false);
+      const existing = document.getElementById(errorId);
+      if (existing) existing.remove();
+    }
+    if (entry) {
+      if (entry.visualTarget) entry.visualTarget.classList.remove("is-invalid");
+      if (entry.statusTarget) entry.statusTarget.classList.remove("field-status-invalid");
+      activeFieldErrors.delete(control);
+    }
+  }
+
+  function setFieldError(controlOrId, message, options = {}) {
+    const control = resolveFieldControl(controlOrId);
+    if (!control) return null;
+    const i18nKey = options.i18nKey || null;
+    const i18nVars = options.i18nVars || null;
+    const text = message || (i18nKey ? t(i18nKey, i18nVars || undefined) : "");
+    const existingEntry = activeFieldErrors.get(control);
+    const errorId =
+      options.errorId ||
+      (existingEntry && existingEntry.errorId) ||
+      (control.id ? `${control.id}-error` : `field-error-${++fieldErrorSeq}`);
+    const anchor = options.anchor || control;
+    const visualTarget = options.visualTarget || null;
+    const statusTarget = options.statusTarget || null;
+
+    let errorEl = document.getElementById(errorId);
+    if (!errorEl) {
+      errorEl = document.createElement("div");
+      errorEl.className = "field-error";
+      errorEl.id = errorId;
+      errorEl.innerHTML = `${FIELD_ERROR_ICON_SVG}<span class="field-error-text"></span>`;
+      if (anchor && anchor.parentNode) {
+        anchor.insertAdjacentElement("afterend", errorEl);
+      }
+    } else if (anchor && anchor.nextElementSibling !== errorEl && anchor.parentNode) {
+      anchor.insertAdjacentElement("afterend", errorEl);
+    }
+
+    const textSpan = errorEl.querySelector(".field-error-text");
+    if (textSpan) {
+      textSpan.textContent = text;
+      if (i18nKey && !i18nVars) {
+        textSpan.setAttribute("data-i18n", i18nKey);
+      } else {
+        textSpan.removeAttribute("data-i18n");
+      }
+    }
+
+    control.setAttribute("aria-invalid", "true");
+    updateDescribedByToken(control, errorId, true);
+    if (existingEntry && existingEntry.visualTarget && existingEntry.visualTarget !== visualTarget) {
+      existingEntry.visualTarget.classList.remove("is-invalid");
+    }
+    if (existingEntry && existingEntry.statusTarget && existingEntry.statusTarget !== statusTarget) {
+      existingEntry.statusTarget.classList.remove("field-status-invalid");
+    }
+    if (visualTarget) visualTarget.classList.add("is-invalid");
+    if (statusTarget) statusTarget.classList.add("field-status-invalid");
+
+    activeFieldErrors.set(control, {
+      errorId,
+      i18nKey,
+      i18nVars,
+      visualTarget,
+      statusTarget,
+    });
+
+    if (!fieldErrorListenersBound.has(control)) {
+      fieldErrorListenersBound.add(control);
+      const onEdit = () => clearFieldError(control);
+      control.addEventListener("input", onEdit);
+      control.addEventListener("change", onEdit);
+    }
+
+    if (options.focus !== false) {
+      const focusTarget = options.focusTarget || control;
+      if (focusTarget && typeof focusTarget.focus === "function") {
+        focusTarget.focus();
+      }
+    }
+
+    if (options.announce !== false && text) {
+      ZAO_ANNOUNCE.alert(text);
+    }
+
+    return errorEl;
+  }
+
+  function refreshFieldErrorsOnLangChange() {
+    activeFieldErrors.forEach((entry, control) => {
+      if (!entry.i18nKey) return;
+      const errorEl = document.getElementById(entry.errorId);
+      if (!errorEl) {
+        activeFieldErrors.delete(control);
+        return;
+      }
+      const textSpan = errorEl.querySelector(".field-error-text");
+      if (textSpan) {
+        textSpan.textContent = t(entry.i18nKey, entry.i18nVars || undefined);
+      }
+    });
+  }
+
   function escapeHtml(s) {
     return String(s)
       .replace(/&/g, "&amp;")
@@ -1935,6 +2081,7 @@
     if (targetModel && models.some((m) => m.name === targetModel)) {
       sel.value = targetModel;
     }
+    if (sel.value) clearFieldError(sel);
     state.domSigs.modelsDropdown = sig;
     state.savedPredModel = null;
   }
@@ -2422,9 +2569,12 @@
       const rawText = $("encode-smiles-input").value;
       const { smiles, names } = parseSmilesLines(rawText);
       if (!smiles.length) {
-        showToast(t("encode.toast_no_smiles"), "error");
+        setFieldError($("encode-smiles-input"), t("encode.toast_no_smiles"), {
+          i18nKey: "encode.toast_no_smiles",
+        });
         return;
       }
+      clearFieldError($("encode-smiles-input"));
       return runPendingAction(
         btnCleanEncode,
         async () => {
@@ -2534,6 +2684,7 @@
       ctx.targetCol = tCol;
       ctx.targets = tCol ? molecules.map((m) => String(m.target ?? "").trim()) : null;
       textarea.value = formatMoleculeLines(molecules);
+      if (molecules.length) clearFieldError(textarea);
       ctx.lastText = textarea.value;
       renderInfo();
       if (typeof onApplied === "function") onApplied();
@@ -2642,6 +2793,7 @@
     const preset = state.presets.encode_presets[key];
     if (!preset) return;
     $("encode-smiles-input").value = formatMoleculeLines(preset.items);
+    clearFieldError($("encode-smiles-input"));
     encodeImporter.reset();
     runInspect();
     saveWorkbenchState();
@@ -2685,9 +2837,12 @@
   $("btn-run-encode").addEventListener("click", async () => {
     const { smiles, names } = parseSmilesLines($("encode-smiles-input").value);
     if (!smiles.length) {
-      showToast(t("encode.toast_no_smiles"), "error");
+      setFieldError($("encode-smiles-input"), t("encode.toast_no_smiles"), {
+        i18nKey: "encode.toast_no_smiles",
+      });
       return;
     }
+    clearFieldError($("encode-smiles-input"));
 
     const btn = $("btn-run-encode");
     setControlBusy(btn, true, { busyKey: "pending.running" });
@@ -3043,6 +3198,7 @@
 
     state.cleanSnapshots.train = null;
     state.trainDataset = { smiles, y, names: smiles.map((_, i) => `Row_${i + 1}`) };
+    if (smiles.length) clearFieldError($("train-file-input"));
     state.lastTrainDatasetInfo = { mode: "ready", count: smiles.length, skipped, sCol, tCol };
     renderTrainDatasetStatus();
     saveWorkbenchState();
@@ -3092,6 +3248,7 @@
     const autodetectEl = $("tr-task-autodetect");
     if (autodetectEl) autodetectEl.classList.add("hidden");
     state.lastTrainDatasetInfo = { mode: "esol", count: rows.length };
+    clearFieldError($("train-file-input"));
     renderTrainDatasetStatus();
     saveWorkbenchState();
     showToast(t("train.esol_toast"));
@@ -3180,9 +3337,16 @@
 
   $("btn-run-train").addEventListener("click", async () => {
     if (!state.trainDataset || !state.trainDataset.smiles.length) {
-      showToast(t("train.toast_need_data"), "error");
+      const fileInput = $("train-file-input");
+      setFieldError(fileInput, t("train.toast_need_data"), {
+        i18nKey: "train.toast_need_data",
+        anchor: fileInput.closest(".toolbar-row"),
+        visualTarget: document.querySelector('label[for="train-file-input"]'),
+        statusTarget: $("train-dataset-status"),
+      });
       return;
     }
+    clearFieldError($("train-file-input"));
     const btn = $("btn-run-train");
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastTrainStatus = "queued";
@@ -3518,14 +3682,20 @@
   $("btn-run-predict").addEventListener("click", async () => {
     const modelName = $("pred-model-select").value;
     if (!modelName) {
-      showToast(t("predict.toast_need_model"), "error");
+      setFieldError($("pred-model-select"), t("predict.toast_need_model"), {
+        i18nKey: "predict.toast_need_model",
+      });
       return;
     }
+    clearFieldError($("pred-model-select"));
     const { smiles, names } = parseSmilesLines($("pred-smiles-input").value);
     if (!smiles.length) {
-      showToast(t("predict.toast_need_smiles"), "error");
+      setFieldError($("pred-smiles-input"), t("predict.toast_need_smiles"), {
+        i18nKey: "predict.toast_need_smiles",
+      });
       return;
     }
+    clearFieldError($("pred-smiles-input"));
     const btn = $("btn-run-predict");
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastPredictStatus = "queued";
@@ -3594,6 +3764,7 @@
     });
     const separator = original && !original.endsWith("\n") ? "\n" : "";
     textarea.value = original + separator + formatMoleculeLines(additions);
+    if (additions.length) clearFieldError(textarea);
     importer.reset();
     if (targets) {
       importer.restoreTargets(targets.target_col, targets.targets.concat(additions.map(() => "")));
@@ -3659,6 +3830,7 @@
   $("btn-load-scaffold-preset").addEventListener("click", () => {
     if (!state.presets) return;
     $("scaffold-smiles-input").value = formatMoleculeLines(state.presets.scaffold_preset);
+    clearFieldError($("scaffold-smiles-input"));
     scaffoldImporter.reset();
     saveWorkbenchState();
     showToast(t("scaffold.preset_toast"));
@@ -3842,9 +4014,12 @@
     const rawText = $("scaffold-smiles-input").value;
     const { smiles, names } = parseSmilesLines(rawText);
     if (!smiles.length) {
-      showToast(t("scaffold.toast_no_smiles"), "error");
+      setFieldError($("scaffold-smiles-input"), t("scaffold.toast_no_smiles"), {
+        i18nKey: "scaffold.toast_no_smiles",
+      });
       return;
     }
+    clearFieldError($("scaffold-smiles-input"));
     const doClean = async () => {
       try {
         const res = await apiJson("/api/preflight", {
@@ -3899,9 +4074,12 @@
     const rawText = $("scaffold-smiles-input").value;
     const { smiles, names } = parseSmilesLines(rawText);
     if (!smiles.length) {
-      showToast(t("scaffold.toast_no_smiles"), "error");
+      setFieldError($("scaffold-smiles-input"), t("scaffold.toast_no_smiles"), {
+        i18nKey: "scaffold.toast_no_smiles",
+      });
       return;
     }
+    clearFieldError($("scaffold-smiles-input"));
     const mode = $("scaf-mode").value;
     const paramVal = Number($("scaf-param").value);
     const targetPayload = scaffoldImporter.getTargetPayload(rawText);
@@ -4272,9 +4450,12 @@
     if (!mofs.length) {
       extractLinkersRunner.abort();
       $("egmof-linker-grid")?.classList.remove("is-loading");
-      showToast(t("egmof.toast_need_mofs"), "error");
+      setFieldError($("egmof-mof-input"), t("egmof.toast_need_mofs"), {
+        i18nKey: "egmof.toast_need_mofs",
+      });
       return;
     }
+    clearFieldError($("egmof-mof-input"));
     $("egmof-linker-grid")?.classList.add("is-loading");
     try {
       const outcome = await extractLinkersRunner.run(({ signal }) =>
@@ -4317,6 +4498,7 @@
         try {
           const data = await apiJson("/api/egmof/demo");
           $("egmof-mof-input").value = formatMofTextarea(data.mofs || []);
+          if ((data.mofs || []).length) clearFieldError($("egmof-mof-input"));
           await runExtractLinkers();
         } catch (err) {
           if (!isAbortError(err)) showToast(err.message, "error");
@@ -4338,6 +4520,7 @@
         try {
           const data = await apiJson("/api/egmof/parse-mof-csv", { method: "POST", body: fd });
           $("egmof-mof-input").value = formatMofTextarea(data.mofs || []);
+          if ((data.mofs || []).length) clearFieldError($("egmof-mof-input"));
           await runExtractLinkers();
         } catch (err) {
           if (!isAbortError(err)) showToast(err.message, "error");
@@ -4928,7 +5111,10 @@
         .join("");
       const firstUsable = state.libraries.find((l) => l.usable);
       const target = state.libraries.find((l) => l.stem === keep && l.usable) || firstUsable;
-      if (target) sel.value = target.stem;
+      if (target) {
+        sel.value = target.stem;
+        clearFieldError(sel);
+      }
     }
     if ($("search-library").value !== previousSearchLibrary) resetLibraryMoleculeSelection();
     updateLibraryMeta("search");
@@ -5110,6 +5296,7 @@
       state.molOffset = Number(data.offset ?? offset);
       setLibraryMoleculesPending(false);
       renderLibraryMolecules(data);
+      if ($("search-query-index").value !== "") clearFieldError($("search-query-index"));
     } catch (err) {
       if (isAbortError(err)) return;
       state.lastLibraryMolecules = null;
@@ -5133,6 +5320,8 @@
     $("search-query-lib-wrap").classList.toggle("hidden", mode !== "library");
     $("search-query-new-wrap").classList.toggle("hidden", mode !== "new");
     $("search-exclude-self").closest(".switch-row").classList.toggle("hidden", mode !== "library");
+    clearFieldError($("search-query-index"));
+    clearFieldError($("search-query-smiles"));
   }
 
   function updateSearchMinScoreVal() {
@@ -5379,9 +5568,12 @@
   $("btn-run-search").addEventListener("click", async () => {
     const library = $("search-library").value;
     if (!library) {
-      showToast(t("search.toast_no_lib"), "error");
+      setFieldError($("search-library"), t("search.toast_no_lib"), {
+        i18nKey: "search.toast_no_lib",
+      });
       return;
     }
+    clearFieldError($("search-library"));
     const payload = {
       library,
       top_k: Number($("search-topk").value) || 12,
@@ -5391,20 +5583,32 @@
     if (state.searchMode === "new") {
       const smi = $("search-query-smiles").value.trim();
       if (!smi) {
-        showToast(t("search.toast_no_smi"), "error");
+        setFieldError($("search-query-smiles"), t("search.toast_no_smi"), {
+          i18nKey: "search.toast_no_smi",
+        });
         return;
       }
+      clearFieldError($("search-query-smiles"));
       payload.query_smiles = smi;
     } else {
-      const rawIdx = $("search-query-index").value;
+      const queryIndexEl = $("search-query-index");
+      const rawIdx = queryIndexEl.value;
+      const focusTarget = queryIndexEl.disabled ? $("search-query-filter") : queryIndexEl;
       if (state.molPending) {
-        showToast(t("search.mol_loading"), "error");
+        setFieldError(queryIndexEl, t("search.mol_loading"), {
+          i18nKey: "search.mol_loading",
+          focusTarget,
+        });
         return;
       }
       if (rawIdx === "" || !Number.isFinite(Number(rawIdx))) {
-        showToast(t("search.toast_no_mol"), "error");
+        setFieldError(queryIndexEl, t("search.toast_no_mol"), {
+          i18nKey: "search.toast_no_mol",
+          focusTarget,
+        });
         return;
       }
+      clearFieldError(queryIndexEl);
       payload.query_index = Number(rawIdx);
     }
     if (payload.min_score < 0) payload.min_score = -1;
@@ -5867,9 +6071,12 @@
   $("btn-run-cluster").addEventListener("click", async () => {
     const library = $("cluster-library").value;
     if (!library) {
-      showToast(t("cluster.toast_no_lib"), "error");
+      setFieldError($("cluster-library"), t("cluster.toast_no_lib"), {
+        i18nKey: "cluster.toast_no_lib",
+      });
       return;
     }
+    clearFieldError($("cluster-library"));
     const btn = $("btn-run-cluster");
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastClusterStatus = "queued";
@@ -6907,6 +7114,7 @@
         }
       }
       refreshBusyControlsOnLangChange();
+      refreshFieldErrorsOnLangChange();
     });
   }
 

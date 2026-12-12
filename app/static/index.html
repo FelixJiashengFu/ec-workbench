@@ -783,7 +783,7 @@
                 </div>
               </div>
               <div class="action-row">
-                <button type="button" class="btn btn-primary btn-sm" id="btn-save-egmof-config" data-i18n="egmof.cfg_save">保存并重新检测</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-save-egmof-config" aria-describedby="egmof-config-hint" data-i18n="egmof.cfg_save">保存并重新检测</button>
                 <span class="muted-text" id="egmof-config-hint" data-i18n-html="egmof.cfg_hint_html">配置保存在本地 <code>egmof_config.json</code>（不写入 Git）。</span>
               </div>
             </details>
@@ -844,11 +844,11 @@
             </div>
 
             <div class="action-row">
-              <button type="button" class="btn btn-primary" id="btn-run-egmof-gen" data-i18n="egmof.run_gen">启动 egmof-rs 生成 MOF</button>
+              <button type="button" class="btn btn-primary" id="btn-run-egmof-gen" aria-describedby="egmof-gen-note" data-i18n="egmof.run_gen">启动 egmof-rs 生成 MOF</button>
               <button type="button" class="btn btn-secondary hidden" id="btn-cancel-egmof-gen" data-i18n="common.cancel">取消</button>
               <label for="egmof-timeout" class="inline-label" data-i18n="egmof.timeout">超时 (s)</label>
-              <input id="egmof-timeout" type="number" value="1800" min="30" max="86400" step="60" class="input-text input-sm" style="width: 90px;" />
-              <span class="muted-text" data-i18n="egmof.gen_note">执行前自动释放本机 ZAO GPU/MPS 显存，避免多模型显存竞争。</span>
+              <input id="egmof-timeout" type="number" value="1800" min="30" max="86400" step="60" aria-describedby="egmof-gen-note" class="input-text input-sm" style="width: 90px;" />
+              <span class="muted-text" id="egmof-gen-note" data-i18n="egmof.gen_note">执行前自动释放本机 ZAO GPU/MPS 显存，避免多模型显存竞争。</span>
             </div>
 
             <div id="egmof-gen-progress-wrap" class="hidden" style="margin-top: 12px;">
@@ -1007,7 +1007,7 @@
             <div class="control-grid">
               <div class="control-stack span-2">
                 <label for="search-library" data-i18n="search.lib_label">表征库</label>
-                <select id="search-library" class="input-select"><option value="" data-i18n="search.reading_libs">正在读取 outputs/ …</option></select>
+                <select id="search-library" class="input-select" aria-describedby="search-library-meta"><option value="" data-i18n="search.reading_libs">正在读取 outputs/ …</option></select>
                 <span class="lib-meta" id="search-library-meta"></span>
               </div>
               <div class="control-stack span-2">
@@ -1134,7 +1134,7 @@
             <div class="control-grid">
               <div class="control-stack span-2">
                 <label for="cluster-library" data-i18n="search.lib_label">表征库</label>
-                <select id="cluster-library" class="input-select"><option value="" data-i18n="search.reading_libs">正在读取 outputs/ …</option></select>
+                <select id="cluster-library" class="input-select" aria-describedby="cluster-library-meta"><option value="" data-i18n="search.reading_libs">正在读取 outputs/ …</option></select>
                 <span class="lib-meta" id="cluster-library-meta"></span>
               </div>
               <div class="control-stack">
@@ -1155,8 +1155,8 @@
               </div>
             </div>
             <div class="control-row" style="margin-top: 16px; justify-content: flex-end;">
-              <span class="muted-text" data-i18n="cluster.hint">k-means 重启 4 次取惯性最小者；超出上限时按种子随机抽样。</span>
-              <button type="button" class="btn btn-primary" id="btn-run-cluster" data-i18n="cluster.run_btn">开始聚类</button>
+              <span class="muted-text" id="cluster-kmeans-hint" data-i18n="cluster.hint">k-means 重启 4 次取惯性最小者；超出上限时按种子随机抽样。</span>
+              <button type="button" class="btn btn-primary" id="btn-run-cluster" aria-describedby="cluster-kmeans-hint" data-i18n="cluster.run_btn">开始聚类</button>
             </div>
           </div>
 
