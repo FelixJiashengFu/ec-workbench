@@ -618,6 +618,13 @@
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-search" data-i18n="handoff.send_search">送入相似检索</button>
                   </div>
                 </div>
+                <div class="pagination-row">
+                  <div class="pagination-bar hidden" id="pred-pagination">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-prev" data-i18n="common.prev_page">上一页</button>
+                    <span class="muted-text pagination-info" id="pred-page-info"></span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-next" data-i18n="common.next_page">下一页</button>
+                  </div>
+                </div>
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
@@ -705,7 +712,14 @@
             </div>
 
             <div class="card">
-              <h3 data-i18n="scaffold.table_title">逐分子划分结果</h3>
+              <div class="card-header-row">
+                <h3 data-i18n="scaffold.table_title">逐分子划分结果</h3>
+                <div class="pagination-bar hidden" id="scaffold-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="scaffold-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
               <div class="bridge-bar bridge-bar-accent" id="scaffold-bridge-bar" style="margin-top: 10px;">
                 <div class="bridge-bar-left">
                   <div class="bridge-bar-head">
@@ -897,6 +911,13 @@
                 </div>
                 <pre id="egmof-cif-log-box" class="log-box" tabindex="0"></pre>
               </div>
+              <div class="pagination-row">
+                <div class="pagination-bar hidden" id="egmof-mof-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-mof-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="egmof-mof-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-mof-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
               <div class="table-wrap" style="max-height: 240px;" tabindex="0">
                 <table class="data-table">
                   <caption class="sr-only" data-i18n="egmof.mof_table_caption">生成的 MOF 结构与预测性能表</caption>
@@ -967,8 +988,22 @@
                 </div>
               </div>
 
+              <div class="pagination-row">
+                <div class="pagination-bar hidden" id="egmof-linker-grid-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-linker-grid-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="egmof-linker-grid-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-linker-grid-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
               <div id="egmof-linker-grid" class="mol-grid" style="margin-bottom: 14px;"></div>
 
+              <div class="pagination-row">
+                <div class="pagination-bar hidden" id="egmof-linker-table-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-linker-table-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="egmof-linker-table-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-linker-table-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
               <div class="table-wrap" tabindex="0">
                 <table class="data-table">
                   <caption class="sr-only" data-i18n="egmof.linker_table_caption">提取的有机配体与 ZAO 域校验结果表</caption>

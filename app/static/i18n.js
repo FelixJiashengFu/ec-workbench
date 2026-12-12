@@ -250,6 +250,8 @@
       "encode.col_norm": "L2 范数",
       "encode.col_preview": "前 4 维预览",
       "encode.page_info": "第 {page} / {pages} 页 · 共 {total} 条",
+      "chart.canvas_pts": "Canvas · {n} 点",
+      "chart.canvas_grid": "Canvas · {n}×{n}",
 
       "search.eyebrow": "Search · Virtual Screening",
       "search.title": "相似性检索与虚拟筛选",
@@ -1026,6 +1028,8 @@
       "encode.col_norm": "L2 Norm",
       "encode.col_preview": "First 4 Dims",
       "encode.page_info": "Page {page} / {pages} · {total} rows",
+      "chart.canvas_pts": "Canvas · {n} pts",
+      "chart.canvas_grid": "Canvas · {n}×{n}",
 
       "search.eyebrow": "Search · Virtual Screening",
       "search.title": "Similarity Search & Virtual Screening",

@@ -909,7 +909,8 @@ summary:focus-visible,
 .file-label:has(input:focus-visible),
 .viz-wrap svg rect:focus-visible,
 .viz-wrap svg circle:focus-visible,
-.viz-wrap svg .scatter-mark:focus-visible {
+.viz-wrap svg .scatter-mark:focus-visible,
+.viz-wrap .chart-canvas:focus-visible {
   outline: 2px solid var(--focus-color);
   outline-offset: 2px;
   box-shadow: 0 0 0 2px var(--focus-halo);
