@@ -2762,13 +2762,13 @@ def start_search(req: SearchRequest):
     if req.query_smiles is None and req.query_index is None:
         raise HTTPException(status_code=400, detail="请提供查询 SMILES 或库内分子序号")
     try:
-        entry = get_library(req.library)
+        meta = get_library_index(req.library)
     except sim.LibraryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     needs_model = bool(req.query_smiles and req.query_smiles.strip())
     if not needs_model:
-        if req.query_index is None or not (0 <= req.query_index < len(entry["names"])):
+        if req.query_index is None or not (0 <= req.query_index < len(meta["names"])):
             raise HTTPException(status_code=400, detail="库内分子序号超出范围")
 
     params = {
@@ -2800,6 +2800,9 @@ def start_search(req: SearchRequest):
     )
 
     def run() -> dict[str, Any]:
+        _check_cancelled(cancel_event)
+        entry = get_library(req.library)
+        _check_cancelled(cancel_event)
         unit = entry["unit"]
         exclude: set[int] = set()
         if needs_model:
@@ -2817,12 +2820,15 @@ def start_search(req: SearchRequest):
             query_label = check["canonical_smiles"] or smi
             query_svg = check["svg"]
         else:
-            row = entry["valid_idx"].index(int(req.query_index)) if int(req.query_index) in entry["valid_idx"] else None
+            q_idx = int(req.query_index)
+            if not (0 <= q_idx < len(entry["names"])):
+                raise RuntimeError("库内分子序号超出范围")
+            row = entry["valid_idx"].index(q_idx) if q_idx in entry["valid_idx"] else None
             if row is None:
                 raise RuntimeError("该分子在编码时失败，没有可用向量")
             vec = unit[row]
-            query_label = entry["names"][int(req.query_index)] or f"Mol_{int(req.query_index) + 1}"
-            query_smi = entry["smiles"][int(req.query_index)]
+            query_label = entry["names"][q_idx] or f"Mol_{q_idx + 1}"
+            query_smi = entry["smiles"][q_idx]
             mol = Chem.MolFromSmiles(query_smi) if query_smi else None
             query_svg = mol_to_svg(mol, 170, 110, label=query_label) if mol is not None else None
             if req.exclude_self:
@@ -2896,13 +2902,13 @@ def start_search(req: SearchRequest):
 @app.post("/api/cluster")
 def start_cluster(req: ClusterRequest):
     try:
-        entry = get_library(req.library)
+        meta = get_library_index(req.library)
     except sim.LibraryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if len(entry["valid_idx"]) < req.k:
+    if len(meta["valid_idx"]) < req.k:
         raise HTTPException(
             status_code=400,
-            detail=f"库内只有 {len(entry['valid_idx'])} 个可用分子，少于簇数 k={req.k}",
+            detail=f"库内只有 {len(meta['valid_idx'])} 个可用分子，少于簇数 k={req.k}",
         )
     if req.max_molecules < req.k:
         raise HTTPException(
@@ -2937,6 +2943,12 @@ def start_cluster(req: ClusterRequest):
         try:
             _check_cancelled(cancel_event)
             _set_job_progress(job_id, "clustering", 0, 4, 15.0)
+            entry = get_library(req.library)
+            _check_cancelled(cancel_event)
+            if len(entry["valid_idx"]) < req.k:
+                raise sim.LibraryError(
+                    f"库内只有 {len(entry['valid_idx'])} 个可用分子，少于簇数 k={req.k}"
+                )
             unit = entry["unit"]
             n_total = unit.shape[0]
             rng = np.random.default_rng(req.seed)

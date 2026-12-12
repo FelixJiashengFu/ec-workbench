@@ -483,6 +483,146 @@ class LibraryApiTests(unittest.TestCase):
         response = self.client.post("/api/cluster", json={"library": self.stem, "k": 11, "max_molecules": 10})
         self.assertEqual(response.status_code, 400, response.text)
 
+    def test_search_and_cluster_defer_matrix_load_to_worker(self):
+        import threading
+
+        sim = self.server.sim
+        orig_load = sim.load_matrix
+
+        for endpoint, payload in (
+            ("/api/search", {"library": self.stem, "query_index": 0, "top_k": 3, "render_svg": False}),
+            ("/api/cluster", {"library": self.stem, "k": 3, "pick_count": 3, "seed": 0, "n_init": 4, "render_svg": False}),
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.server._library_cache.clear()
+                self.server._library_index_cache.clear()
+                # Warm metadata index cache (simulating library browsing) while full matrix cache stays cold.
+                self.server.get_library_index(self.stem)
+
+                load_started = threading.Event()
+                allow_load = threading.Event()
+                load_threads: list[int] = []
+                request_threads: list[int] = []
+
+                orig_get_index = self.server.get_library_index
+
+                def record_request_thread(stem):
+                    request_threads.append(threading.get_ident())
+                    return orig_get_index(stem)
+
+                def gated_load(npy_path):
+                    load_threads.append(threading.get_ident())
+                    load_started.set()
+                    self.assertTrue(allow_load.wait(timeout=5.0), "timed out waiting for test to unblock load_matrix")
+                    return orig_load(npy_path)
+
+                with (
+                    mock.patch.object(self.server, "get_library_index", side_effect=record_request_thread),
+                    mock.patch.object(sim, "load_matrix", side_effect=gated_load),
+                ):
+                    t0 = time.perf_counter()
+                    resp = self.client.post(endpoint, json=payload)
+                    elapsed = time.perf_counter() - t0
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    job_id = resp.json()["job_id"]
+                    self.assertTrue(job_id)
+                    # POST returned while load_matrix is still blocked in the worker thread.
+                    self.assertLess(elapsed, 2.0)
+                    self.assertTrue(load_started.wait(timeout=5.0), "worker did not invoke load_matrix")
+                    self.assertEqual(len(request_threads), 1)
+                    self.assertEqual(len(load_threads), 1)
+                    self.assertNotEqual(load_threads[0], request_threads[0])
+                    allow_load.set()
+                    job = self.wait(job_id)
+                self.assertEqual(job["status"], "done", job.get("error"))
+
+    def test_search_and_cluster_preserve_400_validation_without_loading_matrix(self):
+        self.server._library_cache.clear()
+        self.server._library_index_cache.clear()
+        with mock.patch.object(
+            self.server.sim,
+            "load_matrix",
+            side_effect=AssertionError("validation must not call load_matrix"),
+        ):
+            self.assertEqual(self.client.post("/api/search", json={"library": self.stem}).status_code, 400)
+            self.assertEqual(self.client.post("/api/search", json={"library": "nonexistent_lib", "query_index": 0}).status_code, 400)
+            self.assertEqual(self.client.post("/api/search", json={"library": self.stem, "query_index": 999}).status_code, 400)
+            self.assertEqual(self.client.post("/api/cluster", json={"library": "nonexistent_lib", "k": 2}).status_code, 400)
+            self.assertEqual(self.client.post("/api/cluster", json={"library": self.stem, "k": 40}).status_code, 400)
+            self.assertEqual(self.client.post("/api/cluster", json={"library": self.stem, "k": 11, "max_molecules": 10}).status_code, 400)
+
+    def test_search_and_cluster_worker_load_failure_records_error_and_history(self):
+        sim = self.server.sim
+        for endpoint, kind, payload in (
+            ("/api/search", "search", {"library": self.stem, "query_index": 0, "top_k": 3, "render_svg": False}),
+            ("/api/cluster", "cluster", {"library": self.stem, "k": 3, "pick_count": 3, "render_svg": False}),
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.server._library_cache.clear()
+                self.server._library_index_cache.clear()
+                with mock.patch.object(sim, "load_matrix", side_effect=sim.LibraryError("corrupt npy")):
+                    resp = self.client.post(endpoint, json=payload)
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    job_id = resp.json()["job_id"]
+                    job = self.wait(job_id)
+                self.assertEqual(job["status"], "error")
+                self.assertIn("corrupt npy", job.get("error") or "")
+                rec = self.client.get(f"/api/history/{job_id}").json()
+                self.assertEqual(rec["kind"], kind)
+                self.assertEqual(rec["status"], "error")
+
+    def test_cluster_worker_rechecks_valid_rows_after_load(self):
+        shrunk = {
+            "stem": self.stem,
+            "stamp": (0, 0, 0, 0),
+            "names": ["A"],
+            "smiles": ["C"],
+            "valid_idx": [0],
+            "valid_mask": [True],
+            "unit": None,
+            "dim": 4,
+        }
+        with mock.patch.object(self.server, "get_library", return_value=shrunk):
+            resp = self.client.post("/api/cluster", json={"library": self.stem, "k": 3, "pick_count": 3, "render_svg": False})
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job = self.wait(resp.json()["job_id"])
+        self.assertEqual(job["status"], "error")
+        self.assertIn("k=3", job.get("error") or "")
+
+    def test_search_and_cluster_cancel_during_worker_matrix_load(self):
+        import threading
+
+        sim = self.server.sim
+        orig_load = sim.load_matrix
+
+        for endpoint, payload, forbidden_fn in (
+            ("/api/search", {"library": self.stem, "query_index": 0, "top_k": 3, "render_svg": False}, "cosine_scores"),
+            ("/api/cluster", {"library": self.stem, "k": 3, "pick_count": 3, "render_svg": False}, "kmeans"),
+        ):
+            with self.subTest(endpoint=endpoint):
+                self.server._library_cache.clear()
+                load_started = threading.Event()
+                release_load = threading.Event()
+
+                def slow_load(npy_path):
+                    load_started.set()
+                    self.assertTrue(release_load.wait(timeout=5.0))
+                    return orig_load(npy_path)
+
+                with (
+                    mock.patch.object(sim, "load_matrix", side_effect=slow_load),
+                    mock.patch.object(sim, forbidden_fn, side_effect=AssertionError(f"{forbidden_fn} must not run after cancel")),
+                ):
+                    resp = self.client.post(endpoint, json=payload)
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    job_id = resp.json()["job_id"]
+                    self.assertTrue(load_started.wait(timeout=5.0))
+                    cancel_resp = self.client.post(f"/api/jobs/{job_id}/cancel")
+                    self.assertEqual(cancel_resp.status_code, 200, cancel_resp.text)
+                    release_load.set()
+                    job = self.wait(job_id)
+                self.assertEqual(job["status"], "cancelled")
+
     def test_queue_endpoint_shape(self):
         snap = self.client.get("/api/queue").json()
         self.assertIn("running", snap)

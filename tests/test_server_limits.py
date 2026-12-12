@@ -504,7 +504,8 @@ class ServerLimitsTests(unittest.TestCase):
         try:
             with (
                 mock.patch.object(self.server, "_job_lock", tiny_lock),
-                mock.patch.object(self.server, "get_library", return_value=fake_lib),
+                mock.patch.object(self.server, "get_library_index", return_value=fake_lib),
+                mock.patch.object(self.server, "get_library", side_effect=AssertionError("get_library called on 429")),
                 mock.patch.object(self.server, "detect_egmof_environment", return_value=fake_egmof_env),
                 # AnyIO needs its own threads to dispatch synchronous request handlers.
                 mock.patch.object(self.server, "_start_job_worker", side_effect=AssertionError("Job started on 429")),
