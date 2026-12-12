@@ -83,8 +83,12 @@
             <span class="shortcut-keys"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> / <kbd>⌘</kbd>+<kbd>Enter</kbd></span>
           </li>
           <li>
-            <span data-i18n="shortcuts.switch_tabs">切换工作流标签页</span>
-            <span class="shortcut-keys"><kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>5</kbd></span>
+            <span data-i18n="shortcuts.command_palette">打开命令面板（快速跳转与操作）</span>
+            <span class="shortcut-keys"><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>⌘</kbd>+<kbd>K</kbd></span>
+          </li>
+          <li>
+            <span data-i18n="shortcuts.switch_tabs">切换全部 9 个功能标签页</span>
+            <span class="shortcut-keys"><kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>9</kbd></span>
           </li>
           <li>
             <span data-i18n="shortcuts.toggle_help">打开 / 关闭此快捷键提示</span>
@@ -919,7 +923,7 @@
           </div>
 
           <!-- Card 2: Linker Extraction + ZAO 4D Bridge -->
-          <div class="card">
+          <div class="card" id="card-egmof-linkers">
             <div class="card-header-row">
               <h3 data-i18n-html="egmof.card2_html">2. 有机配体提取、<code>[Lr]</code> 封端与 ZAO 4D 联用</h3>
               <div class="toolbar-group">
@@ -1376,6 +1380,41 @@
       </main>
     </div>
   </div>
+
+  <dialog id="command-palette" class="command-palette" aria-labelledby="command-palette-title">
+    <div class="command-palette-inner">
+      <h2 id="command-palette-title" class="sr-only" data-i18n="cmd.title">命令面板</h2>
+      <div class="command-palette-search">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"></circle>
+          <path d="M20 20l-4.2-4.2"></path>
+        </svg>
+        <input
+          type="search"
+          id="command-palette-input"
+          class="command-palette-input"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls="command-palette-list"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="搜索面板或快捷操作…"
+          data-i18n-placeholder="cmd.search_ph"
+          aria-label="搜索面板或快捷操作"
+          data-i18n-aria-label="cmd.search_aria"
+        />
+        <kbd>Esc</kbd>
+      </div>
+      <ul id="command-palette-list" class="command-palette-list" role="listbox"></ul>
+      <div id="command-palette-empty" class="command-palette-empty hidden" data-i18n="cmd.empty">没有匹配的面板或操作</div>
+      <div class="command-palette-footer">
+        <span><kbd>↑</kbd><kbd>↓</kbd> <span data-i18n="cmd.footer_nav">选择</span></span>
+        <span><kbd>Enter</kbd> <span data-i18n="cmd.footer_run">执行</span></span>
+        <span><kbd>Esc</kbd> <span data-i18n="cmd.footer_close">关闭</span></span>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="studio-shell" aria-label="分子工作室" data-i18n-aria-label="studio.open">
     <iframe id="studio-frame" title="ZAO Molecular Studio"></iframe>

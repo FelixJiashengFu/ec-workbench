@@ -1876,7 +1876,7 @@
               <td>${escapeHtml(m.task_type)}</td>
               <td><code>${escapeHtml(engineLabel(m.engine))}</code></td>
               <td class="mono-cell">${escapeHtml(metricTxt)}</td>
-              <td><a class="btn btn-secondary btn-sm" href="/api/download/models/${encodeURIComponent(m.filename)}" download>${escapeHtml(t("common.download"))}</a></td>
+              <td><div class="table-actions"><button type="button" class="btn btn-primary btn-sm" data-model-name="${escapeHtml(m.name)}">${escapeHtml(t("system.use_in_predict"))}</button><a class="btn btn-secondary btn-sm" href="/api/download/models/${encodeURIComponent(m.filename)}" download>${escapeHtml(t("common.download"))}</a></div></td>
             </tr>`;
             })
             .join("")
@@ -1887,21 +1887,49 @@
     const outputs = data.outputs || [];
     const outputsSig = JSON.stringify({ lang, outputs });
     if (force || outputsSig !== state.domSigs.systemOutputs) {
+      const outputNames = new Set(outputs.map((f) => f.name));
       $("sys-outputs-tbody").innerHTML = outputs.length
         ? outputs
-            .map(
-              (f) => `<tr>
-              <td class="mono-cell">${escapeHtml(f.name)}</td>
+            .map((f) => {
+              const name = String(f.name || "");
+              const stem = name.endsWith(".npy") && !name.startsWith("._") ? name.slice(0, -4) : "";
+              const isLibrary = Boolean(
+                stem && (outputNames.has(`${stem}.csv`) || outputNames.has(`${stem}_index.csv`))
+              );
+              const libBtns = isLibrary
+                ? `<button type="button" class="btn btn-primary btn-sm" data-library="${escapeHtml(stem)}" data-handoff="search">${escapeHtml(t("system.open_in_search"))}</button><button type="button" class="btn btn-secondary btn-sm" data-library="${escapeHtml(stem)}" data-handoff="cluster">${escapeHtml(t("system.open_in_cluster"))}</button>`
+                : "";
+              return `<tr>
+              <td class="mono-cell">${escapeHtml(name)}</td>
               <td>${f.size_kb} KB</td>
               <td>${escapeHtml(f.mtime)}</td>
-              <td><a class="btn btn-secondary btn-sm" href="/api/download/outputs/${encodeURIComponent(f.name)}" download>${escapeHtml(t("common.download"))}</a></td>
-            </tr>`
-            )
+              <td><div class="table-actions">${libBtns}<a class="btn btn-secondary btn-sm" href="/api/download/outputs/${encodeURIComponent(name)}" download>${escapeHtml(t("common.download"))}</a></div></td>
+            </tr>`;
+            })
             .join("")
         : `<tr><td colspan="4" class="muted-text">${escapeHtml(t("system.no_outputs"))}</td></tr>`;
       state.domSigs.systemOutputs = outputsSig;
     }
   }
+
+  $("sys-models-tbody")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-model-name]");
+    if (!btn) return;
+    const modelName = btn.dataset.modelName;
+    if (modelName) {
+      handoffToPanel("predict", { modelName, focusInput: true });
+    }
+  });
+
+  $("sys-outputs-tbody")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-library]");
+    if (!btn) return;
+    const library = btn.dataset.library;
+    const target = btn.dataset.handoff;
+    if (library && (target === "search" || target === "cluster")) {
+      handoffToPanel(target, { library });
+    }
+  });
 
   function renderModelsDropdown(models, preferredName = null, force = false) {
     const sel = $("pred-model-select");
@@ -2475,6 +2503,89 @@
     });
   }
 
+  function isAcceptedFile(file, acceptAttr) {
+    if (!file) return false;
+    const raw = String(acceptAttr || "").trim();
+    if (!raw) return true;
+    const name = String(file.name || "").toLowerCase();
+    const tokens = raw
+      .split(",")
+      .map((tok) => tok.trim().toLowerCase())
+      .filter(Boolean);
+    if (!tokens.length) return true;
+    return tokens.some((tok) => {
+      if (tok.startsWith(".")) return name.endsWith(tok);
+      if (tok.endsWith("/*")) return String(file.type || "").toLowerCase().startsWith(tok.slice(0, -1));
+      return String(file.type || "").toLowerCase() === tok;
+    });
+  }
+
+  function attachFileDropzone(targetEl, fileInput, onFile) {
+    if (!targetEl || !fileInput || typeof onFile !== "function") return;
+    let dragDepth = 0;
+
+    function isBusyOrDisabled() {
+      if (fileInput.disabled) return true;
+      const labelEl = fileInput.id ? document.querySelector(`label[for="${fileInput.id}"]`) : null;
+      return Boolean(labelEl && (activePendingControls.has(labelEl) || labelEl.classList.contains("is-busy")));
+    }
+
+    function hasDraggedFiles(e) {
+      const dt = e.dataTransfer;
+      if (!dt) return false;
+      if (dt.files && dt.files.length > 0) return true;
+      if (dt.types && Array.from(dt.types).includes("Files")) return true;
+      return false;
+    }
+
+    targetEl.addEventListener("dragenter", (e) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      if (!isBusyOrDisabled()) {
+        targetEl.classList.add("is-drag-over");
+      }
+    });
+
+    targetEl.addEventListener("dragover", (e) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = isBusyOrDisabled() ? "none" : "copy";
+      }
+      if (!isBusyOrDisabled()) {
+        targetEl.classList.add("is-drag-over");
+      }
+    });
+
+    targetEl.addEventListener("dragleave", (e) => {
+      if (!targetEl.classList.contains("is-drag-over") && dragDepth <= 0) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0 || !targetEl.contains(e.relatedTarget)) {
+        dragDepth = 0;
+        targetEl.classList.remove("is-drag-over");
+      }
+    });
+
+    targetEl.addEventListener("drop", (e) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepth = 0;
+      targetEl.classList.remove("is-drag-over");
+      document.querySelectorAll(".is-drag-over").forEach((el) => el.classList.remove("is-drag-over"));
+      if (isBusyOrDisabled()) return;
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      const acceptAttr = fileInput.getAttribute("accept") || fileInput.accept || "";
+      if (!isAcceptedFile(file, acceptAttr)) {
+        showToast(t("upload.unsupported_type", { name: file.name || "file", accept: acceptAttr }), "error");
+        return;
+      }
+      onFile(file);
+    });
+  }
+
   function attachSmilesFileImport({
     fileInputId,
     mapperId,
@@ -2543,10 +2654,10 @@
       }
     }
 
-    fileInput.addEventListener("change", (e) => {
-      const file = e.target.files?.[0];
+    const labelEl = document.querySelector(`label[for="${fileInputId}"]`);
+
+    function handleSmilesFile(file) {
       if (!file) return;
-      const labelEl = document.querySelector(`label[for="${fileInputId}"]`);
       return runPendingAction(
         labelEl,
         async () => {
@@ -2584,12 +2695,21 @@
           } catch (err) {
             showToast(err.message, "error");
           } finally {
-            e.target.value = "";
+            fileInput.value = "";
           }
         },
-        { busyKey: "pending.importing", inputEl: e.target }
+        { busyKey: "pending.importing", inputEl: fileInput }
       );
+    }
+
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      return handleSmilesFile(file);
     });
+
+    attachFileDropzone(labelEl, fileInput, handleSmilesFile);
+    attachFileDropzone(textarea, fileInput, handleSmilesFile);
 
     smilesSel.addEventListener("change", () => applyColumns(false));
     nameSel.addEventListener("change", () => applyColumns(false));
@@ -3098,12 +3218,13 @@
     runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
   });
 
-  $("train-file-input").addEventListener("change", (e) => {
-    const file = e.target.files?.[0];
+  const trainFileInput = $("train-file-input");
+  const trainFileLabel = document.querySelector('label[for="train-file-input"]');
+
+  function handleTrainFile(file) {
     if (!file) return;
-    const labelEl = document.querySelector('label[for="train-file-input"]');
     return runPendingAction(
-      labelEl,
+      trainFileLabel,
       async () => {
         const fd = new FormData();
         fd.append("file", file);
@@ -3124,12 +3245,21 @@
         } catch (err) {
           showToast(err.message, "error");
         } finally {
-          e.target.value = "";
+          if (trainFileInput) trainFileInput.value = "";
         }
       },
-      { busyKey: "pending.importing", inputEl: e.target }
+      { busyKey: "pending.importing", inputEl: trainFileInput }
     );
+  }
+
+  trainFileInput?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    return handleTrainFile(file);
   });
+
+  attachFileDropzone(trainFileLabel, trainFileInput, handleTrainFile);
+  attachFileDropzone(trainFileLabel?.closest(".toolbar-row"), trainFileInput, handleTrainFile);
 
   $("train-smiles-col").addEventListener("change", () => triggerTrainCsvPreflight({ autoDetectTask: false, notify: false }));
   $("train-target-col").addEventListener("change", () => triggerTrainCsvPreflight({ autoDetectTask: true, notify: false }));
@@ -4326,12 +4456,13 @@
     )
   );
 
-  $("egmof-file-input").addEventListener("change", (e) => {
-    const file = e.target.files?.[0];
+  const egmofFileInput = $("egmof-file-input");
+  const egmofFileLabel = document.querySelector('label[for="egmof-file-input"]');
+
+  function handleEgmofFile(file) {
     if (!file) return;
-    const labelEl = document.querySelector('label[for="egmof-file-input"]');
     return runPendingAction(
-      labelEl,
+      egmofFileLabel,
       async () => {
         const fd = new FormData();
         fd.append("file", file);
@@ -4342,12 +4473,21 @@
         } catch (err) {
           if (!isAbortError(err)) showToast(err.message, "error");
         } finally {
-          e.target.value = "";
+          if (egmofFileInput) egmofFileInput.value = "";
         }
       },
-      { busyKey: "pending.importing", inputEl: e.target }
+      { busyKey: "pending.importing", inputEl: egmofFileInput }
     );
+  }
+
+  egmofFileInput?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    return handleEgmofFile(file);
   });
+
+  attachFileDropzone(egmofFileLabel, egmofFileInput, handleEgmofFile);
+  attachFileDropzone($("egmof-mof-input"), egmofFileInput, handleEgmofFile);
 
   $("btn-extract-linkers").addEventListener("click", () =>
     runPendingAction($("btn-extract-linkers"), () => runExtractLinkers(), {
@@ -6763,7 +6903,23 @@
     "tab-btn-cluster",
     "tab-btn-train",
     "tab-btn-scaffold",
+    "tab-btn-egmof",
+    "tab-btn-history",
+    "tab-btn-theory",
+    "tab-btn-system",
   ];
+
+  const WORKFLOW_TAB_KEYS = {
+    "tab-btn-encode": "nav.encode",
+    "tab-btn-search": "nav.search",
+    "tab-btn-cluster": "nav.cluster",
+    "tab-btn-train": "nav.train",
+    "tab-btn-scaffold": "nav.scaffold",
+    "tab-btn-egmof": "nav.egmof",
+    "tab-btn-history": "nav.history",
+    "tab-btn-theory": "nav.theory",
+    "tab-btn-system": "nav.system",
+  };
 
   function setShortcutPopoverOpen(open) {
     const pop = $("shortcut-popover");
@@ -6799,12 +6955,253 @@
       }
       case "panel-scaffold":
         return $("btn-run-scaffold");
-      case "panel-egmof":
+      case "panel-egmof": {
+        const activeEl = document.activeElement;
+        const mofResults = $("egmof-mof-results");
+        if (mofResults && !mofResults.classList.contains("hidden") && activeEl && mofResults.contains(activeEl)) {
+          return $("btn-egmof-build-cif");
+        }
+        const mofInput = $("egmof-mof-input");
+        const linkerCard = $("card-egmof-linkers") || $("btn-extract-linkers")?.closest(".card");
+        if (activeEl && ((mofInput && (activeEl === mofInput || mofInput.contains(activeEl))) || (linkerCard && linkerCard.contains(activeEl)))) {
+          return $("btn-extract-linkers");
+        }
         return $("btn-run-egmof-gen");
+      }
       default:
         return null;
     }
   }
+
+  // Command Palette (Ctrl+K / Cmd+K)
+  const commandPalette = {
+    dialog: $("command-palette"),
+    input: $("command-palette-input"),
+    list: $("command-palette-list"),
+    empty: $("command-palette-empty"),
+    items: [],
+    activeIndex: 0,
+    prevFocus: null,
+    restoreOnClose: true,
+  };
+
+  function buildCommandPaletteItems() {
+    const tabItems = WORKFLOW_TAB_IDS.map((tabId, idx) => {
+      const label = t(WORKFLOW_TAB_KEYS[tabId] || tabId);
+      const shortcut = `Alt+${idx + 1}`;
+      return {
+        id: `cmd-tab-${idx + 1}`,
+        group: t("cmd.group_tabs"),
+        label,
+        hint: shortcut,
+        keywords: `${label} ${tabId} ${shortcut}`.toLowerCase(),
+        run: () => activateTab(tabId, { focusTarget: "panel" }),
+      };
+    });
+
+    const quickActions = [
+      {
+        id: "cmd-act-run",
+        group: t("cmd.group_actions"),
+        label: t("cmd.act_run_primary"),
+        hint: "Ctrl+Enter",
+        keywords: `${t("cmd.act_run_primary")} run execute primary ctrl+enter`.toLowerCase(),
+        run: () => {
+          const btn = getActivePrimaryRunButton();
+          if (btn && !btn.disabled) btn.click();
+        },
+      },
+      {
+        id: "cmd-act-theme",
+        group: t("cmd.group_actions"),
+        label: t("cmd.act_toggle_theme"),
+        hint: "",
+        keywords: `${t("cmd.act_toggle_theme")} theme dark light`.toLowerCase(),
+        run: () => $("btn-theme-toggle")?.click(),
+      },
+      {
+        id: "cmd-act-lang",
+        group: t("cmd.group_actions"),
+        label: t("cmd.act_toggle_lang"),
+        hint: "",
+        keywords: `${t("cmd.act_toggle_lang")} language zh en english chinese`.toLowerCase(),
+        run: () => $("btn-lang-toggle")?.click(),
+      },
+      {
+        id: "cmd-act-vram",
+        group: t("cmd.group_actions"),
+        label: t("cmd.act_unload_vram"),
+        hint: "",
+        keywords: `${t("cmd.act_unload_vram")} vram gpu cuda mps memory`.toLowerCase(),
+        run: () => $("btn-unload-vram")?.click(),
+      },
+      {
+        id: "cmd-act-outputs",
+        group: t("cmd.group_actions"),
+        label: t("cmd.act_open_outputs"),
+        hint: "",
+        keywords: `${t("cmd.act_open_outputs")} outputs folder directory`.toLowerCase(),
+        run: () => $("btn-open-outputs")?.click(),
+      },
+      {
+        id: "cmd-act-refresh-sys",
+        group: t("cmd.group_actions"),
+        label: t("cmd.act_refresh_system"),
+        hint: "",
+        keywords: `${t("cmd.act_refresh_system")} refresh system status`.toLowerCase(),
+        run: () => refreshSystem(true),
+      },
+      {
+        id: "cmd-act-shortcuts",
+        group: t("cmd.group_actions"),
+        label: t("cmd.act_shortcuts"),
+        hint: "Alt+/",
+        keywords: `${t("cmd.act_shortcuts")} keyboard shortcuts help`.toLowerCase(),
+        run: () => setShortcutPopoverOpen(true),
+      },
+    ];
+
+    return tabItems.concat(quickActions);
+  }
+
+  function renderCommandPaletteList() {
+    if (!commandPalette.list || !commandPalette.input) return;
+    const query = commandPalette.input.value.trim().toLowerCase();
+    const allItems = buildCommandPaletteItems();
+    const filtered = query
+      ? allItems.filter((item) => item.label.toLowerCase().includes(query) || item.keywords.includes(query))
+      : allItems;
+    commandPalette.items = filtered;
+    if (commandPalette.activeIndex >= filtered.length) {
+      commandPalette.activeIndex = 0;
+    }
+
+    if (!filtered.length) {
+      commandPalette.list.innerHTML = "";
+      commandPalette.empty?.classList.remove("hidden");
+      commandPalette.input.removeAttribute("aria-activedescendant");
+      return;
+    }
+
+    commandPalette.empty?.classList.add("hidden");
+    let lastGroup = "";
+    const parts = [];
+    filtered.forEach((item, idx) => {
+      if (item.group !== lastGroup) {
+        lastGroup = item.group;
+        parts.push(`<li class="command-palette-group" role="presentation">${escapeHtml(item.group)}</li>`);
+      }
+      const active = idx === commandPalette.activeIndex;
+      parts.push(
+        `<li id="${escapeHtml(item.id)}" class="command-palette-item${active ? " is-active" : ""}" role="option" aria-selected="${active ? "true" : "false"}" data-cmd-idx="${idx}">` +
+          `<span class="command-palette-item-main">${escapeHtml(item.label)}</span>` +
+          (item.hint ? `<span class="command-palette-item-hint"><kbd>${escapeHtml(item.hint)}</kbd></span>` : "") +
+          `</li>`
+      );
+    });
+    commandPalette.list.innerHTML = parts.join("");
+    const activeItem = filtered[commandPalette.activeIndex];
+    if (activeItem) {
+      commandPalette.input.setAttribute("aria-activedescendant", activeItem.id);
+      const activeNode = commandPalette.list.querySelector(`[data-cmd-idx="${commandPalette.activeIndex}"]`);
+      if (activeNode && typeof activeNode.scrollIntoView === "function") {
+        activeNode.scrollIntoView({ block: "nearest" });
+      }
+    }
+  }
+
+  function openCommandPalette() {
+    const dlg = commandPalette.dialog;
+    if (!dlg || dlg.open) return;
+    commandPalette.prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    commandPalette.restoreOnClose = true;
+    commandPalette.activeIndex = 0;
+    if (commandPalette.input) commandPalette.input.value = "";
+    renderCommandPaletteList();
+    if (typeof dlg.showModal === "function") {
+      dlg.showModal();
+    } else {
+      dlg.setAttribute("open", "");
+    }
+    commandPalette.input?.focus();
+  }
+
+  function closeCommandPalette(restoreFocus = true) {
+    const dlg = commandPalette.dialog;
+    if (!dlg || !dlg.open) return;
+    commandPalette.restoreOnClose = restoreFocus;
+    if (typeof dlg.close === "function") {
+      dlg.close();
+    } else {
+      dlg.removeAttribute("open");
+      if (restoreFocus && commandPalette.prevFocus && commandPalette.prevFocus.isConnected) {
+        commandPalette.prevFocus.focus();
+      }
+    }
+  }
+
+  function executeCommandPaletteIndex(idx) {
+    const item = commandPalette.items[idx];
+    if (!item) return;
+    closeCommandPalette(false);
+    item.run();
+  }
+
+  commandPalette.dialog?.addEventListener("close", () => {
+    const prev = commandPalette.prevFocus;
+    const shouldRestore = commandPalette.restoreOnClose;
+    commandPalette.prevFocus = null;
+    commandPalette.restoreOnClose = true;
+    if (shouldRestore && prev && prev.isConnected && typeof prev.focus === "function") {
+      prev.focus();
+    }
+  });
+
+  commandPalette.dialog?.addEventListener("click", (e) => {
+    if (e.target === commandPalette.dialog) {
+      closeCommandPalette(true);
+    }
+  });
+
+  commandPalette.input?.addEventListener("input", () => {
+    commandPalette.activeIndex = 0;
+    renderCommandPaletteList();
+  });
+
+  commandPalette.list?.addEventListener("click", (e) => {
+    const li = e.target.closest("[data-cmd-idx]");
+    if (!li) return;
+    executeCommandPaletteIndex(Number(li.dataset.cmdIdx));
+  });
+
+  commandPalette.dialog?.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (commandPalette.items.length) {
+        commandPalette.activeIndex = (commandPalette.activeIndex + 1) % commandPalette.items.length;
+        renderCommandPaletteList();
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (commandPalette.items.length) {
+        commandPalette.activeIndex = (commandPalette.activeIndex - 1 + commandPalette.items.length) % commandPalette.items.length;
+        renderCommandPaletteList();
+      }
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      executeCommandPaletteIndex(commandPalette.activeIndex);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeCommandPalette(true);
+    }
+  });
 
   $("btn-shortcuts-help")?.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -6829,10 +7226,24 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.isComposing || $("decimer-dialog").open || studio.open) return;
+
+    const paletteOpen = Boolean(commandPalette.dialog?.open);
+    const popover = $("shortcut-popover");
+    const popoverOpen = Boolean(popover && !popover.classList.contains("hidden"));
+
+    // Ctrl+K / Cmd+K opens the command palette (suppressed while palette or shortcut popover is open)
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === "k" || e.key === "K" || e.code === "KeyK")) {
+      if (e.repeat || paletteOpen || popoverOpen) return;
+      e.preventDefault();
+      openCommandPalette();
+      return;
+    }
+
+    if (paletteOpen) return;
+
     // Ctrl+Enter / Cmd+Enter triggers the active panel's primary run action (even inside inputs)
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "Enter") {
-      const popover = $("shortcut-popover");
-      if (e.repeat || (popover && !popover.classList.contains("hidden"))) return;
+      if (e.repeat || popoverOpen) return;
       const targetBtn = getActivePrimaryRunButton();
       if (targetBtn && !targetBtn.disabled) {
         e.preventDefault();
@@ -6843,8 +7254,7 @@
 
     // Escape closes the shortcut popover if open
     if (e.key === "Escape") {
-      const pop = $("shortcut-popover");
-      if (pop && !pop.classList.contains("hidden")) {
+      if (popoverOpen) {
         e.preventDefault();
         setShortcutPopoverOpen(false);
         $("btn-shortcuts-help")?.focus();
@@ -6855,12 +7265,12 @@
     // Ignore remaining shortcuts while focused inside form controls
     if (isTextInputTarget(e.target)) return;
 
-    // Alt+1 through Alt+5 switches workflow tabs
+    // Alt+1 through Alt+9 switches all sidebar tabs
     if (e.altKey && !e.ctrlKey && !e.metaKey) {
       let idx = -1;
-      if (/^[1-5]$/.test(e.key)) {
+      if (/^[1-9]$/.test(e.key)) {
         idx = Number(e.key) - 1;
-      } else if (/^Digit[1-5]$/.test(e.code)) {
+      } else if (/^Digit[1-9]$/.test(e.code)) {
         idx = Number(e.code.slice(5)) - 1;
       }
       if (idx >= 0 && idx < WORKFLOW_TAB_IDS.length) {
@@ -6873,10 +7283,9 @@
 
     // Alt+/ toggles the shortcut help popover
     if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "/" || e.key === "?" || e.code === "Slash")) {
-      const pop = $("shortcut-popover");
-      if (pop) {
+      if (popover) {
         e.preventDefault();
-        const open = pop.classList.contains("hidden");
+        const open = popover.classList.contains("hidden");
         setShortcutPopoverOpen(open);
         if (!open) $("btn-shortcuts-help")?.focus();
       }
@@ -6907,6 +7316,9 @@
         }
       }
       refreshBusyControlsOnLangChange();
+      if (commandPalette.dialog?.open) {
+        renderCommandPaletteList();
+      }
     });
   }
 
