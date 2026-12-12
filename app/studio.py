@@ -53,6 +53,15 @@ class ConformerRequest(BaseModel):
     count: int = Field(default=4, ge=1, le=8, strict=True)
 
 
+class DrawRequest(BaseModel):
+    smiles: str = Field(min_length=1, max_length=MAX_SMILES)
+    smarts: str | None = Field(default=None, max_length=256)
+
+
+class MatchRequest(Batch):
+    smarts: str = Field(min_length=1, max_length=256)
+
+
 def _run(operation: str, body: bytes, media_type: str = "application/json") -> Response:
     if not _SLOTS.acquire(blocking=False):
         raise HTTPException(429, "Molecular studio is busy. Please try again shortly.")
@@ -79,6 +88,16 @@ def _run(operation: str, body: bytes, media_type: str = "application/json") -> R
 @router.post("/analyze")
 def analyze(request: Analysis) -> Response:
     return _run("analyze", request.model_dump_json().encode())
+
+
+@router.post("/draw")
+def draw(request: DrawRequest) -> Response:
+    return _run("draw", request.model_dump_json().encode())
+
+
+@router.post("/match")
+def match(request: MatchRequest) -> Response:
+    return _run("match", request.model_dump_json().encode())
 
 
 @router.post("/conformers")
@@ -193,8 +212,51 @@ def _drawing(mol: Any, pattern: Any, atoms: tuple) -> str:
     return drawer.GetDrawingText()
 
 
+def _parse_smarts(smarts: str | None) -> Any:
+    from rdkit import Chem
+
+    if not smarts:
+        return None
+    if not smarts.isascii() or not smarts.isprintable() or " " in smarts:
+        raise InputError("Expected a single SMARTS query.")
+    params = Chem.SmartsParserParams()
+    params.parseName = params.allowCXSMILES = False
+    pattern = Chem.MolFromSmarts(smarts, params)
+    if pattern is None or not 1 <= pattern.GetNumAtoms() <= 64:
+        raise InputError("Invalid SMARTS or more than 64 query atoms.")
+    return pattern
+
+
+def _draw(request: DrawRequest) -> dict:
+    mol = _parse(request.smiles)
+    pattern = _parse_smarts(request.smarts)
+    atoms = mol.GetSubstructMatch(pattern, useChirality=True) if pattern is not None else ()
+    return {
+        "svg": _drawing(mol, pattern, atoms),
+        "match": bool(atoms) if pattern is not None else None,
+        "matched_atoms": list(atoms),
+    }
+
+
+def _match(request: MatchRequest) -> dict:
+    pattern = _parse_smarts(request.smarts)
+    rows = []
+    for index, item in enumerate(request.molecules):
+        match_value = None
+        matched_atoms: list[int] = []
+        try:
+            mol = _parse(item.smiles)
+            atoms = mol.GetSubstructMatch(pattern, useChirality=True)
+            match_value = bool(atoms)
+            matched_atoms = list(atoms)
+        except (InputError, ValueError, RuntimeError, OverflowError):
+            pass
+        rows.append({"index": index, "match": match_value, "matched_atoms": matched_atoms})
+    return {"rows": rows}
+
+
 def _analyze(request: Analysis) -> dict:
-    from rdkit import Chem, DataStructs
+    from rdkit import DataStructs
     from rdkit.Chem import rdFingerprintGenerator
 
     generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)
@@ -204,15 +266,7 @@ def _analyze(request: Analysis) -> dict:
             reference = generator.GetFingerprint(_parse(request.query))
         except (ValueError, RuntimeError, OverflowError) as exc:
             raise InputError("Invalid similarity reference SMILES.") from exc
-    pattern = None
-    if request.smarts:
-        if not request.smarts.isascii() or not request.smarts.isprintable() or " " in request.smarts:
-            raise InputError("Expected a single SMARTS query.")
-        params = Chem.SmartsParserParams()
-        params.parseName = params.allowCXSMILES = False
-        pattern = Chem.MolFromSmarts(request.smarts, params)
-        if pattern is None or not 1 <= pattern.GetNumAtoms() <= 64:
-            raise InputError("Invalid SMARTS or more than 64 query atoms.")
+    pattern = _parse_smarts(request.smarts)
 
     rows = []
     first: dict[str, int] = {}
@@ -386,6 +440,10 @@ def _import(data: bytes, suffix: str) -> dict:
 def _worker(operation: str, data: bytes) -> bytes:
     if operation == "analyze":
         result = _analyze(Analysis.model_validate_json(data))
+    elif operation == "draw":
+        result = _draw(DrawRequest.model_validate_json(data))
+    elif operation == "match":
+        result = _match(MatchRequest.model_validate_json(data))
     elif operation == "conformers":
         result = _conformers(ConformerRequest.model_validate_json(data))
     elif operation == "export":
