@@ -365,13 +365,44 @@ def top_k_indices(scores, k: int, exclude: set[int] | None = None) -> list[int]:
 
     exclude = exclude or set()
     k = max(int(k), 0)
-    if k == 0:
+    arr = np.asarray(scores, dtype=np.float32)
+    n = int(arr.size)
+    if k == 0 or n == 0:
         return []
-    order = np.argsort(-np.asarray(scores, dtype=np.float32), kind="stable")
-    picked: list[int] = []
+
+    valid_exclude = {i for i in exclude if 0 <= i < n}
+    need = min(n, k + len(valid_exclude))
+    neg = -arr
+
+    if need < n:
+        part = np.argpartition(neg, need - 1)
+        thresh = arr[part[need - 1]]
+        if not np.isnan(thresh):
+            picked: list[int] = []
+            above = np.flatnonzero(arr > thresh)
+            if above.size:
+                above_order = above[np.argsort(neg[above], kind="stable")]
+                for idx in above_order:
+                    i = int(idx)
+                    if i in valid_exclude:
+                        continue
+                    picked.append(i)
+                    if len(picked) >= k:
+                        return picked
+            for idx in np.flatnonzero(arr == thresh):
+                i = int(idx)
+                if i in valid_exclude:
+                    continue
+                picked.append(i)
+                if len(picked) >= k:
+                    break
+            return picked
+
+    order = np.argsort(neg, kind="stable")
+    picked = []
     for idx in order:
         i = int(idx)
-        if i in exclude:
+        if i in valid_exclude:
             continue
         picked.append(i)
         if len(picked) >= k:
@@ -467,42 +498,77 @@ def pca_2d(mat) -> tuple[list[list[float]], list[float]]:
 # ---------------------------------------------------------------------------
 
 
-def _kmeans_plus_plus(mat, k: int, rng):
+def _kmeans_plus_plus(mat, k: int, rng, sq_norms=None):
     import numpy as np
 
     n = mat.shape[0]
+    if sq_norms is None:
+        sq_norms = np.einsum("ij,ij->i", mat, mat)
+    two = np.float32(2.0)
+    zero = np.float32(0.0)
     centers = np.empty((k, mat.shape[1]), dtype=np.float32)
     centers[0] = mat[rng.integers(n)]
-    closest = np.sum((mat - centers[0]) ** 2, axis=1)
+    closest = sq_norms - two * (mat @ centers[0]) + np.float32(np.dot(centers[0], centers[0]))
+    np.maximum(closest, zero, out=closest)
     for j in range(1, k):
         total = float(closest.sum())
         if total <= 1e-12:
             centers[j] = mat[rng.integers(n)]
         else:
             centers[j] = mat[int(rng.choice(n, p=closest / total))]
-        closest = np.minimum(closest, np.sum((mat - centers[j]) ** 2, axis=1))
+        if j + 1 < k:
+            cj = centers[j]
+            dist_j = sq_norms - two * (mat @ cj) + np.float32(np.dot(cj, cj))
+            np.maximum(dist_j, zero, out=dist_j)
+            np.minimum(closest, dist_j, out=closest)
     return centers
 
 
-def _lloyd(mat, centers, max_iter: int):
+def _lloyd(mat, centers, max_iter: int, sq_norms=None):
     import numpy as np
 
-    labels = np.zeros(mat.shape[0], dtype=np.int32)
-    sq_norms = np.sum(mat ** 2, axis=1, keepdims=True)
+    n, d = int(mat.shape[0]), int(mat.shape[1])
+    k = int(centers.shape[0])
+    labels = np.zeros(n, dtype=np.int32)
+    if sq_norms is None:
+        sq_norms = np.einsum("ij,ij->i", mat, mat)
+    neg_two = np.float32(-2.0)
+    zero = np.float32(0.0)
+    one = np.float32(1.0)
+    chunk_size = min(n, 2048)
+    one_hot = np.empty((chunk_size, k), dtype=centers.dtype)
+    chunk_rows = np.arange(chunk_size, dtype=np.intp)
+    rel_dist = None
+    converged = False
+
     for _ in range(max_iter):
-        # ||x-c||² = ||x||² - 2x·c + ||c||²; the ||x||² term never changes the argmin.
-        dist = sq_norms - 2.0 * (mat @ centers.T) + np.sum(centers ** 2, axis=1)[None, :]
-        new_labels = np.argmin(dist, axis=1).astype(np.int32)
+        # ||x-c||² = ||x||² - 2x·c + ||c||²; omit ||x||² during argmin.
+        rel_dist = mat @ centers.T
+        rel_dist *= neg_two
+        rel_dist += np.einsum("ij,ij->i", centers, centers)[None, :]
+        new_labels = np.argmin(rel_dist, axis=1).astype(np.int32)
         if np.array_equal(new_labels, labels):
             labels = new_labels
+            converged = True
             break
         labels = new_labels
-        for j in range(centers.shape[0]):
-            members = mat[labels == j]
-            if members.shape[0]:
-                centers[j] = members.mean(axis=0)
-    dist = sq_norms - 2.0 * (mat @ centers.T) + np.sum(centers ** 2, axis=1)[None, :]
-    inertia = float(np.maximum(np.min(dist, axis=1), 0.0).sum())
+        counts = np.bincount(labels, minlength=k)
+        sums = np.zeros((k, d), dtype=centers.dtype)
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            size = end - start
+            oh = one_hot[:size]
+            oh.fill(zero)
+            oh[chunk_rows[:size], labels[start:end]] = one
+            sums += oh.T @ mat[start:end]
+        non_empty = counts > 0
+        centers[non_empty] = sums[non_empty] / counts[non_empty, None].astype(centers.dtype)
+
+    if not converged or rel_dist is None:
+        rel_dist = mat @ centers.T
+        rel_dist *= neg_two
+        rel_dist += np.einsum("ij,ij->i", centers, centers)[None, :]
+    inertia = float(np.maximum(np.min(rel_dist, axis=1) + sq_norms, zero).sum())
     return labels, centers, inertia
 
 
@@ -517,11 +583,12 @@ def kmeans(mat, k: int, seed: int = 0, n_init: int = 4, max_iter: int = 80):
     if n == 0:
         raise LibraryError("没有可用于聚类的分子")
     k = max(1, min(int(k), n))
+    sq_norms = np.einsum("ij,ij->i", mat, mat)
     best: tuple[Any, Any, float] | None = None
     for attempt in range(max(1, int(n_init))):
         rng = np.random.default_rng(seed + attempt)
-        centers = _kmeans_plus_plus(mat, k, rng)
-        labels, centers, inertia = _lloyd(mat, centers, max_iter)
+        centers = _kmeans_plus_plus(mat, k, rng, sq_norms=sq_norms)
+        labels, centers, inertia = _lloyd(mat, centers, max_iter, sq_norms=sq_norms)
         if best is None or inertia < best[2]:
             best = (labels, centers, inertia)
     return best  # type: ignore[return-value]
@@ -568,12 +635,15 @@ def cluster_representatives(mat, labels, centers) -> dict[int, int]:
     """For each cluster, the row index closest to its centroid."""
     import numpy as np
 
+    sq_norms = np.einsum("ij,ij->i", mat, mat)
+    sims = mat @ centers.T
+    two = np.float32(2.0)
     reps: dict[int, int] = {}
     for j in range(centers.shape[0]):
         members = np.flatnonzero(labels == j)
         if members.size == 0:
             continue
-        d = np.sum((mat[members] - centers[j]) ** 2, axis=1)
+        d = sq_norms[members] - two * sims[members, j]
         reps[j] = int(members[int(np.argmin(d))])
     return reps
 
@@ -600,20 +670,30 @@ def maxmin_pick(mat, n_pick: int, seed_index: int | None = None) -> list[int]:
 
     if seed_index is None:
         centroid = mat.mean(axis=0)
-        first = int(np.argmax(np.sum((mat - centroid) ** 2, axis=1)))
+        sq_norms = np.einsum("ij,ij->i", mat, mat)
+        first = int(np.argmax(sq_norms - np.float32(2.0) * (mat @ centroid)))
     else:
         first = int(seed_index) % n
 
     picked = [first]
-    nearest = np.clip(1.0 - (mat @ mat[first]), 0.0, 2.0)
-    nearest[first] = -1.0
+    neg_one = np.float32(-1.0)
+    pos_one = np.float32(1.0)
+    sentinel = np.float32(2.0)
+
+    max_sim = mat @ mat[first]
+    np.clip(max_sim, neg_one, pos_one, out=max_sim)
+    max_sim[first] = sentinel
     while len(picked) < n_pick:
-        nxt = int(np.argmax(nearest))
-        if nearest[nxt] < 0:
+        nxt = int(np.argmin(max_sim))
+        if max_sim[nxt] > pos_one:
             break
         picked.append(nxt)
-        nearest = np.minimum(nearest, np.clip(1.0 - (mat @ mat[nxt]), 0.0, 2.0))
-        nearest[nxt] = -1.0
+        if len(picked) >= n_pick:
+            break
+        sim = mat @ mat[nxt]
+        np.clip(sim, neg_one, pos_one, out=sim)
+        np.maximum(max_sim, sim, out=max_sim)
+        max_sim[nxt] = sentinel
     return picked
 
 
