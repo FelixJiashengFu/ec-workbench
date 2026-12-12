@@ -831,11 +831,19 @@
   const tabLoaderInFlight = {
     libraries: false,
     history: false,
+    egmofStatus: false,
   };
 
   function runTabLazyLoaders(tabBtnId) {
     if (tabBtnId === "tab-btn-search" || tabBtnId === "tab-btn-cluster") {
       ensureLibrariesLoaded({ loadMolecules: tabBtnId === "tab-btn-search" });
+    } else if (tabBtnId === "tab-btn-egmof") {
+      if (!state.egmofStatus && !tabLoaderInFlight.egmofStatus && !egmofStatusRunner.isPending()) {
+        tabLoaderInFlight.egmofStatus = true;
+        Promise.resolve(refreshEgmofStatus({ silent: true })).finally(() => {
+          tabLoaderInFlight.egmofStatus = false;
+        });
+      }
     } else if (tabBtnId === "tab-btn-history") {
       refreshQueue();
       if (!tabLoaderInFlight.history) {
@@ -1102,7 +1110,7 @@
     const btn = $(tabBtnId);
     if (!btn) return;
     const explicitFocusTarget = options.focusTarget;
-    const { persist = true } = options;
+    const { persist = true, skipLazyLoad = false } = options;
     const prevPanel = document.querySelector(".tab-panel.active");
     const panelId = btn.getAttribute("aria-controls");
     const panel = $(panelId);
@@ -1142,7 +1150,9 @@
     } else if (panelId === "panel-history" && state.lastQueue) {
       renderQueue(state.lastQueue);
     }
-    runTabLazyLoaders(tabBtnId);
+    if (!skipLazyLoad) {
+      runTabLazyLoaders(tabBtnId);
+    }
     if (persist !== false) {
       saveWorkbenchState();
     }
@@ -2241,7 +2251,9 @@
         state.librariesStale = true;
         handle.stop();
         if (slot) clearActiveJob(slot);
-        refreshSystem();
+        if (!opts.skipDoneSystemRefresh) {
+          refreshSystem();
+        }
         refreshQueue();
         if (opts.onDone) opts.onDone(job.result, job);
         return true;
@@ -2799,7 +2811,7 @@
         $("encode-bridge-meta").textContent = t("encode.bridge_meta", { stem, valid: res.valid_count });
       }
     }
-    if (refreshLibraries && stem) {
+    if (refreshLibraries && stem && (activePanelId() === "panel-search" || activePanelId() === "panel-cluster")) {
       loadLibraries(stem).catch((err) => showToast(err.message, "error"));
     }
 
@@ -3155,6 +3167,7 @@
       progressTextEl: $("train-progress-text"),
       runningLabel: t("train.status_training"),
       doneLabel: t("train.status_done"),
+      skipDoneSystemRefresh: true,
       initialJob,
       onStatus: (status, job) => {
         state.lastTrainStatus = status;
@@ -4669,9 +4682,13 @@
     }
 
     if (target === "search") {
-      activateTab("tab-btn-search", { focusTarget: "panel" });
+      const hasIndex = payload.queryIndex !== undefined && payload.queryIndex !== null && payload.queryIndex !== "";
+      const queryIndex = hasIndex ? Number(payload.queryIndex) : NaN;
+      const hasValidQueryIndex = Boolean(payload.library) && Number.isInteger(queryIndex) && queryIndex >= 0;
+      const willLoadLibraries = Boolean(payload.library) || !state.libraries || !state.libraries.length;
+      activateTab("tab-btn-search", { focusTarget: "panel", skipLazyLoad: willLoadLibraries });
       if (payload.library) {
-        await loadLibraries(payload.library);
+        await loadLibraries(payload.library, { loadMolecules: !hasValidQueryIndex });
         if ($("search-library").value !== payload.library) {
           showToast(t("handoff.library_missing", { name: payload.library }), "error");
           return false;
@@ -4679,13 +4696,12 @@
       } else if (!state.libraries || !state.libraries.length) {
         await loadLibraries();
       }
-      const hasIndex = payload.queryIndex !== undefined && payload.queryIndex !== null && payload.queryIndex !== "";
       if (payload.library && hasIndex) {
         setSearchMode("library");
-        const queryIndex = Number(payload.queryIndex);
         const sel = $("search-query-index");
-        if (Number.isInteger(queryIndex) && queryIndex >= 0 &&
-            !state.lastLibraryMolecules?.molecules.some((m) => m.index === queryIndex && m.ok)) {
+        if (hasValidQueryIndex &&
+            (state.lastLibraryMolecules?.library !== payload.library ||
+             !state.lastLibraryMolecules?.molecules.some((m) => m.index === queryIndex && m.ok))) {
           resetLibraryMoleculeSelection();
           await loadLibraryMolecules({ offset: Math.floor(queryIndex / state.molLimit) * state.molLimit });
         }
@@ -4718,15 +4734,16 @@
     }
 
     if (target === "cluster") {
-      activateTab("tab-btn-cluster", { focusTarget: "panel" });
+      const willLoadLibraries = Boolean(payload.library) || !state.libraries || !state.libraries.length;
+      activateTab("tab-btn-cluster", { focusTarget: "panel", skipLazyLoad: willLoadLibraries });
       if (payload.library) {
-        await loadLibraries(payload.library);
+        await loadLibraries(payload.library, { loadMolecules: false });
         if ($("cluster-library").value !== payload.library) {
           showToast(t("handoff.library_missing", { name: payload.library }), "error");
           return false;
         }
       } else if (!state.libraries || !state.libraries.length) {
-        await loadLibraries();
+        await loadLibraries(undefined, { loadMolecules: false });
       }
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_cluster_lib", { stem: payload.library || $("cluster-library").value || "" }));
@@ -4935,7 +4952,7 @@
     updateLibraryMeta("cluster");
   }
 
-  async function loadLibraries(selectedStem, { loadMolecules = true } = {}) {
+  async function loadLibraries(selectedStem, { loadMolecules = activePanelId() === "panel-search" } = {}) {
     let outcome;
     try {
       outcome = await librariesRunner.run(({ signal }) => apiJson("/api/libraries", { signal }));
@@ -4950,7 +4967,7 @@
     state.librariesLoadedAt = Date.now();
     state.librariesStale = false;
     renderLibraryDropdowns(selectedStem);
-    if (loadMolecules || activePanelId() === "panel-search") {
+    if (loadMolecules) {
       await loadLibraryMolecules();
     }
   }
@@ -6938,16 +6955,18 @@
         if (!candidates.has(slot)) candidates.set(slot, item.job_id);
       });
     }
-    for (const [slot, jobId] of candidates.entries()) {
-      try {
-        const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
-        attachJobByKind(job.kind || slot, jobId, job);
-      } catch (err) {
-        if (err && err.status === 404) {
-          clearActiveJob(slot);
+    await Promise.allSettled(
+      Array.from(candidates.entries()).map(async ([slot, jobId]) => {
+        try {
+          const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+          attachJobByKind(job.kind || slot, jobId, job);
+        } catch (err) {
+          if (err && err.status === 404) {
+            clearActiveJob(slot);
+          }
         }
-      }
-    }
+      })
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -6969,23 +6988,35 @@
     if (activeNav && activeNav.id) {
       state.activeTab = activeNav.id;
     }
-    try {
-      state.presets = await apiJson("/api/presets");
-    } catch {
-      // ignore
-    }
     updateScaffoldParamLabel();
     updateSearchMinScoreVal();
     if ($("encode-smiles-input")?.value.trim()) {
       runInspect();
     }
-    await refreshSystem(false);
-    await refreshEgmofStatus({ silent: true });
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    const bootTasks = [
+      apiJson("/api/presets")
+        .then((presets) => {
+          state.presets = presets;
+        })
+        .catch(() => {
+          // ignore
+        }),
+      refreshSystem(false),
+    ];
+    if (state.activeTab === "tab-btn-egmof" && !state.egmofStatus && !tabLoaderInFlight.egmofStatus && !egmofStatusRunner.isPending()) {
+      tabLoaderInFlight.egmofStatus = true;
+      bootTasks.push(
+        Promise.resolve(refreshEgmofStatus({ silent: true })).finally(() => {
+          tabLoaderInFlight.egmofStatus = false;
+        })
+      );
+    }
     if (!document.hidden && !state.isShutdown) {
       startPolling();
-      await refreshQueue();
+      bootTasks.push(refreshQueue());
     }
+    await Promise.allSettled(bootTasks);
     await reattachActiveJobs(state.lastQueue);
   }
 
