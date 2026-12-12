@@ -64,7 +64,6 @@
     trainPreflight: null,
     trainPreflightLoading: false,
     trainPreflightError: null,
-    trainPreflightSeq: 0,
     clusterRec: null,
     dirtyFields: {
       encode: new Set(),
@@ -740,6 +739,7 @@
   const historyRunner = createLatestRunner("history");
   const queueRunner = createLatestRunner("queue");
   const queueLogRunner = createLatestRunner("queue-log");
+  const trainPreflightRunner = createLatestRunner("train-preflight");
 
   // ---------------------------------------------------------------------------
   // Navigation, Engine Switcher & Workbench Persistence
@@ -789,6 +789,13 @@
       clearTimeout(state.queueTimer);
       state.queueTimer = null;
     }
+    Object.values(activePollers).forEach((poller) => {
+      if (state.isShutdown) {
+        poller.stop();
+      } else {
+        poller.pause();
+      }
+    });
   }
 
   function scheduleQueuePoll(isBusy) {
@@ -825,6 +832,7 @@
       startPolling();
       refreshTelemetry();
       refreshQueue();
+      Object.values(activePollers).forEach((poller) => poller.resume());
     }
   }
 
@@ -1612,7 +1620,7 @@
   function undoTrainClean() {
     const snap = state.cleanSnapshots.train;
     if (!snap) return;
-    state.trainPreflightSeq += 1;
+    trainPreflightRunner.abort();
     state.trainPreflightLoading = false;
     state.trainPreflightError = null;
     state.trainDataset = {
@@ -2202,9 +2210,24 @@
     let inFlight = false;
     let retryCount = 0;
     let timerId = null;
+    let lastLogText = null;
 
     const handle = {
       jobId,
+      pause() {
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+      },
+      resume() {
+        if (stopped || document.hidden || state.isShutdown) return;
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        tick();
+      },
       stop() {
         stopped = true;
         if (timerId !== null) {
@@ -2221,14 +2244,24 @@
     }
 
     const schedule = (delayMs) => {
-      if (stopped) return;
-      timerId = setTimeout(tick, delayMs);
+      if (stopped || document.hidden || state.isShutdown) return;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+      timerId = setTimeout(() => {
+        timerId = null;
+        tick();
+      }, delayMs);
     };
 
     const applySnapshot = (job) => {
       if (opts.logEl && Array.isArray(job.logs) && job.logs.length > 0) {
-        opts.logEl.textContent = job.logs.join("\n");
-        opts.logEl.scrollTop = opts.logEl.scrollHeight;
+        const nextText = job.logs.join("\n");
+        if (nextText !== lastLogText) {
+          lastLogText = nextText;
+          opts.logEl.textContent = nextText;
+          opts.logEl.scrollTop = opts.logEl.scrollHeight;
+        }
       }
       if (opts.onStatus) {
         opts.onStatus(job.status, job);
@@ -2266,7 +2299,7 @@
     };
 
     const tick = async () => {
-      if (stopped || inFlight) return;
+      if (stopped || inFlight || document.hidden || state.isShutdown) return;
       inFlight = true;
       try {
         const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
@@ -2957,35 +2990,43 @@
   }
 
   async function runTrainPreflight(smiles, y, names) {
-    const seq = ++state.trainPreflightSeq;
     state.trainPreflight = null;
     state.trainPreflightError = null;
     state.trainPreflightLoading = Boolean(smiles?.length);
     state.dismissedRecs.train = false;
+    if (!state.trainPreflightLoading) {
+      trainPreflightRunner.abort();
+      renderTrainRecommendations();
+      return;
+    }
     renderTrainRecommendations();
-    if (!state.trainPreflightLoading) return;
+    let isCurrentRef = () => false;
     try {
-      const res = await apiJson("/api/preflight", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles, y: y || null, names: names || null }),
+      const outcome = await trainPreflightRunner.run(({ signal, isCurrent }) => {
+        isCurrentRef = isCurrent;
+        return apiJson("/api/preflight", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles, y: y || null, names: names || null }),
+          signal,
+        });
       });
-      if (seq !== state.trainPreflightSeq) return;
+      if (outcome.stale) return;
+      const res = outcome.result;
       state.trainPreflight = res;
       if (!state.trainTargetProfile && res.target_profile) {
         state.trainTargetProfile = res.target_profile;
       }
+      state.trainPreflightLoading = false;
+      renderTrainRecommendations();
     } catch (err) {
-      if (seq !== state.trainPreflightSeq) return;
+      if (isAbortError(err) || !isCurrentRef()) return;
       state.trainPreflight = null;
       const errMsg = err?.message || t("common.job_failed");
       state.trainPreflightError = errMsg;
+      state.trainPreflightLoading = false;
+      renderTrainRecommendations();
       showToast(t("rec.preflight_error", { msg: errMsg }), "error");
-    } finally {
-      if (seq === state.trainPreflightSeq) {
-        state.trainPreflightLoading = false;
-        renderTrainRecommendations();
-      }
     }
   }
 

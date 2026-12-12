@@ -695,6 +695,212 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
 
+    def test_job_polling_pauses_while_hidden_and_resumes_immediately(self):
+        poll_count = 0
+        finish_on_next = False
+
+        def handle_encode(route):
+            return route.fulfill(json={"job_id": "job-vis"})
+
+        def handle_job(route):
+            nonlocal poll_count
+            poll_count += 1
+            if finish_on_next:
+                return route.fulfill(json={
+                    "kind": "encode",
+                    "status": "done",
+                    "logs": ["tick", "finished"],
+                    "result": {
+                        "valid_count": 1,
+                        "total_count": 1,
+                        "embedding_dim": 2,
+                        "elapsed_sec": 0.1,
+                        "preview": [],
+                        "outputs": {},
+                    },
+                })
+            return route.fulfill(json={
+                "kind": "encode",
+                "status": "running",
+                "logs": ["tick"],
+            })
+
+        self.page.route("http://workbench.test/api/encode", handle_encode)
+        self.page.route("http://workbench.test/api/jobs/job-vis", handle_job)
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "total_received": len(payload["smiles"]),
+            "inspected": len(payload["smiles"]),
+            "items": [],
+        })
+
+        self.page.locator("#encode-smiles-input").fill("Ethanol,CCO")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/jobs/job-vis")):
+            self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-log-box")).to_have_text("tick")
+
+        self.page.evaluate("""() => {
+            Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        self.page.wait_for_timeout(100)
+        count_when_hidden = poll_count
+        self.page.wait_for_timeout(1500)
+        self.assertEqual(poll_count, count_when_hidden, "Job polling must pause while document.hidden is true")
+
+        finish_on_next = True
+        with self.page.expect_response(lambda r: r.url.endswith("/api/jobs/job-vis"), timeout=1500):
+            self.page.evaluate("""() => {
+                Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+        self.assertEqual(poll_count, count_when_hidden + 1)
+        expect(self.page.locator("#encode-log-box")).to_have_text("tick\nfinished")
+
+    def test_job_polling_skips_redundant_log_dom_writes_and_scroll_reads(self):
+        ticks = 0
+
+        def handle_encode(route):
+            return route.fulfill(json={"job_id": "job-log"})
+
+        def handle_job(route):
+            nonlocal ticks
+            ticks += 1
+            if ticks <= 3:
+                return route.fulfill(json={
+                    "kind": "encode",
+                    "status": "running",
+                    "logs": ["line 1", "line 2"],
+                })
+            if ticks == 4:
+                return route.fulfill(json={
+                    "kind": "encode",
+                    "status": "running",
+                    "logs": ["line 1", "line 2", "line 3"],
+                })
+            return route.fulfill(json={
+                "kind": "encode",
+                "status": "done",
+                "logs": ["line 1", "line 2", "line 3"],
+                "result": {
+                    "valid_count": 1,
+                    "total_count": 1,
+                    "embedding_dim": 2,
+                    "elapsed_sec": 0.1,
+                    "preview": [],
+                    "outputs": {},
+                },
+            })
+
+        self.page.route("http://workbench.test/api/encode", handle_encode)
+        self.page.route("http://workbench.test/api/jobs/job-log", handle_job)
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "total_received": len(payload["smiles"]),
+            "inspected": len(payload["smiles"]),
+            "items": [],
+        })
+
+        self.page.evaluate("""() => {
+            const box = document.getElementById('encode-log-box');
+            const textDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+            const scrollDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight');
+            window.__logMetrics = { writes: [], scrollReads: 0 };
+            Object.defineProperty(box, 'textContent', {
+                configurable: true,
+                get() { return textDesc.get.call(this); },
+                set(v) {
+                    window.__logMetrics.writes.push(String(v));
+                    return textDesc.set.call(this, v);
+                },
+            });
+            Object.defineProperty(box, 'scrollHeight', {
+                configurable: true,
+                get() {
+                    window.__logMetrics.scrollReads += 1;
+                    return scrollDesc.get.call(this);
+                },
+            });
+        }""")
+
+        self.page.locator("#encode-smiles-input").fill("Ethanol,CCO")
+        self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-log-box")).to_have_text("line 1\nline 2\nline 3", timeout=6000)
+        expect(self.page.locator("#btn-run-encode")).to_be_enabled(timeout=6000)
+        self.assertEqual(ticks, 5)
+
+        metrics = self.page.evaluate("() => window.__logMetrics")
+        poll_writes = [w for w in metrics["writes"] if w.startswith("line 1")]
+        self.assertEqual(poll_writes, ["line 1\nline 2", "line 1\nline 2\nline 3"])
+        self.assertEqual(metrics["scrollReads"], 2)
+
+    def test_train_preflight_aborts_superseded_requests_on_rapid_column_changes(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles_a", "smiles_b", "smiles_c", "logS"],
+            "smiles_col": "smiles_a",
+            "target_candidates": ["logS"],
+            "target_profiles": {
+                "logS": {"inferred_task": "regression", "non_empty_count": 3, "unique_count": 3, "recommended_scoring": "r2"},
+            },
+            "row_count": 3,
+            "rows": [
+                {"smiles_a": "CCO", "smiles_b": "CCC", "smiles_c": "CCCC", "logS": "-1.0"},
+                {"smiles_a": "CCN", "smiles_b": "CCCN", "smiles_c": "CCCCN", "logS": "-1.5"},
+                {"smiles_a": "CCS", "smiles_b": "CCCS", "smiles_c": "CCCCS", "logS": "-2.0"},
+            ],
+        })
+
+        held_routes = []
+        failed_requests = []
+        self.page.on(
+            "requestfailed",
+            lambda req: failed_requests.append(req.post_data_json) if req.url.endswith("/api/preflight") else None,
+        )
+
+        def hold_preflight(route, payload):
+            held_routes.append((route, payload))
+
+        self.preflight_handler = hold_preflight
+
+        def wait_for_routes(expected):
+            for _ in range(100):
+                if len(held_routes) >= expected:
+                    return
+                self.page.wait_for_timeout(20)
+
+        self.page.locator("#tab-btn-train").click()
+        with self.page.expect_request("**/api/preflight"):
+            self.page.locator("#train-file-input").set_input_files({
+                "name": "multi.csv",
+                "mimeType": "text/csv",
+                "buffer": b"smiles_a,smiles_b,smiles_c,logS\nCCO,CCC,CCCC,-1.0\n",
+            })
+        wait_for_routes(1)
+
+        with self.page.expect_event("requestfailed", predicate=lambda r: r.url.endswith("/api/preflight")):
+            with self.page.expect_request("**/api/preflight"):
+                self.page.locator("#train-smiles-col").select_option("smiles_b")
+        wait_for_routes(2)
+
+        with self.page.expect_event("requestfailed", predicate=lambda r: r.url.endswith("/api/preflight")):
+            with self.page.expect_request("**/api/preflight"):
+                self.page.locator("#train-smiles-col").select_option("smiles_c")
+        wait_for_routes(3)
+
+        self.assertEqual(len(held_routes), 3)
+        self.assertEqual(len(failed_requests), 2)
+        self.assertEqual(failed_requests[0]["smiles"], ["CCO", "CCN", "CCS"])
+        self.assertEqual(failed_requests[1]["smiles"], ["CCC", "CCCN", "CCCS"])
+
+        # Release aborted routes cleanly and fulfill only the latest request.
+        for route, _ in held_routes[:-1]:
+            route.abort()
+        latest_route, latest_payload = held_routes[-1]
+        self.assertEqual(latest_payload["smiles"], ["CCCC", "CCCCN", "CCCCS"])
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            latest_route.fulfill(json=self._mock_preflight_eval(latest_payload))
+
+        expect(self.page.locator("#train-rec-card")).to_be_visible()
+        expect(self.page.locator("#train-rec-card")).not_to_contain_text("Preflight failed")
+
 
 if __name__ == "__main__":
     unittest.main()
