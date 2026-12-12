@@ -546,6 +546,169 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(self.page.locator("#panel-egmof")).to_have_class("tab-panel active")
         self.assertEqual(self.page.locator("#pred-smiles-input").input_value(), "L2,O=C(O)c1ccncc1")
 
+    def _install_announcer_spy(self):
+        self.page.evaluate(
+            """() => {
+                window.__testStatusLog = [];
+                window.__testAlertLog = [];
+                const origStatus = window.ZAO_ANNOUNCE.status;
+                const origAlert = window.ZAO_ANNOUNCE.alert;
+                window.ZAO_ANNOUNCE.status = (msg) => {
+                    window.__testStatusLog.push(String(msg));
+                    return origStatus.call(window.ZAO_ANNOUNCE, msg);
+                };
+                window.ZAO_ANNOUNCE.alert = (msg) => {
+                    window.__testAlertLog.push(String(msg));
+                    return origAlert.call(window.ZAO_ANNOUNCE, msg);
+                };
+            }"""
+        )
+
+    def test_predict_bridge_debounced_announcements_empty_filter_and_aria_sort(self):
+        self._install_announcer_spy()
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill(
+            "MolA,CC(=O)Oc1ccccc1C(=O)O\nMolNaN,BAD_SMILES\nMolTop,COc1ccc2cc(C(C)C(=O)O)ccc2c1\nMolLow,CN1C=NC2=C1C(=O)N(C(=O)N2C)C"
+        )
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        # Initial render should not announce bridge counter after debounce window
+        self.page.wait_for_timeout(350)
+        initial_log = self.page.evaluate("window.__testStatusLog.slice()")
+        self.assertFalse(any("molecules selected" in msg for msg in initial_log), initial_log)
+
+        # Initial aria-sort on prediction header is none; other headers omit aria-sort
+        pred_th = self.page.locator("#pred-col-prediction")
+        expect(pred_th).to_have_attribute("aria-sort", "none")
+        other_sorts = self.page.evaluate(
+            """() => Array.from(document.querySelectorAll('#pred-results thead th'))
+                .filter(th => th.id !== 'pred-col-prediction')
+                .map(th => th.getAttribute('aria-sort'))"""
+        )
+        self.assertEqual(other_sorts, [None, None, None, None])
+
+        # Switching sort updates aria-sort and announces sort mode
+        self.page.evaluate("window.__testStatusLog.length = 0")
+        self.page.locator("#pred-sort-select").select_option("pred_desc")
+        expect(pred_th).to_have_attribute("aria-sort", "descending")
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("Sorted by Prediction: High to Low")
+
+        self.page.locator("#pred-sort-select").select_option("pred_asc")
+        expect(pred_th).to_have_attribute("aria-sort", "ascending")
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("Sorted by Prediction: Low to High")
+
+        self.page.locator("#pred-sort-select").select_option("raw")
+        expect(pred_th).to_have_attribute("aria-sort", "none")
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("Sorted by Input Order")
+
+        # Rapid typing into #pred-filter-min produces a single debounced announcement and preserves focus
+        self.page.evaluate("window.__testStatusLog.length = 0")
+        min_input = self.page.locator("#pred-filter-min")
+        min_input.focus()
+        min_input.fill("-3")
+        self.page.wait_for_timeout(60)
+        min_input.fill("-2")
+        self.page.wait_for_timeout(60)
+        min_input.fill("100")
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("No predictions match the active filter")
+        self.assertEqual(self.page.evaluate("document.activeElement.id"), "pred-filter-min")
+        self.assertEqual(self.page.evaluate("window.__testStatusLog.slice()"), ["No predictions match the active filter"])
+
+        # Clearing filter restores rows and announces count; language switch does not spuriously announce
+        min_input.fill("")
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("4 of 4 molecules selected")
+        self.page.evaluate("window.__testStatusLog.length = 0")
+        self.page.locator("#btn-lang-toggle").click()
+        self.page.wait_for_timeout(350)
+        lang_log = self.page.evaluate("window.__testStatusLog.slice()")
+        self.assertEqual(lang_log, [])
+
+    def test_scaffold_aria_disabled_focusable_and_blocks_handoff(self):
+        self._install_announcer_spy()
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("Aspirin,CC(=O)Oc1ccccc1C(=O)O\nEthanol,CCO")
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        train_btn = self.page.locator("#btn-scaffold-to-train")
+        hint = self.page.locator("#scaffold-train-hint")
+        expect(train_btn).to_have_attribute("aria-disabled", "true")
+        expect(train_btn).to_have_attribute("aria-describedby", "scaffold-train-hint")
+        self.assertFalse(train_btn.evaluate("el => el.disabled"))
+        expect(hint).to_have_text("No target values in the selected subset; map a target column when importing CSV")
+
+        # Remains keyboard focusable and blocks handoff on Enter and click
+        train_btn.focus()
+        self.assertEqual(self.page.evaluate("document.activeElement.id"), "btn-scaffold-to-train")
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
+        expect(self.page.locator("#a11y-alert-announcer")).to_have_text(
+            "No target values in the selected subset; map a target column when importing CSV"
+        )
+        self.assertEqual(len(self.preflight_payloads), 0)
+
+        self.page.evaluate("window.__testAlertLog.length = 0")
+        train_btn.click(force=True)
+        expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
+        self.assertEqual(
+            self.page.evaluate("window.__testAlertLog.slice()"),
+            ["No target values in the selected subset; map a target column when importing CSV"],
+        )
+
+        # Toggling a checkbox announces updated count without moving focus
+        cb = self.page.locator("#scaffold-result-tbody .scaffold-row-check").nth(0)
+        cb.focus()
+        cb.uncheck()
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("1 of 2 molecules selected")
+        self.assertTrue(self.page.evaluate("document.activeElement.classList.contains('scaffold-row-check')"))
+
+        # Importing CSV with targets clears aria-disabled and aria-describedby and enables handoff
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,logS\nAspirin,CC(=O)Oc1ccccc1C(=O)O,-1.82\nEthanol,CCO,0.10\n",
+        })
+        expect(self.page.locator("#scaffold-csv-target-col")).to_have_value("logS")
+        self.page.locator("#btn-run-scaffold").click()
+        expect(train_btn).not_to_have_attribute("aria-disabled", "true")
+        self.assertIsNone(train_btn.get_attribute("aria-disabled"))
+        self.assertIsNone(train_btn.get_attribute("aria-describedby"))
+        train_btn.click()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+
+    def test_egmof_search_and_cluster_bridge_status_announcements(self):
+        # Search
+        self.page.locator("#tab-btn-search").click()
+        expect(self.page.locator("#search-query-index")).to_have_value("0")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-bridge-bar")).to_be_visible()
+        self.page.locator("#search-hit-grid .search-hit-check").nth(0).uncheck()
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("2 of 3 hit(s) selected")
+        self.page.locator("#btn-search-clear").click()
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("0 of 3 hit(s) selected")
+        self.page.locator("#btn-search-select-all").click()
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("3 of 3 hit(s) selected")
+
+        # Cluster
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        self.page.locator("#cluster-bridge-src-reps").click()
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("2 of 2 cluster representative(s) selected")
+        self.page.locator("#cluster-list .cluster-rep-check").nth(0).uncheck()
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("1 of 2 cluster representative(s) selected")
+
+        # EgMOF
+        self.page.locator("#tab-btn-egmof").click()
+        self.page.locator("#egmof-mof-input").fill("pcu+N1+E1")
+        self.page.locator("#btn-extract-linkers").click()
+        expect(self.page.locator("#egmof-linker-results")).to_be_visible()
+        self.page.locator("#egmof-linker-grid .egmof-linker-card-check").nth(0).uncheck()
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("1 of 2 linker(s) selected")
+        self.page.locator("#btn-egmof-linker-select-all").click()
+        expect(self.page.locator("#a11y-status-announcer")).to_have_text("2 of 2 linker(s) selected")
+
 
 if __name__ == "__main__":
     unittest.main()

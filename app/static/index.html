@@ -621,7 +621,7 @@
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
-                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" data-i18n="predict.col_pred">预测结果</th></tr></thead>
+                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th></tr></thead>
                     <tbody id="pred-result-tbody"></tbody>
                   </table>
                 </div>
@@ -723,6 +723,7 @@
                 </div>
                 <div class="toolbar-group">
                   <button type="button" class="btn btn-primary btn-sm" id="btn-scaffold-to-train" data-i18n="handoff.send_train">送入模型训练</button>
+                  <span id="scaffold-train-hint" class="sr-only" data-i18n="scaffold.send_train_disabled">当前选中子集没有目标值，请先在导入 CSV 时映射目标列</span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                 </div>
