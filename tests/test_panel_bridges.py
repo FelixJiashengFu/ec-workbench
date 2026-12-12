@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -66,6 +67,32 @@ class PanelBridgeStaticTests(unittest.TestCase):
             "btn-search-clear",
             "btn-cluster-select-all",
             "btn-cluster-clear",
+            "encode-status-filter",
+            "encode-search-input",
+            "encode-select-all",
+            "encode-selection-meta",
+            "btn-encode-select-all",
+            "btn-encode-clear",
+            "btn-encode-export-csv",
+            "btn-encode-copy-smiles",
+            "btn-encode-to-predict",
+            "btn-encode-to-scaffold",
+            "btn-pred-export-csv",
+            "btn-pred-copy-smiles",
+            "btn-scaffold-export-csv",
+            "btn-scaffold-copy-smiles",
+            "btn-egmof-export-csv",
+            "btn-egmof-copy-smiles",
+            "btn-search-export-csv",
+            "btn-search-copy-smiles",
+            "btn-cluster-export-csv",
+            "btn-cluster-copy-smiles",
+            "dl-enc-csv",
+            "dl-pred-csv",
+            "dl-scaf-csv",
+            "dl-egmof-linkers-csv",
+            "dl-search-csv",
+            "dl-cluster-csv",
         ):
             self.assertIn(f'id="{el_id}"', self.index, f"missing #{el_id} in index.html")
 
@@ -231,6 +258,8 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.errors = []
         self.preflight_payloads = []
         self.scaffold_payloads = []
+        self.egmof_extract_response = None
+        self.encode_job_result = None
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.page.route("http://workbench.test/**", self.route)
         self.page.goto("http://workbench.test/")
@@ -268,6 +297,29 @@ class PanelBridgeBrowserTests(unittest.TestCase):
             return route.fulfill(json={"n_total": 2, "n_valid": 2, "recommendations": [], "target_profile": {"kind": "regression"}})
         if path == "/api/predict":
             return route.fulfill(json={"job_id": "pred1"})
+        if path == "/api/encode":
+            return route.fulfill(json={"job_id": "enc1"})
+        if path == "/api/jobs/enc1":
+            default_rows = [
+                {"index": 0, "name": "=CMD|' /C calc'!A0", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "ok": True, "norm": 12.34, "preview": [0.1, 0.2, 0.3, 0.4]},
+                {"index": 1, "name": "BadMol", "smiles": "NOT_A_SMILES", "ok": False, "norm": None, "preview": []},
+                {"index": 2, "name": "LongMol", "smiles": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC(=O)Oc1ccc(NC(=O)c2ccccc2)cc1", "ok": True, "norm": 9.87, "preview": [0.5, 0.6, 0.7, 0.8]},
+            ]
+            result = self.encode_job_result or {
+                "valid_count": 2,
+                "total_count": 3,
+                "dim": 2048,
+                "elapsed_sec": 0.5,
+                "peak_vram_mib": 128,
+                "engine": "windows",
+                "conformer_backend": "rdkit",
+                "output_npy_name": "enc_out.npy",
+                "output_csv_name": "enc_out.csv",
+                "cosine": {"names": [], "matrix": []},
+                "pca": {"points": [], "explained_ratio": [0.5, 0.5]},
+                "rows": default_rows,
+            }
+            return route.fulfill(json={"id": "enc1", "status": "done", "logs": ["Done"], "result": result})
         if path == "/api/jobs/pred1":
             return route.fulfill(json={
                 "id": "pred1",
@@ -390,12 +442,15 @@ class PanelBridgeBrowserTests(unittest.TestCase):
                 },
             })
         if path == "/api/egmof/extract-linkers":
+            if self.egmof_extract_response is not None:
+                return route.fulfill(json=self.egmof_extract_response)
             return route.fulfill(json={
                 "mofs": [],
-                "summary": {"mof_count": 1, "unique_linkers": 2, "known_linkers": 1, "novel_linkers": 1, "eligible_linkers": 2},
+                "output_linkers_csv_name": "egmof_linkers.csv",
+                "summary": {"total_mofs": 1, "unique_linkers": 2, "known_linkers": 1, "novel_linkers": 1, "zao_eligible_count": 2},
                 "linkers": [
-                    {"index": 0, "linker_id": "L1", "is_novel": False, "cn": 2, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1ccc(C(=O)O)cc1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": True, "mw": 166.1}},
-                    {"index": 1, "linker_id": "L2", "is_novel": True, "cn": 2, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1ccncc1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": True, "mw": 123.1}},
+                    {"index": 0, "linker_id": "L1", "is_novel": False, "cn": 2, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1ccc(C(=O)O)cc1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": True, "mw": 166.1, "reason": "OK"}},
+                    {"index": 1, "linker_id": "L2", "is_novel": True, "cn": 2, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1ccncc1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": True, "mw": 123.1, "reason": "OK"}},
                 ],
             })
         return route.fulfill(status=404, json={"detail": f"unhandled {path}"})
@@ -545,6 +600,286 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.locator("#btn-send-zao-predict").click()
         expect(self.page.locator("#panel-egmof")).to_have_class("tab-panel active")
         self.assertEqual(self.page.locator("#pred-smiles-input").input_value(), "L2,O=C(O)c1ccncc1")
+
+    def _install_clipboard_spy(self, *, disable_navigator_clipboard: bool = False):
+        self.page.evaluate(
+            """(disableNav) => {
+                window.__copiedTexts = [];
+                if (disableNav) {
+                    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+                } else {
+                    Object.defineProperty(navigator, 'clipboard', {
+                        value: {
+                            writeText: async (text) => { window.__copiedTexts.push(text); }
+                        },
+                        configurable: true,
+                    });
+                }
+                const origExec = document.execCommand ? document.execCommand.bind(document) : null;
+                document.execCommand = (cmd) => {
+                    if (cmd === 'copy') {
+                        const active = document.activeElement;
+                        if (active && typeof active.value === 'string') {
+                            window.__copiedTexts.push(active.value);
+                        }
+                        return true;
+                    }
+                    return origExec ? origExec(cmd) : false;
+                };
+            }""",
+            disable_navigator_clipboard,
+        )
+
+    def _click_and_read_csv(self, selector: str) -> tuple[str, list[list[str]]]:
+        with self.page.expect_download() as dl_info:
+            self.page.locator(selector).click()
+        download = dl_info.value
+        path = download.path()
+        self.assertIsNotNone(path)
+        text = Path(path).read_text(encoding="utf-8")
+        rows = list(csv.reader(io.StringIO(text)))
+        return download.suggested_filename, rows
+
+    def test_encode_filter_search_multipage_selection_export_and_copy(self):
+        self._install_clipboard_spy()
+        rows = []
+        long_smiles = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC(=O)Oc1ccc(NC(=O)c2ccccc2)cc1"
+        rows.append({"index": 0, "name": "=CMD|' /C calc'!A0", "smiles": long_smiles, "ok": True, "norm": 12.34, "preview": [0.1, 0.2, 0.3, 0.4]})
+        rows.append({"index": 1, "name": "@FormulaName", "smiles": "BAD_SMILES", "ok": False, "norm": None, "preview": []})
+        for i in range(2, 105):
+            rows.append({"index": i, "name": f"Mol_{i}", "smiles": f"C{'C' * (i % 6)}O", "ok": True, "norm": 1.5, "preview": [0.1, 0.2, 0.3, 0.4]})
+        self.encode_job_result = {
+            "valid_count": 104,
+            "total_count": 105,
+            "dim": 2048,
+            "elapsed_sec": 0.8,
+            "peak_vram_mib": 128,
+            "engine": "windows",
+            "conformer_backend": "rdkit",
+            "output_npy_name": "batch105.npy",
+            "output_csv_name": "batch105.csv",
+            "cosine": {"names": [], "matrix": []},
+            "pca": {"points": [], "explained_ratio": [0.5, 0.5]},
+            "rows": rows,
+        }
+
+        self.page.locator("#encode-smiles-input").fill("Mol_0,CCO")
+        self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        expect(self.page.locator("#encode-selection-meta")).to_have_text("105 of 105 molecule(s) selected")
+        expect(self.page.locator("#encode-pagination")).to_be_visible()
+
+        # Filter to NaN only
+        self.page.locator("#encode-status-filter").select_option("nan")
+        expect(self.page.locator("#encode-selection-meta")).to_have_text("1 of 1 molecule(s) selected")
+        expect(self.page.locator("#encode-result-tbody tr")).to_have_count(1)
+
+        # Filter to Valid only (104 rows across 2 pages)
+        self.page.locator("#encode-status-filter").select_option("valid")
+        expect(self.page.locator("#encode-selection-meta")).to_have_text("104 of 104 molecule(s) selected")
+        # Uncheck row 0 on page 1, navigate to page 2 and uncheck first row there
+        self.page.locator("#encode-result-tbody .encode-row-check").first.uncheck()
+        expect(self.page.locator("#encode-selection-meta")).to_have_text("103 of 104 molecule(s) selected")
+        self.page.locator("#btn-encode-next").click()
+        expect(self.page.locator("#encode-result-tbody tr")).to_have_count(4)
+        self.page.locator("#encode-result-tbody .encode-row-check").first.uncheck()
+        expect(self.page.locator("#encode-selection-meta")).to_have_text("102 of 104 molecule(s) selected")
+
+        # Navigate back to page 1, re-check row 0, and filter via search
+        self.page.locator("#btn-encode-prev").click()
+        self.page.locator("#encode-result-tbody .encode-row-check").first.check()
+        self.page.locator("#encode-search-input").fill("CMD")
+        expect(self.page.locator("#encode-result-tbody tr")).to_have_count(1)
+        expect(self.page.locator("#encode-selection-meta")).to_have_text("1 of 1 molecule(s) selected")
+
+        # Export selected CSV -> verifies formula neutralization + filtered subset
+        fname, csv_rows = self._click_and_read_csv("#btn-encode-export-csv")
+        self.assertEqual(fname, "batch105_selected.csv")
+        self.assertEqual(len(csv_rows), 2)
+        self.assertEqual(csv_rows[0], ["index", "name", "smiles", "status", "l2_norm", "preview"])
+        self.assertEqual(csv_rows[1][1], "'=CMD|' /C calc'!A0")
+        self.assertEqual(csv_rows[1][2], long_smiles)
+
+        # Inline copy button next to truncated .mono-cell copies full untruncated SMILES
+        self.page.locator("#encode-result-tbody .smiles-copy-btn").first.click()
+        copied = self.page.evaluate("() => window.__copiedTexts")
+        self.assertEqual(copied[-1], long_smiles)
+        expect(self.page.locator(".toast")).to_contain_text("Copied SMILES")
+
+        # Bulk Copy SMILES button copies selected SMILES and shows toast with count
+        self.page.locator("#btn-encode-copy-smiles").click()
+        copied = self.page.evaluate("() => window.__copiedTexts")
+        self.assertEqual(copied[-1], long_smiles)
+        expect(self.page.locator(".toast")).to_contain_text("Copied 1 SMILES")
+
+        # Handoff selected Encode rows to Predict
+        self.page.locator("#btn-encode-to-predict").click()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        self.assertIn(long_smiles, self.page.locator("#pred-smiles-input").input_value())
+
+    def test_predict_and_scaffold_clear_removes_hidden_selections_and_exports_subset(self):
+        self._install_clipboard_spy()
+
+        # Predict: filter to exclude NaN + Top N = 2, uncheck 1, export & copy, then Clear and remove filters
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("MolA,CC(=O)Oc1ccccc1C(=O)O\nMolNaN,BAD_SMILES\nMolTop,COc1ccc2cc(C(C)C(=O)O)ccc2c1\nMolLow,CN1C=NC2=C1C(=O)N(C(=O)N2C)C")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.page.locator("#pred-sort-select").select_option("pred_desc")
+        self.page.locator("#pred-filter-exclude-nan").check()
+        self.page.locator("#pred-filter-top-n").fill("2")
+        self.page.locator("#pred-result-tbody .pred-row-check").nth(1).uncheck()
+        expect(self.page.locator("#pred-bridge-meta")).to_have_text("1 of 2 molecules selected")
+
+        fname, csv_rows = self._click_and_read_csv("#btn-pred-export-csv")
+        self.assertEqual(fname, "pred_out_selected.csv")
+        self.assertEqual(len(csv_rows), 2)
+        self.assertEqual(csv_rows[1][1], "MolTop")
+        self.assertEqual(csv_rows[1][3], "-1.12")
+
+        self.page.locator("#btn-pred-copy-smiles").click()
+        self.assertEqual(self.page.evaluate("() => window.__copiedTexts")[-1], "COc1ccc2cc(C(C)C(=O)O)ccc2c1")
+
+        # Clicking Clear while filtered must clear ALL selections including hidden rows
+        self.page.locator("#btn-pred-clear").click()
+        expect(self.page.locator("#pred-bridge-meta")).to_have_text("0 of 2 molecules selected")
+        self.page.locator("#pred-filter-exclude-nan").uncheck()
+        self.page.locator("#pred-filter-top-n").fill("")
+        expect(self.page.locator("#pred-bridge-meta")).to_have_text("0 of 4 molecules selected")
+        self.assertEqual(self.page.locator("#pred-result-tbody .pred-row-check:checked").count(), 0)
+
+        # Scaffold: filter to Train, export CSV, Clear, switch back to All -> 0 checked rows
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,logS\nAspirin,CC(=O)Oc1ccccc1C(=O)O,-1.82\nNaproxen,COc1ccc2cc(C(C)C(=O)O)ccc2c1,-2.15\nEthanol,CCO,0.10\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        self.page.locator("#scaffold-split-filter").select_option("Train")
+        expect(self.page.locator("#scaffold-bridge-meta")).to_have_text("2 of 2 molecules selected")
+
+        fname, csv_rows = self._click_and_read_csv("#btn-scaffold-export-csv")
+        self.assertEqual(fname, "scaf_out_selected.csv")
+        self.assertEqual(len(csv_rows), 3)
+        self.assertEqual(csv_rows[0], ["index", "name", "smiles", "scaffold", "split", "logS"])
+
+        self.page.locator("#btn-scaffold-copy-smiles").click()
+        self.assertEqual(
+            self.page.evaluate("() => window.__copiedTexts")[-1],
+            "CC(=O)Oc1ccccc1C(=O)O\nCOc1ccc2cc(C(C)C(=O)O)ccc2c1",
+        )
+
+        self.page.locator("#btn-scaffold-clear").click()
+        expect(self.page.locator("#scaffold-bridge-meta")).to_have_text("0 of 2 molecules selected")
+        self.page.locator("#scaffold-split-filter").select_option("")
+        expect(self.page.locator("#scaffold-bridge-meta")).to_have_text("0 of 3 molecules selected")
+        self.assertEqual(self.page.locator("#scaffold-result-tbody .scaffold-row-check:checked").count(), 0)
+
+    def test_egmof_eligibility_filter_syncs_checkboxes_dimming_counts_export_and_handoff(self):
+        self._install_clipboard_spy()
+        self.egmof_extract_response = {
+            "mofs": [],
+            "output_linkers_csv_name": "egmof_mixed.csv",
+            "summary": {"total_mofs": 2, "unique_linkers": 3, "known_linkers": 2, "novel_linkers": 1, "zao_eligible_count": 2},
+            "linkers": [
+                {"index": 0, "linker_id": "L_OK_1", "is_novel": False, "cn": 2, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1ccc(C(=O)O)cc1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": True, "mw": 166.1, "reason": "OK"}},
+                {"index": 1, "linker_id": "L_BAD", "is_novel": True, "cn": 4, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1cc(C(=O)O)cc(C(=O)O)c1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": False, "mw": 1200.5, "reason": "MW > 1000"}},
+                {"index": 2, "linker_id": "L_OK_2", "is_novel": False, "cn": 2, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1ccncc1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": True, "mw": 123.1, "reason": "OK"}},
+            ],
+        }
+        self.page.locator("#tab-btn-egmof").click()
+        self.page.locator("#egmof-mof-input").fill("pcu+N1+E1")
+        self.page.locator("#btn-extract-linkers").click()
+        expect(self.page.locator("#egmof-linker-results")).to_be_visible()
+
+        # Default: #egmof-only-eligible is checked -> only 2 eligible start checked, ineligible is dimmed & disabled
+        expect(self.page.locator("#egmof-only-eligible")).to_be_checked()
+        expect(self.page.locator("#egmof-linker-bridge-meta")).to_have_text("2 of 2 linker(s) selected")
+        expect(self.page.locator("#egmof-select-all-linkers")).to_be_checked()
+        self.assertFalse(self.page.locator("#egmof-select-all-linkers").evaluate("el => el.indeterminate"))
+
+        bad_card_cb = self.page.locator("#egmof-linker-grid .egmof-linker-card-check").nth(1)
+        bad_row_cb = self.page.locator("#egmof-linker-tbody .egmof-linker-check").nth(1)
+        expect(bad_card_cb).to_be_disabled()
+        expect(bad_card_cb).not_to_be_checked()
+        expect(bad_row_cb).to_be_disabled()
+        expect(bad_row_cb).not_to_be_checked()
+        expect(self.page.locator("#egmof-linker-grid .mol-card").nth(1)).to_have_class(re.compile(r"\bis-ineligible-dimmed\b"))
+        expect(self.page.locator("#egmof-linker-tbody tr").nth(1)).to_have_class(re.compile(r"\bis-ineligible-dimmed\b"))
+
+        # Export Selected CSV & Copy SMILES include only the 2 eligible linkers
+        fname, csv_rows = self._click_and_read_csv("#btn-egmof-export-csv")
+        self.assertEqual(fname, "egmof_mixed_selected.csv")
+        self.assertEqual([r[1] for r in csv_rows[1:]], ["L_OK_1", "L_OK_2"])
+        self.page.locator("#btn-egmof-copy-smiles").click()
+        self.assertEqual(
+            self.page.evaluate("() => window.__copiedTexts")[-1],
+            "O=C(O)c1ccc(C(=O)O)cc1\nO=C(O)c1ccncc1",
+        )
+
+        # Uncheck #egmof-only-eligible -> ineligible becomes enabled & undimmed, counts update to 2 of 3
+        self.page.locator("#egmof-only-eligible").uncheck()
+        expect(bad_card_cb).to_be_enabled()
+        expect(bad_row_cb).to_be_enabled()
+        expect(self.page.locator("#egmof-linker-tbody tr").nth(1)).not_to_have_class(re.compile(r"\bis-ineligible-dimmed\b"))
+        expect(self.page.locator("#egmof-linker-bridge-meta")).to_have_text("2 of 3 linker(s) selected")
+        self.assertTrue(self.page.locator("#egmof-select-all-linkers").evaluate("el => el.indeterminate"))
+
+        # Check ineligible linker -> 3 of 3 selected, handoff sends all 3
+        bad_row_cb.check()
+        expect(self.page.locator("#egmof-linker-bridge-meta")).to_have_text("3 of 3 linker(s) selected")
+        expect(self.page.locator("#egmof-select-all-linkers")).to_be_checked()
+        self.page.locator("#btn-send-zao-predict").click()
+        self.assertEqual(len(self.page.locator("#pred-smiles-input").input_value().splitlines()), 3)
+
+        # Re-check #egmof-only-eligible -> ineligible pruned/disabled/dimmed, counts return to 2 of 2
+        self.page.locator("#tab-btn-egmof").click()
+        self.page.locator("#egmof-only-eligible").check()
+        expect(bad_row_cb).to_be_disabled()
+        expect(bad_row_cb).not_to_be_checked()
+        expect(self.page.locator("#egmof-linker-bridge-meta")).to_have_text("2 of 2 linker(s) selected")
+        expect(self.page.locator("#egmof-select-all-linkers")).to_be_checked()
+        self.page.locator("#btn-send-zao-predict").click()
+        self.assertEqual(len(self.page.locator("#pred-smiles-input").input_value().splitlines()), 2)
+
+    def test_search_and_cluster_export_csv_and_http_clipboard_fallback(self):
+        # Simulate non-secure HTTP origin where navigator.clipboard is undefined
+        self._install_clipboard_spy(disable_navigator_clipboard=True)
+
+        # Search: uncheck 1 hit -> export 2 rows & copy 2 SMILES via textarea fallback
+        self.page.locator("#tab-btn-search").click()
+        expect(self.page.locator("#search-query-index")).to_have_value("0")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-bridge-bar")).to_be_visible()
+        self.page.locator("#search-hit-grid .search-hit-check").nth(1).uncheck()
+
+        fname, csv_rows = self._click_and_read_csv("#btn-search-export-csv")
+        self.assertEqual(fname, "search_out_selected.csv")
+        self.assertEqual([r[2] for r in csv_rows[1:]], ["Hit1", "Hit3"])
+        self.page.locator("#btn-search-copy-smiles").click()
+        self.assertEqual(self.page.evaluate("() => window.__copiedTexts")[-1], "CCO\nCCCC")
+        expect(self.page.locator(".toast")).to_contain_text("Copied 2 SMILES")
+
+        # Cluster: picked mode & reps mode export + copy
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        self.page.locator("#cluster-pick-grid .cluster-pick-check").nth(0).uncheck()
+        fname, csv_rows = self._click_and_read_csv("#btn-cluster-export-csv")
+        self.assertEqual(fname, "cluster_out_picked_selected.csv")
+        self.assertEqual([r[3] for r in csv_rows[1:]], ["Pick2"])
+        self.page.locator("#btn-cluster-copy-smiles").click()
+        self.assertEqual(self.page.evaluate("() => window.__copiedTexts")[-1], "CCCC")
+
+        self.page.locator("#cluster-bridge-src-reps").click()
+        self.page.locator("#cluster-list .cluster-rep-check").nth(0).uncheck()
+        fname, csv_rows = self._click_and_read_csv("#btn-cluster-export-csv")
+        self.assertEqual(fname, "cluster_out_reps_selected.csv")
+        self.assertEqual([r[4] for r in csv_rows[1:]], ["Rep1"])
+        self.page.locator("#btn-cluster-copy-smiles").click()
+        self.assertEqual(self.page.evaluate("() => window.__copiedTexts")[-1], "CCO")
 
 
 if __name__ == "__main__":
