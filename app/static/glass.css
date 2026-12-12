@@ -2193,7 +2193,9 @@ input[type="range"].slider::-moz-range-thumb {
 
 @media (prefers-reduced-motion: reduce) {
   .queue-progress.active::after,
-  .queue-pill.busy .q-dot {
+  .queue-pill.busy .q-dot,
+  .job-progress-fill.indeterminate,
+  .queue-now .qn-dot {
     animation: none;
   }
 }

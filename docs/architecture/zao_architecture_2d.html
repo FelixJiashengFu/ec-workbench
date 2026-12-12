@@ -104,6 +104,11 @@
     .flow-edge { stroke-dasharray: 6 6; animation: dashFlow 1.2s linear infinite; }
     .flow-paused .flow-edge { animation-play-state: paused; }
     .node-group { cursor: pointer; transition: opacity 0.2s ease; }
+    @media (prefers-reduced-motion: reduce) {
+      .zoom-wrap, .node-group { transition: none; }
+      .flow-edge { animation-play-state: paused; }
+      .flow-force-run .flow-edge { animation-play-state: running; }
+    }
     .node-group:hover .node-rect { stroke-width: 2.6px; }
     .node-group:focus { outline: none; }
     .node-group:focus-visible {
@@ -622,12 +627,39 @@
       document.getElementById("zoom-out").addEventListener("click", () => setZoom(zoom - 0.1));
       document.getElementById("zoom-reset").addEventListener("click", () => setZoom(1.0));
 
-      document.getElementById("toggle-flow").addEventListener("click", () => {
-        flowPaused = svg.classList.toggle("flow-paused");
+      const reducedMotion = typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+
+      function setFlowPaused(paused) {
+        flowPaused = Boolean(paused);
+        svg.classList.toggle("flow-paused", flowPaused);
+        svg.classList.toggle("flow-force-run", !flowPaused && Boolean(reducedMotion && reducedMotion.matches));
         const dict = UI_TEXT[currentLang];
         const flowBtn = document.getElementById("toggle-flow");
         flowBtn.textContent = flowPaused ? dict.flow_resume : dict.flow_pause;
         flowBtn.setAttribute("aria-pressed", String(flowPaused));
+      }
+
+      function applyMotionPreference() {
+        if (reducedMotion && reducedMotion.matches) {
+          setFlowPaused(true);
+        } else {
+          svg.classList.remove("flow-force-run");
+        }
+      }
+
+      applyMotionPreference();
+      if (reducedMotion) {
+        if (typeof reducedMotion.addEventListener === "function") {
+          reducedMotion.addEventListener("change", applyMotionPreference);
+        } else if (typeof reducedMotion.addListener === "function") {
+          reducedMotion.addListener(applyMotionPreference);
+        }
+      }
+
+      document.getElementById("toggle-flow").addEventListener("click", () => {
+        setFlowPaused(!flowPaused);
       });
 
       document.getElementById("toggle-theme").addEventListener("click", () => {

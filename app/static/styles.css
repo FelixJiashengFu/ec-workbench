@@ -2196,7 +2196,8 @@ math {
   html {
     scroll-behavior: auto;
   }
-  .tab-panel.active {
+  .tab-panel.active,
+  .btn-spinner {
     animation: none;
   }
   *, *::before, *::after {
