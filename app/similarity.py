@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import io
 import itertools
 import json
 import math
@@ -22,6 +23,7 @@ import re
 import struct
 import threading
 import time
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -650,6 +652,137 @@ def write_rows_csv(path: Path, header: list[str], rows: list[list[Any]]) -> None
         writer = csv.writer(handle)
         writer.writerow(sanitize_csv_row(header))
         writer.writerows(sanitize_csv_row(row) for row in rows)
+
+
+def write_embeddings_csv(
+    path: Path | str,
+    names: Iterable[Any],
+    smiles: Iterable[Any],
+    matrix: Any,
+) -> None:
+    """Write ``name,smiles,zao0,...`` embedding CSV using row-batched formatting.
+
+    Produces output byte-for-byte identical to ``csv.writer`` with
+    ``sanitize_csv_row([nm, smi])`` and ``"" if isnan(v) else f"{float(v):.9g}"``,
+    while avoiding per-scalar Python loops on NumPy matrices.
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
+    ndarray_type = getattr(np, "ndarray", None) if np is not None else None
+    is_ndarray = (
+        isinstance(ndarray_type, type)
+        and isinstance(matrix, ndarray_type)
+        and hasattr(matrix, "ndim")
+        and hasattr(matrix, "shape")
+        and hasattr(matrix, "tolist")
+        and callable(getattr(np, "isnan", None))
+    )
+
+    out_path = Path(path)
+    prefix_buf = io.StringIO()
+    prefix_writer = csv.writer(prefix_buf, lineterminator="")
+    fmt_val = "{:.9g}".format
+
+    if is_ndarray:
+        if matrix.ndim != 2:
+            raise ValueError(f"Expected 2D embedding matrix, got shape {matrix.shape}")
+        dim = int(matrix.shape[1])
+        header = (
+            "name,smiles\r\n"
+            if dim == 0
+            else "name,smiles," + ",".join(f"zao{i}" for i in range(dim)) + "\r\n"
+        )
+        with out_path.open("w", encoding="utf-8", newline="", buffering=1 << 20) as handle:
+            write = handle.write
+            write(header)
+            if dim == 0:
+                for nm, smi, _ in zip(names, smiles, matrix, strict=True):
+                    prefix_buf.seek(0)
+                    prefix_buf.truncate(0)
+                    prefix_writer.writerow(sanitize_csv_row([nm, smi]))
+                    write(prefix_buf.getvalue())
+                    write("\r\n")
+                return
+
+            nan_mask = np.isnan(matrix)
+            all_nan = nan_mask.all(axis=1).tolist()
+            any_nan = nan_mask.any(axis=1).tolist()
+            empty_tail = "," * dim + "\r\n"
+            row_fmt = "," + ",".join(["%.9g"] * dim) + "\r\n"
+
+            for nm, smi, row, is_all_nan, is_any_nan in zip(
+                names, smiles, matrix, all_nan, any_nan, strict=True
+            ):
+                prefix_buf.seek(0)
+                prefix_buf.truncate(0)
+                prefix_writer.writerow(sanitize_csv_row([nm, smi]))
+                write(prefix_buf.getvalue())
+                if is_all_nan:
+                    write(empty_tail)
+                elif not is_any_nan:
+                    write(row_fmt % tuple(row.tolist()))
+                else:
+                    vals = row.tolist()
+                    write(",")
+                    write(",".join("" if math.isnan(v) else fmt_val(v) for v in vals))
+                    write("\r\n")
+        return
+
+    rows = matrix if isinstance(matrix, Sequence) else list(matrix)
+    shape = getattr(matrix, "shape", None)
+    if isinstance(shape, tuple) and len(shape) == 2:
+        dim = int(shape[1])
+    elif rows:
+        dim = len(rows[0])
+    else:
+        dim = 0
+
+    header = (
+        "name,smiles\r\n"
+        if dim == 0
+        else "name,smiles," + ",".join(f"zao{i}" for i in range(dim)) + "\r\n"
+    )
+    with out_path.open("w", encoding="utf-8", newline="", buffering=1 << 20) as handle:
+        write = handle.write
+        write(header)
+        if dim == 0:
+            for nm, smi, row in zip(names, smiles, rows, strict=True):
+                if len(row) != 0:
+                    raise ValueError(f"Expected 0 columns in embedding row, got {len(row)}")
+                prefix_buf.seek(0)
+                prefix_buf.truncate(0)
+                prefix_writer.writerow(sanitize_csv_row([nm, smi]))
+                write(prefix_buf.getvalue())
+                write("\r\n")
+            return
+
+        empty_tail = "," * dim + "\r\n"
+        row_fmt = "," + ",".join(["%.9g"] * dim) + "\r\n"
+        for nm, smi, row in zip(names, smiles, rows, strict=True):
+            vals = [float(v) for v in row]
+            if len(vals) != dim:
+                raise ValueError(f"Expected {dim} columns in embedding row, got {len(vals)}")
+            prefix_buf.seek(0)
+            prefix_buf.truncate(0)
+            prefix_writer.writerow(sanitize_csv_row([nm, smi]))
+            write(prefix_buf.getvalue())
+            nan_flags = [math.isnan(v) for v in vals]
+            if all(nan_flags):
+                write(empty_tail)
+            elif not any(nan_flags):
+                write(row_fmt % tuple(vals))
+            else:
+                write(",")
+                write(
+                    ",".join(
+                        "" if is_nan else fmt_val(v)
+                        for v, is_nan in zip(vals, nan_flags, strict=True)
+                    )
+                )
+                write("\r\n")
 
 
 def dump_json(path: Path, payload: dict[str, Any]) -> None:
