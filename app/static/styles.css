@@ -67,6 +67,8 @@ textarea:focus-visible,
 a:focus-visible,
 summary:focus-visible,
 .table-wrap:focus-visible,
+.sym-table:focus-visible,
+.eq-math:focus-visible,
 .log-box:focus-visible,
 .qn-log-box:focus-visible,
 .file-label:has(input:focus-visible),
@@ -85,6 +87,8 @@ summary:focus-visible,
   a:focus-visible,
   summary:focus-visible,
   .table-wrap:focus-visible,
+  .sym-table:focus-visible,
+  .eq-math:focus-visible,
   .log-box:focus-visible,
   .qn-log-box:focus-visible,
   .file-label:focus-within,
@@ -1581,7 +1585,6 @@ math {
   box-shadow: var(--shadow-sm);
   margin-bottom: 18px;
   scroll-margin-top: 4px;
-  overflow: hidden;
 }
 
 .theory-section-head {
@@ -1591,6 +1594,11 @@ math {
   padding: 14px 18px;
   background: linear-gradient(90deg, var(--accent-soft), transparent 65%);
   border-bottom: 1px solid var(--border-default);
+  border-radius: calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px) 0 0;
+}
+
+.theory-section-head > div {
+  min-width: 0;
 }
 
 .theory-section-head h3 {
@@ -1598,6 +1606,7 @@ math {
   font-size: 16.5px;
   font-weight: 650;
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
 
 .theory-no {
@@ -1636,10 +1645,12 @@ math {
   padding: 16px 20px 20px;
   font-size: 14px;
   line-height: 1.75;
+  overflow-wrap: anywhere;
 }
 
 .theory-section-body p {
   margin: 0 0 12px;
+  overflow-wrap: anywhere;
 }
 
 .theory-section-body h4 {
@@ -1649,6 +1660,11 @@ math {
   display: flex;
   align-items: center;
   gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.theory-section-body code {
+  overflow-wrap: anywhere;
 }
 
 .theory-section-body h4::before {
@@ -1671,15 +1687,15 @@ math {
   border-left: 3px solid var(--accent);
   border-radius: var(--radius-sm);
   background: var(--bg-page);
-  overflow: hidden;
 }
 
 .eq-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 10px;
-  padding: 7px 12px 0;
+  gap: 6px 10px;
+  padding: 7px 12px 4px;
   min-height: 12px;
 }
 
@@ -1688,13 +1704,17 @@ math {
   font-weight: 600;
   color: var(--text-secondary);
   letter-spacing: 0.01em;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .eq-math {
   padding: 6px 14px 10px;
+  max-width: 100%;
   overflow-x: auto;
   text-align: center;
   color: var(--text-primary);
+  border-radius: var(--radius-sm);
 }
 
 .eq-math math {
@@ -1881,9 +1901,19 @@ math {
 /* symbol / glossary tables */
 .sym-table {
   margin: 10px 0;
+  max-width: 100%;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-wrap: normal;
+}
+
+.sym-table .data-table {
+  min-width: 380px;
+}
+
+.sym-table .data-table th {
+  white-space: nowrap;
 }
 
 .sym-table .data-table th,
@@ -1899,6 +1929,11 @@ math {
 
 .sym-src {
   color: var(--text-secondary);
+  overflow-wrap: break-word;
+}
+
+.sym-src code {
+  overflow-wrap: anywhere;
 }
 
 /* source location chips */
@@ -2225,6 +2260,8 @@ math {
   a:focus-visible,
   summary:focus-visible,
   .table-wrap:focus-visible,
+  .sym-table:focus-visible,
+  .eq-math:focus-visible,
   .log-box:focus-visible,
   .qn-log-box:focus-visible,
   .input-text:focus-visible,
@@ -2244,6 +2281,8 @@ math {
     a:focus-visible,
     summary:focus-visible,
     .table-wrap:focus-visible,
+    .sym-table:focus-visible,
+    .eq-math:focus-visible,
     .log-box:focus-visible,
     .qn-log-box:focus-visible,
     .input-text:focus-visible,
