@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
-import importlib.util
+import importlib.machinery
 import json
 import os
 import sys
@@ -26,8 +26,40 @@ from app.train_cache import (  # noqa: E402
     serialize_scaffold_groups,
 )
 
-HAS_FASTAPI = all(importlib.util.find_spec(m) is not None for m in ("fastapi", "multipart"))
-HAS_REAL_ZAO = importlib.util.find_spec("zao") is not None
+HAS_FASTAPI = all(importlib.machinery.PathFinder.find_spec(m) is not None for m in ("fastapi", "multipart"))
+HAS_REAL_ZAO = importlib.machinery.PathFinder.find_spec("zao") is not None
+
+
+@contextlib.contextmanager
+def _without_zao_stub():
+    """Temporarily evict non-package ``zao`` test stubs from ``sys.modules``.
+
+    Earlier test modules (such as ``tests.test_library_api.install_stubs``) replace
+    ``sys.modules["zao"]`` with a plain ``types.ModuleType`` stub so HTTP route tests
+    can run without GPU weights. Evicting those stub entries for the duration of real
+    ``zao`` integration tests lets Python import the installed ``zao`` package cleanly
+    while restoring the prior ``sys.modules`` state afterward.
+    """
+    root = sys.modules.get("zao")
+    is_stub = root is not None and (
+        getattr(root, "_IS_TEST_STUB", False) or getattr(root, "__spec__", None) is None
+    )
+    if not is_stub:
+        yield
+        return
+
+    saved = {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "zao" or name.startswith("zao.")
+    }
+    try:
+        yield
+    finally:
+        for name in list(sys.modules):
+            if name == "zao" or name.startswith("zao."):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved)
 
 
 def _install_minimal_stubs() -> dict[str, object]:
@@ -49,7 +81,7 @@ def _install_minimal_stubs() -> dict[str, object]:
         return mod
 
     def _needs_stub(pkg: str) -> bool:
-        return pkg not in sys.modules and importlib.util.find_spec(pkg) is None
+        return pkg not in sys.modules and importlib.machinery.PathFinder.find_spec(pkg) is None
 
     if _needs_stub("joblib"):
         _ensure_mod("joblib", {"load": lambda *a, **k: None, "dump": lambda *a, **k: None})
@@ -527,6 +559,10 @@ class ServerTrainCacheTests(unittest.TestCase):
 @unittest.skipUnless(HAS_REAL_ZAO, "real zao package required for cache-hit integration tests")
 class RealZaoFeatureCacheIntegrationTests(unittest.TestCase):
     def test_real_zao_regressor_and_classifier_hit_cache_and_round_trip_signed_checkpoint(self):
+        with _without_zao_stub():
+            self._run_real_zao_cache_integration()
+
+    def _run_real_zao_cache_integration(self):
         import numpy as np
         import zao.predictors.estimator as zao_est
         from zao import ZAOClassifier, ZAORegressor, scaffold_groups
