@@ -3238,12 +3238,14 @@ def egmof_status():
 
 
 @app.post("/api/egmof/config")
-def egmof_update_config(req: EgmofConfigRequest):
-    if not is_egmof_http_config_allowed():
+def egmof_update_config(req: EgmofConfigRequest, request: Request = None):
+    host_header = request.headers.get("host", "") if request is not None else None
+    client_host = request.client.host if request is not None and request.client else None
+    if not is_egmof_http_config_allowed(host_header, client_host=client_host):
         raise HTTPException(
             status_code=403,
             detail=(
-                "当前服务已通过 ZAO_ALLOWED_HOSTS 允许非本机访问，已禁用通过 HTTP 修改 EGMOF 路径配置。"
+                "当前访问条件不允许通过 HTTP 修改 EGMOF 路径配置。"
                 f"如确需启用，请设置环境变量 {ALLOW_REMOTE_EGMOF_CONFIG_ENV}=1。"
             ),
         )

@@ -85,7 +85,7 @@ class CsvExportApiTests(unittest.TestCase):
         server.MODELS_DIR.mkdir()
         server.JOBS_DIR.mkdir()
         server._library_cache.clear()
-        cls.client = TestClient(server.app, base_url="http://127.0.0.1")
+        cls.client = TestClient(server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
     @classmethod
     def tearDownClass(cls):

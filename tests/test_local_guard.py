@@ -176,6 +176,29 @@ class CheckRequestTests(unittest.TestCase):
         # Reads are protected by the browser's same-origin policy; only the Host is checked.
         self.assertIsNone(lg.check_request("GET", {"host": "127.0.0.1:8765", "origin": "https://evil.example"}, ALLOWED))
 
+    def test_peer_ip_checks_when_loopback_only(self):
+        for peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            with self.subTest(allowed_peer=peer):
+                self.assertIsNone(lg.check_request("GET", {"host": "127.0.0.1:8765"}, ALLOWED, client_host=peer))
+        # Starlette TestClient default pair is allowed, but not with a non-testserver Host.
+        self.assertIsNone(lg.check_request("GET", {"host": "testserver"}, ALLOWED, client_host="testclient"))
+        self.assertIsNotNone(lg.check_request("GET", {"host": "127.0.0.1:8765"}, ALLOWED, client_host="testclient"))
+        for peer in (None, "", "192.0.2.10", "::ffff:192.0.2.10", "localhost"):
+            with self.subTest(rejected_peer=peer):
+                self.assertIsNotNone(
+                    lg.check_request(
+                        "POST",
+                        {"host": "127.0.0.1:8765", "x-forwarded-for": "127.0.0.1", "forwarded": "for=127.0.0.1"},
+                        ALLOWED,
+                        client_host=peer,
+                    )
+                )
+        # Explicit non-loopback ZAO_ALLOWED_HOSTS permits remote peers with an allowed Host.
+        lan_allowed = lg.allowed_hosts_from_env({lg.ALLOWED_HOSTS_ENV: "lan.example"})
+        self.assertIsNone(
+            lg.check_request("GET", {"host": "lan.example:8765"}, lan_allowed, client_host="192.0.2.10")
+        )
+
 
 async def _ok_app(scope, receive, send):
     await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -195,13 +218,21 @@ def _run(guard, scope):
     return sent
 
 
-def _scope(method: str, headers: dict[str, str], kind: str = "http") -> dict:
-    return {
+def _scope(
+    method: str,
+    headers: dict[str, str],
+    kind: str = "http",
+    client: tuple[str, int] | None = ("127.0.0.1", 12345),
+) -> dict:
+    scope: dict = {
         "type": kind,
         "method": method,
         "path": "/api/shutdown",
         "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()],
     }
+    if client is not None:
+        scope["client"] = client
+    return scope
 
 
 class MiddlewareTests(unittest.TestCase):
@@ -256,6 +287,76 @@ class MiddlewareTests(unittest.TestCase):
 
         _run(lg.LocalOnlyGuard(app, ALLOWED), {"type": "lifespan"})
         self.assertEqual(seen, ["lifespan"])
+
+    def test_allows_loopback_and_testclient_peers(self):
+        for client in (("127.0.0.1", 54321), ("::1", 54321), ("::ffff:127.0.0.1", 54321)):
+            with self.subTest(client=client):
+                sent = _run(
+                    lg.LocalOnlyGuard(_ok_app, ALLOWED),
+                    _scope("POST", {"Host": "127.0.0.1:8765"}, client=client),
+                )
+                self.assertEqual(sent[0]["status"], 200)
+        sent = _run(
+            lg.LocalOnlyGuard(_ok_app, ALLOWED),
+            _scope("GET", {"Host": "testserver"}, client=("testclient", 50000)),
+        )
+        self.assertEqual(sent[0]["status"], 200)
+
+    def test_blocks_non_loopback_and_missing_peer_http_even_with_loopback_host(self):
+        for client in (
+            ("192.0.2.10", 54321),
+            ("::ffff:192.0.2.10", 54321),
+            ("", 54321),
+            ("testclient", 50000),
+            None,
+        ):
+            with self.subTest(client=client):
+                sent = _run(
+                    lg.LocalOnlyGuard(_ok_app, ALLOWED),
+                    _scope(
+                        "POST",
+                        {"Host": "127.0.0.1:8765", "X-Forwarded-For": "127.0.0.1"},
+                        client=client,
+                    ),
+                )
+                self.assertEqual(sent[0]["status"], 403)
+
+    def test_blocks_non_loopback_and_missing_peer_websocket_even_with_loopback_host(self):
+        for client in (("192.0.2.10", 54321), ("::ffff:192.0.2.10", 54321), None):
+            with self.subTest(client=client):
+                sent = _run(
+                    lg.LocalOnlyGuard(_ok_app, ALLOWED),
+                    _scope("GET", {"Host": "127.0.0.1:8765"}, kind="websocket", client=client),
+                )
+                self.assertEqual(sent, [{"type": "websocket.close", "code": 1008}])
+
+    def test_allows_remote_peer_when_explicit_allowed_hosts_configured(self):
+        lan_allowed = lg.allowed_hosts_from_env({lg.ALLOWED_HOSTS_ENV: "lan.example"})
+        sent = _run(
+            lg.LocalOnlyGuard(_ok_app, lan_allowed),
+            _scope("GET", {"Host": "lan.example:8765"}, client=("192.0.2.10", 54321)),
+        )
+        self.assertEqual(sent[0]["status"], 200)
+
+
+class EgmofConfigGuardTests(unittest.TestCase):
+    def test_egmof_config_requires_loopback_peer_for_http_calls(self):
+        for peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            with self.subTest(allowed_peer=peer):
+                self.assertTrue(lg.is_egmof_http_config_allowed("127.0.0.1:8765", env={}, client_host=peer))
+        for peer in (None, "", "192.0.2.10", "::ffff:192.0.2.10"):
+            with self.subTest(rejected_peer=peer):
+                self.assertFalse(lg.is_egmof_http_config_allowed("127.0.0.1:8765", env={}, client_host=peer))
+
+    def test_egmof_config_rejects_bad_host_and_exposed_env_without_opt_in(self):
+        self.assertFalse(lg.is_egmof_http_config_allowed("", env={}, client_host="127.0.0.1"))
+        self.assertFalse(lg.is_egmof_http_config_allowed("evil.example:8765", env={}, client_host="127.0.0.1"))
+        exposed = {lg.ALLOWED_HOSTS_ENV: "lan.example"}
+        self.assertFalse(lg.is_egmof_http_config_allowed("127.0.0.1:8765", env=exposed, client_host="127.0.0.1"))
+        self.assertFalse(lg.is_egmof_http_config_allowed("lan.example:8765", env=exposed, client_host="192.0.2.10"))
+        opt_in = {lg.ALLOWED_HOSTS_ENV: "lan.example", lg.ALLOW_REMOTE_EGMOF_CONFIG_ENV: "1"}
+        self.assertTrue(lg.is_egmof_http_config_allowed("lan.example:8765", env=opt_in, client_host="192.0.2.10"))
+        self.assertTrue(lg.is_egmof_http_config_allowed(opt_in))
 
 
 class HostControlGuardTests(unittest.TestCase):
