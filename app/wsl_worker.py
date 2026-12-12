@@ -20,6 +20,11 @@ except ImportError:
     from csv_safety import sanitize_csv_row
 
 try:
+    from .holdout import build_predict_outputs
+except ImportError:
+    from holdout import build_predict_outputs
+
+try:
     from .similarity import pca_2d as _pca_2d
 except ImportError:
     from similarity import pca_2d as _pca_2d
@@ -310,6 +315,9 @@ def run_train(req: dict, log_file: Path) -> dict:
 def run_predict(req: dict, log_file: Path) -> dict:
     smiles: list[str] = req["smiles"]
     names: list[str] = req["names"]
+    targets = req.get("targets")
+    target_col = req.get("target_col")
+    task_type = req.get("task_type")
     model_path = Path(req["model_path"])
     output_csv = Path(req["output_csv"])
 
@@ -330,38 +338,36 @@ def run_predict(req: dict, log_file: Path) -> dict:
             emit_progress(log_file, "predicting", end, total, 20.0 + 65.0 * end / total)
             log_line(log_file, f"WSL2 批次 {chunk_idx}/{n_chunks} 完成：已预测 {end}/{total} 个分子")
     else:
-        pred = est.predict(smiles)
+        pred = list(est.predict(smiles))
         emit_progress(log_file, "predicting", total, total, 85.0)
     elapsed = time.perf_counter() - t0
 
     emit_progress(log_file, "saving", total, total, 95.0)
-    rows = []
-    output_csv.parent.mkdir(parents=True, exist_ok=True)
-    with output_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["name", "smiles", "prediction"])
-        for i, (nm, smi, p) in enumerate(zip(names, smiles, pred, strict=True)):
-            if p is None or (isinstance(p, (float, np.floating)) and np.isnan(p)):
-                val = None
-                str_val = ""
-            elif isinstance(p, (float, np.floating)):
-                val = round(float(p), 5)
-                str_val = f"{float(p):.6g}"
-            else:
-                val = str(p)
-                str_val = str(p)
-            writer.writerow(sanitize_csv_row([nm, smi, str_val]))
-            rows.append({"index": i, "name": nm, "smiles": smi, "prediction": val})
+    out = build_predict_outputs(
+        names,
+        smiles,
+        pred,
+        output_csv,
+        targets=targets,
+        target_col=target_col,
+        task_type=task_type,
+    )
 
     emit_progress(log_file, "done", total, total, 100.0)
     log_line(log_file, f"预测完成：耗时 {elapsed:.2f}s，结果已导出 {output_csv.name}")
-    return {
+    res = {
         "ok": True,
         "engine": "wsl2",
         "elapsed_sec": round(elapsed, 2),
         "output_csv_name": output_csv.name,
-        "rows": rows,
+        "rows": out["rows"],
     }
+    if targets is not None:
+        res["target_col"] = out["target_col"]
+        res["task_type"] = out["task_type"]
+        res["n_evaluated"] = out["n_evaluated"]
+        res["metrics"] = out["metrics"]
+    return res
 
 
 def main():

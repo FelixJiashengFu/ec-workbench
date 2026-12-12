@@ -69,6 +69,7 @@ from .egmof_bridge import (
     validate_egmof_config,
 )
 from .hf_cache import check_weights, resolve_hf_hub_dir
+from .holdout import build_predict_outputs
 from .jobqueue import FifoJobLock, QueueFullError
 from .local_guard import (
     ALLOW_REMOTE_EGMOF_CONFIG_ENV,
@@ -115,6 +116,7 @@ def _env_positive_int(name: str, default: int) -> int:
 UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 MAX_UPLOAD_BYTES = _env_positive_int("ZAO_MAX_UPLOAD_BYTES", 50 * 1024 * 1024)  # 50 MiB
 MAX_SMILES_PER_REQUEST = _env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
+MAX_BATCH_SEARCH_QUERIES = _env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
 MAX_QUEUE_SIZE = _env_positive_int("ZAO_MAX_QUEUE_SIZE", 32)
 MAX_RETAINED_JOBS = _env_positive_int("ZAO_MAX_RETAINED_JOBS", 50)
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled"})
@@ -1230,6 +1232,8 @@ class PredictRequest(BaseModel):
     model_name: str
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
+    targets: list[str | float | int | None] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
+    target_col: str | None = Field(default=None, max_length=128)
 
 
 VALID_SCAFFOLD_TYPES = ("generic", "murcko")
@@ -1251,6 +1255,8 @@ class SearchRequest(BaseModel):
 
     library: str
     query_smiles: str | None = None
+    query_smiles_list: list[str] | None = Field(default=None, max_length=MAX_BATCH_SEARCH_QUERIES)
+    query_names: list[str] | None = Field(default=None, max_length=MAX_BATCH_SEARCH_QUERIES)
     query_index: int | None = None
     top_k: int = Field(default=20, ge=1, le=200)
     min_score: float = Field(default=-1.0, ge=-1.0, le=1.0)
@@ -2287,23 +2293,36 @@ def start_predict(req: PredictRequest):
 
     meta_path = model_path.with_suffix(".meta.json")
     engine = "windows"
+    task_type: str | None = None
     if meta_path.exists():
         try:
-            engine = json.loads(meta_path.read_text(encoding="utf-8")).get("engine", "windows")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            engine = meta.get("engine", "windows")
+            raw_task = meta.get("task_type")
+            if raw_task in ("regression", "classification"):
+                task_type = raw_task
         except Exception:
             engine = "windows"
+
+    if req.targets is not None and len(req.targets) != len(req.smiles):
+        raise HTTPException(status_code=400, detail="targets 长度必须与 smiles 一致")
 
     names = req.names or [f"Mol_{i + 1}" for i in range(len(req.smiles))]
     if len(names) != len(req.smiles):
         names = [f"Mol_{i + 1}" for i in range(len(req.smiles))]
 
-
-    params = {"模型": model_stem, "分子数": len(req.smiles)}
-    replay = {
+    target_col = (req.target_col or "").strip() or ("target" if req.targets is not None else None)
+    params: dict[str, Any] = {"模型": model_stem, "分子数": len(req.smiles)}
+    if target_col:
+        params["验证标签"] = target_col
+    replay: dict[str, Any] = {
         "model_name": model_stem,
         "smiles": req.smiles,
         "names": names,
     }
+    if req.targets is not None:
+        replay["targets"] = req.targets
+        replay["target_col"] = target_col
     job_id, cancel_event, ticket = _register_cancellable_job(
         "predict",
         label=f"预测 {len(req.smiles)} 个分子",
@@ -2324,15 +2343,20 @@ def start_predict(req: PredictRequest):
             try:
                 if engine == "wsl2":
                     _set_job_progress(job_id, "running_wsl", 0, len(req.smiles), 0.0)
+                    wsl_payload: dict[str, Any] = {
+                        "task": "predict",
+                        "smiles": req.smiles,
+                        "names": names,
+                        "model_path": to_wsl_path(model_path),
+                        "output_csv": to_wsl_path(out_csv),
+                    }
+                    if req.targets is not None:
+                        wsl_payload["targets"] = req.targets
+                        wsl_payload["target_col"] = target_col
+                        wsl_payload["task_type"] = task_type
                     res = run_wsl_job(
                         job_id,
-                        {
-                            "task": "predict",
-                            "smiles": req.smiles,
-                            "names": names,
-                            "model_path": to_wsl_path(model_path),
-                            "output_csv": to_wsl_path(out_csv),
-                        },
+                        wsl_payload,
                         cancel_event=cancel_event,
                     )
                     _set_job_progress(job_id, "done", len(req.smiles), len(req.smiles), 100.0)
@@ -2362,30 +2386,28 @@ def start_predict(req: PredictRequest):
 
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "saving", total, total, 98.0)
-                    rows = []
-                    with out_csv.open("w", newline="", encoding="utf-8") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(["name", "smiles", "prediction"])
-                        for i, (nm, smi, p) in enumerate(zip(names, req.smiles, pred, strict=True)):
-                            if p is None or (isinstance(p, (float, np.floating)) and np.isnan(p)):
-                                val = None
-                                str_val = ""
-                            elif isinstance(p, (float, np.floating)):
-                                val = round(float(p), 5)
-                                str_val = f"{float(p):.6g}"
-                            else:
-                                val = str(p)
-                                str_val = str(p)
-                            writer.writerow(sanitize_csv_row([nm, smi, str_val]))
-                            rows.append({"index": i, "name": nm, "smiles": smi, "prediction": val})
+                    out = build_predict_outputs(
+                        names,
+                        req.smiles,
+                        pred,
+                        out_csv,
+                        targets=req.targets,
+                        target_col=target_col,
+                        task_type=task_type,
+                    )
 
                     res = {
                         "ok": True,
                         "engine": "windows",
                         "elapsed_sec": round(elapsed, 2),
                         "output_csv_name": out_csv.name,
-                        "rows": rows,
+                        "rows": out["rows"],
                     }
+                    if req.targets is not None:
+                        res["target_col"] = out["target_col"]
+                        res["task_type"] = out["task_type"]
+                        res["n_evaluated"] = out["n_evaluated"]
+                        res["metrics"] = out["metrics"]
                     _set_job_progress(job_id, "done", total, total, 100.0)
                     append_job_log(job_id, f"预测完成：耗时 {elapsed:.2f}s，已导出 {out_csv.name}")
 
@@ -2759,14 +2781,32 @@ def studio_neighbors(library: str, index: int, limit: int = 50):
 
 @app.post("/api/search")
 def start_search(req: SearchRequest):
-    if req.query_smiles is None and req.query_index is None:
+    batch_pairs: list[tuple[str, str]] = []
+    if req.query_smiles_list is not None:
+        if len(req.query_smiles_list) > MAX_BATCH_SEARCH_QUERIES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"单次批量检索最多支持 {MAX_BATCH_SEARCH_QUERIES} 个查询分子",
+            )
+        raw_names = req.query_names if req.query_names and len(req.query_names) == len(req.query_smiles_list) else None
+        for idx, raw_smi in enumerate(req.query_smiles_list):
+            smi = raw_smi.strip() if isinstance(raw_smi, str) else ""
+            if not smi:
+                continue
+            nm = (raw_names[idx].strip() if raw_names and raw_names[idx] else "") or f"Query_{len(batch_pairs) + 1}"
+            batch_pairs.append((smi, nm))
+        if not batch_pairs:
+            raise HTTPException(status_code=400, detail="请至少提供一个有效的查询 SMILES")
+
+    is_batch = len(batch_pairs) > 0
+    if not is_batch and req.query_smiles is None and req.query_index is None:
         raise HTTPException(status_code=400, detail="请提供查询 SMILES 或库内分子序号")
     try:
         entry = get_library(req.library)
     except sim.LibraryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    needs_model = bool(req.query_smiles and req.query_smiles.strip())
+    needs_model = is_batch or bool(req.query_smiles and req.query_smiles.strip())
     if not needs_model:
         if req.query_index is None or not (0 <= req.query_index < len(entry["names"])):
             raise HTTPException(status_code=400, detail="库内分子序号超出范围")
@@ -2774,32 +2814,203 @@ def start_search(req: SearchRequest):
     params = {
         "库": req.library,
         "Top-K": req.top_k,
-        "查询": "新分子" if needs_model else f"库内 #{req.query_index}",
+        "查询": f"批量 {len(batch_pairs)} 个分子" if is_batch else ("新分子" if needs_model else f"库内 #{req.query_index}"),
     }
     # Only a brand-new query molecule needs the shared model, so an in-library
     # lookup stays instant even while a long encode job holds the queue.
-    replay = {
-        "library": req.library,
-        "query_mode": "new" if needs_model else "library",
-        "query_smiles": req.query_smiles.strip() if needs_model else None,
-        "query_index": req.query_index if not needs_model else None,
-        "top_k": req.top_k,
-        "min_score": req.min_score,
-        "exclude_self": req.exclude_self,
-        "num_conformers": req.num_conformers,
-        "batch_size": req.batch_size,
-        "n_jobs": req.n_jobs,
-    }
+    if is_batch:
+        replay = {
+            "library": req.library,
+            "query_mode": "batch",
+            "query_smiles_list": [s for s, _ in batch_pairs],
+            "query_names": [n for _, n in batch_pairs],
+            "top_k": req.top_k,
+            "min_score": req.min_score,
+            "exclude_self": req.exclude_self,
+            "num_conformers": req.num_conformers,
+            "batch_size": req.batch_size,
+            "n_jobs": req.n_jobs,
+        }
+    else:
+        replay = {
+            "library": req.library,
+            "query_mode": "new" if needs_model else "library",
+            "query_smiles": req.query_smiles.strip() if needs_model else None,
+            "query_index": req.query_index if not needs_model else None,
+            "top_k": req.top_k,
+            "min_score": req.min_score,
+            "exclude_self": req.exclude_self,
+            "num_conformers": req.num_conformers,
+            "batch_size": req.batch_size,
+            "n_jobs": req.n_jobs,
+        }
+    job_label = (
+        f"批量检索 {len(batch_pairs)} 个分子"
+        if is_batch
+        else ("检索（需编码查询分子）" if needs_model else f"检索 {req.library}")
+    )
     job_id, cancel_event, ticket = _register_cancellable_job(
         "search",
-        label="检索（需编码查询分子）" if needs_model else f"检索 {req.library}",
+        label=job_label,
         engine="local",
         replay=replay,
         params=params,
         queue=needs_model,
     )
 
+    def run_batch() -> dict[str, Any]:
+        unit = entry["unit"]
+        total_q = len(batch_pairs)
+        _check_cancelled(cancel_event)
+        _set_job_progress(job_id, "encoding_query", 0, total_q, 15.0)
+
+        inspected: list[dict[str, Any]] = []
+        eligible_indices: list[int] = []
+        eligible_smiles: list[str] = []
+        for q_idx, (q_smi, q_name) in enumerate(batch_pairs):
+            check = inspect_single_molecule(q_smi, q_name)
+            inspected.append(check)
+            if check["eligible"]:
+                eligible_indices.append(q_idx)
+                eligible_smiles.append(q_smi)
+
+        if not eligible_smiles:
+            raise RuntimeError("批量查询中没有可编码的有效分子")
+
+        _check_cancelled(cancel_event)
+        append_job_log(
+            job_id,
+            f"单批编码 {len(eligible_smiles)}/{total_q} 个查询分子（{req.num_conformers} 构象）…",
+        )
+        tf = get_windows_transformer(req.num_conformers, req.batch_size, 200, req.n_jobs)
+        vecs = tf.transform(eligible_smiles)
+
+        _check_cancelled(cancel_event)
+        _set_job_progress(job_id, "scoring", 0, total_q, 65.0)
+
+        vec_by_qidx = {q_idx: vecs[pos] for pos, q_idx in enumerate(eligible_indices)}
+        queries_out: list[dict[str, Any]] = []
+        csv_rows: list[list[Any]] = []
+        total_hits = 0
+        overall_top: float | None = None
+        valid_encoded = 0
+
+        for q_idx, (q_smi, q_name) in enumerate(batch_pairs):
+            _check_cancelled(cancel_event)
+            check = inspected[q_idx]
+            label = q_name or check.get("canonical_smiles") or q_smi
+            if q_idx not in vec_by_qidx:
+                queries_out.append(
+                    {
+                        "query_index": q_idx,
+                        "query_name": q_name,
+                        "query_smiles": q_smi,
+                        "query_label": label,
+                        "query_svg": check.get("svg"),
+                        "ok": False,
+                        "error": check.get("reason") or "查询分子无法编码",
+                        "returned": 0,
+                        "top_score": None,
+                        "hits": [],
+                    }
+                )
+                continue
+
+            vec = vec_by_qidx[q_idx]
+            if np.isnan(vec).any():
+                queries_out.append(
+                    {
+                        "query_index": q_idx,
+                        "query_name": q_name,
+                        "query_smiles": q_smi,
+                        "query_label": label,
+                        "query_svg": check.get("svg"),
+                        "ok": False,
+                        "error": "查询分子编码失败（返回 NaN）",
+                        "returned": 0,
+                        "top_score": None,
+                        "hits": [],
+                    }
+                )
+                continue
+
+            valid_encoded += 1
+            scores = sim.cosine_scores(vec, unit)
+            rows = sim.top_k_indices(scores, req.top_k, set())
+            q_hits = []
+            for row_idx in rows:
+                score = float(scores[row_idx])
+                if score < req.min_score:
+                    break
+                hit = library_hit(entry, row_idx, score, len(q_hits) + 1, req.render_svg)
+                q_hits.append(hit)
+                csv_rows.append(
+                    [
+                        q_idx + 1,
+                        q_name,
+                        q_smi,
+                        hit["rank"],
+                        hit["name"],
+                        hit["smiles"],
+                        hit["score"],
+                        hit["index"],
+                    ]
+                )
+            total_hits += len(q_hits)
+            q_top = q_hits[0]["score"] if q_hits else None
+            if q_top is not None and (overall_top is None or q_top > overall_top):
+                overall_top = q_top
+            queries_out.append(
+                {
+                    "query_index": q_idx,
+                    "query_name": q_name,
+                    "query_smiles": q_smi,
+                    "query_label": label,
+                    "query_svg": check.get("svg"),
+                    "ok": True,
+                    "error": None,
+                    "returned": len(q_hits),
+                    "top_score": q_top,
+                    "hits": q_hits,
+                }
+            )
+            _set_job_progress(job_id, "scoring", q_idx + 1, total_q, 65.0 + 30.0 * (q_idx + 1) / total_q)
+
+        if valid_encoded == 0:
+            raise RuntimeError("所有查询分子编码均失败（返回 NaN）")
+
+        _check_cancelled(cancel_event)
+        csv_name = None
+        if req.save_csv and csv_rows:
+            out_csv = OUTPUTS_DIR / f"search_batch_{safe_filename(req.library)}_{_output_stamp(job_id)}.csv"
+            sim.write_rows_csv(
+                out_csv,
+                ["query_index", "query_name", "query_smiles", "rank", "name", "smiles", "cosine_similarity", "library_index"],
+                csv_rows,
+            )
+            csv_name = out_csv.name
+
+        _set_job_progress(job_id, "done", total_q, total_q, 100.0)
+        append_job_log(
+            job_id,
+            f"批量检索完成：{total_q} 个查询共 {total_hits} 条命中（库中 {len(entry['valid_idx'])} 个可用分子）",
+        )
+        return {
+            "ok": True,
+            "batch": True,
+            "library": req.library,
+            "library_size": len(entry["valid_idx"]),
+            "query_is_new": True,
+            "query_count": total_q,
+            "returned": total_hits,
+            "top_score": overall_top,
+            "queries": queries_out,
+            "output_csv_name": csv_name,
+        }
+
     def run() -> dict[str, Any]:
+        if is_batch:
+            return run_batch()
         unit = entry["unit"]
         exclude: set[int] = set()
         if needs_model:

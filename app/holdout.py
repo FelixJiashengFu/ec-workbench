@@ -1,0 +1,277 @@
+"""Shared holdout evaluation and CSV export helper for Windows and WSL2 predict engines."""
+
+from __future__ import annotations
+
+import csv
+import math
+from pathlib import Path
+from typing import Any
+
+try:
+    from .csv_safety import sanitize_csv_row
+except ImportError:
+    from csv_safety import sanitize_csv_row
+
+
+def _is_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return math.isnan(value) or math.isinf(value)
+    if hasattr(value, "item") and not isinstance(value, (str, bytes)):
+        try:
+            scalar = value.item()
+            if isinstance(scalar, float):
+                return math.isnan(scalar) or math.isinf(scalar)
+        except Exception:
+            pass
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped == "" or stripped.lower() == "nan"
+    return False
+
+
+def _to_finite_float(value: Any) -> float | None:
+    if _is_missing(value) or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _normalize_class_label(value: Any) -> str:
+    if _is_missing(value):
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else f"{value:.6g}"
+    if hasattr(value, "item") and not isinstance(value, (str, bytes)):
+        try:
+            return _normalize_class_label(value.item())
+        except Exception:
+            pass
+    text = str(value).strip()
+    try:
+        num = float(text)
+        if math.isfinite(num) and num.is_integer() and "." in text:
+            return str(int(num))
+    except ValueError:
+        pass
+    return text
+
+
+def _resolve_task_type(
+    preds: list[Any],
+    targets: list[Any],
+    task_type: str | None,
+) -> str:
+    if task_type in ("regression", "classification"):
+        return task_type
+    saw_pair = False
+    for p, t in zip(preds, targets, strict=True):
+        if _is_missing(p) or _is_missing(t):
+            continue
+        saw_pair = True
+        if _to_finite_float(p) is None or _to_finite_float(t) is None:
+            return "classification"
+    return "regression" if saw_pair else "regression"
+
+
+def _compute_regression_metrics(y_true: list[float], y_pred: list[float]) -> dict[str, float | None]:
+    if not y_true:
+        return {}
+    try:
+        import sklearn.metrics as _sm
+
+        if not getattr(_sm, "__file__", None):
+            raise ImportError("stub sklearn.metrics")
+        rmse = float(_sm.root_mean_squared_error(y_true, y_pred))
+        mae = float(_sm.mean_absolute_error(y_true, y_pred))
+        r2: float | None = None
+        if len(y_true) >= 2:
+            raw_r2 = float(_sm.r2_score(y_true, y_pred))
+            if math.isfinite(raw_r2):
+                r2 = round(raw_r2, 4)
+        return {
+            "r2": r2,
+            "rmse": round(rmse, 4),
+            "mae": round(mae, 4),
+        }
+    except ImportError:
+        n = len(y_true)
+        diffs = [p - a for a, p in zip(y_true, y_pred, strict=True)]
+        mse = sum(d * d for d in diffs) / n
+        mae = sum(abs(d) for d in diffs) / n
+        r2_val: float | None = None
+        if n >= 2:
+            mean_y = sum(y_true) / n
+            ss_tot = sum((a - mean_y) ** 2 for a in y_true)
+            ss_res = sum(d * d for d in diffs)
+            if ss_tot > 0.0:
+                r2_val = round(1.0 - ss_res / ss_tot, 4)
+            elif ss_res == 0.0:
+                r2_val = 1.0
+            else:
+                r2_val = 0.0
+        return {
+            "r2": r2_val,
+            "rmse": round(math.sqrt(mse), 4),
+            "mae": round(mae, 4),
+        }
+
+
+def _compute_classification_metrics(y_true: list[str], y_pred: list[str]) -> dict[str, float]:
+    if not y_true:
+        return {}
+    try:
+        import sklearn.metrics as _sm
+
+        if not getattr(_sm, "__file__", None):
+            raise ImportError("stub sklearn.metrics")
+        return {
+            "accuracy": round(float(_sm.accuracy_score(y_true, y_pred)), 4),
+            "f1_weighted": round(float(_sm.f1_score(y_true, y_pred, average="weighted", zero_division=0)), 4),
+        }
+    except ImportError:
+        n = len(y_true)
+        acc = sum(1 for a, b in zip(y_true, y_pred, strict=True) if a == b) / n
+        labels = sorted(set(y_true) | set(y_pred))
+        weighted_f1 = 0.0
+        for lbl in labels:
+            support = sum(1 for a in y_true if a == lbl)
+            if support == 0:
+                continue
+            tp = sum(1 for a, b in zip(y_true, y_pred, strict=True) if a == lbl and b == lbl)
+            fp = sum(1 for a, b in zip(y_true, y_pred, strict=True) if a != lbl and b == lbl)
+            fn = support - tp
+            denom = 2 * tp + fp + fn
+            f1 = (2 * tp / denom) if denom > 0 else 0.0
+            weighted_f1 += f1 * (support / n)
+        return {
+            "accuracy": round(acc, 4),
+            "f1_weighted": round(weighted_f1, 4),
+        }
+
+
+def _format_prediction(p: Any) -> tuple[Any, str]:
+    if _is_missing(p):
+        return None, ""
+    if not isinstance(p, (str, bytes, bool)):
+        try:
+            if hasattr(p, "item"):
+                p = p.item()
+        except Exception:
+            pass
+    if isinstance(p, float):
+        return round(p, 5), f"{p:.6g}"
+    if isinstance(p, int) and not isinstance(p, bool):
+        return p, str(p)
+    return str(p), str(p)
+
+
+def build_predict_outputs(
+    names: list[str],
+    smiles: list[str],
+    preds: list[Any],
+    output_csv: Path,
+    *,
+    targets: list[Any] | None = None,
+    target_col: str | None = None,
+    task_type: str | None = None,
+) -> dict[str, Any]:
+    """Write prediction CSV and return structured rows plus optional holdout metrics.
+
+    When ``targets`` is ``None``, the CSV schema and row structure match the
+    unlabeled prediction format exactly. When ``targets`` is provided, ``actual``
+    and ``residual`` columns are written and holdout metrics are computed.
+    """
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+
+    if targets is None:
+        with output_csv.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["name", "smiles", "prediction"])
+            for i, (nm, smi, p) in enumerate(zip(names, smiles, preds, strict=True)):
+                val, str_val = _format_prediction(p)
+                writer.writerow(sanitize_csv_row([nm, smi, str_val]))
+                rows.append({"index": i, "name": nm, "smiles": smi, "prediction": val})
+        return {"rows": rows}
+
+    resolved_task = _resolve_task_type(preds, targets, task_type)
+    y_true_reg: list[float] = []
+    y_pred_reg: list[float] = []
+    y_true_clf: list[str] = []
+    y_pred_clf: list[str] = []
+
+    with output_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["name", "smiles", "prediction", "actual", "residual"])
+        for i, (nm, smi, p, raw_t) in enumerate(zip(names, smiles, preds, targets, strict=True)):
+            val, str_val = _format_prediction(p)
+            actual_val: Any = None
+            actual_str = ""
+            resid_val: Any = None
+            resid_str = ""
+
+            if resolved_task == "regression":
+                t_num = _to_finite_float(raw_t)
+                p_num = _to_finite_float(p)
+                if t_num is not None:
+                    actual_val = round(t_num, 5)
+                    actual_str = f"{t_num:.6g}"
+                elif not _is_missing(raw_t):
+                    actual_val = str(raw_t).strip()
+                    actual_str = actual_val
+                if t_num is not None and p_num is not None:
+                    resid = p_num - t_num
+                    resid_val = round(resid, 5)
+                    resid_str = f"{resid:.6g}"
+                    y_true_reg.append(t_num)
+                    y_pred_reg.append(p_num)
+            else:
+                t_lbl = _normalize_class_label(raw_t)
+                p_lbl = _normalize_class_label(p)
+                if t_lbl:
+                    actual_val = t_lbl
+                    actual_str = t_lbl
+                if t_lbl and p_lbl:
+                    err = 0 if p_lbl == t_lbl else 1
+                    resid_val = err
+                    resid_str = str(err)
+                    y_true_clf.append(t_lbl)
+                    y_pred_clf.append(p_lbl)
+
+            writer.writerow(sanitize_csv_row([nm, smi, str_val, actual_str, resid_str]))
+            rows.append(
+                {
+                    "index": i,
+                    "name": nm,
+                    "smiles": smi,
+                    "prediction": val,
+                    "actual": actual_val,
+                    "residual": resid_val,
+                }
+            )
+
+    if resolved_task == "regression":
+        metrics: dict[str, Any] = _compute_regression_metrics(y_true_reg, y_pred_reg)
+        n_evaluated = len(y_true_reg)
+    else:
+        metrics = _compute_classification_metrics(y_true_clf, y_pred_clf)
+        n_evaluated = len(y_true_clf)
+
+    return {
+        "rows": rows,
+        "target_col": (target_col or "").strip() or "target",
+        "task_type": resolved_task,
+        "n_evaluated": n_evaluated,
+        "metrics": metrics,
+    }

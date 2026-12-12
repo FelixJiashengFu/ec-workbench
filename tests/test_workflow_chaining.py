@@ -1,0 +1,759 @@
+"""Unit, API, WSL2-parity, and Playwright E2E tests for holdout evaluation, batch search, and workflow chaining."""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib.parse import urlsplit
+
+try:
+    from playwright.sync_api import Error, expect, sync_playwright
+except ImportError:
+    sync_playwright = None
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC = ROOT / "app" / "static"
+sys.path.insert(0, str(ROOT))
+
+from app.holdout import build_predict_outputs  # noqa: E402
+
+NEEDED_API = ("fastapi", "httpx", "rdkit", "numpy", "joblib", "sklearn")
+HAS_API_DEPS = all(importlib.util.find_spec(m) is not None for m in NEEDED_API)
+
+
+class HoldoutHelperTests(unittest.TestCase):
+    """Pure-Python / sklearn-optional tests for app.holdout.build_predict_outputs."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="zao_holdout_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _read_csv(self, path: Path) -> list[list[str]]:
+        with path.open("r", encoding="utf-8", newline="") as fh:
+            return list(csv.reader(fh))
+
+    def test_unlabeled_output_is_backward_compatible(self):
+        out_csv = self.tmp / "unlabeled.csv"
+        res = build_predict_outputs(
+            ["Aspirin", "Ethanol"],
+            ["CC(=O)Oc1ccccc1C(=O)O", "CCO"],
+            [-1.82, None],
+            out_csv,
+        )
+        self.assertEqual(set(res.keys()), {"rows"})
+        self.assertEqual(len(res["rows"]), 2)
+        self.assertNotIn("actual", res["rows"][0])
+        self.assertNotIn("residual", res["rows"][0])
+        rows = self._read_csv(out_csv)
+        self.assertEqual(rows[0], ["name", "smiles", "prediction"])
+        self.assertEqual(rows[1], ["Aspirin", "CC(=O)Oc1ccccc1C(=O)O", "-1.82"])
+        self.assertEqual(rows[2], ["Ethanol", "CCO", ""])
+
+    def test_regression_holdout_metrics_residuals_and_csv_safety(self):
+        out_csv = self.tmp / "reg.csv"
+        res = build_predict_outputs(
+            ["=Mol1", "Mol2", "Mol3"],
+            ["CCO", "CCC", "BAD"],
+            [1.5, 3.0, None],
+            out_csv,
+            targets=[1.0, 4.0, 2.0],
+            target_col="logS",
+            task_type="regression",
+        )
+        self.assertEqual(res["target_col"], "logS")
+        self.assertEqual(res["task_type"], "regression")
+        self.assertEqual(res["n_evaluated"], 2)
+        self.assertAlmostEqual(res["metrics"]["mae"], 0.75, places=4)
+        self.assertAlmostEqual(res["metrics"]["rmse"], 0.7906, places=4)
+        self.assertAlmostEqual(res["metrics"]["r2"], 0.7222, places=4)
+        self.assertEqual(res["rows"][0]["actual"], 1.0)
+        self.assertEqual(res["rows"][0]["residual"], 0.5)
+        self.assertEqual(res["rows"][1]["residual"], -1.0)
+        self.assertIsNone(res["rows"][2]["residual"])
+
+        csv_rows = self._read_csv(out_csv)
+        self.assertEqual(csv_rows[0], ["name", "smiles", "prediction", "actual", "residual"])
+        self.assertEqual(csv_rows[1][0], "'=Mol1")
+        self.assertEqual(csv_rows[1][3:], ["1", "0.5"])
+        self.assertEqual(csv_rows[3][2:], ["", "2", ""])
+
+    def test_regression_single_sample_sets_r2_none(self):
+        out_csv = self.tmp / "reg_one.csv"
+        res = build_predict_outputs(
+            ["Only"],
+            ["CCO"],
+            [2.5],
+            out_csv,
+            targets=[2.0],
+            target_col="y",
+            task_type="regression",
+        )
+        self.assertEqual(res["n_evaluated"], 1)
+        self.assertIsNone(res["metrics"]["r2"])
+        self.assertEqual(res["metrics"]["mae"], 0.5)
+        self.assertEqual(res["metrics"]["rmse"], 0.5)
+
+    def test_classification_holdout_metrics_and_label_normalization(self):
+        out_csv = self.tmp / "clf.csv"
+        res = build_predict_outputs(
+            ["M1", "M2", "M3", "M4"],
+            ["CCO", "CCC", "CCCC", "CCCCC"],
+            [1, 0, 1, 1],
+            out_csv,
+            targets=["1.0", "0", "0", "1"],
+            target_col="active",
+            task_type="classification",
+        )
+        self.assertEqual(res["task_type"], "classification")
+        self.assertEqual(res["n_evaluated"], 4)
+        self.assertAlmostEqual(res["metrics"]["accuracy"], 0.75, places=4)
+        self.assertGreater(res["metrics"]["f1_weighted"], 0.7)
+        self.assertEqual([r["residual"] for r in res["rows"]], [0, 0, 1, 0])
+        csv_rows = self._read_csv(out_csv)
+        self.assertEqual(csv_rows[0], ["name", "smiles", "prediction", "actual", "residual"])
+        self.assertEqual(csv_rows[3][3:], ["0", "1"])
+
+
+class _StubRegressor:
+    def predict(self, smiles):
+        return [round(-0.5 * len(s), 4) for s in smiles]
+
+
+class _StubClassifier:
+    def predict(self, smiles):
+        return [1 if "c1" in s else 0 for s in smiles]
+
+
+@unittest.skipUnless(HAS_API_DEPS, "needs fastapi, httpx, rdkit, numpy, joblib, sklearn")
+class HoldoutAndBatchSearchApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from tests.test_library_api import LIBRARY, install_stubs
+
+        install_stubs()
+        from fastapi.testclient import TestClient
+        from app import model_io, server, wsl_worker
+
+        cls.server = server
+        cls.wsl_worker = wsl_worker
+        cls.LIBRARY = LIBRARY
+
+        cls.tmp = Path(tempfile.mkdtemp(prefix="zao_chain_api_"))
+        cls._env_patch = mock.patch.dict(
+            os.environ,
+            {"ZAO_MODEL_SIGNING_KEY_PATH": str(cls.tmp / ".signing.key")},
+        )
+        cls._env_patch.start()
+
+        cls._orig = (server.OUTPUTS_DIR, server.MODELS_DIR, server.JOBS_DIR)
+        server.OUTPUTS_DIR = cls.tmp / "outputs"
+        server.MODELS_DIR = cls.tmp / "models"
+        server.JOBS_DIR = cls.tmp / "jobs"
+        for d in (server.OUTPUTS_DIR, server.MODELS_DIR, server.JOBS_DIR, server.JOBS_DIR / "history"):
+            d.mkdir(parents=True, exist_ok=True)
+        server._library_cache.clear()
+
+        cls.fake_encoder = sys.modules["zao"].ZAOTransformer()
+        cls.enterClassContext(mock.patch.object(server, "get_windows_transformer", return_value=cls.fake_encoder))
+        cls.enterClassContext(mock.patch.object(server, "scaffold_groups", sys.modules["zao"].scaffold_groups))
+
+        # Save signed regression & classification stub models
+        reg_path = server.MODELS_DIR / "stub_reg.joblib"
+        model_io.save_signed_model(_StubRegressor(), reg_path)
+        reg_path.with_suffix(".meta.json").write_text(
+            json.dumps({"engine": "windows", "task_type": "regression"}),
+            encoding="utf-8",
+        )
+        cls.reg_path = reg_path
+
+        clf_path = server.MODELS_DIR / "stub_clf.joblib"
+        model_io.save_signed_model(_StubClassifier(), clf_path)
+        clf_path.with_suffix(".meta.json").write_text(
+            json.dumps({"engine": "windows", "task_type": "classification"}),
+            encoding="utf-8",
+        )
+        cls.clf_path = clf_path
+
+        cls.client = TestClient(server.app, base_url="http://127.0.0.1")
+
+        # Encode a test library
+        job = cls.wait(
+            cls.client.post(
+                "/api/encode",
+                json={
+                    "smiles": [s for _, s in LIBRARY],
+                    "names": [n for n, _ in LIBRARY],
+                    "save_prefix": "batchlib",
+                },
+            ).json()["job_id"]
+        )
+        assert job["status"] == "done", job
+        cls.stem = Path(job["result"]["output_npy_name"]).stem
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.OUTPUTS_DIR, cls.server.MODELS_DIR, cls.server.JOBS_DIR = cls._orig
+        cls._env_patch.stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @classmethod
+    def wait(cls, job_id: str, timeout: float = 30.0) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            job = cls.client.get(f"/api/jobs/{job_id}").json()
+            if job["status"] in ("done", "error", "cancelled"):
+                return job
+            time.sleep(0.05)
+        raise AssertionError(f"job {job_id} did not finish")
+
+    def test_predict_unlabeled_backward_compatible(self):
+        resp = self.client.post(
+            "/api/predict",
+            json={"model_name": "stub_reg", "smiles": ["CCO", "CCC"], "names": ["A", "B"]},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        job = self.wait(resp.json()["job_id"])
+        self.assertEqual(job["status"], "done")
+        res = job["result"]
+        self.assertNotIn("metrics", res)
+        self.assertNotIn("actual", res["rows"][0])
+        csv_text = self.client.get(f"/api/download/outputs/{res['output_csv_name']}").text
+        rows = list(csv.reader(io.StringIO(csv_text)))
+        self.assertEqual(rows[0], ["name", "smiles", "prediction"])
+
+    def test_predict_holdout_regression_matches_between_windows_and_wsl2(self):
+        smiles = ["CCO", "CCCC", "c1ccccc1"]
+        names = ["Ethanol", "Butane", "Benzene"]
+        targets = [-1.2, -2.1, -3.8]
+
+        resp = self.client.post(
+            "/api/predict",
+            json={
+                "model_name": "stub_reg",
+                "smiles": smiles,
+                "names": names,
+                "targets": targets,
+                "target_col": "logS",
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        win_job = self.wait(resp.json()["job_id"])
+        self.assertEqual(win_job["status"], "done", win_job)
+        win_res = win_job["result"]
+        win_csv = (self.server.OUTPUTS_DIR / win_res["output_csv_name"]).read_text(encoding="utf-8")
+
+        wsl_csv_path = self.tmp / "wsl_reg.csv"
+        wsl_log = self.tmp / "wsl_reg.log"
+        wsl_res = self.wsl_worker.run_predict(
+            {
+                "smiles": smiles,
+                "names": names,
+                "targets": targets,
+                "target_col": "logS",
+                "task_type": "regression",
+                "model_path": str(self.reg_path),
+                "output_csv": str(wsl_csv_path),
+            },
+            wsl_log,
+        )
+        wsl_csv = wsl_csv_path.read_text(encoding="utf-8")
+
+        self.assertEqual(win_res["metrics"], wsl_res["metrics"])
+        self.assertEqual(win_res["rows"], wsl_res["rows"])
+        self.assertEqual(win_res["n_evaluated"], 3)
+        self.assertEqual(win_res["target_col"], "logS")
+        self.assertEqual(win_csv, wsl_csv)
+
+    def test_predict_holdout_classification_matches_between_windows_and_wsl2(self):
+        smiles = ["c1ccccc1", "CCO", "c1ccncc1", "CCC"]
+        names = ["A", "B", "C", "D"]
+        targets = ["1", "0", "0", "0"]
+
+        resp = self.client.post(
+            "/api/predict",
+            json={
+                "model_name": "stub_clf",
+                "smiles": smiles,
+                "names": names,
+                "targets": targets,
+                "target_col": "active",
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        win_res = self.wait(resp.json()["job_id"])["result"]
+
+        wsl_csv_path = self.tmp / "wsl_clf.csv"
+        wsl_res = self.wsl_worker.run_predict(
+            {
+                "smiles": smiles,
+                "names": names,
+                "targets": targets,
+                "target_col": "active",
+                "task_type": "classification",
+                "model_path": str(self.clf_path),
+                "output_csv": str(wsl_csv_path),
+            },
+            self.tmp / "wsl_clf.log",
+        )
+        self.assertEqual(win_res["metrics"], wsl_res["metrics"])
+        self.assertEqual(win_res["rows"], wsl_res["rows"])
+        self.assertEqual(win_res["metrics"]["accuracy"], 0.75)
+
+    def test_predict_rejects_mismatched_targets_length(self):
+        resp = self.client.post(
+            "/api/predict",
+            json={"model_name": "stub_reg", "smiles": ["CCO", "CCC"], "targets": [1.0]},
+        )
+        self.assertEqual(resp.status_code, 400)
+
+    def test_batch_search_encodes_once_and_exports_combined_csv(self):
+        queries = self.LIBRARY[:5]
+        smiles_list = [s for _, s in queries]
+        names_list = [n for n, _ in queries]
+
+        calls = []
+        orig_transform = self.fake_encoder.transform
+
+        def spy_transform(batch):
+            calls.append(list(batch))
+            return orig_transform(batch)
+
+        with mock.patch.object(self.fake_encoder, "transform", side_effect=spy_transform):
+            resp = self.client.post(
+                "/api/search",
+                json={
+                    "library": self.stem,
+                    "query_smiles_list": smiles_list,
+                    "query_names": names_list,
+                    "top_k": 3,
+                    "render_svg": False,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job = self.wait(resp.json()["job_id"])
+
+        self.assertEqual(job["status"], "done", job)
+        self.assertEqual(len(calls), 1, "batch search must encode all queries in a single tf.transform call")
+        self.assertEqual(calls[0], smiles_list)
+
+        res = job["result"]
+        self.assertTrue(res["batch"])
+        self.assertEqual(res["query_count"], 5)
+        self.assertEqual(len(res["queries"]), 5)
+        self.assertEqual(res["returned"], 15)
+        for q, (exp_name, exp_smi) in zip(res["queries"], queries, strict=True):
+            self.assertTrue(q["ok"])
+            self.assertEqual(q["query_name"], exp_name)
+            self.assertEqual(q["query_smiles"], exp_smi)
+            self.assertEqual(len(q["hits"]), 3)
+
+        csv_text = self.client.get(f"/api/download/outputs/{res['output_csv_name']}").text
+        csv_rows = list(csv.reader(io.StringIO(csv_text)))
+        self.assertEqual(
+            csv_rows[0],
+            ["query_index", "query_name", "query_smiles", "rank", "name", "smiles", "cosine_similarity", "library_index"],
+        )
+        self.assertEqual(len(csv_rows), 16)
+
+    def test_batch_search_enforces_query_limit(self):
+        limit = self.server.MAX_BATCH_SEARCH_QUERIES
+        resp = self.client.post(
+            "/api/search",
+            json={
+                "library": self.stem,
+                "query_smiles_list": ["CCO"] * (limit + 1),
+            },
+        )
+        self.assertIn(resp.status_code, (400, 422))
+
+
+@unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
+class WorkflowChainingBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.playwright = sync_playwright().start()
+        cls.addClassCleanup(cls.playwright.stop)
+        chromium = (
+            shutil.which("google-chrome")
+            or shutil.which("chromium")
+            or shutil.which("chromium-browser")
+        )
+        try:
+            cls.browser = cls.playwright.chromium.launch(
+                executable_path=chromium,
+                headless=True,
+                args=["--no-sandbox"],
+            )
+        except Error as exc:
+            raise unittest.SkipTest(f"a Playwright-compatible Chromium is needed: {exc}") from exc
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        self.context = self.browser.new_context(viewport={"width": 1440, "height": 900})
+        self.addCleanup(self.context.close)
+        self.context.add_init_script("localStorage.setItem('zao-lang', 'en')")
+        self.page = self.context.new_page()
+        self.page.set_default_timeout(6000)
+        self.errors = []
+        self.predict_payloads = []
+        self.search_payloads = []
+        self.encode_payloads = []
+        self.cluster_payloads = []
+        self.encode_job_status = "done"
+        self.encode_valid_count = 3
+        self.encode_poll_count = 0
+        self.hold_encode_running = False
+        self.libraries = [
+            {"stem": "demo_lib", "usable": True, "n_molecules": 10, "dim": 2, "size_kb": 1, "mtime": ""}
+        ]
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.route("http://workbench.test/**", self.route)
+        self.page.goto("http://workbench.test/")
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def route(self, route):
+        url = urlsplit(route.request.url)
+        path = url.path
+        if path == "/":
+            return route.fulfill(path=STATIC / "index.html")
+        if path.startswith("/static/"):
+            return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+        if path == "/api/system":
+            return route.fulfill(json={
+                "workbench_version": "0.6.0",
+                "windows": {"zao": "0.1.0"},
+                "ram": {"avail_gb": 8, "total_gb": 16},
+                "models": [{"name": "demo_esol", "task_type": "regression", "score_str": "R2=0.89"}],
+            })
+        if path == "/api/system/telemetry":
+            return route.fulfill(json={"windows": {"zao": "0.1.0"}, "ram": {"avail_gb": 8, "total_gb": 16}})
+        if path in ("/api/presets", "/api/egmof/status"):
+            return route.fulfill(json={})
+        if path == "/api/queue":
+            return route.fulfill(json={"running": None, "queued": [], "background": [], "total": 0, "active_total": 0})
+        if path == "/api/history":
+            return route.fulfill(json={"stats": {"total": 0, "by_status": {}, "by_kind": {}, "total_runtime_sec": 0}, "records": []})
+        if path == "/api/inspect":
+            return route.fulfill(json={"summary": {"total": 0, "eligible": 0}, "items": []})
+        if path == "/api/parse-csv":
+            return route.fulfill(json={
+                "columns": ["name", "smiles", "logS"],
+                "smiles_col": "smiles",
+                "target_candidates": ["logS"],
+                "row_count": 4,
+                "rows": [
+                    {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "logS": "-1.82"},
+                    {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "logS": "-2.15"},
+                    {"name": "Ethanol", "smiles": "CCO", "logS": "0.10"},
+                    {"name": "Propanol", "smiles": "CCCO", "logS": "-0.30"},
+                ],
+            })
+        if path == "/api/scaffold":
+            body = route.request.post_data_json
+            splits = ["Train", "Train", "Test", "Test"]
+            rows = []
+            for i, smi in enumerate(body["smiles"]):
+                r = {
+                    "index": i,
+                    "name": body["names"][i],
+                    "smiles": smi,
+                    "scaffold": "c1ccccc1" if "c1" in smi else "(Acyclic)",
+                    "split": splits[i % len(splits)],
+                }
+                if body.get("targets") is not None:
+                    r["target"] = body["targets"][i]
+                rows.append(r)
+            return route.fulfill(json={
+                "total_molecules": len(rows),
+                "unique_scaffolds": 2,
+                "max_cluster_count": 2,
+                "max_cluster_pct": 50.0,
+                "output_csv_name": "scaf_out.csv",
+                "top_scaffolds": [{"scaffold": "c1ccccc1", "label": "c1ccccc1", "count": 2, "svg": None}],
+                "target_col": body.get("target_col"),
+                "rows": rows,
+            })
+        if path == "/api/predict":
+            body = route.request.post_data_json
+            self.predict_payloads.append(body)
+            return route.fulfill(json={"job_id": "pred_job"})
+        if path == "/api/jobs/pred_job":
+            last = self.predict_payloads[-1]
+            has_targets = bool(last.get("targets"))
+            rows = []
+            for i, smi in enumerate(last["smiles"]):
+                row = {"index": i, "name": last["names"][i], "smiles": smi, "prediction": round(-0.5 - i * 0.4, 2)}
+                if has_targets:
+                    actual = float(last["targets"][i])
+                    row["actual"] = actual
+                    row["residual"] = round(row["prediction"] - actual, 4)
+                rows.append(row)
+            result = {"elapsed_sec": 0.3, "output_csv_name": "pred_out.csv", "rows": rows}
+            if has_targets:
+                result.update({
+                    "target_col": last.get("target_col") or "target",
+                    "task_type": "regression",
+                    "n_evaluated": len(rows),
+                    "metrics": {"r2": 0.9123, "rmse": 0.245, "mae": 0.19},
+                })
+            return route.fulfill(json={"id": "pred_job", "status": "done", "logs": ["Done"], "result": result})
+        if path == "/api/libraries":
+            return route.fulfill(json={"libraries": self.libraries})
+        if path.endswith("/molecules"):
+            return route.fulfill(json={
+                "library": "demo_lib", "offset": 0, "total": 1, "filtered_total": 1, "has_more": False,
+                "molecules": [{"index": 0, "name": "QueryMol", "ok": True}],
+            })
+        if path == "/api/search":
+            body = route.request.post_data_json
+            self.search_payloads.append(body)
+            return route.fulfill(json={"job_id": "search_job"})
+        if path == "/api/jobs/search_job":
+            last = self.search_payloads[-1]
+            q_smiles = last.get("query_smiles_list") or []
+            q_names = last.get("query_names") or [f"Query_{i + 1}" for i in range(len(q_smiles))]
+            queries = []
+            for i, (smi, nm) in enumerate(zip(q_smiles, q_names, strict=True)):
+                queries.append({
+                    "query_index": i,
+                    "query_name": nm,
+                    "query_smiles": smi,
+                    "query_label": nm,
+                    "query_svg": None,
+                    "ok": True,
+                    "error": None,
+                    "returned": 2,
+                    "top_score": round(0.95 - i * 0.02, 2),
+                    "hits": [
+                        {"rank": 1, "index": i, "name": f"Neighbor_{i + 1}A", "smiles": "CCO", "score": round(0.95 - i * 0.02, 2), "svg": None},
+                        {"rank": 2, "index": i + 5, "name": f"Neighbor_{i + 1}B", "smiles": "CCC", "score": round(0.82 - i * 0.02, 2), "svg": None},
+                    ],
+                })
+            return route.fulfill(json={
+                "id": "search_job",
+                "status": "done",
+                "logs": ["Done"],
+                "result": {
+                    "ok": True,
+                    "batch": True,
+                    "library": last["library"],
+                    "library_size": 10,
+                    "query_is_new": True,
+                    "query_count": len(queries),
+                    "returned": len(queries) * 2,
+                    "top_score": 0.95,
+                    "queries": queries,
+                    "output_csv_name": "search_batch_demo_lib.csv",
+                },
+            })
+        if path == "/api/encode":
+            body = route.request.post_data_json
+            self.encode_payloads.append(body)
+            self.encode_poll_count = 0
+            return route.fulfill(json={"job_id": "enc_job"})
+        if path == "/api/jobs/enc_job/cancel":
+            self.encode_job_status = "cancelled"
+            self.hold_encode_running = False
+            return route.fulfill(json={"ok": True, "status": "cancelled"})
+        if path == "/api/jobs/enc_job":
+            self.encode_poll_count += 1
+            if self.hold_encode_running:
+                return route.fulfill(json={
+                    "id": "enc_job",
+                    "status": "running",
+                    "logs": ["Encoding…"],
+                    "progress": {"phase": "encoding", "current": 1, "total": 3, "percent": 33.0},
+                })
+            if self.encode_job_status == "cancelled":
+                return route.fulfill(json={"id": "enc_job", "status": "cancelled", "error": "Cancelled", "logs": ["Cancelled"]})
+            new_stem = "predict_cluster_20261212"
+            if self.encode_valid_count > 0 and not any(lib["stem"] == new_stem for lib in self.libraries):
+                self.libraries.insert(0, {
+                    "stem": new_stem, "usable": True, "n_molecules": self.encode_valid_count, "dim": 2048, "size_kb": 4, "mtime": "",
+                })
+            return route.fulfill(json={
+                "id": "enc_job",
+                "status": "done",
+                "logs": ["Done"],
+                "result": {
+                    "ok": True,
+                    "engine": "windows",
+                    "conformer_backend": "rdkit",
+                    "peak_vram_mib": 0.0,
+                    "valid_count": self.encode_valid_count,
+                    "total_count": 3,
+                    "dim": 2048,
+                    "elapsed_sec": 0.5,
+                    "output_npy_name": f"{new_stem}.npy",
+                    "output_csv_name": f"{new_stem}.csv",
+                    "rows": [],
+                    "cosine": {"names": [], "matrix": []},
+                    "pca": {"points": [], "explained_ratio": [0.5, 0.5]},
+                },
+            })
+        if path == "/api/cluster":
+            body = route.request.post_data_json
+            self.cluster_payloads.append(body)
+            return route.fulfill(json={"job_id": "cl_job"})
+        if path == "/api/jobs/cl_job":
+            last = self.cluster_payloads[-1]
+            return route.fulfill(json={
+                "id": "cl_job",
+                "status": "done",
+                "logs": ["Done"],
+                "result": {
+                    "library": last["library"],
+                    "library_size": 3,
+                    "n_molecules": 3,
+                    "n_picked": 2,
+                    "silhouette": 0.61,
+                    "pick_spread": {"min_distance": 0.3, "mean_distance": 0.5},
+                    "output_csv_name": "cluster_out.csv",
+                    "pca": {
+                        "explained_ratio": [0.6, 0.4],
+                        "points": [
+                            {"index": 0, "x": -0.4, "y": 0.1, "c": 0, "name": "Mol1", "smiles": "CCO"},
+                            {"index": 1, "x": 0.4, "y": -0.1, "c": 1, "name": "Mol2", "smiles": "CCC"},
+                        ],
+                    },
+                    "clusters": [
+                        {"id": 0, "size": 2, "share": 0.67, "mean_similarity": 0.9, "representative": {"index": 0, "name": "Mol1", "smiles": "CCO", "svg": None}},
+                        {"id": 1, "size": 1, "share": 0.33, "mean_similarity": 1.0, "representative": {"index": 1, "name": "Mol2", "smiles": "CCC", "svg": None}},
+                    ],
+                    "picked": [
+                        {"rank": 1, "index": 0, "name": "Mol1", "smiles": "CCO", "cluster": 0, "svg": None},
+                        {"rank": 2, "index": 1, "name": "Mol2", "smiles": "CCC", "cluster": 1, "svg": None},
+                    ],
+                },
+            })
+        return route.fulfill(status=404, json={"detail": f"unhandled {path}"})
+
+    def test_scaffold_holdout_split_to_predict_displays_metrics_and_actuals(self):
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,logS\nAspirin,CC(=O)Oc1ccccc1C(=O)O,-1.82\nNaproxen,COc1ccc2cc(C(C)C(=O)O)ccc2c1,-2.15\nEthanol,CCO,0.10\nPropanol,CCCO,-0.30\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.page.locator("#scaffold-split-filter").select_option("Test")
+        self.page.locator("#btn-scaffold-to-predict").click()
+
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#pred-holdout-badge")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text("Holdout labels: logS (2)")
+
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_contain_text("R2")
+        expect(self.page.locator("#pred-holdout-metrics")).to_contain_text("0.9123")
+        expect(self.page.locator("#pred-actual-th")).to_be_visible()
+        expect(self.page.locator("#pred-actual-th")).to_have_text("Actual (logS)")
+        expect(self.page.locator("#pred-residual-th")).to_be_visible()
+
+        self.assertEqual(self.predict_payloads[-1]["target_col"], "logS")
+        self.assertEqual(self.predict_payloads[-1]["targets"], ["0.10", "-0.30"])
+
+    def test_predict_five_molecules_to_batch_similarity_search(self):
+        self.page.locator("#tab-btn-train").click()
+        five = "\n".join(f"Hit{i + 1},{'C' * (i + 2)}O" for i in range(5))
+        self.page.locator("#pred-smiles-input").fill(five)
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-search").click()
+        expect(self.page.locator("#panel-search")).to_have_class("tab-panel active")
+        expect(self.page.locator("#search-query-count")).to_be_visible()
+        expect(self.page.locator("#search-query-count")).to_contain_text("5 query molecules ready")
+
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-results")).to_be_visible()
+        expect(self.page.locator(".search-batch-group")).to_have_count(5)
+        self.assertEqual(len(self.search_payloads[-1]["query_smiles_list"]), 5)
+        self.assertEqual(self.search_payloads[-1]["query_names"], ["Hit1", "Hit2", "Hit3", "Hit4", "Hit5"])
+        expect(self.page.locator("#dl-search-csv")).to_be_visible()
+
+    def test_encode_for_clustering_chains_automatically_to_cluster(self):
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+
+        expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(len(self.encode_payloads), 1)
+        self.assertEqual(len(self.cluster_payloads), 1)
+        self.assertEqual(self.cluster_payloads[0]["library"], "predict_cluster_20261212")
+
+    def test_cancel_chain_stops_automatic_handoff_to_cluster(self):
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Cluster")
+
+        # Click Cancel Chain while encode is running
+        self.page.locator("#btn-cancel-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+        # Let encode finish now -> must stay on Encode and NOT run Cluster
+        self.hold_encode_running = False
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        self.assertEqual(self.cluster_payloads, [])
+
+    def test_cancel_encode_job_clears_chain_and_aborts_cluster(self):
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+
+        self.page.locator("#btn-cancel-encode").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        self.assertEqual(self.cluster_payloads, [])
+
+    def test_zero_valid_encoded_molecules_aborts_chain_cleanly(self):
+        self.encode_valid_count = 0
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,BAD1\nM2,BAD2")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        self.assertEqual(self.cluster_payloads, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
