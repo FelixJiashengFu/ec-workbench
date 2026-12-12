@@ -192,11 +192,21 @@ def _parse_rgb_or_hex(color: str) -> tuple[float, float, float, float]:
         r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)",
         color,
     )
-    if not match:
-        raise ValueError(f"Unsupported color format: {color!r}")
-    r, g, b = float(match.group(1)), float(match.group(2)), float(match.group(3))
-    a = float(match.group(4)) if match.group(4) is not None else 1.0
-    return (r, g, b, a)
+    if match:
+        r, g, b = float(match.group(1)), float(match.group(2)), float(match.group(3))
+        a = float(match.group(4)) if match.group(4) is not None else 1.0
+        return (r, g, b, a)
+    srgb_match = re.match(
+        r"color\(\s*srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*/\s*([\d.]+))?\s*\)",
+        color,
+    )
+    if srgb_match:
+        r = float(srgb_match.group(1)) * 255.0
+        g = float(srgb_match.group(2)) * 255.0
+        b = float(srgb_match.group(3)) * 255.0
+        a = float(srgb_match.group(4)) if srgb_match.group(4) is not None else 1.0
+        return (r, g, b, a)
+    raise ValueError(f"Unsupported color format: {color!r}")
 
 
 def _composite(fg: tuple[float, float, float, float], bg: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -275,6 +285,32 @@ class ContrastTokenRegressionTests(unittest.TestCase):
 
     def test_forced_colors_overrides_preserved(self):
         self.assertIn("@media (forced-colors: active)", self.glass_css)
+
+    def test_bridge_bar_accent_uses_opaque_light_surface_with_wcag_aa_contrast(self):
+        root_block = self._extract_block(self.glass_css, ":root")
+        self.assertRegex(root_block, r"--bridge-accent-bg:\s*#f9efed\s*;")
+
+        bridge_block = self._extract_block(self.glass_css, ".bridge-bar.bridge-bar-accent")
+        self.assertRegex(bridge_block, r"background:\s*#f9efed\s*;")
+        self.assertRegex(
+            bridge_block,
+            r"background:\s*var\(--bridge-accent-bg,\s*color-mix\(in srgb,\s*var\(--accent\)\s*8%,\s*#ffffff\)\)\s*;",
+        )
+
+        dark_bridge_block = self._extract_block(
+            self.glass_css, ':root[data-theme="dark"] .bridge-bar.bridge-bar-accent'
+        )
+        self.assertRegex(
+            dark_bridge_block,
+            r"background:\s*color-mix\(in srgb,\s*var\(--accent\)\s*14%,\s*var\(--bg-subtle\)\)\s*;",
+        )
+
+        surface = _parse_rgb_or_hex("#f9efed")[:3]
+        for token in ("--accent", "--text-secondary", "--text-primary"):
+            m = re.search(rf"{re.escape(token)}:\s*(#[0-9a-fA-F]{{6}})\s*;", root_block)
+            self.assertIsNotNone(m, f"Missing {token} hex value in :root")
+            ratio = _contrast_ratio(_parse_rgb_or_hex(m.group(1))[:3], surface)
+            self.assertGreaterEqual(ratio, 4.5, f"light {token} on --bridge-accent-bg: {ratio:.2f}")
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run computed-style contrast regressions")
@@ -421,6 +457,63 @@ class ContrastComputedStyleTests(unittest.TestCase):
                     self.assertEqual(ph_rgb, expected_ph_rgb, f"{theme} #{ph['id']} ::placeholder color")
                     ratio = _contrast_ratio(ph_rgb, input_bg)
                     self.assertGreaterEqual(ratio, 4.5, f"{theme} #{ph['id']} ::placeholder ratio: {ratio:.2f}")
+
+    def test_cluster_bridge_bar_accent_text_meets_wcag_aa_in_both_themes(self):
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                page = self._open_page(theme)
+                page.locator("#tab-btn-cluster").click()
+                page.evaluate("""() => {
+                    const results = document.getElementById('cluster-results');
+                    if (results) results.classList.remove('hidden');
+                    const meta = document.getElementById('cluster-bridge-meta');
+                    if (meta && !meta.textContent.trim()) {
+                        meta.textContent = '12 of 12 MaxMin pick(s) selected';
+                    }
+                }""")
+                page.wait_for_selector("#cluster-bridge-bar", state="visible")
+
+                styles = page.evaluate("""() => {
+                    const rootCs = getComputedStyle(document.documentElement);
+                    const bar = document.getElementById('cluster-bridge-bar');
+                    const meta = document.getElementById('cluster-bridge-meta');
+                    const selectAll = document.getElementById('btn-cluster-select-all');
+                    return {
+                        sky0: rootCs.getPropertyValue('--sky-0').trim(),
+                        sky1: rootCs.getPropertyValue('--sky-1').trim(),
+                        glass: rootCs.getPropertyValue('--glass').trim(),
+                        barBg: getComputedStyle(bar).backgroundColor,
+                        metaColor: getComputedStyle(meta).color,
+                        selectAllColor: getComputedStyle(selectAll).color,
+                    };
+                }""")
+
+                bar_rgba = _parse_rgb_or_hex(styles["barBg"])
+                sky0_rgb = _parse_rgb_or_hex(styles["sky0"])[:3]
+                sky1_rgb = _parse_rgb_or_hex(styles["sky1"])[:3]
+                card_bg = _composite(_parse_rgb_or_hex(styles["glass"]), sky0_rgb)
+
+                if theme == "light":
+                    self.assertEqual(bar_rgba[3], 1.0, "light .bridge-bar-accent must be opaque")
+                    self.assertEqual(bar_rgba[:3], (249.0, 239.0, 237.0))
+
+                surfaces = {
+                    "sky0": _composite(bar_rgba, sky0_rgb),
+                    "sky1": _composite(bar_rgba, sky1_rgb),
+                    "card": _composite(bar_rgba, card_bg),
+                }
+                for label, color_str in (
+                    ("#cluster-bridge-meta", styles["metaColor"]),
+                    ("#btn-cluster-select-all", styles["selectAllColor"]),
+                ):
+                    fg_rgb = _parse_rgb_or_hex(color_str)[:3]
+                    for surf_name, bg_rgb in surfaces.items():
+                        ratio = _contrast_ratio(fg_rgb, bg_rgb)
+                        self.assertGreaterEqual(
+                            ratio,
+                            4.5,
+                            f"{theme} {label} on {surf_name}: {ratio:.2f}",
+                        )
 
 
 if __name__ == "__main__":

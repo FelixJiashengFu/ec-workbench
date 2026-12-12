@@ -55,6 +55,7 @@
   --accent: #b03624;
   --accent-hover: #962c1c;
   --accent-soft: rgba(176, 54, 36, 0.1);
+  --bridge-accent-bg: #f9efed;
   --accent-grad: linear-gradient(135deg, #bd3d29 0%, #ad3422 55%, #992a1a 100%);
   --focus-color: #c74733;
   --focus-halo: #ffffff;
@@ -2454,7 +2455,8 @@ input[type="range"].slider::-moz-range-thumb {
 }
 
 .bridge-bar.bridge-bar-accent {
-  background: var(--accent-soft);
+  background: #f9efed;
+  background: var(--bridge-accent-bg, color-mix(in srgb, var(--accent) 8%, #ffffff));
   border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--glass-border));
 }
 
