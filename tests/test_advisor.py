@@ -7,11 +7,16 @@ from pathlib import Path
 
 from app.advisor import (
     ALLOWED_SCORING_VALUES,
+    assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
     infer_csv_target_profiles,
     infer_target_profile,
     recommend_cluster_params,
+    recommend_egmof_capping_mode,
+    recommend_egmof_sampler_steps,
+    recommend_scaffold_params,
+    recommend_search_params,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -376,16 +381,145 @@ class PreflightAuditTests(unittest.TestCase):
         self.assertEqual(res["recommended_cv"], 5)
 
 
+class PredictApplicabilityTests(unittest.TestCase):
+    def test_detects_ineligible_and_novel_scaffolds(self):
+        preflight = {
+            "evaluated_rows": 20,
+            "eligible_count": 18,
+            "failure_breakdown": {"mw_out_of_range": 2},
+            "gen_groups": ["S1", "S2", "S_NOVEL"],
+        }
+        model_meta = {
+            "mw_min": 118.0,
+            "mw_max": 412.0,
+            "generic_scaffold_count": 2,
+            "training_scaffolds": ["S1", "S2"],
+        }
+        res = assess_predict_applicability(preflight, model_meta)
+        self.assertEqual(res["evaluated_rows"], 20)
+        self.assertEqual(res["eligible_count"], 18)
+        self.assertEqual(res["ineligible_count"], 2)
+        self.assertFalse(res["all_ineligible"])
+        self.assertTrue(res["can_exclude_ineligible"])
+        self.assertTrue(res["has_domain_meta"])
+        self.assertEqual(res["novel_scaffold_molecules"], 1)
+        self.assertEqual(res["novel_scaffold_unique"], 1)
+        self.assertIn("ineligible_molecules", res["warnings"])
+        self.assertIn("novel_scaffolds", res["warnings"])
+
+    def test_legacy_model_meta_without_domain_fields_degrades_gracefully(self):
+        preflight = {
+            "evaluated_rows": 5,
+            "eligible_count": 5,
+            "failure_breakdown": {},
+            "gen_groups": ["S1", "S2"],
+        }
+        res = assess_predict_applicability(preflight, {"n_samples": 24, "cv_scores": {"kernel": 0.85}})
+        self.assertEqual(res["ineligible_count"], 0)
+        self.assertFalse(res["can_exclude_ineligible"])
+        self.assertFalse(res["has_domain_meta"])
+        self.assertEqual(res["novel_scaffold_molecules"], 0)
+        self.assertEqual(res["warnings"], [])
+
+    def test_all_ineligible_blocks_exclusion_and_flags_all_ineligible(self):
+        preflight = {
+            "evaluated_rows": 3,
+            "eligible_count": 0,
+            "failure_breakdown": {"invalid_smiles": 3},
+        }
+        res = assess_predict_applicability(preflight, None)
+        self.assertTrue(res["all_ineligible"])
+        self.assertFalse(res["can_exclude_ineligible"])
+        self.assertEqual(res["ineligible_count"], 3)
+
+
+class ScaffoldRecommendationTests(unittest.TestCase):
+    def test_kfold_and_shuffle_recommendations_prevent_http_400(self):
+        rec_kfold = recommend_scaffold_params(3, 5, scaffold_type="generic", split_mode="kfold")
+        self.assertTrue(rec_kfold["feasible"])
+        self.assertEqual(rec_kfold["unique_scaffolds"], 3)
+        self.assertEqual(rec_kfold["recommended_n_splits"], 3)
+        self.assertEqual(rec_kfold["max_n_splits"], 3)
+
+        rec_murcko = recommend_scaffold_params(3, 7, scaffold_type="murcko", split_mode="kfold")
+        self.assertEqual(rec_murcko["unique_scaffolds"], 7)
+        self.assertEqual(rec_murcko["recommended_n_splits"], 5)
+        self.assertEqual(rec_murcko["max_n_splits"], 7)
+
+        rec_shuffle = recommend_scaffold_params(2, 2, scaffold_type="generic", split_mode="shuffle")
+        self.assertTrue(rec_shuffle["feasible"])
+        self.assertEqual(rec_shuffle["recommended_test_size"], 0.5)
+        self.assertEqual(rec_shuffle["max_test_size"], 0.5)
+
+    def test_single_scaffold_is_infeasible(self):
+        rec = recommend_scaffold_params(1, 1, scaffold_type="generic", split_mode="kfold")
+        self.assertFalse(rec["feasible"])
+        self.assertEqual(rec["recommended_n_splits"], 0)
+        self.assertEqual(rec["warning"], "insufficient_scaffolds")
+
+
+class SearchRecommendationTests(unittest.TestCase):
+    def test_library_size_scales_topk_and_min_score(self):
+        small = recommend_search_params(8)
+        self.assertEqual(small["top_k"], 8)
+        self.assertLess(small["min_score"], 0)
+
+        medium = recommend_search_params(250)
+        self.assertEqual(medium["top_k"], 12)
+        self.assertAlmostEqual(medium["min_score"], 0.5)
+
+        large = recommend_search_params(1200)
+        self.assertEqual(large["top_k"], 20)
+        self.assertAlmostEqual(large["min_score"], 0.65)
+
+        xlarge = recommend_search_params(5000)
+        self.assertEqual(xlarge["top_k"], 30)
+        self.assertAlmostEqual(xlarge["min_score"], 0.75)
+
+
+class EgmofRecommendationTests(unittest.TestCase):
+    def test_sampler_steps_match_ddim_and_ddpm(self):
+        ddim = recommend_egmof_sampler_steps("ddim")
+        self.assertEqual(ddim["recommended_steps"], 50)
+        ddpm = recommend_egmof_sampler_steps("ddpm")
+        self.assertEqual(ddpm["recommended_steps"], 1000)
+
+    def test_capping_mode_flags_low_and_unknown_confidence(self):
+        high_only = [{"cap_confidence": "high"}, {"cap_confidence": "high"}]
+        res_ok = recommend_egmof_capping_mode(high_only, current_mode="auto")
+        self.assertFalse(res_ok["needs_review"])
+        self.assertIsNone(res_ok["recommended_mode"])
+
+        mixed = [
+            {"cap_confidence": "high"},
+            {"cap_confidence": "low"},
+            {"cap_confidence": "unknown"},
+        ]
+        res_warn = recommend_egmof_capping_mode(mixed, current_mode="auto")
+        self.assertTrue(res_warn["needs_review"])
+        self.assertEqual(res_warn["low_confidence_count"], 1)
+        self.assertEqual(res_warn["unknown_confidence_count"], 1)
+        self.assertEqual(res_warn["recommended_mode"], "h")
+
+        res_from_h = recommend_egmof_capping_mode(mixed, current_mode="h")
+        self.assertEqual(res_from_h["recommended_mode"], "ch3")
+
+
 class StaticWiringTests(unittest.TestCase):
     def test_server_and_cli_use_shared_advisor(self):
         server_src = SERVER_PY.read_text(encoding="utf-8")
         cli_src = PREFLIGHT_CLI.read_text(encoding="utf-8")
         self.assertIn("from .advisor import", server_src)
+        self.assertIn("assess_predict_applicability", server_src)
         self.assertIn('@app.post("/api/preflight")', server_src)
+        self.assertIn("model_name: str | None = None", server_src)
         self.assertIn("include_groups: bool = False", server_src)
         self.assertIn("full_audit: bool = False", server_src)
         self.assertIn('"hardware_profile": build_hardware_profile', server_src)
         self.assertIn('"target_profiles": target_profiles', server_src)
+        self.assertIn("_compute_training_domain_meta", server_src)
+        self.assertIn('"generic_scaffold_count"', server_src)
+        self.assertIn('"training_scaffolds"', server_src)
         self.assertIn("from app.advisor import audit_dataset, inspect_smiles_eligibility", cli_src)
 
     def test_frontend_has_scoring_dropdown_and_inline_rec_cards(self):
@@ -394,13 +528,31 @@ class StaticWiringTests(unittest.TestCase):
         self.assertIn('id="tr-scoring"', html)
         for opt in ALLOWED_SCORING_VALUES:
             self.assertIn(f'value="{opt}"', html)
-        for card_id in ("encode-rec-card", "train-rec-card", "cluster-rec-card"):
+        for card_id in (
+            "encode-rec-card",
+            "train-rec-card",
+            "predict-rec-card",
+            "scaffold-rec-card",
+            "egmof-rec-card",
+            "search-rec-card",
+            "cluster-rec-card",
+        ):
             self.assertIn(f'id="{card_id}"', html)
+        self.assertIn('id="pred-model-summary"', html)
+        self.assertIn('id="train-hw-auto-badge"', html)
         for btn_id in (
             "btn-apply-encode-rec",
             "btn-dismiss-encode-rec",
             "btn-apply-train-rec",
             "btn-dismiss-train-rec",
+            "btn-exclude-pred-ineligible",
+            "btn-dismiss-predict-rec",
+            "btn-apply-scaffold-rec",
+            "btn-dismiss-scaffold-rec",
+            "btn-apply-egmof-rec",
+            "btn-dismiss-egmof-rec",
+            "btn-apply-search-rec",
+            "btn-dismiss-search-rec",
             "btn-apply-cluster-rec",
             "btn-dismiss-cluster-rec",
             "btn-clean-train-dataset",
@@ -410,6 +562,8 @@ class StaticWiringTests(unittest.TestCase):
             self.assertIn(f'id="{btn_id}"', html)
         self.assertIn('"/api/preflight"', js)
         self.assertIn("dirtyFields", js)
+        self.assertIn("autoApplyHardwareDefaultsIfFresh", js)
+        self.assertIn("state.hardwareProfile?.chunk_size", js)
 
 
 if __name__ == "__main__":

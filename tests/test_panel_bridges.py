@@ -467,9 +467,10 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(self.page.locator("#btn-scaffold-to-train")).to_be_enabled()
         self.page.locator("#btn-scaffold-to-train").click()
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
-        self.assertEqual(len(self.preflight_payloads), 1)
-        self.assertEqual(len(self.preflight_payloads[0]["smiles"]), 2)
-        self.assertEqual(self.preflight_payloads[0]["y"], [-1.82, -2.15])
+        train_preflights = [p for p in self.preflight_payloads if p.get("y") is not None]
+        self.assertEqual(len(train_preflights), 1)
+        self.assertEqual(len(train_preflights[0]["smiles"]), 2)
+        self.assertEqual(train_preflights[0]["y"], [-1.82, -2.15])
 
         # Re-run without target column -> Send to Train disabled with tooltip
         self.page.locator("#tab-btn-scaffold").click()

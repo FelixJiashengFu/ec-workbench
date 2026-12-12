@@ -410,6 +410,8 @@
                 </span>
               </div>
 
+              <div id="train-hw-auto-badge" class="hw-auto-badge hidden" role="status" aria-live="polite"></div>
+
               <div id="train-rec-card" class="rec-card hidden" role="region" aria-live="polite">
                 <div class="rec-header">
                   <div class="rec-title-wrap">
@@ -534,6 +536,25 @@
                 <select id="pred-model-select" class="input-select">
                   <option value="" data-i18n="predict.no_models">暂无已保存模型，请先在左侧训练</option>
                 </select>
+              </div>
+
+              <div id="pred-model-summary" class="model-summary-strip hidden" role="status" aria-live="polite"></div>
+
+              <div id="predict-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+                <div class="rec-header">
+                  <div class="rec-title-wrap">
+                    <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                      <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                    </svg>
+                    <span class="rec-title" id="predict-rec-title" data-i18n="rec.title">智能推荐</span>
+                  </div>
+                  <div class="rec-actions">
+                    <button type="button" class="btn btn-primary btn-sm hidden" id="btn-exclude-pred-ineligible" data-i18n="rec.exclude_ineligible">排除不合格分子</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-predict-rec" data-i18n="rec.dismiss">忽略</button>
+                  </div>
+                </div>
+                <ul class="rec-bullets" id="predict-rec-bullets"></ul>
               </div>
 
               <div class="toolbar-row">
@@ -683,6 +704,23 @@
                 <label for="scaffold-csv-target-col" data-i18n="scaffold.csv_target_col">目标列（可选）</label>
                 <select id="scaffold-csv-target-col" class="input-select input-sm"></select>
               </span>
+            </div>
+
+            <div id="scaffold-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div class="rec-header">
+                <div class="rec-title-wrap">
+                  <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                  </svg>
+                  <span class="rec-title" id="scaffold-rec-title" data-i18n="rec.title">智能推荐</span>
+                </div>
+                <div class="rec-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-apply-scaffold-rec" data-i18n="rec.apply">应用推荐</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-scaffold-rec" data-i18n="rec.dismiss">忽略</button>
+                </div>
+              </div>
+              <ul class="rec-bullets" id="scaffold-rec-bullets"></ul>
             </div>
 
             <label for="scaffold-smiles-input" class="field-label" data-i18n-html="scaffold.smiles_label_html">SMILES 列表（每行一个，支持 <code>名称,SMILES</code>）</label>
@@ -841,6 +879,23 @@
                 <label for="egmof-seed" data-i18n="egmof.seed">随机种子 (seed)</label>
                 <input id="egmof-seed" type="number" value="42" class="input-text" />
               </div>
+            </div>
+
+            <div id="egmof-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div class="rec-header">
+                <div class="rec-title-wrap">
+                  <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                  </svg>
+                  <span class="rec-title" id="egmof-rec-title" data-i18n="rec.title">智能推荐</span>
+                </div>
+                <div class="rec-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-apply-egmof-rec" data-i18n="rec.apply">应用推荐</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-egmof-rec" data-i18n="rec.dismiss">忽略</button>
+                </div>
+              </div>
+              <ul class="rec-bullets" id="egmof-rec-bullets"></ul>
             </div>
 
             <div class="action-row">
@@ -1044,6 +1099,23 @@
                 <label for="search-min-score"><span data-i18n="search.min_score_label">最低相似度</span> <span class="range-val" id="search-min-score-val">不限</span></label>
                 <input id="search-min-score" type="range" min="-0.05" max="1" step="0.05" value="-0.05" aria-valuetext="不限" class="slider" />
               </div>
+            </div>
+
+            <div id="search-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div class="rec-header">
+                <div class="rec-title-wrap">
+                  <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                  </svg>
+                  <span class="rec-title" id="search-rec-title" data-i18n="rec.title">智能推荐</span>
+                </div>
+                <div class="rec-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-apply-search-rec" data-i18n="rec.apply">应用推荐</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-search-rec" data-i18n="rec.dismiss">忽略</button>
+                </div>
+              </div>
+              <ul class="rec-bullets" id="search-rec-bullets"></ul>
             </div>
 
             <div class="control-row" style="margin-top: 16px;">

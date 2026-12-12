@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -45,6 +45,7 @@ from . import catalog
 from . import history as job_history
 from . import similarity as sim
 from .advisor import (
+    assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
     infer_csv_target_profiles,
@@ -748,6 +749,12 @@ def list_saved_models() -> list[dict[str, Any]]:
                 "n_samples": meta.get("n_samples"),
                 "cv_scores": meta.get("cv_scores", {}),
                 "metrics": meta.get("metrics", {}),
+                "scoring": meta.get("scoring"),
+                "mw_min": meta.get("mw_min"),
+                "mw_max": meta.get("mw_max"),
+                "atom_count_max": meta.get("atom_count_max"),
+                "generic_scaffold_count": meta.get("generic_scaffold_count"),
+                "training_scaffolds": meta.get("training_scaffolds"),
                 "created_at": meta.get(
                     "created_at",
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
@@ -757,6 +764,51 @@ def list_saved_models() -> list[dict[str, Any]]:
     with _saved_models_cache_lock:
         _saved_models_cache[resolved_dir] = (sig, [dict(item) for item in models])
     return models
+
+
+def _compute_training_domain_meta(
+    smiles: Sequence[str],
+    scoring: str | None = None,
+    *,
+    max_scaffolds: int = 2000,
+) -> dict[str, Any]:
+    """Compute chemical-space bounds for a trained model's .meta.json."""
+    mws: list[float] = []
+    max_atoms: int | None = None
+    valid_smiles: list[str] = []
+    for raw in smiles:
+        smi = (raw or "").strip()
+        if not smi:
+            continue
+        try:
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                continue
+            valid_smiles.append(smi)
+            mw = float(Descriptors.MolWt(mol))
+            mws.append(mw)
+            atoms_h = int(Chem.AddHs(mol).GetNumAtoms())
+            if max_atoms is None or atoms_h > max_atoms:
+                max_atoms = atoms_h
+        except Exception:
+            continue
+
+    unique_scaffolds: list[str] = []
+    if valid_smiles:
+        try:
+            groups = scaffold_groups(valid_smiles, scaffold="generic")
+            unique_scaffolds = sorted({str(g) for g in groups if g is not None and str(g) != ""})
+        except Exception:
+            unique_scaffolds = []
+
+    return {
+        "scoring": scoring or "auto",
+        "mw_min": round(min(mws), 1) if mws else None,
+        "mw_max": round(max(mws), 1) if mws else None,
+        "atom_count_max": max_atoms,
+        "generic_scaffold_count": len(unique_scaffolds),
+        "training_scaffolds": unique_scaffolds[:max_scaffolds],
+    }
 
 
 def _append_job_log_lines(job_id: str, lines: list[str]) -> None:
@@ -1192,6 +1244,7 @@ class PreflightRequest(BaseModel):
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     y: list[Any] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
+    model_name: str | None = None
     max_rows: int = Field(default=500, ge=20, le=2000)
     include_groups: bool = False
     full_audit: bool = False
@@ -1763,16 +1816,36 @@ def inspect_molecules(req: InspectRequest):
 def preflight_audit(req: PreflightRequest):
     if not req.smiles:
         raise HTTPException(status_code=400, detail="请至少提供一个 SMILES")
+    need_groups = bool(req.include_groups or req.model_name)
     result = audit_dataset(
         req.smiles,
         names=req.names,
         targets=req.y,
         max_rows=None if req.full_audit else req.max_rows,
         max_seconds=None if req.full_audit else 4.0,
-        include_groups=req.include_groups,
+        include_groups=need_groups,
     )
     if req.y is not None:
         result["target_profile"] = infer_target_profile(req.y)
+    if req.model_name:
+        model_stem = safe_filename(req.model_name, "")
+        meta: dict[str, Any] | None = None
+        if model_stem:
+            meta_path = MODELS_DIR / f"{model_stem}.meta.json"
+            try:
+                meta_st = meta_path.stat()
+            except OSError:
+                meta_st = None
+            if meta_st is not None:
+                meta = _read_model_meta_cached(meta_path, meta_st)
+        result["applicability"] = assess_predict_applicability(
+            result,
+            model_meta=meta,
+            query_scaffolds=result.get("gen_groups"),
+        )
+    if not req.include_groups:
+        for key in ("dedup_indices", "dedup_parents", "ineligible_indices", "gen_groups", "mur_groups"):
+            result.pop(key, None)
     return result
 
 
@@ -2226,6 +2299,7 @@ def start_train(req: TrainRequest):
                     append_job_log(job_id, f"训练完成：耗时 {elapsed:.2f}s，CV={cv_scores}，已保存至 {model_path.name}")
 
                 _check_cancelled(cancel_event)
+                domain_meta = _compute_training_domain_meta(req.smiles, scoring=req.scoring)
                 meta = {
                     "engine": res["engine"],
                     "task_type": res["task_type"],
@@ -2233,6 +2307,7 @@ def start_train(req: TrainRequest):
                     "cv_scores": res["cv_scores"],
                     "blocks": res["blocks"],
                     "metrics": res["metrics"],
+                    **domain_meta,
                     "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 staged_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2767,7 +2842,13 @@ def start_search(req: SearchRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     needs_model = bool(req.query_smiles and req.query_smiles.strip())
-    if not needs_model:
+    prechecked_query: dict[str, Any] | None = None
+    if needs_model:
+        smi = req.query_smiles.strip()
+        prechecked_query = inspect_single_molecule(smi, "查询分子")
+        if not prechecked_query["eligible"]:
+            raise HTTPException(status_code=400, detail=f"查询分子无法编码：{prechecked_query['reason']}")
+    else:
         if req.query_index is None or not (0 <= req.query_index < len(entry["names"])):
             raise HTTPException(status_code=400, detail="库内分子序号超出范围")
 
@@ -2806,7 +2887,7 @@ def start_search(req: SearchRequest):
             _check_cancelled(cancel_event)
             _set_job_progress(job_id, "encoding_query", 0, 2, 20.0)
             smi = req.query_smiles.strip()
-            check = inspect_single_molecule(smi, "查询分子")
+            check = prechecked_query or inspect_single_molecule(smi, "查询分子")
             if not check["eligible"]:
                 raise RuntimeError(f"查询分子无法编码：{check['reason']}")
             append_job_log(job_id, f"编码查询分子（{req.num_conformers} 构象）…")

@@ -2054,6 +2054,25 @@ input[type="range"].slider::-moz-range-thumb {
   background: var(--danger);
 }
 
+.rec-bullet.rec-bullet-ok::before {
+  background: var(--ok, #059669);
+}
+
+.model-summary-strip {
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: inset 0 1px 0 var(--glass-edge);
+}
+
+.hw-auto-badge {
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
 /* -------------------------------------------------------------------------
    Scrollbars, motion, responsive
    ------------------------------------------------------------------------- */
