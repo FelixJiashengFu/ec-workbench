@@ -39,6 +39,8 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page = self.context.new_page()
         self.page.set_default_timeout(5000)
         self.errors = []
+        self.requested_paths = []
+        self.aborted_paths = []
         self.inspect_inputs = []
         self.preflight_inputs = []
         self.scaffold_inputs = []
@@ -52,6 +54,7 @@ class FrontendBrowserTests(unittest.TestCase):
         self.hold_molecule_page = False
         self.held_molecule_page = None
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.on("requestfailed", lambda req: self.aborted_paths.append(urlsplit(req.url).path))
         self.page.route("http://workbench.test/**", self.route)
         self.page.goto("http://workbench.test/")
         expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
@@ -62,6 +65,8 @@ class FrontendBrowserTests(unittest.TestCase):
     def route(self, route):
         url = urlsplit(route.request.url)
         path = url.path
+        if path.startswith("/api/"):
+            self.requested_paths.append(path + (("?" + url.query) if url.query else ""))
         if path == "/":
             return route.fulfill(path=STATIC / "index.html")
         if path.startswith("/static/"):
@@ -826,6 +831,64 @@ class FrontendBrowserTests(unittest.TestCase):
             normal_page.evaluate("() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"),
             "paused",
         )
+    def test_cold_boot_defers_egmof_status_until_egmof_tab_opened(self):
+        self.assertEqual([p for p in self.requested_paths if p == "/api/egmof/status"], [])
+
+        with self.page.expect_response(lambda r: r.url.endswith("/api/egmof/status")):
+            self.page.locator("#tab-btn-egmof").click()
+        self.assertEqual([p for p in self.requested_paths if p == "/api/egmof/status"], ["/api/egmof/status"])
+
+        self.page.locator("#tab-btn-encode").click()
+        self.page.locator("#tab-btn-egmof").click()
+        self.assertEqual([p for p in self.requested_paths if p == "/api/egmof/status"], ["/api/egmof/status"])
+
+        self.requested_paths.clear()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/egmof/status")):
+            self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        self.assertEqual([p for p in self.requested_paths if p == "/api/egmof/status"], ["/api/egmof/status"])
+
+    def test_search_replay_and_cluster_handoff_deduplicate_library_fetches(self):
+        self.records = [
+            {
+                "job_id": "replay-search-200",
+                "kind": "search",
+                "status": "done",
+                "replay": {"library": "second", "query_mode": "library", "query_index": 200},
+            },
+            {
+                "job_id": "replay-cluster-lib",
+                "kind": "cluster",
+                "status": "done",
+                "replay": {"library": "second", "k": 3},
+            },
+        ]
+        self.page.locator("#tab-btn-history").click()
+        self.page.locator("details[data-id='replay-search-200'] > summary").click()
+
+        self.requested_paths.clear()
+        self.aborted_paths.clear()
+        with self.page.expect_response(lambda r: "/molecules" in r.url):
+            self.page.locator("[data-replay-load='replay-search-200']").click()
+        expect(self.page.locator("#search-query-index")).to_have_value("200")
+        self.assertEqual([p for p in self.requested_paths if p == "/api/libraries"], ["/api/libraries"])
+        mol_calls = [p for p in self.requested_paths if "/molecules" in p]
+        self.assertEqual(len(mol_calls), 1)
+        self.assertIn("offset=200", mol_calls[0])
+        self.assertNotIn("offset=0", mol_calls[0])
+        self.assertEqual(self.aborted_paths, [])
+
+        self.page.locator("#tab-btn-history").click()
+        self.page.locator("details[data-id='replay-cluster-lib'] > summary").click()
+
+        self.requested_paths.clear()
+        self.aborted_paths.clear()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/libraries")):
+            self.page.locator("[data-replay-load='replay-cluster-lib']").click()
+        expect(self.page.locator("#cluster-library")).to_have_value("second")
+        self.assertEqual([p for p in self.requested_paths if p == "/api/libraries"], ["/api/libraries"])
+        self.assertEqual([p for p in self.requested_paths if "/molecules" in p], [])
+        self.assertEqual(self.aborted_paths, [])
 
 
 if __name__ == "__main__":
