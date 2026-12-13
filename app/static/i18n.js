@@ -748,7 +748,7 @@
       "predict.filter_all_ph": "全部",
       "predict.filter_min_aria": "最小预测值",
       "predict.filter_max_aria": "最大预测值",
-      "predict.filter_top_n_aria": "仅保留前 N 条",
+      "predict.filter_top_n_aria": "Top N（仅保留前 N 条）",
       "predict.bridge_meta": "已选 {sel} / {total} 个分子",
       "predict.select_row_aria": "选择预测结果 {name}",
       "predict.empty_filtered": "当前筛选条件下没有匹配的预测结果",
