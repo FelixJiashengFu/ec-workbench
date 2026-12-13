@@ -206,6 +206,7 @@ class ServerCacheTests(unittest.TestCase):
             self.server._library_cache.clear()
         with self.server._library_index_cache_lock:
             self.server._library_index_cache.clear()
+        self.server._clear_verified_model_cache()
         self.tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp.name)
 
@@ -220,6 +221,7 @@ class ServerCacheTests(unittest.TestCase):
             self.server._library_cache.clear()
         with self.server._library_index_cache_lock:
             self.server._library_index_cache.clear()
+        self.server._clear_verified_model_cache()
         self.tmp.cleanup()
 
     def test_get_gpu_info_uses_5s_ttl_and_unload_invalidates(self):
@@ -536,6 +538,201 @@ class ServerCacheTests(unittest.TestCase):
             self.assertEqual(len(results), 5)
             self.assertEqual(full_calls, 1)
             self.assertEqual(len(self.server._library_inflight_locks), 0)
+
+    def test_get_windows_transformer_ignores_chunk_size_and_updates_in_place(self):
+        srv = self.server
+        srv.unload_windows_model()
+        inits = 0
+
+        class _FakeTransformer:
+            def __init__(self, **kwargs):
+                nonlocal inits
+                inits += 1
+                self.chunk_size = kwargs["chunk_size"]
+                self.kwargs = kwargs
+
+        try:
+            with (
+                mock.patch.object(srv, "ZAOTransformer", _FakeTransformer),
+                mock.patch.object(srv, "unload_windows_model", wraps=srv.unload_windows_model) as unload_spy,
+            ):
+                tf1 = srv.get_windows_transformer(10, 128, 2000, 4)
+                self.assertEqual(inits, 1)
+                self.assertEqual(unload_spy.call_count, 1)
+                self.assertEqual(tf1.chunk_size, 2000)
+
+                # Alternating chunk_size (e.g. encode 2000 <-> search 200) must reuse singleton without unloading.
+                tf2 = srv.get_windows_transformer(10, 128, 200, 4)
+                tf3 = srv.get_windows_transformer(10, 128, 500, 4)
+                self.assertIs(tf2, tf1)
+                self.assertIs(tf3, tf1)
+                self.assertEqual(tf3.chunk_size, 500)
+                self.assertEqual(inits, 1)
+                self.assertEqual(unload_spy.call_count, 1)
+
+                # Changing batch_size must unload and reinitialize.
+                tf4 = srv.get_windows_transformer(10, 64, 500, 4)
+                self.assertIsNot(tf4, tf1)
+                self.assertEqual(inits, 2)
+                self.assertEqual(unload_spy.call_count, 2)
+        finally:
+            srv.unload_windows_model()
+
+    def test_verified_model_cache_reuses_and_evicts_lru_at_capacity_two(self):
+        from app import model_io
+
+        srv = self.server
+        models_dir = self.tmp_path / "models"
+        models_dir.mkdir()
+        key_path = self.tmp_path / ".zao_model_signing.key"
+
+        paths = []
+        for name in ("m1", "m2", "m3"):
+            p = models_dir / f"{name}.joblib"
+            model_io.save_signed_model(
+                {"name": name},
+                p,
+                key_path=key_path,
+                dumper=lambda obj, dst: dst.write_text(json.dumps(obj), encoding="utf-8"),
+            )
+            paths.append(p)
+
+        load_count = 0
+
+        def _fake_load(path):
+            nonlocal load_count
+            load_count += 1
+            return model_io.load_verified_model(
+                path,
+                key_path=key_path,
+                loader=lambda src: json.loads(src.read_text(encoding="utf-8")),
+            )
+
+        with (
+            mock.patch.dict(os.environ, {model_io.SIGNING_KEY_ENV: str(key_path)}),
+            mock.patch.object(srv, "load_verified_model", side_effect=_fake_load),
+        ):
+            # Cold load m1, then warm hit m1.
+            self.assertEqual(srv._get_cached_verified_model(paths[0]), {"name": "m1"})
+            self.assertEqual(srv._get_cached_verified_model(paths[0]), {"name": "m1"})
+            self.assertEqual(load_count, 1)
+
+            # Load m2 (cache now [m1, m2]), touch m1 (cache now [m2, m1]), load m3 -> evicts m2.
+            self.assertEqual(srv._get_cached_verified_model(paths[1]), {"name": "m2"})
+            self.assertEqual(srv._get_cached_verified_model(paths[0]), {"name": "m1"})
+            self.assertEqual(srv._get_cached_verified_model(paths[2]), {"name": "m3"})
+            self.assertEqual(load_count, 3)
+
+            # m1 and m3 are still cached; m2 must reload.
+            self.assertEqual(srv._get_cached_verified_model(paths[0]), {"name": "m1"})
+            self.assertEqual(srv._get_cached_verified_model(paths[2]), {"name": "m3"})
+            self.assertEqual(load_count, 3)
+            self.assertEqual(srv._get_cached_verified_model(paths[1]), {"name": "m2"})
+            self.assertEqual(load_count, 4)
+
+    def test_verified_model_cache_detects_tampering_sig_change_and_key_rotation(self):
+        from app import model_io
+
+        srv = self.server
+        models_dir = self.tmp_path / "models"
+        models_dir.mkdir()
+        key_path = self.tmp_path / ".zao_model_signing.key"
+        model_path = models_dir / "sec.joblib"
+        sig_path = model_io.signature_path_for(model_path)
+
+        def _sign_fresh(payload: dict):
+            model_io.save_signed_model(
+                payload,
+                model_path,
+                key_path=key_path,
+                dumper=lambda obj, dst: dst.write_text(json.dumps(obj), encoding="utf-8"),
+            )
+
+        def _verified_load(path):
+            return model_io.load_verified_model(
+                path,
+                key_path=key_path,
+                loader=lambda src: json.loads(src.read_text(encoding="utf-8")),
+            )
+
+        with (
+            mock.patch.dict(os.environ, {model_io.SIGNING_KEY_ENV: str(key_path)}),
+            mock.patch.object(srv, "load_verified_model", side_effect=_verified_load),
+        ):
+            # 1. Tampering with cached .joblib must miss cache and raise ModelIntegrityError.
+            _sign_fresh({"v": 1})
+            self.assertEqual(srv._get_cached_verified_model(model_path), {"v": 1})
+            model_path.write_text(json.dumps({"v": 999, "tampered": True}), encoding="utf-8")
+            with self.assertRaises(model_io.ModelIntegrityError):
+                srv._get_cached_verified_model(model_path)
+
+            # 2. Modifying .sig sidecar must miss cache and raise ModelIntegrityError.
+            _sign_fresh({"v": 2})
+            self.assertEqual(srv._get_cached_verified_model(model_path), {"v": 2})
+            bad_digest = ("0" if sig_path.read_text(encoding="utf-8").startswith("1") else "1") * 64 + "\n"
+            sig_path.write_text(bad_digest, encoding="utf-8")
+            st = sig_path.stat()
+            os.utime(sig_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            with self.assertRaises(model_io.ModelIntegrityError):
+                srv._get_cached_verified_model(model_path)
+
+            # 3. Rotating the signing key must miss cache and raise ModelIntegrityError.
+            _sign_fresh({"v": 3})
+            self.assertEqual(srv._get_cached_verified_model(model_path), {"v": 3})
+            key_path.write_text("f" * 64 + "\n", encoding="utf-8")
+            st = key_path.stat()
+            os.utime(key_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            with self.assertRaises(model_io.ModelIntegrityError):
+                srv._get_cached_verified_model(model_path)
+
+            # 4. Missing model file bypasses cache and raises FileNotFoundError.
+            with self.assertRaises(FileNotFoundError):
+                srv._get_cached_verified_model(models_dir / "missing.joblib")
+
+    def test_unload_windows_model_and_evict_clear_verified_model_cache(self):
+        from app import model_io
+
+        srv = self.server
+        models_dir = self.tmp_path / "models"
+        models_dir.mkdir()
+        key_path = self.tmp_path / ".zao_model_signing.key"
+        p1 = models_dir / "a.joblib"
+        p2 = models_dir / "b.joblib"
+        for p, name in ((p1, "a"), (p2, "b")):
+            model_io.save_signed_model(
+                {"name": name},
+                p,
+                key_path=key_path,
+                dumper=lambda obj, dst: dst.write_text(json.dumps(obj), encoding="utf-8"),
+            )
+
+        with (
+            mock.patch.dict(os.environ, {model_io.SIGNING_KEY_ENV: str(key_path)}),
+            mock.patch.object(
+                srv,
+                "load_verified_model",
+                side_effect=lambda path: model_io.load_verified_model(
+                    path,
+                    key_path=key_path,
+                    loader=lambda src: json.loads(src.read_text(encoding="utf-8")),
+                ),
+            ),
+        ):
+            srv._get_cached_verified_model(p1)
+            srv._get_cached_verified_model(p2)
+            self.assertEqual(len(srv._verified_model_cache), 2)
+
+            # Targeted eviction removes only p1.
+            srv._evict_verified_model_cache(p1)
+            self.assertEqual(len(srv._verified_model_cache), 1)
+            self.assertEqual(next(iter(srv._verified_model_cache))[0], str(p2.resolve()))
+
+            # unload_windows_model clears remaining cached estimators.
+            srv.unload_windows_model()
+            self.assertEqual(len(srv._verified_model_cache), 0)
+
+    def test_local_predict_chunk_size_constant_is_256(self):
+        self.assertEqual(self.server.LOCAL_PREDICT_CHUNK_SIZE, 256)
 
 
 if __name__ == "__main__":

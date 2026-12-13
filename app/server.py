@@ -78,7 +78,7 @@ from .local_guard import (
     is_host_control_allowed,
 )
 from .studio import router as studio_router
-from .model_io import load_verified_model, save_signed_model, signature_path_for
+from .model_io import load_verified_model, resolve_key_path, save_signed_model, signature_path_for
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -117,6 +117,7 @@ MAX_UPLOAD_BYTES = _env_positive_int("ZAO_MAX_UPLOAD_BYTES", 50 * 1024 * 1024)  
 MAX_SMILES_PER_REQUEST = _env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
 MAX_QUEUE_SIZE = _env_positive_int("ZAO_MAX_QUEUE_SIZE", 32)
 MAX_RETAINED_JOBS = _env_positive_int("ZAO_MAX_RETAINED_JOBS", 50)
+LOCAL_PREDICT_CHUNK_SIZE = 256
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled"})
 
 # One heavy task at a time, handed out in submission order and introspectable
@@ -140,7 +141,13 @@ _cancel_events: dict[str, threading.Event] = {}
 _job_tickets: dict[str, Any] = {}
 _job_meta: dict[str, dict[str, Any]] = {}
 _win_transformer: ZAOTransformer | None = None
-_win_transformer_key: tuple[int, int, int, int] | None = None
+_win_transformer_key: tuple[int, int, int] | None = None
+_VERIFIED_MODEL_CACHE_MAX_ENTRIES = 2
+_verified_model_cache: OrderedDict[
+    tuple[str, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]],
+    Any,
+] = OrderedDict()
+_verified_model_cache_lock = threading.Lock()
 _wsl_status_cache: dict[str, Any] | None = None
 
 
@@ -481,11 +488,68 @@ def get_egmof_environment(probe_binary: bool = False, force: bool = False) -> di
     return dict(res)
 
 
+def _file_stat_key(path: Path) -> tuple[int, int, int, int]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _verified_model_cache_key(
+    model_path: Path,
+) -> tuple[str, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]] | None:
+    try:
+        resolved = model_path.resolve()
+        return (
+            str(resolved),
+            _file_stat_key(model_path),
+            _file_stat_key(signature_path_for(model_path)),
+            _file_stat_key(resolve_key_path()),
+        )
+    except OSError:
+        return None
+
+
+def _clear_verified_model_cache() -> None:
+    with _verified_model_cache_lock:
+        _verified_model_cache.clear()
+
+
+def _evict_verified_model_cache(model_path: Path | str) -> None:
+    target = str(Path(model_path).resolve())
+    with _verified_model_cache_lock:
+        stale_keys = [k for k in _verified_model_cache if k[0] == target]
+        for k in stale_keys:
+            _verified_model_cache.pop(k, None)
+
+
+def _get_cached_verified_model(model_path: Path | str) -> Any:
+    path = Path(model_path)
+    cache_key = _verified_model_cache_key(path)
+    if cache_key is None:
+        return load_verified_model(path)
+    with _verified_model_cache_lock:
+        if cache_key in _verified_model_cache:
+            _verified_model_cache.move_to_end(cache_key)
+            return _verified_model_cache[cache_key]
+    est = load_verified_model(path)
+    post_key = _verified_model_cache_key(path)
+    if post_key == cache_key:
+        with _verified_model_cache_lock:
+            stale_keys = [k for k in _verified_model_cache if k[0] == cache_key[0] and k != cache_key]
+            for stale in stale_keys:
+                _verified_model_cache.pop(stale, None)
+            _verified_model_cache[cache_key] = est
+            _verified_model_cache.move_to_end(cache_key)
+            while len(_verified_model_cache) > _VERIFIED_MODEL_CACHE_MAX_ENTRIES:
+                _verified_model_cache.popitem(last=False)
+    return est
+
+
 def unload_windows_model() -> bool:
     global _win_transformer, _win_transformer_key
     was_loaded = _win_transformer is not None
     _win_transformer = None
     _win_transformer_key = None
+    _clear_verified_model_cache()
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -505,7 +569,7 @@ def _pick_local_device() -> str:
 
 def get_windows_transformer(num_conformers: int, batch_size: int, chunk_size: int, n_jobs: int) -> ZAOTransformer:
     global _win_transformer, _win_transformer_key
-    key = (num_conformers, batch_size, chunk_size, n_jobs)
+    key = (num_conformers, batch_size, n_jobs)
     if _win_transformer is None or _win_transformer_key != key:
         unload_windows_model()
         _win_transformer = ZAOTransformer(
@@ -517,6 +581,8 @@ def get_windows_transformer(num_conformers: int, batch_size: int, chunk_size: in
             n_jobs=n_jobs,
         )
         _win_transformer_key = key
+    elif hasattr(_win_transformer, "chunk_size"):
+        _win_transformer.chunk_size = chunk_size
     return _win_transformer
 
 
@@ -1908,7 +1974,7 @@ def start_encode(req: EncodeRequest):
                     _set_job_progress(job_id, "done", len(req.smiles), len(req.smiles), 100.0)
                 else:
                     total = len(req.smiles)
-                    step = max(1, min(req.chunk_size, max(req.batch_size, 16), 64))
+                    step = max(1, min(req.chunk_size, max(req.batch_size * 4, 256)))
                     n_chunks = (total + step - 1) // step
                     append_job_log(
                         job_id,
@@ -2234,6 +2300,7 @@ def start_train(req: TrainRequest):
                 staged_model.replace(model_path)
                 signature_path_for(staged_model).replace(signature_path_for(model_path))
                 staged_meta.replace(meta_path)
+                _evict_verified_model_cache(model_path)
                 _set_job_progress(job_id, "done", 4, 4, 100.0)
                 _finish_job(job_id, "done", result=res)
                 record_history(
@@ -2332,7 +2399,7 @@ def start_predict(req: PredictRequest):
                     _set_job_progress(job_id, "done", len(req.smiles), len(req.smiles), 100.0)
                 else:
                     total = len(req.smiles)
-                    step = 32
+                    step = LOCAL_PREDICT_CHUNK_SIZE
                     n_chunks = (total + step - 1) // step
                     append_job_log(
                         job_id,
@@ -2341,7 +2408,7 @@ def start_predict(req: PredictRequest):
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "loading_model", 0, total, 0.0)
                     t0 = time.perf_counter()
-                    est = load_verified_model(model_path)
+                    est = _get_cached_verified_model(model_path)
                     pred: list[Any] = []
                     for chunk_idx, start in enumerate(range(0, total, step), start=1):
                         _check_cancelled(cancel_event)
