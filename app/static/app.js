@@ -1703,7 +1703,7 @@
   };
 
   function runTabLazyLoaders(tabBtnId) {
-    if (tabBtnId === "tab-btn-search" || tabBtnId === "tab-btn-cluster") {
+    if (tabBtnId === "tab-btn-search" || tabBtnId === "tab-btn-cluster" || tabBtnId === "tab-btn-train") {
       ensureLibrariesLoaded({ loadMolecules: tabBtnId === "tab-btn-search" });
     } else if (tabBtnId === "tab-btn-egmof") {
       if (!state.egmofStatus && !tabLoaderInFlight.egmofStatus && !egmofStatusRunner.isPending()) {
@@ -5387,7 +5387,132 @@
     } else if (info.mode === "missing") {
       statusEl.textContent = t("train.no_dataset");
     }
+    updateTrainLibraryMatch();
   }
+
+  let trainLibMatchSeq = 0;
+  let predLibMatchSeq = 0;
+  let predLibMatchTimer = null;
+
+  function renderReuseLibraryDropdowns() {
+    const usableLibs = (state.libraries || []).filter((l) => l.usable);
+    for (const [selId, noneKey] of [
+      ["tr-library-select", "train.reuse_library_none"],
+      ["pred-library-select", "predict.reuse_library_none"],
+    ]) {
+      const sel = $(selId);
+      if (!sel) continue;
+      const keep = sel.value;
+      const opts = [`<option value="">${escapeHtml(t(noneKey))}</option>`];
+      for (const lib of usableLibs) {
+        const label = t("train.reuse_library_option", {
+          stem: lib.stem,
+          n: lib.n_molecules ?? "?",
+          dim: lib.dim ?? 2048,
+        });
+        opts.push(`<option value="${escapeHtml(lib.stem)}">${escapeHtml(label)}</option>`);
+      }
+      sel.innerHTML = opts.join("");
+      if (keep && usableLibs.some((l) => l.stem === keep)) {
+        sel.value = keep;
+      } else {
+        sel.value = "";
+      }
+    }
+    updateTrainLibraryMatch();
+    updatePredictLibraryMatch();
+  }
+
+  async function updateTrainLibraryMatch() {
+    const sel = $("tr-library-select");
+    const statusEl = $("tr-library-match-status");
+    const useZao = $("tr-use-zao")?.checked ?? true;
+    if (!sel || !statusEl) return;
+    sel.disabled = !useZao;
+    statusEl.classList.remove("is-matched", "is-partial");
+    if (!useZao) {
+      statusEl.textContent = t("train.reuse_library_zao_off");
+      return;
+    }
+    const stem = sel.value;
+    const smiles = state.trainDataset?.smiles || [];
+    if (!stem || !smiles.length) {
+      statusEl.textContent = t("train.reuse_library_hint");
+      return;
+    }
+    const seq = ++trainLibMatchSeq;
+    try {
+      const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ smiles }),
+      });
+      if (seq !== trainLibMatchSeq || sel.value !== stem) return;
+      if (res.matched === res.total && res.total > 0) {
+        statusEl.textContent = t("train.reuse_library_all", { matched: res.matched, total: res.total });
+        statusEl.classList.add("is-matched");
+      } else if (res.matched > 0) {
+        statusEl.textContent = t("train.reuse_library_partial", {
+          matched: res.matched,
+          total: res.total,
+          unmatched: res.unmatched,
+        });
+        statusEl.classList.add("is-partial");
+      } else {
+        statusEl.textContent = t("train.reuse_library_none_matched", { total: res.total });
+      }
+    } catch {
+      if (seq !== trainLibMatchSeq) return;
+      statusEl.textContent = t("train.reuse_library_hint");
+    }
+  }
+
+  async function updatePredictLibraryMatch() {
+    const sel = $("pred-library-select");
+    const statusEl = $("pred-library-match-status");
+    if (!sel || !statusEl) return;
+    statusEl.classList.remove("is-matched", "is-partial");
+    const stem = sel.value;
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    if (!stem || !smiles.length) {
+      statusEl.textContent = t("predict.reuse_library_hint");
+      return;
+    }
+    const seq = ++predLibMatchSeq;
+    try {
+      const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ smiles }),
+      });
+      if (seq !== predLibMatchSeq || sel.value !== stem) return;
+      if (res.matched === res.total && res.total > 0) {
+        statusEl.textContent = t("predict.reuse_library_all", { matched: res.matched, total: res.total });
+        statusEl.classList.add("is-matched");
+      } else if (res.matched > 0) {
+        statusEl.textContent = t("predict.reuse_library_partial", {
+          matched: res.matched,
+          total: res.total,
+          unmatched: res.unmatched,
+        });
+        statusEl.classList.add("is-partial");
+      } else {
+        statusEl.textContent = t("predict.reuse_library_none_matched", { total: res.total });
+      }
+    } catch {
+      if (seq !== predLibMatchSeq) return;
+      statusEl.textContent = t("predict.reuse_library_hint");
+    }
+  }
+
+  $("tr-library-select")?.addEventListener("change", () => updateTrainLibraryMatch());
+  $("tr-use-zao")?.addEventListener("change", () => updateTrainLibraryMatch());
+  $("pred-library-select")?.addEventListener("change", () => updatePredictLibraryMatch());
+  $("pred-smiles-input")?.addEventListener("input", () => {
+    if (!$("pred-library-select")?.value) return;
+    clearTimeout(predLibMatchTimer);
+    predLibMatchTimer = setTimeout(() => updatePredictLibraryMatch(), 250);
+  });
 
   async function runTrainPreflight(smiles, y, names) {
     state.trainPreflight = null;
@@ -5658,6 +5783,7 @@
     $("train-log-box").textContent = t("train.log_start");
 
     const scoringVal = $("tr-scoring").value;
+    const trainLibrary = $("tr-use-zao").checked ? ($("tr-library-select")?.value || null) : null;
     try {
       const { job_id } = await apiJson("/api/train", {
         method: "POST",
@@ -5677,6 +5803,7 @@
           batch_size: Number($("tr-batch").value) || 16,
           chunk_size: Number(state.hardwareProfile?.chunk_size) || (state.engine === "wsl2" ? 200 : 500),
           n_jobs: Number($("tr-jobs").value) || 4,
+          library: trainLibrary,
         }),
       });
       refreshQueue();
@@ -6345,11 +6472,12 @@
     applyJobBadge($("pred-status-badge"), "queued", 0);
     $("pred-log-box").textContent = t("predict.log_loading");
 
+    const predLibrary = $("pred-library-select")?.value || null;
     try {
       const { job_id } = await apiJson("/api/predict", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reqBody),
+        body: JSON.stringify({ ...reqBody, library: predLibrary }),
       });
       refreshQueue();
       attachPredictJob(job_id);
@@ -8200,6 +8328,7 @@
     if ($("search-library").value !== previousSearchLibrary) resetLibraryMoleculeSelection();
     updateLibraryMeta("search");
     updateLibraryMeta("cluster");
+    renderReuseLibraryDropdowns();
   }
 
   async function loadLibraries(selectedStem, { loadMolecules = activePanelId() === "panel-search" } = {}) {
@@ -10357,6 +10486,10 @@
       if (replay.use_zao !== undefined) $("tr-use-zao").checked = Boolean(replay.use_zao);
       if (replay.search_blocks !== undefined) $("tr-search-blocks").checked = Boolean(replay.search_blocks);
       if (replay.use_mordred !== undefined) $("tr-use-mordred").checked = Boolean(replay.use_mordred);
+      if (replay.library !== undefined && $("tr-library-select")) {
+        await ensureLibrariesLoaded({ loadMolecules: false });
+        $("tr-library-select").value = replay.library || "";
+      }
       let hasData = Array.isArray(replay.smiles) && Array.isArray(replay.y) && replay.smiles.length === replay.y.length && replay.smiles.length > 0;
       if (!hasData && replay.truncated && replay.source_csv) {
         try {
@@ -10410,6 +10543,11 @@
         targetCol: replay.target_col,
         silent: true,
       });
+      if (replay.library !== undefined && $("pred-library-select")) {
+        await ensureLibrariesLoaded({ loadMolecules: false });
+        $("pred-library-select").value = replay.library || "";
+        updatePredictLibraryMatch();
+      }
       if (error) {
         showToast(t("history.toast_csv_fallback_err", { file: replay.source_csv, msg: error }), "error");
         return;

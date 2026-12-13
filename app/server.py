@@ -87,6 +87,7 @@ from .train_cache import (
     serialize_scaffold_groups,
 )
 from .model_io import load_verified_model, resolve_key_path, save_signed_model, signature_path_for
+from .precomputed_zao import PrecomputedZAOTransformer, replace_transformer_instances
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -150,7 +151,7 @@ _cancel_events: dict[str, threading.Event] = {}
 _job_tickets: dict[str, Any] = {}
 _job_meta: dict[str, dict[str, Any]] = {}
 _win_transformer: ZAOTransformer | None = None
-_win_transformer_key: tuple[int, int, int] | None = None
+_win_transformer_key: tuple[str, str] | None = None
 _VERIFIED_MODEL_CACHE_MAX_ENTRIES = 2
 _verified_model_cache: OrderedDict[
     tuple[str, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]],
@@ -578,20 +579,25 @@ def _pick_local_device() -> str:
 
 def get_windows_transformer(num_conformers: int, batch_size: int, chunk_size: int, n_jobs: int) -> ZAOTransformer:
     global _win_transformer, _win_transformer_key
-    key = (num_conformers, batch_size, n_jobs)
+    device = _pick_local_device()
+    conformer_backend = "cpu"
+    key = (device, conformer_backend)
     if _win_transformer is None or _win_transformer_key != key:
         unload_windows_model()
         _win_transformer = ZAOTransformer(
-            device=_pick_local_device(),
-            conformer_backend="cpu",
+            device=device,
+            conformer_backend=conformer_backend,
             num_conformers=num_conformers,
             batch_size=batch_size,
             chunk_size=chunk_size,
             n_jobs=n_jobs,
         )
         _win_transformer_key = key
-    elif hasattr(_win_transformer, "chunk_size"):
+    else:
+        _win_transformer.num_conformers = num_conformers
+        _win_transformer.batch_size = batch_size
         _win_transformer.chunk_size = chunk_size
+        _win_transformer.n_jobs = n_jobs
     return _win_transformer
 
 
@@ -1427,6 +1433,7 @@ class TrainRequest(BaseModel):
     batch_size: int = Field(default=16, ge=1, le=128)
     chunk_size: int = Field(default=200, ge=10, le=5000)
     n_jobs: int = Field(default=4, ge=1, le=16)
+    library: str | None = None
 
     def validated_scoring(self) -> str | None:
         return validate_train_scoring(self.task_type, self.scoring)
@@ -1438,6 +1445,11 @@ class PredictRequest(BaseModel):
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     targets: list[str | float | int | None] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     target_col: str | None = Field(default=None, max_length=128)
+    library: str | None = None
+
+
+class LibraryMatchRequest(BaseModel):
+    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
 
 
 VALID_SCAFFOLD_TYPES = ("generic", "murcko")
@@ -2309,6 +2321,13 @@ def start_train(req: TrainRequest):
         raise HTTPException(status_code=400, detail=f"存在无法解析的 SMILES：{exc}") from exc
 
     groups_list = serialize_scaffold_groups(groups)
+    library_stem = (req.library or "").strip() or None
+    library_paths: tuple[Path, Path] | None = None
+    if library_stem:
+        try:
+            library_paths = sim.resolve_library(OUTPUTS_DIR, library_stem)
+        except sim.LibraryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     model_stem = safe_filename(req.model_name, f"zao_{req.task_type}")
     model_path = MODELS_DIR / f"{model_stem}.joblib"
@@ -2321,6 +2340,8 @@ def start_train(req: TrainRequest):
         "n_trials": req.n_trials,
         "cv": req.cv,
     }
+    if library_stem:
+        params["表征库"] = library_stem
     replay = {
         "engine": req.engine,
         "smiles": req.smiles,
@@ -2337,6 +2358,7 @@ def start_train(req: TrainRequest):
         "batch_size": req.batch_size,
         "chunk_size": req.chunk_size,
         "n_jobs": req.n_jobs,
+        "library": library_stem,
     }
     job_id, cancel_event, ticket = _register_cancellable_job(
         "train",
@@ -2373,26 +2395,31 @@ def start_train(req: TrainRequest):
             try:
                 if req.engine == "wsl2":
                     _set_job_progress(job_id, "running_wsl", 0, 4, 10.0)
+                    wsl_payload: dict[str, Any] = {
+                        "task": "train",
+                        "groups": groups_list,
+                        "smiles": req.smiles,
+                        "y": req.y,
+                        "task_type": req.task_type,
+                        "n_trials": req.n_trials,
+                        "cv": req.cv,
+                        "scoring": scoring_arg,
+                        "search_blocks": req.search_blocks,
+                        "use_zao": req.use_zao,
+                        "use_mordred": req.use_mordred,
+                        "num_conformers": req.num_conformers,
+                        "batch_size": req.batch_size,
+                        "chunk_size": req.chunk_size,
+                        "n_jobs": req.n_jobs,
+                        "model_path": to_wsl_path(staged_model),
+                    }
+                    if library_stem and library_paths is not None:
+                        wsl_payload["library"] = library_stem
+                        wsl_payload["library_npy"] = to_wsl_path(library_paths[0])
+                        wsl_payload["library_csv"] = to_wsl_path(library_paths[1])
                     res = run_wsl_job(
                         job_id,
-                        {
-                            "task": "train",
-                            "smiles": req.smiles,
-                            "y": req.y,
-                            "groups": groups_list,
-                            "task_type": req.task_type,
-                            "n_trials": req.n_trials,
-                            "cv": req.cv,
-                            "scoring": scoring_arg,
-                            "search_blocks": req.search_blocks,
-                            "use_zao": req.use_zao,
-                            "use_mordred": req.use_mordred,
-                            "num_conformers": req.num_conformers,
-                            "batch_size": req.batch_size,
-                            "chunk_size": req.chunk_size,
-                            "n_jobs": req.n_jobs,
-                            "model_path": to_wsl_path(staged_model),
-                        },
+                        wsl_payload,
                         cancel_event=cancel_event,
                     )
                     _set_job_progress(job_id, "saving", 3, 4, 90.0)
@@ -2403,14 +2430,84 @@ def start_train(req: TrainRequest):
                         f"n_trials={req.n_trials}, cv={req.cv}, use_zao={req.use_zao}, use_mordred={req.use_mordred}",
                     )
                     _check_cancelled(cancel_event)
-                    _set_job_progress(job_id, "preparing", 0, 4, 10.0)
+                    _set_job_progress(job_id, "preparing", 0, 4, 5.0)
                     if torch.cuda.is_available():
                         torch.cuda.reset_peak_memory_stats()
-                    zao_arg = (
-                        get_windows_transformer(req.num_conformers, req.batch_size, req.chunk_size, req.n_jobs)
-                        if req.use_zao
-                        else False
-                    )
+                    t0 = time.perf_counter()
+                    library_matched: int | None = None
+                    if req.use_zao:
+                        embedding_lookup: dict[str, Any] = {}
+                        emb_dim = 2048
+                        if library_stem:
+                            lib_info = sim.load_raw_library_embeddings(OUTPUTS_DIR, library_stem, req.smiles)
+                            embedding_lookup.update(lib_info["embeddings"])
+                            emb_dim = int(lib_info["dim"])
+                            library_matched = int(lib_info["matched"])
+                            unmatched = list(lib_info["unmatched_smiles"])
+                            msg = f"已从表征库 {library_stem} 复用 {lib_info['matched']}/{lib_info['total']} 个分子向量"
+                            if lib_info["invalid_hits"]:
+                                msg += f"（{lib_info['invalid_hits']} 条库内无效/NaN 向量将回退重新编码）"
+                            append_job_log(job_id, msg)
+                        else:
+                            unmatched = []
+                            seen_smi: set[str] = set()
+                            for smi in req.smiles:
+                                key = smi.strip() if isinstance(smi, str) else smi
+                                if key not in seen_smi:
+                                    seen_smi.add(key)
+                                    unmatched.append(smi)
+
+                        if unmatched:
+                            n_to_encode = len(unmatched)
+                            step = max(1, min(req.chunk_size, max(req.batch_size, 16), 64))
+                            n_chunks = (n_to_encode + step - 1) // step
+                            _check_cancelled(cancel_event)
+                            _set_job_progress(job_id, "loading_model", 0, n_to_encode, 8.0)
+                            tf = get_windows_transformer(req.num_conformers, req.batch_size, req.chunk_size, req.n_jobs)
+                            append_job_log(
+                                job_id,
+                                f"阶段 1/4：分块提取 ZAO 4D 表征，共 {n_to_encode} 个待编码分子（分 {n_chunks} 批，可随时取消）",
+                            )
+                            for chunk_idx, start in enumerate(range(0, n_to_encode, step), start=1):
+                                _check_cancelled(cancel_event)
+                                end = min(start + step, n_to_encode)
+                                batch = unmatched[start:end]
+                                _set_job_progress(
+                                    job_id,
+                                    "encoding",
+                                    start,
+                                    n_to_encode,
+                                    10.0 + 35.0 * start / n_to_encode,
+                                )
+                                chunk_X = tf.transform(batch)
+                                if hasattr(chunk_X, "shape") and len(chunk_X.shape) == 2:
+                                    emb_dim = int(chunk_X.shape[1])
+                                for smi, row in zip(batch, chunk_X, strict=True):
+                                    embedding_lookup[smi] = row
+                                    if isinstance(smi, str):
+                                        stripped = smi.strip()
+                                        if stripped != smi:
+                                            embedding_lookup[stripped] = row
+                                _set_job_progress(
+                                    job_id,
+                                    "encoding",
+                                    end,
+                                    n_to_encode,
+                                    10.0 + 35.0 * end / n_to_encode,
+                                )
+                                append_job_log(
+                                    job_id,
+                                    f"编码批次 {chunk_idx}/{n_chunks} 完成：已编码 {end}/{n_to_encode} 个分子",
+                                )
+                                _check_cancelled(cancel_event)
+                        else:
+                            _set_job_progress(job_id, "encoding", len(req.smiles), len(req.smiles), 45.0)
+                            append_job_log(job_id, "全部训练分子均命中已保存表征库，跳过 3D 构象编码")
+
+                        zao_arg: Any = PrecomputedZAOTransformer(embeddings=embedding_lookup, dim=emb_dim)
+                    else:
+                        zao_arg = False
+
                     features = default_features(zao=zao_arg, mordred=req.use_mordred, n_jobs=req.n_jobs)
                     cls = ZAOClassifier if req.task_type == "classification" else ZAORegressor
                     cache_dir = staging_dir / "feature_cache"
@@ -2425,14 +2522,13 @@ def start_train(req: TrainRequest):
                         cache_dir=str(cache_dir),
                     )
                     _check_cancelled(cancel_event)
-                    _set_job_progress(job_id, "fitting", 1, 4, 25.0)
-                    append_job_log(job_id, "阶段 1/3：提取分子特征并执行骨架交叉验证与 Optuna 调参…")
-                    t0 = time.perf_counter()
+                    _set_job_progress(job_id, "fitting", 1, 4, 50.0)
+                    append_job_log(job_id, "阶段 2/4：执行骨架交叉验证与 Optuna 调参…")
                     y_arr = [float(v) for v in req.y] if req.task_type == "regression" else list(req.y)
                     fit_with_optional_groups(est, req.smiles, y_arr, groups_list)
                     _check_cancelled(cancel_event)
-                    _set_job_progress(job_id, "evaluating", 2, 4, 75.0)
-                    append_job_log(job_id, "阶段 2/3：评估训练集拟合指标…")
+                    _set_job_progress(job_id, "evaluating", 2, 4, 80.0)
+                    append_job_log(job_id, "阶段 3/4：评估训练集拟合指标（复用已计算表征）…")
                     pred = predict_with_cached_features(est, req.smiles)
                     est.cache_dir = None
                     elapsed = time.perf_counter() - t0
@@ -2441,8 +2537,21 @@ def start_train(req: TrainRequest):
                     )
 
                     _check_cancelled(cancel_event)
+                    if req.use_zao:
+                        replace_transformer_instances(
+                            est,
+                            lambda obj: isinstance(obj, PrecomputedZAOTransformer),
+                            lambda _obj: ZAOTransformer(
+                                device=_pick_local_device(),
+                                conformer_backend="cpu",
+                                num_conformers=req.num_conformers,
+                                batch_size=req.batch_size,
+                                chunk_size=req.chunk_size,
+                                n_jobs=req.n_jobs,
+                            ),
+                        )
                     _set_job_progress(job_id, "saving", 3, 4, 90.0)
-                    append_job_log(job_id, "阶段 3/3：保存模型与评估摘要…")
+                    append_job_log(job_id, "阶段 4/4：保存模型与评估摘要…")
                     save_signed_model(est, staged_model)
                     cv_scores = {
                         name: round(float(learner.best_score_), 4)
@@ -2490,6 +2599,7 @@ def start_train(req: TrainRequest):
                         "parity": parity,
                         "elapsed_sec": round(elapsed, 2),
                         "peak_vram_mib": round(peak_vram, 1),
+                        **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
                     }
                     append_job_log(job_id, f"训练完成：耗时 {elapsed:.2f}s，CV={cv_scores}，已保存至 {model_path.name}")
 
@@ -2571,6 +2681,13 @@ def start_predict(req: PredictRequest):
 
     if req.targets is not None and len(req.targets) != len(req.smiles):
         raise HTTPException(status_code=400, detail="targets 长度必须与 smiles 一致")
+    library_stem = (req.library or "").strip() or None
+    library_paths: tuple[Path, Path] | None = None
+    if library_stem:
+        try:
+            library_paths = sim.resolve_library(OUTPUTS_DIR, library_stem)
+        except sim.LibraryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     names = req.names or [f"Mol_{i + 1}" for i in range(len(req.smiles))]
     if len(names) != len(req.smiles):
@@ -2580,10 +2697,13 @@ def start_predict(req: PredictRequest):
     params: dict[str, Any] = {"模型": model_stem, "分子数": len(req.smiles)}
     if target_col:
         params["验证标签"] = target_col
+    if library_stem:
+        params["表征库"] = library_stem
     replay: dict[str, Any] = {
         "model_name": model_stem,
         "smiles": req.smiles,
         "names": names,
+        "library": library_stem,
     }
     if req.targets is not None:
         replay["targets"] = req.targets
@@ -2619,6 +2739,10 @@ def start_predict(req: PredictRequest):
                         wsl_payload["targets"] = req.targets
                         wsl_payload["target_col"] = target_col
                         wsl_payload["task_type"] = task_type
+                    if library_stem and library_paths is not None:
+                        wsl_payload["library"] = library_stem
+                        wsl_payload["library_npy"] = to_wsl_path(library_paths[0])
+                        wsl_payload["library_csv"] = to_wsl_path(library_paths[1])
                     res = run_wsl_job(
                         job_id,
                         wsl_payload,
@@ -2636,7 +2760,27 @@ def start_predict(req: PredictRequest):
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "loading_model", 0, total, 0.0)
                     t0 = time.perf_counter()
-                    est = _get_cached_verified_model(model_path)
+                    # Installing a lookup mutates the estimator. Never share it with other jobs.
+                    est = load_verified_model(model_path) if library_stem else _get_cached_verified_model(model_path)
+                    library_matched: int | None = None
+                    if library_stem:
+                        lib_info = sim.load_raw_library_embeddings(OUTPUTS_DIR, library_stem, req.smiles)
+                        library_matched = int(lib_info["matched"])
+                        msg = f"已从表征库 {library_stem} 复用 {lib_info['matched']}/{lib_info['total']} 个分子向量"
+                        if lib_info["invalid_hits"]:
+                            msg += f"（{lib_info['invalid_hits']} 条库内无效/NaN 向量将回退重新编码）"
+                        append_job_log(job_id, msg)
+                        if lib_info["embeddings"]:
+                            replace_transformer_instances(
+                                est,
+                                lambda obj: isinstance(obj, ZAOTransformer)
+                                and not isinstance(obj, PrecomputedZAOTransformer),
+                                lambda orig: PrecomputedZAOTransformer(
+                                    embeddings=lib_info["embeddings"],
+                                    dim=int(lib_info["dim"]),
+                                    fallback=orig,
+                                ),
+                            )
                     pred: list[Any] = []
                     for chunk_idx, start in enumerate(range(0, total, step), start=1):
                         _check_cancelled(cancel_event)
@@ -2667,6 +2811,7 @@ def start_predict(req: PredictRequest):
                         "elapsed_sec": round(elapsed, 2),
                         "output_csv_name": out_csv.name,
                         "rows": out["rows"],
+                        **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
                     }
                     if req.targets is not None:
                         res["target_col"] = out["target_col"]
@@ -2933,6 +3078,28 @@ def list_libraries():
         "libraries": items,
         "usable_count": sum(1 for it in items if it["usable"]),
         "outputs_dir": str(OUTPUTS_DIR),
+    }
+
+
+@app.post("/api/libraries/{stem}/match")
+def match_library(stem: str, req: LibraryMatchRequest):
+    """Count how many input SMILES match valid rows in a saved embedding library."""
+    try:
+        entry = get_library_index(stem)
+    except sim.LibraryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    valid_mask = entry.get("valid_mask")
+    if valid_mask is None:
+        ok_set = set(entry["valid_idx"])
+        valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
+    info = sim.match_library_smiles(entry["smiles"], valid_mask, req.smiles)
+    return {
+        "library": stem,
+        "matched": info["matched"],
+        "total": info["total"],
+        "unmatched": info["unmatched"],
+        "invalid_hits": info["invalid_hits"],
+        "dim": entry.get("dim") or 2048,
     }
 
 

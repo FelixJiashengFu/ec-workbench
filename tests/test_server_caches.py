@@ -570,11 +570,12 @@ class ServerCacheTests(unittest.TestCase):
                 self.assertEqual(inits, 1)
                 self.assertEqual(unload_spy.call_count, 1)
 
-                # Changing batch_size must unload and reinitialize.
+                # Batch size is configurable without evicting the loaded weights.
                 tf4 = srv.get_windows_transformer(10, 64, 500, 4)
-                self.assertIsNot(tf4, tf1)
-                self.assertEqual(inits, 2)
-                self.assertEqual(unload_spy.call_count, 2)
+                self.assertIs(tf4, tf1)
+                self.assertEqual(tf4.batch_size, 64)
+                self.assertEqual(inits, 1)
+                self.assertEqual(unload_spy.call_count, 1)
         finally:
             srv.unload_windows_model()
 
