@@ -189,6 +189,13 @@
         <div id="global-toast" class="toast hidden"></div>
         <div id="a11y-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
         <div id="a11y-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+        <div id="workflow-chain-banner" class="workflow-chain-banner hidden" role="status" aria-live="polite">
+          <div class="workflow-chain-main">
+            <span class="badge badge-info" data-i18n="chain.badge">工作流串联</span>
+            <span id="workflow-chain-text" class="workflow-chain-text"></span>
+          </div>
+          <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
+        </div>
 
         <!-- TAB 1: Encode & Explore -->
         <section id="panel-encode" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-encode" tabindex="-1">
@@ -615,6 +622,10 @@
               </div>
 
               <label for="pred-smiles-input" class="field-label" data-i18n-html="predict.smiles_label_html">待预测 SMILES（每行一个，支持 <code>名称,SMILES</code>）</label>
+              <div id="pred-holdout-badge" class="pred-holdout-badge hidden" role="status" aria-live="polite">
+                <span class="badge badge-info" id="pred-holdout-badge-text"></span>
+                <button type="button" class="bridge-link-btn muted" id="btn-pred-clear-holdout" data-i18n="predict.holdout_clear" data-i18n-aria-label="predict.holdout_clear_aria">清除标签</button>
+              </div>
               <textarea id="pred-smiles-input" class="code-textarea" rows="6" placeholder="Aspirin,CC(=O)Oc1ccccc1C(=O)O&#10;Naproxen,COc1ccc2cc(C(C)C(=O)O)ccc2c1"></textarea>
 
               <div class="action-row">
@@ -638,6 +649,7 @@
               </div>
 
               <div id="pred-results" class="hidden" style="margin-top: 12px;">
+                <div id="pred-holdout-metrics" class="metrics-strip hidden" style="margin-bottom: 12px;"></div>
                 <div class="result-filter-bar" id="pred-filter-bar">
                   <div class="toolbar-group">
                     <label for="pred-sort-select" class="inline-label" data-i18n="predict.sort_label">排序</label>
@@ -685,7 +697,8 @@
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
-                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th></tr></thead>
+                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
+
                     <tbody id="pred-result-tbody"></tbody>
                   </table>
                 </div>
@@ -1164,8 +1177,9 @@
                 </div>
               </div>
               <div class="control-stack span-2 hidden" id="search-query-new-wrap">
-                <label for="search-query-smiles" data-i18n="search.query_smiles">查询 SMILES（使用本机引擎编码，约数秒）</label>
-                <input id="search-query-smiles" type="text" class="input-text" placeholder="例如 CC(=O)Nc1ccc(O)cc1" data-i18n-placeholder="search.query_smiles_ph" spellcheck="false" />
+                <label for="search-query-smiles" data-i18n="search.query_smiles_multi">查询 SMILES（每行一个，支持 名称,SMILES 批量检索）</label>
+                <textarea id="search-query-smiles" class="code-textarea" rows="3" placeholder="例如 CC(=O)Nc1ccc(O)cc1&#10;Aspirin,CC(=O)Oc1ccccc1C(=O)O" data-i18n-placeholder="search.query_smiles_multi_ph" spellcheck="false"></textarea>
+                <span class="lib-meta hidden" id="search-query-count" role="status" aria-live="polite"></span>
               </div>
               <div class="control-stack">
                 <label for="search-topk" data-i18n="search.topk">返回 Top-K</label>
