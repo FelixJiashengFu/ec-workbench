@@ -359,7 +359,14 @@ def _load_server_with_stubs():
     return srv
 
 
-def _asgi_request(asgi_app, method: str, path: str, payload: dict | None = None, host: str = "127.0.0.1:8765"):
+def _asgi_request(
+    asgi_app,
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    host: str = "127.0.0.1:8765",
+    client: tuple[str, int] | None = ("127.0.0.1", 12345),
+):
     body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else b""
     headers = [(b"host", host.encode("latin-1"))]
     if payload is not None:
@@ -375,9 +382,10 @@ def _asgi_request(asgi_app, method: str, path: str, payload: dict | None = None,
         "raw_path": path.encode("ascii"),
         "query_string": b"",
         "headers": headers,
-        "client": ("127.0.0.1", 12345),
         "server": ("127.0.0.1", 8765),
     }
+    if client is not None:
+        scope["client"] = client
     sent: list[dict] = []
     delivered = False
 
@@ -443,6 +451,39 @@ class EgmofConfigApiTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 403)
                 self.assertIn(lg.ALLOW_REMOTE_EGMOF_CONFIG_ENV, data.get("detail", ""))
+                self.assertFalse((ws / eb.CONFIG_FILENAME).exists())
+
+    def test_post_config_blocked_for_non_loopback_peer_with_spoofed_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            payload = {"egmof_rs_bin": "", "models_dir": "", "egmof_repo_dir": "", "egmof_python_bin": ""}
+            with mock.patch.object(self.srv, "WORKSPACE_DIR", ws), mock.patch.dict(
+                os.environ,
+                {lg.ALLOWED_HOSTS_ENV: "", lg.ALLOW_REMOTE_EGMOF_CONFIG_ENV: ""},
+                clear=False,
+            ):
+                self.srv.app.middleware_stack = None
+                for peer in (("192.0.2.10", 54321), ("::ffff:192.0.2.10", 54321), None):
+                    with self.subTest(peer=peer):
+                        status, _ = _asgi_request(
+                            self.srv.app,
+                            "POST",
+                            "/api/egmof/config",
+                            payload,
+                            host="127.0.0.1:8765",
+                            client=peer,
+                        )
+                        self.assertEqual(status, 403)
+                        self.assertFalse((ws / eb.CONFIG_FILENAME).exists())
+
+                # Defense-in-depth: direct endpoint call also rejects non-loopback peer.
+                fake_request = types.SimpleNamespace(
+                    headers={"host": "127.0.0.1:8765"},
+                    client=types.SimpleNamespace(host="192.0.2.10"),
+                )
+                with self.assertRaises(self.srv.HTTPException) as ctx:
+                    self.srv.egmof_update_config(self.srv.EgmofConfigRequest(**payload), request=fake_request)
+                self.assertEqual(ctx.exception.status_code, 403)
                 self.assertFalse((ws / eb.CONFIG_FILENAME).exists())
 
     def test_post_config_accepts_valid_paths_on_loopback(self):

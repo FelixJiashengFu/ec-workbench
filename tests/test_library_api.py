@@ -124,7 +124,7 @@ class LibraryApiTests(unittest.TestCase):
         server.OUTPUTS_DIR.mkdir()
         server.JOBS_DIR.mkdir()
         server._library_cache.clear()
-        cls.client = TestClient(server.app, base_url="http://127.0.0.1")
+        cls.client = TestClient(server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
         # Build a library the same way /api/encode does.
         job = cls.wait(cls.client.post("/api/encode", json={
