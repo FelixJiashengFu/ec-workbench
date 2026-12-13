@@ -124,6 +124,17 @@ class LiveRegionMarkupTests(unittest.TestCase):
             self.assertNotEqual(attrs.get("role"), "log", f"#{el_id} must not use role='log'")
             self.assertNotIn("aria-live", attrs, f"#{el_id} must not use aria-live")
 
+    def test_predict_sort_header_and_scaffold_train_hint_markup(self) -> None:
+        self.assertIn("pred-col-prediction", self.parsed.by_id)
+        pred_th = self.parsed.by_id["pred-col-prediction"]
+        self.assertEqual(pred_th["tag"], "th")
+        self.assertEqual(pred_th["attrs"].get("aria-sort"), "none")
+
+        self.assertIn("scaffold-train-hint", self.parsed.by_id)
+        hint = self.parsed.by_id["scaffold-train-hint"]
+        self.assertIn("sr-only", hint["attrs"].get("class", "").split())
+        self.assertEqual(hint["attrs"].get("data-i18n"), "scaffold.send_train_disabled")
+
 
 class LiveRegionWiringTests(unittest.TestCase):
     def test_app_js_wires_announcer_and_guards(self) -> None:
@@ -147,6 +158,15 @@ class LiveRegionWiringTests(unittest.TestCase):
     def test_i18n_js_guards_set_lang_with_mute_during(self) -> None:
         i18n_js = I18N_JS.read_text(encoding="utf-8")
         self.assertIn("window.ZAO_ANNOUNCE.muteDuring", i18n_js)
+
+    def test_app_js_wires_bridge_status_aria_sort_and_aria_disabled(self) -> None:
+        app_js = APP_JS.read_text(encoding="utf-8")
+        self.assertIn("function updateBridgeStatus(", app_js)
+        self.assertIn("function syncTableAriaSort(", app_js)
+        self.assertGreaterEqual(len(re.findall(r"\bupdateBridgeStatus\(", app_js)), 6)
+        self.assertIn('trainBtn.setAttribute("aria-disabled", "true")', app_js)
+        self.assertIn('trainBtn.setAttribute("aria-describedby", "scaffold-train-hint")', app_js)
+        self.assertNotIn("trainBtn.disabled = !hasTargets", app_js)
 
 
 if __name__ == "__main__":

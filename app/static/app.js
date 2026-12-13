@@ -134,6 +134,8 @@
 
   const announceFrames = new WeakMap();
   const savedAriaLive = new WeakMap();
+  const bridgeStatusTimers = new WeakMap();
+  const bridgeStatusCommitted = new WeakMap();
   let muteRestoreFrame = null;
   let muteActiveCount = 0;
 
@@ -215,6 +217,49 @@
     muteDuring,
   };
   window.ZAO_ANNOUNCE = ZAO_ANNOUNCE;
+
+  function updateBridgeStatus(el, text, { announce = true, announceText = null, forceAnnounce = false, delay = 250 } = {}) {
+    if (!el) return;
+    const nextText = text == null ? "" : String(text);
+    const message = (announceText == null ? nextText : String(announceText)).trim();
+    el.textContent = nextText;
+
+    const prevTimer = bridgeStatusTimers.get(el);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      bridgeStatusTimers.delete(el);
+    }
+
+    if (announce === false || muteActiveCount > 0) {
+      bridgeStatusCommitted.set(el, message);
+      return;
+    }
+
+    const committed = bridgeStatusCommitted.get(el);
+    if (!message || (!forceAnnounce && message === committed)) {
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      bridgeStatusTimers.delete(el);
+      if (muteActiveCount > 0) return;
+      bridgeStatusCommitted.set(el, message);
+      ZAO_ANNOUNCE.status(message);
+    }, delay);
+    bridgeStatusTimers.set(el, timer);
+  }
+
+  function syncTableAriaSort(tableOrHead, activeTh, direction = "none") {
+    if (!tableOrHead) return;
+    const ariaSort = direction === "ascending" || direction === "descending" ? direction : "none";
+    tableOrHead.querySelectorAll("thead th").forEach((th) => {
+      if (th === activeTh) {
+        th.setAttribute("aria-sort", ariaSort);
+      } else {
+        th.removeAttribute("aria-sort");
+      }
+    });
+  }
 
   function showToast(msg, type = "success", options = null) {
     const el = $("global-toast");
@@ -3358,12 +3403,33 @@
     return filtered;
   }
 
-  function updatePredictSelectionUi(visibleRows = null) {
+  function getPredictSortAnnouncement(sortMode) {
+    const labelKey =
+      sortMode === "pred_desc"
+        ? "predict.sort_desc"
+        : sortMode === "pred_asc"
+          ? "predict.sort_asc"
+          : "predict.sort_raw";
+    return t("predict.sort_announced", { mode: t(labelKey) });
+  }
+
+  function updatePredictSelectionUi(visibleRows = null, { announce = true, announceSort = false } = {}) {
     const rows = visibleRows || getVisiblePredictRows();
     const selCount = rows.filter((r) => state.predictSelected.has(r.index)).length;
     const metaEl = $("pred-bridge-meta");
     if (metaEl) {
-      metaEl.textContent = t("predict.bridge_meta", { sel: selCount, total: rows.length });
+      const visibleText = t("predict.bridge_meta", { sel: selCount, total: rows.length });
+      const sortMode = $("pred-sort-select")?.value || "raw";
+      const announceText = !rows.length
+        ? t("predict.empty_filtered")
+        : announceSort
+          ? getPredictSortAnnouncement(sortMode)
+          : visibleText;
+      updateBridgeStatus(metaEl, visibleText, {
+        announce,
+        announceText,
+        forceAnnounce: Boolean(announceSort && rows.length),
+      });
     }
     const headerCb = $("pred-select-all");
     if (headerCb) {
@@ -3372,8 +3438,14 @@
     }
   }
 
-  function renderPredictTable() {
+  function renderPredictTable({ announce = true, announceSort = false } = {}) {
     const visibleRows = getVisiblePredictRows();
+    const sortMode = $("pred-sort-select")?.value || "raw";
+    const sortDir = sortMode === "pred_desc" ? "descending" : sortMode === "pred_asc" ? "ascending" : "none";
+    const predTable = $("pred-results")?.querySelector("table");
+    const predTh = $("pred-col-prediction") || predTable?.querySelector("thead th:last-child");
+    syncTableAriaSort(predTable, predTh, sortDir);
+
     const tbody = $("pred-result-tbody");
     if (!visibleRows.length) {
       tbody.innerHTML = `<tr><td colspan="5" class="muted-text" style="text-align:center;padding:16px;">${escapeHtml(t("predict.empty_filtered"))}</td></tr>`;
@@ -3392,7 +3464,7 @@
         })
         .join("");
     }
-    updatePredictSelectionUi(visibleRows);
+    updatePredictSelectionUi(visibleRows, { announce, announceSort });
   }
 
   function renderPredictResults(res, { preserveSelection = false } = {}) {
@@ -3403,7 +3475,7 @@
     $("pred-results").classList.remove("hidden");
     $("dl-pred-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
     $("dl-pred-csv").classList.remove("hidden");
-    renderPredictTable();
+    renderPredictTable({ announce: false });
   }
 
   function sendPredictTo(target) {
@@ -3435,14 +3507,15 @@
     }
   }
 
-  ["pred-sort-select", "pred-filter-exclude-nan"].forEach((id) => {
-    $(id)?.addEventListener("change", () => {
-      if (state.lastPredictResult) renderPredictTable();
-    });
+  $("pred-sort-select")?.addEventListener("change", () => {
+    if (state.lastPredictResult) renderPredictTable({ announce: true, announceSort: true });
+  });
+  $("pred-filter-exclude-nan")?.addEventListener("change", () => {
+    if (state.lastPredictResult) renderPredictTable({ announce: true });
   });
   ["pred-filter-min", "pred-filter-max", "pred-filter-top-n"].forEach((id) => {
     $(id)?.addEventListener("input", () => {
-      if (state.lastPredictResult) renderPredictTable();
+      if (state.lastPredictResult) renderPredictTable({ announce: true });
     });
   });
 
@@ -3675,12 +3748,14 @@
     return val !== undefined && val !== null && String(val).trim() !== "";
   }
 
-  function updateScaffoldSelectionUi(visibleRows = null) {
+  function updateScaffoldSelectionUi(visibleRows = null, { announce = true } = {}) {
     const rows = visibleRows || getVisibleScaffoldRows();
     const selectedRows = rows.filter((r) => state.scaffoldSelected.has(r.index));
     const metaEl = $("scaffold-bridge-meta");
     if (metaEl) {
-      metaEl.textContent = t("scaffold.bridge_meta", { sel: selectedRows.length, total: rows.length });
+      updateBridgeStatus(metaEl, t("scaffold.bridge_meta", { sel: selectedRows.length, total: rows.length }), {
+        announce,
+      });
     }
     const headerCb = $("scaffold-select-all");
     if (headerCb) {
@@ -3688,18 +3763,27 @@
       headerCb.indeterminate = selectedRows.length > 0 && selectedRows.length < rows.length;
     }
     const trainBtn = $("btn-scaffold-to-train");
+    const trainHint = $("scaffold-train-hint");
     if (trainBtn) {
       const hasTargets = selectedRows.some((r) => hasNonEmptyTarget(r.target));
-      trainBtn.disabled = !hasTargets;
+      const disabledReason = t("scaffold.send_train_disabled");
+      if (trainHint) {
+        trainHint.textContent = disabledReason;
+      }
+      trainBtn.disabled = false;
       if (!hasTargets) {
-        trainBtn.title = t("scaffold.send_train_disabled");
+        trainBtn.setAttribute("aria-disabled", "true");
+        if (trainHint) trainBtn.setAttribute("aria-describedby", "scaffold-train-hint");
+        trainBtn.title = disabledReason;
       } else {
+        trainBtn.removeAttribute("aria-disabled");
+        trainBtn.removeAttribute("aria-describedby");
         trainBtn.removeAttribute("title");
       }
     }
   }
 
-  function renderScaffoldTable() {
+  function renderScaffoldTable({ announce = true } = {}) {
     const res = state.lastScaffoldResult;
     if (!res) return;
     const hasTargetCol = Boolean(res.target_col);
@@ -3726,7 +3810,7 @@
         </tr>`;
       })
       .join("");
-    updateScaffoldSelectionUi(visibleRows);
+    updateScaffoldSelectionUi(visibleRows, { announce });
   }
 
   function renderScaffoldResults(res, { preserveSelection = false } = {}) {
@@ -3767,10 +3851,14 @@
       )
       .join("");
 
-    renderScaffoldTable();
+    renderScaffoldTable({ announce: false });
   }
 
   function sendScaffoldTo(target) {
+    if (target === "train" && $("btn-scaffold-to-train")?.getAttribute("aria-disabled") === "true") {
+      showToast(t("scaffold.send_train_disabled"), "error");
+      return;
+    }
     const visibleRows = getVisibleScaffoldRows();
     const selected = visibleRows.filter((r) => state.scaffoldSelected.has(r.index) && r.smiles);
     if (!selected.length) {
@@ -3779,6 +3867,10 @@
     }
     const splitVal = $("scaffold-split-filter")?.value || "";
     if (target === "train") {
+      if (!selected.some((r) => hasNonEmptyTarget(r.target))) {
+        showToast(t("scaffold.send_train_disabled"), "error");
+        return;
+      }
       handoffToPanel("train", {
         molecules: selected.map((r) => ({ name: r.name, smiles: r.smiles, target: r.target })),
         targetCol: state.lastScaffoldResult?.target_col || "target",
@@ -4134,14 +4226,14 @@
       .join("");
   }
 
-  function updateEgmofLinkerSelectionUi() {
+  function updateEgmofLinkerSelectionUi({ announce = true } = {}) {
     const linkers = state.egmofExtracted?.linkers || [];
     const onlyEligible = Boolean($("egmof-only-eligible")?.checked);
     const pool = onlyEligible ? linkers.filter((item) => item.inspection?.eligible) : linkers;
     const selInPool = pool.filter((item) => state.egmofLinkerSelected.has(item.index)).length;
     const metaEl = $("egmof-linker-bridge-meta");
     if (metaEl) {
-      metaEl.textContent = t("egmof.bridge_meta_sel", { sel: selInPool, total: pool.length });
+      updateBridgeStatus(metaEl, t("egmof.bridge_meta_sel", { sel: selInPool, total: pool.length }), { announce });
     }
     const headerCb = $("egmof-select-all-linkers");
     if (headerCb) {
@@ -4151,12 +4243,12 @@
     }
   }
 
-  function syncEgmofLinkerCheckboxes() {
+  function syncEgmofLinkerCheckboxes({ announce = true } = {}) {
     document.querySelectorAll(".egmof-linker-card-check, .egmof-linker-check").forEach((cb) => {
       const idx = Number(cb.dataset.linkerIdx);
       cb.checked = state.egmofLinkerSelected.has(idx);
     });
-    updateEgmofLinkerSelectionUi();
+    updateEgmofLinkerSelectionUi({ announce });
   }
 
   function renderEgmofExtraction(data, metrics = null, mofCsvName = null, { preserveSelection = false } = {}) {
@@ -4264,7 +4356,7 @@
         </tr>`;
       })
       .join("");
-    updateEgmofLinkerSelectionUi();
+    updateEgmofLinkerSelectionUi({ announce: false });
   }
 
   async function runExtractLinkers(metrics = null, mofCsvName = null) {
@@ -5244,7 +5336,7 @@
   $("cluster-pick-grid").addEventListener("click", handleMoleculeCardAction);
   $("cluster-list").addEventListener("click", handleMoleculeCardAction);
 
-  function updateSearchBridgeBar() {
+  function updateSearchBridgeBar({ announce = true } = {}) {
     const hits = state.lastSearchResult?.hits || [];
     const searchBridge = $("search-bridge-bar");
     if (!searchBridge) return;
@@ -5253,7 +5345,9 @@
     if (hasHits) {
       const selCount = hits.filter((h, i) => h.smiles && state.searchSelected.has(i)).length;
       const totalValid = hits.filter((h) => h.smiles).length;
-      $("search-bridge-meta").textContent = t("search.bridge_meta_sel", { sel: selCount, total: totalValid });
+      updateBridgeStatus($("search-bridge-meta"), t("search.bridge_meta_sel", { sel: selCount, total: totalValid }), {
+        announce,
+      });
     }
   }
 
@@ -5272,7 +5366,7 @@
         <div class="muted-text" style="margin-top:4px;">${escapeHtml(t("search.result_summary", { lib: res.library, size: res.library_size, returned: res.returned }))}</div>
       </div>`;
     $("search-result-meta").textContent = res.top_score !== null ? t("search.top_score", { score: fmtScore(res.top_score) }) : "";
-    updateSearchBridgeBar();
+    updateSearchBridgeBar({ announce: false });
     $("search-hit-grid").innerHTML = hits.length
       ? hits
           .map((h, i) =>
@@ -5652,7 +5746,7 @@
       .map(({ p }) => ({ name: p.name, smiles: p.smiles }));
   }
 
-  function updateClusterBridgeBar() {
+  function updateClusterBridgeBar({ announce = true } = {}) {
     const res = state.lastClusterResult;
     const bar = $("cluster-bridge-bar");
     if (!bar || !res) return;
@@ -5661,10 +5755,11 @@
     const totalMols = getClusterBridgeMolecules(src, { onlySelected: false });
     $("cluster-bridge-src-picked").classList.toggle("active", src === "picked");
     $("cluster-bridge-src-reps").classList.toggle("active", src === "reps");
-    $("cluster-bridge-meta").textContent =
+    const statusText =
       src === "reps"
         ? t("cluster.bridge_meta_reps_sel", { sel: selMols.length, total: totalMols.length })
         : t("cluster.bridge_meta_picked_sel", { sel: selMols.length, total: totalMols.length });
+    updateBridgeStatus($("cluster-bridge-meta"), statusText, { announce });
   }
 
   $("cluster-bridge-src-picked").addEventListener("click", () => {
@@ -5769,7 +5864,7 @@
     $("res-cl-sil").title = res.silhouette === null ? t("cluster.sil_na_title") : t("cluster.sil_ok_title");
     $("res-cl-spread").textContent = res.pick_spread?.min_distance === null ? "-" : res.pick_spread.min_distance.toFixed(3);
 
-    updateClusterBridgeBar();
+    updateClusterBridgeBar({ announce: false });
     renderClusterScatter(res);
 
     $("cluster-list").innerHTML = res.clusters
