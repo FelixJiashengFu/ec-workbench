@@ -33,6 +33,7 @@
     lastTrainStatus: null,
     lastTrainResult: null,
     lastPredictResult: null,
+    encodeSelected: new Set(),
     predictSelected: new Set(),
     predictPage: 1,
     predictFilterTimer: null,
@@ -302,6 +303,137 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   }
+
+  // ---------------------------------------------------------------------------
+  // Shared Client-Side CSV Export (RFC 4180 + Formula Neutralization) & Clipboard
+  // ---------------------------------------------------------------------------
+
+  const CSV_NUMERIC_STR_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+  const CSV_FORMULA_LEADING_RE = /^[=+\-@\t\r]/;
+  const CSV_FORMULA_STRIPPED_RE = /^[=+\-@]/;
+
+  function sanitizeCsvCell(value) {
+    if (value === null || value === undefined) return "";
+    if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
+    if (typeof value === "boolean") return String(value);
+    const text = String(value);
+    if (!text || CSV_NUMERIC_STR_RE.test(text)) return text;
+    if (CSV_FORMULA_LEADING_RE.test(text)) return `'${text}`;
+    const trimmed = text.trimStart();
+    if (trimmed && CSV_FORMULA_STRIPPED_RE.test(trimmed)) return `'${text}`;
+    return text;
+  }
+
+  function formatCsvCell(value) {
+    const safe = sanitizeCsvCell(value);
+    if (/[",\r\n]/.test(safe)) {
+      return `"${safe.replace(/"/g, '""')}"`;
+    }
+    return safe;
+  }
+
+  function buildCsvContent(headers, rows) {
+    const lines = [headers.map(formatCsvCell).join(",")];
+    rows.forEach((row) => {
+      lines.push(row.map(formatCsvCell).join(","));
+    });
+    return `${lines.join("\r\n")}\r\n`;
+  }
+
+  function exportRowsToCsv({ filename, headers, rows }) {
+    if (!rows || !rows.length) {
+      showToast(t("handoff.toast_none_selected"), "error");
+      return false;
+    }
+    const csvText = buildCsvContent(headers, rows);
+    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(t("export.csv_done", { n: rows.length, file: filename }), "success");
+    return true;
+  }
+
+  function fallbackCopyText(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.top = "0";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try {
+      ok = Boolean(document.execCommand("copy"));
+    } catch (_) {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {
+        // Fall back to hidden textarea on non-secure origins or denied permissions.
+      }
+    }
+    return fallbackCopyText(text);
+  }
+
+  async function copySmilesList(smilesList) {
+    const valid = (smilesList || []).map((s) => String(s ?? "").trim()).filter(Boolean);
+    if (!valid.length) {
+      showToast(t("handoff.toast_none_selected"), "error");
+      return false;
+    }
+    const ok = await copyTextToClipboard(valid.join("\n"));
+    if (ok) {
+      showToast(t("export.copy_smiles_done", { n: valid.length }), "success");
+    } else {
+      showToast(t("export.copy_failed"), "error");
+    }
+    return ok;
+  }
+
+  const COPY_ICON_SVG =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+
+  function renderSmilesCell(smiles) {
+    const smi = String(smiles ?? "");
+    if (!smi) {
+      return '<td class="mono-cell">-</td>';
+    }
+    const esc = escapeHtml(smi);
+    return `<td class="mono-cell smiles-cell" title="${esc}"><div class="smiles-cell-inner"><span class="smiles-text">${esc}</span><button type="button" class="smiles-copy-btn" data-copy-smiles="${esc}" aria-label="${escapeHtml(t("export.copy_single_aria", { smiles: smi }))}" title="${escapeHtml(t("export.copy_single_title"))}">${COPY_ICON_SVG}</button></div></td>`;
+  }
+
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest(".smiles-copy-btn[data-copy-smiles]");
+    if (!btn) return;
+    const smi = btn.dataset.copySmiles || "";
+    if (!smi) return;
+    copyTextToClipboard(smi).then((ok) => {
+      if (ok) {
+        showToast(t("export.copy_single_done"), "success");
+      } else {
+        showToast(t("export.copy_failed"), "error");
+      }
+    });
+  });
 
   function syncToggleGroupPressed(container, selector, isPressedFn) {
     if (!container) return;
@@ -2976,28 +3108,64 @@
 
   const ENCODE_PAGE_SIZE = 100;
 
-  function renderEncodeTablePage() {
+  function getVisibleEncodeRows() {
     const rows = state.lastEncodeResult?.rows || [];
+    const statusFilter = $("encode-status-filter")?.value || "all";
+    const query = ($("encode-search-input")?.value || "").trim().toLowerCase();
+    return rows.filter((r) => {
+      if (statusFilter === "valid" && !r.ok) return false;
+      if (statusFilter === "nan" && r.ok) return false;
+      if (query) {
+        const name = String(r.name ?? "").toLowerCase();
+        const smiles = String(r.smiles ?? "").toLowerCase();
+        if (!name.includes(query) && !smiles.includes(query)) return false;
+      }
+      return true;
+    });
+  }
+
+  function updateEncodeSelectionUi(visibleRows = null) {
+    const rows = visibleRows || getVisibleEncodeRows();
+    const selCount = rows.filter((r) => state.encodeSelected.has(r.index)).length;
+    const metaEl = $("encode-selection-meta");
+    if (metaEl) {
+      metaEl.textContent = t("encode.selection_meta", { sel: selCount, total: rows.length });
+    }
+    const headerCb = $("encode-select-all");
+    if (headerCb) {
+      headerCb.checked = rows.length > 0 && selCount === rows.length;
+      headerCb.indeterminate = selCount > 0 && selCount < rows.length;
+    }
+  }
+
+  function renderEncodeTablePage() {
+    const rows = getVisibleEncodeRows();
     const total = rows.length;
     const totalPages = Math.max(1, Math.ceil(total / ENCODE_PAGE_SIZE));
     state.encodePage = Math.max(1, Math.min(state.encodePage, totalPages));
     const start = (state.encodePage - 1) * ENCODE_PAGE_SIZE;
     const slice = rows.slice(start, start + ENCODE_PAGE_SIZE);
 
-    $("encode-result-tbody").innerHTML = slice
-      .map((r) => {
-        const st = r.ok ? `<span class="badge badge-ok">${escapeHtml(t("common.success"))}</span>` : `<span class="badge badge-err">NaN</span>`;
-        const prev = r.preview.length ? r.preview.join(", ") : "-";
-        return `<tr>
-          <td>${r.index + 1}</td>
-          <td>${escapeHtml(r.name)}</td>
-          <td class="mono-cell" title="${escapeHtml(r.smiles)}">${escapeHtml(r.smiles)}</td>
-          <td>${st}</td>
-          <td class="mono-cell">${r.norm ?? "-"}</td>
-          <td class="mono-cell">${escapeHtml(prev)}</td>
-        </tr>`;
-      })
-      .join("");
+    if (!slice.length) {
+      $("encode-result-tbody").innerHTML = `<tr><td colspan="7" class="muted-text" style="text-align:center;padding:16px;">${escapeHtml(t("encode.empty_filtered"))}</td></tr>`;
+    } else {
+      $("encode-result-tbody").innerHTML = slice
+        .map((r) => {
+          const checked = state.encodeSelected.has(r.index) ? " checked" : "";
+          const st = r.ok ? `<span class="badge badge-ok">${escapeHtml(t("common.success"))}</span>` : `<span class="badge badge-err">NaN</span>`;
+          const prev = r.preview.length ? r.preview.join(", ") : "-";
+          return `<tr>
+            <td class="col-check"><input type="checkbox" class="encode-row-check" data-idx="${r.index}" aria-label="${escapeHtml(t("encode.select_row_aria", { name: r.name }))}"${checked} /></td>
+            <td>${r.index + 1}</td>
+            <td>${escapeHtml(r.name)}</td>
+            ${renderSmilesCell(r.smiles)}
+            <td>${st}</td>
+            <td class="mono-cell">${r.norm ?? "-"}</td>
+            <td class="mono-cell">${escapeHtml(prev)}</td>
+          </tr>`;
+        })
+        .join("");
+    }
 
     const bar = $("encode-pagination");
     if (bar) {
@@ -3010,7 +3178,86 @@
       $("btn-encode-prev").disabled = state.encodePage <= 1;
       $("btn-encode-next").disabled = state.encodePage >= totalPages;
     }
+    updateEncodeSelectionUi(rows);
   }
+
+  $("encode-status-filter")?.addEventListener("change", () => {
+    state.encodePage = 1;
+    if (state.lastEncodeResult) renderEncodeTablePage();
+  });
+
+  $("encode-search-input")?.addEventListener("input", () => {
+    state.encodePage = 1;
+    if (state.lastEncodeResult) renderEncodeTablePage();
+  });
+
+  $("encode-result-tbody")?.addEventListener("change", (e) => {
+    const cb = e.target.closest(".encode-row-check");
+    if (!cb) return;
+    const idx = Number(cb.dataset.idx);
+    if (cb.checked) state.encodeSelected.add(idx);
+    else state.encodeSelected.delete(idx);
+    updateEncodeSelectionUi();
+  });
+
+  $("encode-select-all")?.addEventListener("change", (e) => {
+    const checked = e.target.checked;
+    getVisibleEncodeRows().forEach((r) => {
+      if (checked) state.encodeSelected.add(r.index);
+      else state.encodeSelected.delete(r.index);
+    });
+    renderEncodeTablePage();
+  });
+
+  $("btn-encode-select-all")?.addEventListener("click", () => {
+    getVisibleEncodeRows().forEach((r) => state.encodeSelected.add(r.index));
+    renderEncodeTablePage();
+  });
+
+  $("btn-encode-clear")?.addEventListener("click", () => {
+    state.encodeSelected.clear();
+    renderEncodeTablePage();
+  });
+
+  function getSelectedEncodeRows() {
+    return getVisibleEncodeRows().filter((r) => state.encodeSelected.has(r.index));
+  }
+
+  $("btn-encode-export-csv")?.addEventListener("click", () => {
+    const selected = getSelectedEncodeRows();
+    const stem = (state.lastEncodeResult?.output_npy_name || "encode").replace(/\.npy$/i, "");
+    exportRowsToCsv({
+      filename: `${stem}_selected.csv`,
+      headers: ["index", "name", "smiles", "status", "l2_norm", "preview"],
+      rows: selected.map((r) => [
+        r.index + 1,
+        r.name ?? "",
+        r.smiles ?? "",
+        r.ok ? "OK" : "NaN",
+        r.norm ?? "",
+        Array.isArray(r.preview) ? r.preview.join(", ") : "",
+      ]),
+    });
+  });
+
+  $("btn-encode-copy-smiles")?.addEventListener("click", () => {
+    const selected = getSelectedEncodeRows();
+    copySmilesList(selected.map((r) => r.smiles));
+  });
+
+  function sendEncodeSelectedTo(target) {
+    const selected = getSelectedEncodeRows().filter((r) => r.smiles);
+    if (!selected.length) {
+      showToast(t("handoff.toast_none_selected"), "error");
+      return;
+    }
+    handoffToPanel(target, {
+      molecules: selected.map((r) => ({ name: r.name, smiles: r.smiles })),
+    });
+  }
+
+  $("btn-encode-to-predict")?.addEventListener("click", () => sendEncodeSelectedTo("predict"));
+  $("btn-encode-to-scaffold")?.addEventListener("click", () => sendEncodeSelectedTo("scaffold"));
 
   $("btn-encode-prev")?.addEventListener("click", () => {
     if (state.encodePage > 1) {
@@ -3020,7 +3267,7 @@
   });
 
   $("btn-encode-next")?.addEventListener("click", () => {
-    const total = state.lastEncodeResult?.rows?.length || 0;
+    const total = getVisibleEncodeRows().length;
     const totalPages = Math.max(1, Math.ceil(total / ENCODE_PAGE_SIZE));
     if (state.encodePage < totalPages) {
       state.encodePage += 1;
@@ -3028,7 +3275,7 @@
     }
   });
 
-  function renderEncodeResults(res, { resetPage = true, refreshLibraries = true } = {}) {
+  function renderEncodeResults(res, { resetPage = true, refreshLibraries = true, preserveSelection = false } = {}) {
     $("encode-results").classList.remove("hidden");
     $("res-enc-valid").textContent = `${res.valid_count} / ${res.total_count}`;
     $("res-enc-dim").textContent = String(res.dim);
@@ -3039,6 +3286,13 @@
     $("dl-enc-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
 
     state.lastEncodeResult = res;
+    if (!preserveSelection) {
+      state.encodeSelected = new Set((res.rows || []).map((r) => r.index));
+      const statusEl = $("encode-status-filter");
+      if (statusEl) statusEl.value = "all";
+      const searchEl = $("encode-search-input");
+      if (searchEl) searchEl.value = "";
+    }
     if (resetPage) state.encodePage = 1;
     const stem = (res.output_npy_name || "").replace(/\.npy$/i, "");
     const bridgeBar = $("encode-bridge-bar");
@@ -3743,7 +3997,7 @@
             <td class="col-check"><input type="checkbox" class="pred-row-check" data-idx="${r.index}" aria-label="${escapeHtml(t("predict.select_row_aria", { name: r.name }))}"${checked} /></td>
             <td>${r.index + 1}</td>
             <td>${escapeHtml(r.name)}</td>
-            <td class="mono-cell">${escapeHtml(r.smiles)}</td>
+            ${renderSmilesCell(r.smiles)}
             <td class="mono-cell"><strong>${predTxt}</strong></td>
           </tr>`;
         })
@@ -3905,13 +4159,31 @@
 
   $("btn-pred-clear").addEventListener("click", () => {
     const visibleRows = getVisiblePredictRows();
-    for (let i = 0; i < visibleRows.length; i++) {
-      state.predictSelected.delete(visibleRows[i].index);
-    }
+    state.predictSelected.clear();
     $("pred-result-tbody").querySelectorAll(".pred-row-check").forEach((cb) => {
       cb.checked = false;
     });
     updatePredictSelectionUi(visibleRows);
+  });
+
+  $("btn-pred-export-csv")?.addEventListener("click", () => {
+    const selected = getVisiblePredictRows().filter((r) => state.predictSelected.has(r.index));
+    const baseName = (state.lastPredictResult?.output_csv_name || "predict.csv").replace(/\.csv$/i, "");
+    exportRowsToCsv({
+      filename: `${baseName}_selected.csv`,
+      headers: ["index", "name", "smiles", "prediction"],
+      rows: selected.map((r) => [
+        r.index + 1,
+        r.name ?? "",
+        r.smiles ?? "",
+        isPredictNaN(r.prediction) ? "NaN" : r.prediction,
+      ]),
+    });
+  });
+
+  $("btn-pred-copy-smiles")?.addEventListener("click", () => {
+    const selected = getVisiblePredictRows().filter((r) => state.predictSelected.has(r.index));
+    copySmilesList(selected.map((r) => r.smiles));
   });
 
   $("btn-pred-to-encode").addEventListener("click", () => sendPredictTo("encode"));
@@ -4193,7 +4465,7 @@
           <td class="col-check"><input type="checkbox" class="scaffold-row-check" data-idx="${r.index}" aria-label="${escapeHtml(t("scaffold.select_row_aria", { name: r.name }))}"${checked} /></td>
           <td>${r.index + 1}</td>
           <td>${escapeHtml(r.name)}</td>
-          <td class="mono-cell">${escapeHtml(r.smiles)}</td>
+          ${renderSmilesCell(r.smiles)}
           <td class="mono-cell">${escapeHtml(tx(r.scaffold))}</td>
           <td><span class="badge badge-ok">${escapeHtml(r.split)}</span></td>
           ${targetCell}
@@ -4351,13 +4623,35 @@
 
   $("btn-scaffold-clear").addEventListener("click", () => {
     const visibleRows = getVisibleScaffoldRows();
-    for (let i = 0; i < visibleRows.length; i++) {
-      state.scaffoldSelected.delete(visibleRows[i].index);
-    }
+    state.scaffoldSelected.clear();
     $("scaffold-result-tbody").querySelectorAll(".scaffold-row-check").forEach((cb) => {
       cb.checked = false;
     });
     updateScaffoldSelectionUi(visibleRows);
+  });
+
+  $("btn-scaffold-export-csv")?.addEventListener("click", () => {
+    const res = state.lastScaffoldResult;
+    const selected = getVisibleScaffoldRows().filter((r) => state.scaffoldSelected.has(r.index));
+    const hasTargetCol = Boolean(res?.target_col);
+    const headers = hasTargetCol
+      ? ["index", "name", "smiles", "scaffold", "split", res.target_col]
+      : ["index", "name", "smiles", "scaffold", "split"];
+    const baseName = (res?.output_csv_name || "scaffold.csv").replace(/\.csv$/i, "");
+    exportRowsToCsv({
+      filename: `${baseName}_selected.csv`,
+      headers,
+      rows: selected.map((r) => {
+        const row = [r.index + 1, r.name ?? "", r.smiles ?? "", r.scaffold ?? "", r.split ?? ""];
+        if (hasTargetCol) row.push(hasNonEmptyTarget(r.target) ? r.target : "");
+        return row;
+      }),
+    });
+  });
+
+  $("btn-scaffold-copy-smiles")?.addEventListener("click", () => {
+    const selected = getVisibleScaffoldRows().filter((r) => state.scaffoldSelected.has(r.index));
+    copySmilesList(selected.map((r) => r.smiles));
   });
 
   $("btn-scaffold-to-train").addEventListener("click", () => sendScaffoldTo("train"));
@@ -4672,10 +4966,14 @@
       .join("");
   }
 
-  function updateEgmofLinkerSelectionUi({ announce = true } = {}) {
+  function getActiveEgmofLinkerPool() {
     const linkers = state.egmofExtracted?.linkers || [];
     const onlyEligible = Boolean($("egmof-only-eligible")?.checked);
-    const pool = onlyEligible ? linkers.filter((item) => item.inspection?.eligible) : linkers;
+    return onlyEligible ? linkers.filter((item) => item.inspection?.eligible) : linkers;
+  }
+
+  function updateEgmofLinkerSelectionUi({ announce = true } = {}) {
+    const pool = getActiveEgmofLinkerPool();
     const selInPool = pool.filter((item) => state.egmofLinkerSelected.has(item.index)).length;
     const metaEl = $("egmof-linker-bridge-meta");
     if (metaEl) {
@@ -4683,16 +4981,33 @@
     }
     const headerCb = $("egmof-select-all-linkers");
     if (headerCb) {
-      const selAll = linkers.filter((item) => state.egmofLinkerSelected.has(item.index)).length;
-      headerCb.checked = linkers.length > 0 && selAll === linkers.length;
-      headerCb.indeterminate = selAll > 0 && selAll < linkers.length;
+      headerCb.disabled = pool.length === 0;
+      headerCb.checked = pool.length > 0 && selInPool === pool.length;
+      headerCb.indeterminate = selInPool > 0 && selInPool < pool.length;
     }
   }
 
   function syncEgmofLinkerCheckboxes({ announce = true } = {}) {
+    const linkers = state.egmofExtracted?.linkers || [];
+    const onlyEligible = Boolean($("egmof-only-eligible")?.checked);
+    const eligibleByIdx = new Map(linkers.map((item) => [item.index, Boolean(item.inspection?.eligible)]));
+    if (onlyEligible) {
+      linkers.forEach((item) => {
+        if (!item.inspection?.eligible) {
+          state.egmofLinkerSelected.delete(item.index);
+        }
+      });
+    }
     document.querySelectorAll(".egmof-linker-card-check, .egmof-linker-check").forEach((cb) => {
       const idx = Number(cb.dataset.linkerIdx);
-      cb.checked = state.egmofLinkerSelected.has(idx);
+      const isIneligible = !eligibleByIdx.get(idx);
+      const disabled = onlyEligible && isIneligible;
+      cb.disabled = disabled;
+      cb.checked = !disabled && state.egmofLinkerSelected.has(idx);
+      const container = cb.closest(".mol-card, tr");
+      if (container) {
+        container.classList.toggle("is-ineligible-dimmed", disabled);
+      }
     });
     updateEgmofLinkerSelectionUi({ announce });
   }
@@ -4703,7 +5018,7 @@
 
     const linkers = data.linkers || [];
     if (!preserveSelection) {
-      state.egmofLinkerSelected = new Set(linkers.map((item) => item.index));
+      state.egmofLinkerSelected = new Set(getActiveEgmofLinkerPool().map((item) => item.index));
     }
     const sum = data.summary || {};
     $("egmof-linker-empty").classList.toggle("hidden", linkers.length > 0);
@@ -4789,20 +5104,20 @@
             })
           : "-";
         const checked = state.egmofLinkerSelected.has(item.index) ? " checked" : "";
-        return `<tr>
+        return `<tr data-eligible="${insp.eligible ? "true" : "false"}">
           <td class="col-check"><input type="checkbox" class="egmof-linker-check" data-linker-idx="${item.index}" aria-label="${escapeHtml(t("egmof.select_linker_aria", { name: item.linker_id }))}"${checked} /></td>
           <td>${item.index + 1}</td>
           <td><strong>${escapeHtml(item.linker_id)}</strong></td>
           <td>${srcLabel}</td>
           <td>${item.cn}</td>
           <td class="mono-cell">${escapeHtml(item.caps_applied || "-")} ${capConfidenceBadge(item)}</td>
-          <td class="mono-cell" title="${escapeHtml(item.capped_smiles)}">${escapeHtml(item.capped_smiles)}</td>
+          ${renderSmilesCell(item.capped_smiles)}
           <td class="mono-cell" title="${escapeHtml(provTxt)}">${escapeHtml(provTxt)}</td>
           <td>${zaoLabel}</td>
         </tr>`;
       })
       .join("");
-    updateEgmofLinkerSelectionUi({ announce: false });
+    syncEgmofLinkerCheckboxes({ announce: false });
   }
 
   async function runExtractLinkers(metrics = null, mofCsvName = null) {
@@ -5324,7 +5639,7 @@
 
   function handleEgmofLinkerCheckChange(e) {
     const cb = e.target.closest(".egmof-linker-card-check, .egmof-linker-check");
-    if (!cb) return;
+    if (!cb || cb.disabled) return;
     const idx = Number(cb.dataset.linkerIdx);
     if (cb.checked) state.egmofLinkerSelected.add(idx);
     else state.egmofLinkerSelected.delete(idx);
@@ -5333,24 +5648,50 @@
 
   $("egmof-linker-grid").addEventListener("change", handleEgmofLinkerCheckChange);
   $("egmof-linker-tbody").addEventListener("change", handleEgmofLinkerCheckChange);
-  $("egmof-only-eligible").addEventListener("change", () => updateEgmofLinkerSelectionUi());
+  $("egmof-only-eligible").addEventListener("change", () => syncEgmofLinkerCheckboxes());
   $("egmof-select-all-linkers").addEventListener("change", (e) => {
-    const linkers = state.egmofExtracted?.linkers || [];
+    const pool = getActiveEgmofLinkerPool();
     if (e.target.checked) {
-      state.egmofLinkerSelected = new Set(linkers.map((item) => item.index));
+      state.egmofLinkerSelected = new Set(pool.map((item) => item.index));
     } else {
       state.egmofLinkerSelected.clear();
     }
     syncEgmofLinkerCheckboxes();
   });
   $("btn-egmof-linker-select-all").addEventListener("click", () => {
-    const linkers = state.egmofExtracted?.linkers || [];
-    state.egmofLinkerSelected = new Set(linkers.map((item) => item.index));
+    const pool = getActiveEgmofLinkerPool();
+    state.egmofLinkerSelected = new Set(pool.map((item) => item.index));
     syncEgmofLinkerCheckboxes();
   });
   $("btn-egmof-linker-clear").addEventListener("click", () => {
     state.egmofLinkerSelected.clear();
     syncEgmofLinkerCheckboxes();
+  });
+
+  $("btn-egmof-export-csv")?.addEventListener("click", () => {
+    const selected = getActiveEgmofLinkerPool().filter((item) => state.egmofLinkerSelected.has(item.index));
+    const baseName = (state.egmofExtracted?.output_linkers_csv_name || "egmof_linkers.csv").replace(/\.csv$/i, "");
+    exportRowsToCsv({
+      filename: `${baseName}_selected.csv`,
+      headers: ["index", "linker_id", "source_type", "cn", "caps_applied", "capped_smiles", "mof_count", "mw", "zao_eligible", "zao_reason"],
+      rows: selected.map((item) => [
+        item.index + 1,
+        item.linker_id ?? "",
+        item.is_novel ? "novel" : "known",
+        item.cn ?? "",
+        item.caps_applied ?? "",
+        item.capped_smiles ?? "",
+        item.mof_count ?? "",
+        item.inspection?.mw ?? "",
+        item.inspection?.eligible ? "true" : "false",
+        item.inspection?.reason ?? "",
+      ]),
+    });
+  });
+
+  $("btn-egmof-copy-smiles")?.addEventListener("click", () => {
+    const selected = getActiveEgmofLinkerPool().filter((item) => state.egmofLinkerSelected.has(item.index));
+    copySmilesList(selected.map((item) => item.capped_smiles));
   });
 
   $("btn-send-zao-encode").addEventListener("click", () => sendLinkersToZao("encode"));
@@ -5891,6 +6232,23 @@
     });
   }
 
+  $("btn-search-export-csv")?.addEventListener("click", () => {
+    const hits = state.lastSearchResult?.hits || [];
+    const selected = hits.filter((h, i) => h.smiles && state.searchSelected.has(i));
+    const baseName = (state.lastSearchResult?.output_csv_name || "search_hits.csv").replace(/\.csv$/i, "");
+    exportRowsToCsv({
+      filename: `${baseName}_selected.csv`,
+      headers: ["rank", "index", "name", "smiles", "score"],
+      rows: selected.map((h) => [h.rank ?? "", h.index ?? "", h.name ?? "", h.smiles ?? "", h.score ?? ""]),
+    });
+  });
+
+  $("btn-search-copy-smiles")?.addEventListener("click", () => {
+    const hits = state.lastSearchResult?.hits || [];
+    const selected = hits.filter((h, i) => h.smiles && state.searchSelected.has(i));
+    copySmilesList(selected.map((h) => h.smiles));
+  });
+
   $("btn-search-to-predict").addEventListener("click", () => sendSearchHitsTo("predict"));
   $("btn-search-to-encode").addEventListener("click", () => sendSearchHitsTo("encode"));
   $("btn-search-to-scaffold").addEventListener("click", () => sendSearchHitsTo("scaffold"));
@@ -6302,6 +6660,40 @@
           : undefined,
     });
   }
+
+  $("btn-cluster-export-csv")?.addEventListener("click", () => {
+    const res = state.lastClusterResult;
+    const src = state.clusterBridgeSource || "picked";
+    const baseName = (res?.output_csv_name || "cluster.csv").replace(/\.csv$/i, "");
+    if (src === "reps") {
+      const selected = (res?.clusters || []).filter((c, idx) => c.representative?.smiles && state.clusterRepsSelected.has(idx));
+      exportRowsToCsv({
+        filename: `${baseName}_reps_selected.csv`,
+        headers: ["cluster", "size", "share", "mean_similarity", "name", "smiles"],
+        rows: selected.map((c) => [
+          c.id,
+          c.size ?? "",
+          c.share ?? "",
+          c.mean_similarity ?? "",
+          c.representative.name ?? "",
+          c.representative.smiles ?? "",
+        ]),
+      });
+    } else {
+      const selected = (res?.picked || []).filter((p, idx) => p?.smiles && state.clusterPickedSelected.has(idx));
+      exportRowsToCsv({
+        filename: `${baseName}_picked_selected.csv`,
+        headers: ["rank", "index", "cluster", "name", "smiles"],
+        rows: selected.map((p) => [p.rank ?? "", p.index ?? "", p.cluster ?? "", p.name ?? "", p.smiles ?? ""]),
+      });
+    }
+  });
+
+  $("btn-cluster-copy-smiles")?.addEventListener("click", () => {
+    const src = state.clusterBridgeSource || "picked";
+    const molecules = getClusterBridgeMolecules(src, { onlySelected: true });
+    copySmilesList(molecules.map((m) => m.smiles));
+  });
 
   $("btn-cluster-to-predict").addEventListener("click", () => sendClusterMoleculesTo("predict"));
   $("btn-cluster-to-encode").addEventListener("click", () => sendClusterMoleculesTo("encode"));
@@ -7265,7 +7657,7 @@
         $("inspect-grid").innerHTML = `<div class="empty-state">${escapeHtml(t("encode.inspect_empty"))}</div>`;
       }
       if (state.lastEncodeResult) {
-        renderEncodeResults(state.lastEncodeResult, { resetPage: false, refreshLibraries: false });
+        renderEncodeResults(state.lastEncodeResult, { resetPage: false, refreshLibraries: false, preserveSelection: true });
       }
     } else if (panelId === "panel-train") {
       renderTrainRecommendations();
