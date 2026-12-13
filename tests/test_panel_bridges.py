@@ -47,6 +47,10 @@ class PanelBridgeStaticTests(unittest.TestCase):
             "btn-pred-to-scaffold",
             "btn-pred-to-cluster",
             "btn-pred-to-search",
+            "pred-pagination",
+            "btn-pred-prev",
+            "pred-page-info",
+            "btn-pred-next",
             "scaffold-csv-target-col",
             "scaffold-bridge-bar",
             "scaffold-bridge-meta",
@@ -58,6 +62,10 @@ class PanelBridgeStaticTests(unittest.TestCase):
             "btn-scaffold-to-train",
             "btn-scaffold-to-predict",
             "btn-scaffold-to-encode",
+            "scaffold-pagination",
+            "btn-scaffold-prev",
+            "scaffold-page-info",
+            "btn-scaffold-next",
             "egmof-select-all-linkers",
             "egmof-linker-bridge-meta",
             "btn-egmof-linker-select-all",
@@ -708,6 +716,149 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(self.page.locator("#a11y-status-announcer")).to_have_text("1 of 2 linker(s) selected")
         self.page.locator("#btn-egmof-linker-select-all").click()
         expect(self.page.locator("#a11y-status-announcer")).to_have_text("2 of 2 linker(s) selected")
+    def test_predict_and_scaffold_pagination_and_in_place_selection(self):
+        n_rows = 250
+        pred_rows = [
+            {
+                "index": i,
+                "name": f"PredMol_{i + 1:03d}",
+                "smiles": "CCO" if i % 2 == 0 else "c1ccccc1",
+                "prediction": round(5.0 - i * 0.01, 4),
+            }
+            for i in range(n_rows)
+        ]
+        scaf_rows = [
+            {
+                "index": i,
+                "name": f"ScafMol_{i + 1:03d}",
+                "smiles": "c1ccccc1" if i % 2 == 0 else "CCO",
+                "scaffold": "c1ccccc1" if i % 2 == 0 else "(Acyclic)",
+                "split": "Train" if i < 160 else "Test",
+                "target": "-1.25" if i == 240 else "",
+            }
+            for i in range(n_rows)
+        ]
+
+        self.page.route(
+            "**/api/jobs/pred1",
+            lambda route: route.fulfill(json={
+                "id": "pred1",
+                "status": "done",
+                "logs": ["Done"],
+                "result": {"output_csv_name": "pred_250.csv", "rows": pred_rows},
+            }),
+        )
+        self.page.route(
+            "**/api/scaffold",
+            lambda route: route.fulfill(json={
+                "total_molecules": n_rows,
+                "unique_scaffolds": 2,
+                "max_cluster_count": 125,
+                "max_cluster_pct": 50.0,
+                "output_csv_name": "scaf_250.csv",
+                "target_col": "logS",
+                "top_scaffolds": [],
+                "rows": scaf_rows,
+            }),
+        )
+
+        # 1. Predict pagination, DOM node identity on bulk selection, language switch, and cross-page handoff
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("PredMol_001,CCO")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-pagination")).to_be_visible()
+        expect(self.page.locator("#pred-page-info")).to_have_text("Page 1 / 3 · 250 rows")
+        expect(self.page.locator("#btn-pred-prev")).to_be_disabled()
+        expect(self.page.locator("#btn-pred-next")).to_be_enabled()
+        self.assertEqual(self.page.locator("#pred-result-tbody tr").count(), 100)
+
+        # Verify bulk selection buttons and header checkbox mutate in place without replacing <tr> nodes
+        self.page.evaluate("window.__predFirstTr = document.querySelector('#pred-result-tbody tr')")
+        self.page.locator("#btn-pred-clear").click()
+        expect(self.page.locator("#pred-bridge-meta")).to_have_text("0 of 250 molecules selected")
+        self.assertTrue(self.page.evaluate("window.__predFirstTr === document.querySelector('#pred-result-tbody tr')"))
+        expect(self.page.locator("#pred-result-tbody .pred-row-check").first).not_to_be_checked()
+
+        self.page.locator("#btn-pred-select-all").click()
+        expect(self.page.locator("#pred-bridge-meta")).to_have_text("250 of 250 molecules selected")
+        self.assertTrue(self.page.evaluate("window.__predFirstTr === document.querySelector('#pred-result-tbody tr')"))
+        expect(self.page.locator("#pred-result-tbody .pred-row-check").first).to_be_checked()
+
+        self.page.locator("#pred-select-all").uncheck()
+        expect(self.page.locator("#pred-bridge-meta")).to_have_text("0 of 250 molecules selected")
+        self.assertTrue(self.page.evaluate("window.__predFirstTr === document.querySelector('#pred-result-tbody tr')"))
+
+        # Select row 1 on page 1, navigate to page 3, select row 201 -> cross-page handoff
+        self.page.locator("#pred-result-tbody .pred-row-check").nth(0).check()
+        expect(self.page.locator("#pred-bridge-meta")).to_have_text("1 of 250 molecules selected")
+
+        self.page.locator("#btn-pred-next").click()
+        expect(self.page.locator("#pred-page-info")).to_have_text("Page 2 / 3 · 250 rows")
+        self.assertEqual(self.page.locator("#pred-result-tbody tr").count(), 100)
+
+        self.page.locator("#btn-pred-next").click()
+        expect(self.page.locator("#pred-page-info")).to_have_text("Page 3 / 3 · 250 rows")
+        expect(self.page.locator("#btn-pred-next")).to_be_disabled()
+        self.assertEqual(self.page.locator("#pred-result-tbody tr").count(), 50)
+
+        self.page.locator("#pred-result-tbody .pred-row-check").nth(0).check()
+        expect(self.page.locator("#pred-bridge-meta")).to_have_text("2 of 250 molecules selected")
+
+        # Language switch preserves active page (page 3) and selections
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#pred-page-info")).to_have_text("第 3 / 3 页 · 共 250 条")
+        self.assertEqual(self.page.locator("#pred-result-tbody tr").count(), 50)
+        expect(self.page.locator("#pred-result-tbody .pred-row-check").nth(0)).to_be_checked()
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#pred-page-info")).to_have_text("Page 3 / 3 · 250 rows")
+
+        # Handoff sends both selected rows across pages 1 and 3
+        self.page.locator("#btn-pred-to-encode").click()
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        self.assertEqual(
+            self.page.locator("#encode-smiles-input").input_value(),
+            "PredMol_001,CCO\nPredMol_201,CCO",
+        )
+
+        # 2. Scaffold pagination, DOM node identity on bulk selection, and cross-page target check
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("ScafMol_001,c1ccccc1")
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaffold-pagination")).to_be_visible()
+        expect(self.page.locator("#scaffold-page-info")).to_have_text("Page 1 / 3 · 250 rows")
+        expect(self.page.locator("#btn-scaffold-prev")).to_be_disabled()
+        expect(self.page.locator("#btn-scaffold-next")).to_be_enabled()
+        self.assertEqual(self.page.locator("#scaffold-result-tbody tr").count(), 100)
+
+        self.page.evaluate("window.__scafFirstTr = document.querySelector('#scaffold-result-tbody tr')")
+        self.page.locator("#btn-scaffold-clear").click()
+        expect(self.page.locator("#scaffold-bridge-meta")).to_have_text("0 of 250 molecules selected")
+        expect(self.page.locator("#btn-scaffold-to-train")).to_be_disabled()
+        self.assertTrue(self.page.evaluate("window.__scafFirstTr === document.querySelector('#scaffold-result-tbody tr')"))
+
+        # Select row without target on page 1 -> Send to Train stays disabled
+        self.page.locator("#scaffold-result-tbody .scaffold-row-check").nth(0).check()
+        expect(self.page.locator("#scaffold-bridge-meta")).to_have_text("1 of 250 molecules selected")
+        expect(self.page.locator("#btn-scaffold-to-train")).to_be_disabled()
+
+        # Navigate to page 3 and select row index 240 (41st row on page 3, has target "-1.25")
+        self.page.locator("#btn-scaffold-next").click()
+        self.page.locator("#btn-scaffold-next").click()
+        expect(self.page.locator("#scaffold-page-info")).to_have_text("Page 3 / 3 · 250 rows")
+        expect(self.page.locator("#btn-scaffold-next")).to_be_disabled()
+        self.assertEqual(self.page.locator("#scaffold-result-tbody tr").count(), 50)
+        self.page.locator('#scaffold-result-tbody .scaffold-row-check[data-idx="240"]').check()
+        expect(self.page.locator("#scaffold-bridge-meta")).to_have_text("2 of 250 molecules selected")
+        expect(self.page.locator("#btn-scaffold-to-train")).to_be_enabled()
+
+        # Split filter to Test (90 rows <= 100) hides pagination bar and resets to page 1
+        self.page.locator("#scaffold-split-filter").select_option("Test")
+        expect(self.page.locator("#scaffold-pagination")).to_be_hidden()
+        self.assertEqual(self.page.locator("#scaffold-result-tbody tr").count(), 90)
+        expect(self.page.locator("#scaffold-bridge-meta")).to_have_text("1 of 90 molecules selected")
+        expect(self.page.locator("#btn-scaffold-to-train")).to_be_enabled()
 
 
 if __name__ == "__main__":
