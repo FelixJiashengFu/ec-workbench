@@ -169,6 +169,14 @@ class Architecture3DAccessibilityTests(unittest.TestCase):
         self.assertIsNotNone(apply_lang_match)
         self.assertIn("selectModule(selectedId, false, false)", apply_lang_match.group(1))
 
+    def test_control_border_token_applied_to_3d_interactive_controls(self) -> None:
+        for selector in (":root", "html.dark"):
+            block = _extract_css_block(self.html, selector)
+            self.assertRegex(block, r"--control-border:\s*#[0-9a-fA-F]{6}\s*;")
+        for selector in (".seg", "button", ".chk-pill", ".cam-toolbar button"):
+            block = _extract_css_block(self.html, selector)
+            self.assertIn("var(--control-border)", block, f"3D {selector} should use --control-border")
+
 
 class Architecture2DAccessibilityTests(unittest.TestCase):
     @classmethod
@@ -198,6 +206,18 @@ class Architecture2DAccessibilityTests(unittest.TestCase):
         apply_lang_match = re.search(r"function\s+applyLang\(lang\)\s*\{(.*?)\n\s{6}\}", self.html, flags=re.S)
         self.assertIsNotNone(apply_lang_match)
         self.assertIn("selectNode(selectedId, false, false)", apply_lang_match.group(1))
+
+    def test_control_border_token_applied_to_2d_controls_and_rdkit_node(self) -> None:
+        for selector in (":root", "html.dark"):
+            block = _extract_css_block(self.html, selector)
+            self.assertRegex(block, r"--control-border:\s*#[0-9a-fA-F]{6}\s*;")
+        for selector in (".seg", "button"):
+            block = _extract_css_block(self.html, selector)
+            self.assertIn("var(--control-border)", block, f"2D {selector} should use --control-border")
+        self.assertRegex(
+            self.html,
+            r'data-id="rdkit"[^>]*>\s*<rect\b[^>]*stroke="var\(--control-border\)"',
+        )
 
 
 def _find_chromium_executable() -> str | None:
@@ -352,6 +372,68 @@ class ArchitecturePagesBrowserTests(unittest.TestCase):
         expect(page.locator("#live-status")).to_have_text("Diagram zoom: 110%")
         page.locator('.stage-filter[data-filter="backbone"]').click()
         expect(page.locator("#live-status")).to_have_text("Stage filter: 223M Backbone")
+
+    @staticmethod
+    def _parse_rgb(color: str) -> tuple[float, float, float]:
+        color = color.strip().lower()
+        if color.startswith("#"):
+            h = color[1:]
+            return (float(int(h[0:2], 16)), float(int(h[2:4], 16)), float(int(h[4:6], 16)))
+        m = re.match(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)", color)
+        if not m:
+            raise ValueError(f"Unsupported color: {color!r}")
+        return (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+
+    @classmethod
+    def _contrast(cls, c1: str, c2: str) -> float:
+        def _lum(rgb: tuple[float, float, float]) -> float:
+            def _ch(v: float) -> float:
+                s = v / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+            return 0.2126 * _ch(rgb[0]) + 0.7152 * _ch(rgb[1]) + 0.0722 * _ch(rgb[2])
+        l1, l2 = _lum(cls._parse_rgb(c1)), _lum(cls._parse_rgb(c2))
+        hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def test_architecture_pages_control_borders_and_rdkit_stroke_meet_3_to_1_in_both_themes(self) -> None:
+        cases = [
+            ("2d", ARCH_2D_HTML, [
+                ("button", "#toggle-theme", "borderTopColor"),
+                (".seg", ".seg", "borderTopColor"),
+                ("rdkit SVG node", '[data-id="rdkit"] .node-rect', "stroke"),
+            ]),
+            ("3d", ARCH_3D_HTML, [
+                ("button", "#toggle-theme", "borderTopColor"),
+                (".seg", ".seg", "borderTopColor"),
+                (".chk-pill", ".chk-pill", "borderTopColor"),
+                (".cam-toolbar button", ".cam-toolbar button", "borderTopColor"),
+            ]),
+        ]
+        for label, html_path, checks in cases:
+            page = self._open_page(html_path)
+            for theme in ("light", "dark"):
+                if theme == "dark":
+                    page.locator("#toggle-theme").click()
+                surfaces = page.evaluate("""() => {
+                    const cs = getComputedStyle(document.documentElement);
+                    return {
+                        card: cs.getPropertyValue('--card').trim(),
+                        background: cs.getPropertyValue('--background').trim(),
+                        focusRing: cs.getPropertyValue('--focus-ring').trim(),
+                    };
+                }""")
+                for name, selector, prop in checks:
+                    color = page.evaluate(
+                        "([sel, p]) => getComputedStyle(document.querySelector(sel))[p]",
+                        [selector, prop],
+                    )
+                    self.assertNotEqual(self._parse_rgb(color), self._parse_rgb(surfaces["focusRing"]))
+                    for surface_name in ("card", "background"):
+                        ratio = self._contrast(color, surfaces[surface_name])
+                        self.assertGreaterEqual(
+                            ratio, 3.0,
+                            f"{label} {theme} {name} ({color}) vs --{surface_name} ({surfaces[surface_name]}): {ratio:.2f}",
+                        )
 
 
 if __name__ == "__main__":
