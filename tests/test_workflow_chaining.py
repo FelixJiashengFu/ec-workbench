@@ -670,6 +670,37 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.assertEqual(self.predict_payloads[-1]["target_col"], "logS")
         self.assertEqual(self.predict_payloads[-1]["targets"], ["0.10", "-0.30"])
 
+    def test_excluding_a_holdout_row_keeps_labels_aligned_and_is_reversible(self):
+        def audited(route):
+            smiles = route.request.post_data_json["smiles"]
+            bad = [i for i, smi in enumerate(smiles) if smi == "CCO"]
+            return route.fulfill(json={
+                "evaluated_rows": len(smiles), "eligible_count": len(smiles) - len(bad),
+                "ineligible_indices": bad,
+            })
+
+        self.page.route("**/api/preflight", audited)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        self.page.locator("#scaffold-split-filter").select_option("Test")
+        self.page.locator("#btn-scaffold-to-predict").click()
+        badge = self.page.locator("#pred-holdout-badge-text")
+        exclude = self.page.locator("#btn-exclude-pred-ineligible")
+        exclude.click()
+        expect(badge).to_have_text("Holdout labels: logS (1)")
+        self.page.locator("#global-toast .toast-action-btn").click()
+        expect(badge).to_have_text("Holdout labels: logS (2)")
+        exclude.click()
+        expect(badge).to_have_text("Holdout labels: logS (1)")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.assertEqual(self.predict_payloads[-1]["smiles"], ["CCCO"])
+        self.assertEqual(self.predict_payloads[-1]["targets"], ["-0.30"])
+
     def test_predict_five_molecules_to_batch_similarity_search(self):
         self.page.locator("#tab-btn-train").click()
         five = "\n".join(f"Hit{i + 1},{'C' * (i + 2)}O" for i in range(5))

@@ -3323,10 +3323,33 @@
     }, delay);
   }
 
+  // Imported labels are positional. Filter and undo them with the same row
+  // indices as the SMILES, even when the text also contains comments or blanks.
+  function cleanLabeledRows(panel, textarea, importer, rawText, removedIndices) {
+    if (textarea.value !== rawText) return false;
+    const labels = importer.getTargetPayload(rawText);
+    state.cleanSnapshots[panel] = { text: rawText, labels };
+    textarea.value = filterSmilesTextareaByRemovedIndices(rawText, removedIndices);
+    if (labels) {
+      const removed = new Set(removedIndices);
+      importer.restoreTargets(labels.target_col, labels.targets.filter((_, i) => !removed.has(i)));
+    }
+    return true;
+  }
+
+  function restoreLabeledRows(textarea, importer, snapshot) {
+    textarea.value = snapshot.text;
+    if (snapshot.labels) {
+      importer.restoreTargets(snapshot.labels.target_col, snapshot.labels.targets);
+    }
+  }
+
   function undoPredictClean() {
     const snap = state.cleanSnapshots.predict;
     if (!snap) return;
-    $("pred-smiles-input").value = snap.text;
+    restoreLabeledRows($("pred-smiles-input"), predictImporter, snap);
+    renderPredictHoldoutBadge();
+    updatePredictLibraryMatch();
     state.cleanSnapshots.predict = null;
     saveWorkbenchState();
     schedulePredictPreflight(0);
@@ -3366,8 +3389,9 @@
               showToast(t("clean.toast_none_eligible"), "info");
               return;
             }
-            state.cleanSnapshots.predict = { text: rawText };
-            $("pred-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
+            if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) return;
+            renderPredictHoldoutBadge();
+            updatePredictLibraryMatch();
             saveWorkbenchState();
             schedulePredictPreflight(0);
             showToast(
@@ -6456,6 +6480,7 @@
     let pf = state.predictPreflightSig === sig ? state.predictPreflight : null;
     if (!pf) {
       pf = await runPredictPreflight();
+      if ($("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) return;
     }
     if (pf && Number(pf.evaluated_rows || 0) > 0 && Number(pf.eligible_count || 0) === 0) {
       state.dismissedRecs.predict = false;
@@ -6912,7 +6937,8 @@
   function undoScaffoldClean() {
     const snap = state.cleanSnapshots.scaffold;
     if (!snap) return;
-    $("scaffold-smiles-input").value = snap.text;
+    restoreLabeledRows($("scaffold-smiles-input"), scaffoldImporter, snap);
+    scheduleScaffoldPreflight(0);
     state.cleanSnapshots.scaffold = null;
     saveWorkbenchState();
     showToast(t("clean.undo_done"), "info");
@@ -6952,8 +6978,7 @@
           showToast(t("clean.toast_none_eligible"), "info");
           return;
         }
-        state.cleanSnapshots.scaffold = { text: rawText };
-        $("scaffold-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
+        if (!cleanLabeledRows("scaffold", $("scaffold-smiles-input"), scaffoldImporter, rawText, ineligible)) return;
         saveWorkbenchState();
         scheduleScaffoldPreflight(0);
         showToast(
