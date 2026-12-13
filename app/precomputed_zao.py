@@ -44,6 +44,16 @@ class PrecomputedZAOTransformer:
     def fit_transform(self, X: Any, y: Any = None) -> Any:
         return self.transform(X)
 
+    def get_feature_names_out(self, input_features: Any = None) -> Any:
+        """Expose the same block width and column names used by ZAO's feature selector."""
+        import numpy as np
+
+        return np.asarray([f"zao{i}" for i in range(self.dim)], dtype=object)
+
+    def __sklearn_is_fitted__(self) -> bool:
+        # The lookup is already available at construction, including on model reload.
+        return True
+
     def get_params(self, deep: bool = True) -> dict[str, Any]:
         return {
             "embeddings": self.embeddings,

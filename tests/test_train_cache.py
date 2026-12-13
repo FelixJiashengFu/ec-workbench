@@ -588,6 +588,19 @@ class ServerTrainCacheTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_REAL_ZAO, "real zao package required for cache-hit integration tests")
 class RealZaoFeatureCacheIntegrationTests(unittest.TestCase):
+    def test_precomputed_block_exposes_columns_to_real_zao_selector(self):
+        with _without_zao_stub():
+            from sklearn.base import clone
+            from sklearn.pipeline import FeatureUnion
+            from zao.predictors.estimator import _block_spans
+            from app.precomputed_zao import PrecomputedZAOTransformer
+
+            adapter = PrecomputedZAOTransformer({"CCO": [0.5, 0.25, 1.0]}, dim=3)
+            features = clone(FeatureUnion([("zao", adapter)]))
+            self.assertEqual(features.fit_transform(["CCO"]).shape, (1, 3))
+            self.assertEqual(_block_spans(features)[0][2], slice(0, 3))
+            self.assertEqual(list(adapter.get_feature_names_out()), ["zao0", "zao1", "zao2"])
+
     def test_real_zao_regressor_and_classifier_hit_cache_and_round_trip_signed_checkpoint(self):
         with _without_zao_stub():
             self._run_real_zao_cache_integration()
