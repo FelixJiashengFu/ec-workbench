@@ -80,6 +80,11 @@ from .local_guard import (
     is_host_control_allowed,
 )
 from .studio import router as studio_router
+from .train_cache import (
+    fit_with_optional_groups,
+    predict_with_cached_features,
+    serialize_scaffold_groups,
+)
 from .model_io import load_verified_model, resolve_key_path, save_signed_model, signature_path_for
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
@@ -2294,6 +2299,8 @@ def start_train(req: TrainRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"存在无法解析的 SMILES：{exc}") from exc
 
+    groups_list = serialize_scaffold_groups(groups)
+
     model_stem = safe_filename(req.model_name, f"zao_{req.task_type}")
     model_path = MODELS_DIR / f"{model_stem}.joblib"
     meta_path = MODELS_DIR / f"{model_stem}.meta.json"
@@ -2349,6 +2356,7 @@ def start_train(req: TrainRequest):
                             "task": "train",
                             "smiles": req.smiles,
                             "y": req.y,
+                            "groups": groups_list,
                             "task_type": req.task_type,
                             "n_trials": req.n_trials,
                             "cv": req.cv,
@@ -2382,6 +2390,8 @@ def start_train(req: TrainRequest):
                     )
                     features = default_features(zao=zao_arg, mordred=req.use_mordred, n_jobs=req.n_jobs)
                     cls = ZAOClassifier if req.task_type == "classification" else ZAORegressor
+                    cache_dir = staging_dir / "feature_cache"
+                    cache_dir.mkdir(parents=True, exist_ok=True)
                     est = cls(
                         features=features,
                         n_trials=req.n_trials,
@@ -2389,17 +2399,19 @@ def start_train(req: TrainRequest):
                         scoring=scoring_arg,
                         search_blocks=req.search_blocks,
                         n_jobs=req.n_jobs,
+                        cache_dir=str(cache_dir),
                     )
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "fitting", 1, 4, 25.0)
                     append_job_log(job_id, "阶段 1/3：提取分子特征并执行骨架交叉验证与 Optuna 调参…")
                     t0 = time.perf_counter()
                     y_arr = [float(v) for v in req.y] if req.task_type == "regression" else list(req.y)
-                    est.fit(req.smiles, y_arr)
+                    fit_with_optional_groups(est, req.smiles, y_arr, groups_list)
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "evaluating", 2, 4, 75.0)
                     append_job_log(job_id, "阶段 2/3：评估训练集拟合指标…")
-                    pred = est.predict(req.smiles)
+                    pred = predict_with_cached_features(est, req.smiles)
+                    est.cache_dir = None
                     elapsed = time.perf_counter() - t0
                     peak_vram = (
                         torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0

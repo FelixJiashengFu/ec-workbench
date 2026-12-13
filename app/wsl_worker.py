@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -28,6 +29,11 @@ try:
     from app.model_io import load_verified_model, save_signed_model
 except ImportError:
     from model_io import load_verified_model, save_signed_model
+
+try:
+    from .train_cache import fit_with_optional_groups, predict_with_cached_features
+except ImportError:
+    from train_cache import fit_with_optional_groups, predict_with_cached_features
 
 
 PROGRESS_PREFIX = "@@ZAO_PROGRESS "
@@ -203,6 +209,7 @@ def run_train(req: dict, log_file: Path) -> dict:
     chunk_size = int(req.get("chunk_size", 200))
     n_jobs = int(req.get("n_jobs", 4))
     model_path = Path(req["model_path"])
+    groups = req.get("groups")
 
     log_line(
         log_file,
@@ -228,23 +235,27 @@ def run_train(req: dict, log_file: Path) -> dict:
     )
     features = default_features(zao=zao_arg, mordred=use_mordred, n_jobs=n_jobs)
     cls = ZAOClassifier if task_type == "classification" else ZAORegressor
-    est = cls(
-        features=features,
-        n_trials=n_trials,
-        cv=cv,
-        scoring=scoring,
-        search_blocks=search_blocks,
-        n_jobs=n_jobs,
-    )
 
-    t0 = time.perf_counter()
-    y_arr = [float(v) for v in y_raw] if task_type == "regression" else list(y_raw)
-    emit_progress(log_file, "fitting", 1, 4, 25.0)
-    est.fit(smiles, y_arr)
-    emit_progress(log_file, "evaluating", 2, 4, 75.0)
-    pred = est.predict(smiles)
-    elapsed = time.perf_counter() - t0
-    peak_vram = torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0
+    with tempfile.TemporaryDirectory(prefix="zao-train-cache-") as cache_dir:
+        est = cls(
+            features=features,
+            n_trials=n_trials,
+            cv=cv,
+            scoring=scoring,
+            search_blocks=search_blocks,
+            n_jobs=n_jobs,
+            cache_dir=cache_dir,
+        )
+
+        t0 = time.perf_counter()
+        y_arr = [float(v) for v in y_raw] if task_type == "regression" else list(y_raw)
+        emit_progress(log_file, "fitting", 1, 4, 25.0)
+        fit_with_optional_groups(est, smiles, y_arr, groups)
+        emit_progress(log_file, "evaluating", 2, 4, 75.0)
+        pred = predict_with_cached_features(est, smiles)
+        est.cache_dir = None
+        elapsed = time.perf_counter() - t0
+        peak_vram = torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0
 
     emit_progress(log_file, "saving", 3, 4, 90.0)
     model_path.parent.mkdir(parents=True, exist_ok=True)
