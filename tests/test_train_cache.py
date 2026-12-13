@@ -438,7 +438,12 @@ class ServerTrainCacheTests(unittest.TestCase):
                     return "0" * 64
 
                 target_attr = "ZAOClassifier" if task_type == "classification" else "ZAORegressor"
-                sentinel_tf = types.SimpleNamespace(marker="singleton")
+                class _Encoder:
+                    def transform(self, smiles):
+                        return [[1.0] * 2048 for _ in smiles]
+
+                sentinel_tf = _Encoder()
+                sentinel_tf.marker = "singleton"
                 np_array_patch = (
                     mock.patch.object(
                         srv.np,
@@ -487,6 +492,31 @@ class ServerTrainCacheTests(unittest.TestCase):
                 self.assertEqual(saved_cache_dirs, [None], "est.cache_dir must be None before save_signed_model")
                 # Singleton transformer must not be mutated.
                 self.assertEqual(vars(sentinel_tf), {"marker": "singleton"})
+
+    def test_large_train_submission_restores_escaped_labels_and_smiles(self):
+        srv = self.server
+        size = srv.job_history.MAX_INLINE_REPLAY_ROWS + 1
+        req = srv.TrainRequest(
+            smiles=["CCO", "c1ccccc1"] * (size // 2) + ["CCO"] * (size % 2),
+            y=["=class", "other"] * (size // 2) + ["=class"] * (size % 2),
+            cv=2, task_type="classification", use_zao=False,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(srv, "OUTPUTS_DIR", Path(tmp)),
+            mock.patch.object(srv, "JOBS_DIR", Path(tmp)),
+            mock.patch.object(srv, "scaffold_groups", return_value=[i % 2 for i in range(size)]),
+            mock.patch.object(srv, "default_features", side_effect=RuntimeError("stop before fit")),
+            mock.patch.object(srv, "_start_job_worker", side_effect=lambda jid, run: run()),
+        ):
+            job_id = srv.start_train(req)["job_id"]
+            rec = srv.get_history_record(job_id, restore_inputs=True)
+            self.assertEqual(rec["status"], "error")
+            self.assertIn("stop before fit", rec["error"])
+            self.assertEqual(rec["replay"]["smiles"], req.smiles)
+            self.assertEqual(rec["replay"]["y"], req.y)
+            csv_text = (Path(tmp) / rec["replay"]["source_csv"]).read_text(encoding="utf-8")
+            self.assertIn("'=class", csv_text)
 
     def test_wsl2_train_dispatch_forwards_serialized_groups_in_payload(self):
         srv = self.server

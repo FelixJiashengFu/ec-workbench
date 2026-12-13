@@ -74,7 +74,7 @@ class PanelBridgeStaticTests(unittest.TestCase):
             "egmof-mof-pagination",
             "btn-egmof-mof-prev",
             "btn-egmof-mof-next",
-            "egmof-linker-table-preview-note",
+            "egmof-linker-preview-note",
             "egmof-linker-table-pagination",
             "btn-egmof-linker-table-prev",
             "btn-egmof-linker-table-next",
@@ -657,7 +657,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
                 .filter(th => th.id !== 'pred-col-prediction')
                 .map(th => th.getAttribute('aria-sort'))"""
         )
-        self.assertEqual(other_sorts, [None, None, None, None])
+        self.assertEqual(other_sorts, [None] * 6)  # Includes both holdout columns.
 
         # Switching sort updates aria-sort and announces sort mode
         self.page.evaluate("window.__testStatusLog.length = 0")
@@ -710,6 +710,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(hint).to_have_text("No target values in the selected subset; map a target column when importing CSV")
 
         # Remains keyboard focusable and blocks handoff on Enter and click
+        initial_train = self.page.locator("#train-dataset-status").text_content()
         train_btn.focus()
         self.assertEqual(self.page.evaluate("document.activeElement.id"), "btn-scaffold-to-train")
         self.page.keyboard.press("Enter")
@@ -717,7 +718,9 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(self.page.locator("#a11y-alert-announcer")).to_have_text(
             "No target values in the selected subset; map a target column when importing CSV"
         )
-        self.assertEqual(len(self.preflight_payloads), 0)
+        # Scaffold recommendations may audit SMILES. No labeled Train request is allowed.
+        self.assertFalse(any(p.get("y") is not None for p in self.preflight_payloads))
+        self.assertEqual(self.page.locator("#train-dataset-status").text_content(), initial_train)
 
         self.page.evaluate("window.__testAlertLog.length = 0")
         train_btn.click(force=True)
@@ -1285,8 +1288,8 @@ class PanelBridgeBrowserTests(unittest.TestCase):
 
         # 24 cards per page and 36 SVG previews with visible info banner
         expect(self.page.locator("#egmof-linker-grid .mol-card")).to_have_count(24)
-        expect(self.page.locator("#egmof-linker-table-preview-note")).to_be_visible()
-        expect(self.page.locator("#egmof-linker-table-preview-note-text")).to_contain_text("36 of 220")
+        expect(self.page.locator("#egmof-linker-preview-note")).to_be_visible()
+        expect(self.page.locator("#egmof-linker-preview-note-text")).to_contain_text("36 of 220")
 
         # MOF table paginated to 100 rows/page
         expect(self.page.locator("#egmof-mof-tbody tr")).to_have_count(100)

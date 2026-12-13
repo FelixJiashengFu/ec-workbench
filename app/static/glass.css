@@ -3172,4 +3172,3 @@ input[type="range"].slider::-moz-range-thumb {
 .toolbar-row.is-drag-over {
   border-radius: var(--radius-md);
 }
-

@@ -708,4 +708,3 @@ def recommend_egmof_capping_mode(
         "current_mode": mode,
         "recommended_mode": recommended_mode,
     }
-

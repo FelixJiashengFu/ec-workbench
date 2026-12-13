@@ -2369,20 +2369,6 @@ def start_train(req: TrainRequest):
         queue=True,
     )
 
-    if len(req.smiles) > job_history.MAX_INLINE_REPLAY_ROWS:
-        train_csv_name = f"train_input_{model_stem}_{job_id}.csv"
-        train_csv_path = OUTPUTS_DIR / train_csv_name
-        try:
-            OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-            with train_csv_path.open("w", encoding="utf-8", newline="") as stream:
-                writer = csv.writer(stream)
-                writer.writerow(["smiles", "target"])
-                for smi, target_val in zip(req.smiles, req.y, strict=True):
-                    writer.writerow([sanitize_csv_cell(smi), sanitize_csv_cell(target_val)])
-            replay["source_csv"] = train_csv_name
-        except OSError:
-            pass
-
     staging_dir = MODELS_DIR / ".pending" / job_id
     staged_model = staging_dir / model_path.name
     staged_meta = staging_dir / meta_path.name
@@ -2393,6 +2379,20 @@ def start_train(req: TrainRequest):
                 return
             started = time.time()
             try:
+                if len(req.smiles) > job_history.MAX_INLINE_REPLAY_ROWS:
+                    train_csv_name = f"train_input_{model_stem}_{job_id}.csv"
+                    train_csv_path = OUTPUTS_DIR / train_csv_name
+                    try:
+                        OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                        with train_csv_path.open("w", encoding="utf-8", newline="") as stream:
+                            writer = csv.writer(stream)
+                            writer.writerow(["smiles", "target"])
+                            for smi, target_val in zip(req.smiles, req.y, strict=True):
+                                writer.writerow(sanitize_csv_row((smi, target_val)))
+                        replay["source_csv"] = train_csv_name
+                    except (OSError, csv.Error) as exc:
+                        append_job_log(job_id, f"无法保存历史训练输入：{exc}")
+
                 if req.engine == "wsl2":
                     _set_job_progress(job_id, "running_wsl", 0, 4, 10.0)
                     wsl_payload: dict[str, Any] = {

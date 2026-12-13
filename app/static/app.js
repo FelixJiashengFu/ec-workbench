@@ -3047,7 +3047,7 @@
               };
             }
             const cleanCount = dedup.length;
-            state.trainPreflightSeq += 1;
+            trainPreflightRunner.abort();
             state.trainPreflightLoading = false;
             state.trainPreflightError = null;
             state.trainPreflight = {
@@ -3169,6 +3169,10 @@
     if (model.generic_scaffold_count !== null && model.generic_scaffold_count !== undefined && model.generic_scaffold_count > 0) {
       parts.push(`<span>${escapeHtml(t("rec.predict_summary_scaffolds", { n: model.generic_scaffold_count }))}</span>`);
     }
+    Object.entries(model.metrics || {}).forEach(([key, value]) => {
+      if (value == null) return;
+      parts.push(`<span class="model-summary-pill">${escapeHtml(key.toUpperCase())} <strong>${escapeHtml(value)}</strong></span>`);
+    });
     const blockEntries = Object.entries(model.blocks || {}).filter(([, list]) => Array.isArray(list) && list.length);
     if (blockEntries.length) {
       const blockText = blockEntries.map(([learner, list]) => `${learner}:${list.join("+")}`).join(" · ");
@@ -3346,7 +3350,8 @@
                 smiles,
                 names,
                 model_name: $("pred-model-select")?.value || null,
-                include_groups: true,
+                include_indices: true,
+                scaffolds: ["generic"],
                 full_audit: true,
               }),
             });

@@ -184,7 +184,7 @@ class HoldoutAndBatchSearchApiTests(unittest.TestCase):
         )
         cls.clf_path = clf_path
 
-        cls.client = TestClient(server.app, base_url="http://127.0.0.1")
+        cls.client = TestClient(server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
         # Encode a test library
         job = cls.wait(

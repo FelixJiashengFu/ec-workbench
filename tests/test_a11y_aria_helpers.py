@@ -127,7 +127,7 @@ class StaticAriaHelpersAndMarkupTests(unittest.TestCase):
     def test_cluster_bridge_toggles_have_initial_aria_pressed_and_helper_wiring(self) -> None:
         self.assertEqual(self.parsed.by_id["cluster-bridge-src-picked"]["attrs"].get("aria-pressed"), "true")
         self.assertEqual(self.parsed.by_id["cluster-bridge-src-reps"]["attrs"].get("aria-pressed"), "false")
-        bridge_fn = re.search(r"function updateClusterBridgeBar\(\)\s*\{.*?\n  \}", self.app, flags=re.S)
+        bridge_fn = re.search(r"function updateClusterBridgeBar\([^)]*\)\s*\{.*?\n  \}", self.app, flags=re.S)
         self.assertIsNotNone(bridge_fn)
         self.assertIn("syncToggleGroupPressed(", bridge_fn.group(0))
 
