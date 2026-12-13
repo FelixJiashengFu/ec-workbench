@@ -593,6 +593,29 @@
     input.setAttribute("aria-valuetext", text);
   }
 
+  function setProgressAria(barEl, options = {}) {
+    if (!barEl) return;
+    barEl.setAttribute("role", "progressbar");
+    barEl.setAttribute("aria-valuemin", "0");
+    barEl.setAttribute("aria-valuemax", "100");
+    if (options.label) {
+      barEl.setAttribute("aria-label", String(options.label));
+    }
+    if (options.indeterminate) {
+      barEl.removeAttribute("aria-valuenow");
+    } else {
+      const raw = options.percent !== undefined ? options.percent : options.value;
+      const pct = Math.round(Math.max(0, Math.min(100, Number(raw) || 0)));
+      barEl.setAttribute("aria-valuenow", String(pct));
+    }
+    const valuetext = options.valuetext != null ? String(options.valuetext).trim() : "";
+    if (valuetext) {
+      barEl.setAttribute("aria-valuetext", valuetext);
+    } else {
+      barEl.removeAttribute("aria-valuetext");
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Shared SVG Accessibility Helpers (molecules + interactive charts)
   // ---------------------------------------------------------------------------
@@ -625,7 +648,7 @@
   function setChartSemantics(svg, label, description) {
     if (!svg) return;
     const cleanLabel = String(label || "").trim();
-    svg.setAttribute("role", "img");
+    svg.setAttribute("role", "group");
     if (cleanLabel) {
       svg.setAttribute("aria-label", cleanLabel);
       let titleEl = svg.querySelector(":scope > title");
@@ -649,6 +672,7 @@
   function bindAccessibleChart(svg, marks, options = {}) {
     const items = Array.from(marks || []);
     if (!svg || !items.length) return;
+    svg.setAttribute("role", "group");
 
     const cols = Number.isInteger(options.cols) && options.cols > 0 ? options.cols : 0;
     const getLabel = typeof options.getLabel === "function" ? options.getLabel : null;
@@ -2538,12 +2562,19 @@
     const status = job.status;
     const isActive = status === "queued" || status === "running" || status === "cancelling";
     const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
+    const effectivePct = status === "done" ? 100 : pct;
     const indeterminate =
       (status === "running" || status === "cancelling") && (!prog.total || pct <= 0);
+    const caption = formatProgressCaption(prog, status);
     metaEl.classList.remove("hidden");
     barEl.classList.toggle("indeterminate", indeterminate);
-    barEl.style.width = `${status === "done" ? 100 : pct}%`;
-    textEl.textContent = formatProgressCaption(prog, status);
+    barEl.style.width = `${effectivePct}%`;
+    textEl.textContent = caption;
+    setProgressAria(barEl, {
+      percent: effectivePct,
+      indeterminate,
+      valuetext: caption,
+    });
     if (!isActive && status === "error" && pct === 0) {
       metaEl.classList.add("hidden");
     }
@@ -2716,26 +2747,39 @@
         const isNotFound = err && err.status === 404;
         if (!isNotFound && retryCount < POLL_MAX_RETRIES) {
           retryCount += 1;
+          const reconnectMsg = t("common.reconnecting", { n: retryCount, max: POLL_MAX_RETRIES });
           if (opts.progressTextEl) {
-            opts.progressTextEl.textContent = t("common.reconnecting", { n: retryCount, max: POLL_MAX_RETRIES });
+            opts.progressTextEl.textContent = reconnectMsg;
           }
+          ZAO_ANNOUNCE.status(reconnectMsg);
           const delay = Math.min(5000, Math.round(POLL_BASE_MS * Math.pow(1.6, retryCount)));
           schedule(delay);
         } else {
           handle.stop();
           if (slot) clearActiveJob(slot);
           applyJobBadge(opts.badgeEl, "error", 0, opts);
+          const errMsg = isNotFound
+            ? t("common.poll_lost")
+            : t("common.poll_failed", { msg: err?.message || t("common.job_failed") });
           if (opts.progressBarEl) {
             opts.progressBarEl.classList.remove("indeterminate");
+            const currentPct =
+              Number(opts.progressBarEl.getAttribute("aria-valuenow")) ||
+              parseFloat(opts.progressBarEl.style.width) ||
+              0;
+            setProgressAria(opts.progressBarEl, {
+              percent: currentPct,
+              indeterminate: false,
+              valuetext: errMsg,
+            });
           }
           if (opts.progressMetaEl) {
             opts.progressMetaEl.classList.remove("hidden");
           }
           if (opts.progressTextEl) {
-            opts.progressTextEl.textContent = isNotFound
-              ? t("common.poll_lost")
-              : t("common.poll_failed", { msg: err?.message || t("common.job_failed") });
+            opts.progressTextEl.textContent = errMsg;
           }
+          ZAO_ANNOUNCE.alert(errMsg);
           setPanelCancelButton(opts.cancelBtn, null, "error");
           if (opts.onError) opts.onError(err?.message || t("common.job_failed"), { cancelled: false, notFound: isNotFound });
         }
@@ -6777,6 +6821,11 @@
     const totalMols = getClusterBridgeMolecules(src, { onlySelected: false });
     $("cluster-bridge-src-picked").classList.toggle("active", src === "picked");
     $("cluster-bridge-src-reps").classList.toggle("active", src === "reps");
+    syncToggleGroupPressed(
+      $("cluster-bridge-src-picked").closest(".segmented"),
+      "button",
+      (btn) => btn.dataset.src === src
+    );
     const statusText =
       src === "reps"
         ? t("cluster.bridge_meta_reps_sel", { sel: selMols.length, total: totalMols.length })
@@ -7122,10 +7171,12 @@
       }
     } catch (err) {
       if (isAbortError(err) || state.queueLogOpenJobId !== jobId) return;
+      const errMsg = t("queue.log_fetch_failed", { msg: err?.message || t("common.job_failed") });
       const box = $("queue-running-log-box");
       if (box) {
-        box.textContent = t("queue.log_fetch_failed", { msg: err?.message || t("common.job_failed") });
+        box.textContent = errMsg;
       }
+      ZAO_ANNOUNCE.alert(errMsg);
     }
   }
 
@@ -7151,10 +7202,20 @@
       const prog = snap.running.progress || {};
       const status = snap.running.job_status || "running";
       const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
+      const indeterminate = !prog.total && pct <= 0;
+      const caption = formatProgressCaption(prog, status) || t("common.running");
       const fill = $("queue-now-fill");
-      fill.classList.toggle("indeterminate", !prog.total && pct <= 0);
-      fill.style.width = `${pct}%`;
-      $("queue-now-caption").textContent = formatProgressCaption(prog, status) || t("common.running");
+      if (fill) {
+        fill.classList.toggle("indeterminate", indeterminate);
+        fill.style.width = `${pct}%`;
+        setProgressAria(fill, {
+          percent: pct,
+          indeterminate,
+          valuetext: caption,
+          label: t("a11y.progress_queue"),
+        });
+      }
+      $("queue-now-caption").textContent = caption;
       $("queue-now-time").textContent = fmtDuration(snap.running.running_sec);
       if (state.queueLogOpenJobId === snap.running.job_id) loadQueueRunningLog(snap.running.job_id);
     }
@@ -7230,7 +7291,7 @@
         detailsEl.innerHTML = `
           <div class="job-progress-wrap" style="margin-bottom: 0;">
             <div class="job-progress-track">
-              <div class="job-progress-fill" id="queue-now-fill"></div>
+              <div class="job-progress-fill" id="queue-now-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="${escapeHtml(t("a11y.progress_queue"))}"></div>
             </div>
             <div class="job-progress-caption" id="queue-now-caption"></div>
           </div>

@@ -478,13 +478,13 @@
       <div class="demo" id="demo-boltzmann">
         <div class="demo-head"><strong>Interactive Demo · Drag temperature T to watch 10 conformer weights shift</strong><span class="muted-text">Synthetic energies (kcal/mol, sorted ascending)</span></div>
         <div class="demo-controls">
-          <label for="demo-boltzmann-t">T =</label>
-          <input id="demo-boltzmann-t" type="range" min="0.05" max="10" step="0.05" value="1" />
+          <label for="demo-boltzmann-t">Temperature T (kcal/mol) =</label>
+          <input id="demo-boltzmann-t" type="range" min="0.05" max="10" step="0.05" value="1" aria-valuetext="1.00 kcal/mol" />
           <span class="demo-t">1.00</span>
           <button type="button" class="btn btn-secondary btn-sm demo-reset">Reset to ZAO Default T = 1.0</button>
         </div>
         <div class="demo-bars"></div>
-        <div class="demo-stat"></div>
+        <div class="demo-stat" role="status" aria-live="polite"></div>
       </div>
 
       ${eq(
