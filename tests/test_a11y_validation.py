@@ -1,0 +1,99 @@
+"""Dependency-free regression guards for inline field validation and hint linking (WCAG 2.2 3.3.1 / 1.3.1)."""
+
+from __future__ import annotations
+
+import re
+import unittest
+from html.parser import HTMLParser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC = ROOT / "app" / "static"
+INDEX_HTML = STATIC / "index.html"
+APP_JS = STATIC / "app.js"
+STYLES_CSS = STATIC / "styles.css"
+GLASS_CSS = STATIC / "glass.css"
+
+
+class _AttrCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.by_id: dict[str, dict[str, str]] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k: (v or "") for k, v in attrs}
+        el_id = attr_map.get("id")
+        if el_id:
+            self.by_id[el_id] = attr_map
+
+
+class HintLinkingMarkupTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        parser = _AttrCollector()
+        parser.feed(INDEX_HTML.read_text(encoding="utf-8"))
+        cls.by_id = parser.by_id
+
+    def _assert_described_by(self, control_id: str, hint_id: str) -> None:
+        self.assertIn(control_id, self.by_id, f"Missing #{control_id} in index.html")
+        self.assertIn(hint_id, self.by_id, f"Missing hint #{hint_id} in index.html")
+        tokens = self.by_id[control_id].get("aria-describedby", "").split()
+        self.assertIn(hint_id, tokens, f"#{control_id} must reference #{hint_id} via aria-describedby")
+
+    def test_all_five_form_hints_linked_with_aria_describedby(self) -> None:
+        self._assert_described_by("btn-save-egmof-config", "egmof-config-hint")
+        self._assert_described_by("btn-run-egmof-gen", "egmof-gen-note")
+        self._assert_described_by("egmof-timeout", "egmof-gen-note")
+        self._assert_described_by("search-library", "search-library-meta")
+        self._assert_described_by("cluster-library", "cluster-library-meta")
+        self._assert_described_by("btn-run-cluster", "cluster-kmeans-hint")
+
+
+class InlineFieldValidationWiringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = APP_JS.read_text(encoding="utf-8")
+        cls.styles = STYLES_CSS.read_text(encoding="utf-8")
+        cls.glass = GLASS_CSS.read_text(encoding="utf-8")
+
+    def test_shared_field_validation_helpers_exist(self) -> None:
+        self.assertIn("function setFieldError(", self.app)
+        self.assertIn("function clearFieldError(", self.app)
+        self.assertIn("function refreshFieldErrorsOnLangChange(", self.app)
+        self.assertIn('control.setAttribute("aria-invalid", "true")', self.app)
+        self.assertIn('control.removeAttribute("aria-invalid")', self.app)
+        self.assertIn("ZAO_ANNOUNCE.alert(", self.app)
+        self.assertIn("refreshFieldErrorsOnLangChange();", self.app)
+
+    def test_all_seven_panels_use_set_field_error_without_validation_toasts(self) -> None:
+        expected_keys = (
+            "encode.toast_no_smiles",
+            "train.toast_need_data",
+            "predict.toast_need_model",
+            "predict.toast_need_smiles",
+            "scaffold.toast_no_smiles",
+            "egmof.toast_need_mofs",
+            "search.toast_no_lib",
+            "search.toast_no_smi",
+            "search.mol_loading",
+            "search.toast_no_mol",
+            "cluster.toast_no_lib",
+        )
+        for key in expected_keys:
+            self.assertIn(f'i18nKey: "{key}"', self.app, f"Expected setFieldError wiring for {key}")
+            self.assertNotRegex(
+                self.app,
+                rf'showToast\(\s*t\("{re.escape(key)}"\)',
+                f"{key} should use setFieldError instead of toast-only showToast",
+            )
+
+    def test_invalid_field_and_error_styles_exist_in_both_stylesheets(self) -> None:
+        for name, css in (("styles.css", self.styles), ("glass.css", self.glass)):
+            self.assertIn('[aria-invalid="true"]', css, f"Missing [aria-invalid='true'] selector in {name}")
+            self.assertIn(".field-error", css, f"Missing .field-error rule in {name}")
+            self.assertIn("var(--danger)", css, f"Missing var(--danger) usage in {name}")
+            self.assertIn("var(--danger-soft)", css, f"Missing var(--danger-soft) usage in {name}")
+
+
+if __name__ == "__main__":
+    unittest.main()
