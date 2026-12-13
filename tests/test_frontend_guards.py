@@ -55,8 +55,16 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
             '"libraries"',
             '"library-molecules"',
             '"history"',
+            '"train-preflight"',
         ):
             self.assertIn(f"createLatestRunner({scope})", self.app_js)
+
+    def test_job_polling_visibility_and_log_reflow_guards(self):
+        self.assertNotIn("trainPreflightSeq", self.app_js)
+        self.assertIn("poller.pause()", self.app_js)
+        self.assertIn("poller.resume()", self.app_js)
+        self.assertIn("let lastLogText = null;", self.app_js)
+        self.assertIn("nextText !== lastLogText", self.app_js)
 
     def test_unguarded_controls_now_use_run_pending_action(self):
         expected_controls = [
