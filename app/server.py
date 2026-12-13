@@ -849,6 +849,7 @@ def list_saved_models() -> list[dict[str, Any]]:
 
 def _compute_training_domain_meta(
     smiles: Sequence[str],
+    groups: Sequence[Any],
     scoring: str | None = None,
     *,
     max_scaffolds: int = 2000,
@@ -856,7 +857,6 @@ def _compute_training_domain_meta(
     """Compute chemical-space bounds for a trained model's .meta.json."""
     mws: list[float] = []
     max_atoms: int | None = None
-    valid_smiles: list[str] = []
     for raw in smiles:
         smi = (raw or "").strip()
         if not smi:
@@ -865,7 +865,6 @@ def _compute_training_domain_meta(
             mol = Chem.MolFromSmiles(smi)
             if mol is None:
                 continue
-            valid_smiles.append(smi)
             mw = float(Descriptors.MolWt(mol))
             mws.append(mw)
             atoms_h = int(Chem.AddHs(mol).GetNumAtoms())
@@ -874,13 +873,8 @@ def _compute_training_domain_meta(
         except Exception:
             continue
 
-    unique_scaffolds: list[str] = []
-    if valid_smiles:
-        try:
-            groups = scaffold_groups(valid_smiles, scaffold="generic")
-            unique_scaffolds = sorted({str(g) for g in groups if g is not None and str(g) != ""})
-        except Exception:
-            unique_scaffolds = []
+    # Reuse the generic scaffold partition validated before queueing.
+    unique_scaffolds = sorted({str(g) for g in groups if g is not None and str(g) != ""})
 
     return {
         "scoring": scoring or "auto",
@@ -2604,7 +2598,7 @@ def start_train(req: TrainRequest):
                     append_job_log(job_id, f"训练完成：耗时 {elapsed:.2f}s，CV={cv_scores}，已保存至 {model_path.name}")
 
                 _check_cancelled(cancel_event)
-                domain_meta = _compute_training_domain_meta(req.smiles, scoring=req.scoring)
+                domain_meta = _compute_training_domain_meta(req.smiles, groups_list, scoring=req.scoring)
                 meta = {
                     "engine": res["engine"],
                     "task_type": res["task_type"],
