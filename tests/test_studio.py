@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import math
 import subprocess
 import sys
@@ -118,6 +119,63 @@ class StudioChemistryTests(unittest.TestCase):
         for params in ({"query": "C1"}, {"smarts": "["}, {"smarts": "C" * 65}, {"smarts": "C X"}):
             with self.subTest(params=params), self.assertRaises(self.studio.InputError):
                 self.analyze("CO", **params)
+
+    def test_draw_matches_analyze_svg_with_optional_smarts_highlight(self):
+        plain = self.studio._draw(self.studio.DrawRequest(smiles=ASPIRIN))
+        analyzed_plain = self.analyze(ASPIRIN, draw=True)[0]
+        self.assertEqual(plain["svg"], analyzed_plain["svg"])
+        self.assertIsNone(plain["match"])
+        self.assertEqual(plain["matched_atoms"], [])
+        self.assertIn("width='320px' height='190px'", plain["svg"])
+
+        highlighted = self.studio._draw(self.studio.DrawRequest(smiles=ASPIRIN, smarts="C(=O)O"))
+        analyzed_highlighted = self.analyze(ASPIRIN, smarts="C(=O)O", draw=True)[0]
+        self.assertEqual(highlighted["svg"], analyzed_highlighted["svg"])
+        self.assertTrue(highlighted["match"])
+        self.assertEqual(len(highlighted["matched_atoms"]), 3)
+        self.assertIn("<ellipse", highlighted["svg"])
+
+        no_match = self.studio._draw(self.studio.DrawRequest(smiles=ASPIRIN, smarts="[#7]"))
+        self.assertFalse(no_match["match"])
+        self.assertEqual(no_match["matched_atoms"], [])
+        self.assertNotIn("<ellipse", no_match["svg"])
+
+        for bad in ({"smiles": "C1"}, {"smiles": ASPIRIN, "smarts": "["}, {"smiles": ASPIRIN, "smarts": "C X"}):
+            with self.subTest(bad=bad), self.assertRaises(self.studio.InputError):
+                self.studio._draw(self.studio.DrawRequest(**bad))
+
+    def test_match_skips_properties_fingerprints_and_drawing(self):
+        req = self.studio.MatchRequest(
+            molecules=[{"smiles": ASPIRIN}, {"smiles": "CCO"}, {"smiles": "C1"}],
+            smarts="C(=O)O",
+        )
+        with (
+            mock.patch("app.studio_worker._properties", side_effect=AssertionError("should not compute properties")),
+            mock.patch("app.studio_worker._drawing", side_effect=AssertionError("should not draw")),
+        ):
+            rows = self.studio._match(req)["rows"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["index"], 0)
+        self.assertTrue(rows[0]["match"])
+        self.assertEqual(len(rows[0]["matched_atoms"]), 3)
+        self.assertEqual(rows[1], {"index": 1, "match": False, "matched_atoms": []})
+        self.assertEqual(rows[2], {"index": 2, "match": None, "matched_atoms": []})
+
+        for bad in ("[", "C" * 65, "C X"):
+            with self.subTest(bad=bad), self.assertRaises(self.studio.InputError):
+                self.studio._match(self.studio.MatchRequest(molecules=[{"smiles": "CCO"}], smarts=bad))
+
+    def test_draw_false_reduces_200_molecule_payload_by_over_90_percent(self):
+        molecules = [{"name": f"Mol_{i}", "smiles": ASPIRIN} for i in range(200)]
+        full = json.dumps(
+            self.studio._analyze(self.studio.Analysis(molecules=molecules, draw=True, fingerprints=True)),
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode()
+        compact = json.dumps(
+            self.studio._analyze(self.studio.Analysis(molecules=molecules, draw=False, fingerprints=True)),
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode()
+        self.assertLess(len(compact), len(full) * 0.1)
 
     def test_etkdg_conformers_reproducible_and_sorted_by_energy(self):
         req = self.studio.ConformerRequest(smiles="CCCCCC", count=6)
@@ -315,6 +373,21 @@ class StudioChemistryTests(unittest.TestCase):
             self.assertTrue(result.json()["rows"][0]["match"])
             self.assertEqual(result.headers["cache-control"], "no-store")
             self.assertEqual(client.post("analyze", json={**batch, "smarts": "["}).status_code, 422)
+            drawn = client.post("draw", json={"smiles": ASPIRIN, "smarts": "c1ccccc1"})
+            self.assertEqual(drawn.status_code, 200)
+            self.assertEqual(drawn.headers["cache-control"], "no-store")
+            self.assertTrue(drawn.json()["match"])
+            self.assertIn("<svg", drawn.json()["svg"])
+            self.assertIn("<ellipse", drawn.json()["svg"])
+            for invalid in ({"smiles": ""}, {"smiles": "C1"}, {"smiles": ASPIRIN, "smarts": "["}):
+                self.assertEqual(client.post("draw", json=invalid).status_code, 422)
+            matched = client.post("match", json={**batch, "smarts": "c1ccccc1"})
+            self.assertEqual(matched.status_code, 200)
+            self.assertEqual(matched.headers["cache-control"], "no-store")
+            self.assertEqual(matched.json()["rows"][0]["match"], True)
+            self.assertEqual(len(matched.json()["rows"][0]["matched_atoms"]), 6)
+            for invalid in ({"molecules": [], "smarts": "C"}, {**batch, "smarts": ""}, {**batch, "smarts": "["}):
+                self.assertEqual(client.post("match", json=invalid).status_code, 422)
             generated = client.post("conformers", json={"smiles": "CCO", "count": 1})
             self.assertEqual(generated.json()["conformers"][0]["relative_energy"], 0.0)
             exported = client.post("export", json=batch)

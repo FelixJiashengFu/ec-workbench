@@ -15,6 +15,10 @@
     .then(({instance}) => instance.exports).catch(() => null);
   let wasm;
   let sourceTask = null;
+  const svgCache = new Map();
+  let drawController = null;
+  let drawKey = "";
+  let drawSeq = 0;
   function node(tag, text, className) {
     const el = document.createElement(tag);
     if (text != null) el.textContent = text;
@@ -90,14 +94,26 @@
     state.sort = "index";
     state.direction = 1;
   }
+  function normalizeMolecules(items, offset = 0) {
+    return items.map((m,i) => {
+      if (!m || typeof m.smiles !== "string") throw new Error(t("缺少 SMILES。","Missing SMILES."));
+      return {name:String(m.name || "Mol_" + (offset + i + 1)).replace(/[\r\n\t]/g," "),smiles:m.smiles.trim()};
+    });
+  }
+  function reindexAndDedupe(rows) {
+    const first = new Map();
+    rows.forEach((r, i) => {
+      r.index = i;
+      if (!r.valid) return;
+      r.duplicate_of = first.has(r.canonical) ? first.get(r.canonical) : null;
+      if (!first.has(r.canonical)) first.set(r.canonical, i);
+    });
+  }
   async function analyze(items, {pattern = "", library = "", demo = false, ref = 0, active = 0, warning = "", rescanOnly = false} = {}) {
     if (!items.length || items.length > 200) throw new Error(t("请提供 1 至 200 个分子。","Provide 1–200 molecules."));
-    const molecules = items.map((m,i) => {
-      if (!m || typeof m.smiles !== "string") throw new Error(t("缺少 SMILES。","Missing SMILES."));
-      return {name:String(m.name || "Mol_" + (i + 1)).replace(/[\r\n\t]/g," "),smiles:m.smiles.trim()};
-    });
+    const molecules = normalizeMolecules(items);
     wasm = await fp;
-    const {rows} = await request("studio/analyze", {molecules,smarts:pattern || null, fingerprints:true,
+    const {rows} = await request("studio/analyze", {molecules,smarts:pattern || null, draw:false, fingerprints:true,
       query:!wasm && library ? molecules[0].smiles : null});
     if (rows.length !== items.length) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
     sourceTask?.signal.throwIfAborted();
@@ -127,14 +143,39 @@
     status(warning || (wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled.")),!wasm || !!warning);
     render();
   }
-  function add(items, warning = "") {
-    const base = state.demo || state.library ? [] : state.items;
+  async function add(items, warning = "") {
     sourceTask?.signal.throwIfAborted();
     if (!items.length) throw new Error(t("未读到分子。","No molecules found."));
     if (state.library && !confirm(t("添加新结构会退出近邻对照，是否继续？","Leave neighbor comparison and start a new batch?"))) {
       status(); return;
     }
-    return analyze(base.concat(items), {active:base.length, warning});
+    if (state.demo || state.library || !state.rows.length) return analyze(items, {active:0, warning});
+    if (state.items.length + items.length > 200) throw new Error(t("请提供 1 至 200 个分子。","Provide 1–200 molecules."));
+    const molecules = normalizeMolecules(items, state.items.length);
+    wasm = await fp;
+    const {rows} = await request("studio/analyze", {molecules, smarts:null, draw:false, fingerprints:true, query:null});
+    if (rows.length !== items.length) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
+    sourceTask?.signal.throwIfAborted();
+    if ($("source").open) $("source").close();
+    const active = state.items.length;
+    const addedItems = items.map((m,i) => ({...m,...molecules[i]}));
+    const addedRows = rows.map((r,i) => ({...r,cosine:null,source:items[i].source || "",id:items[i].id || "",library_index:null}));
+    if (state.smarts) {
+      for (const r of state.rows) { r.match = null; r.matched_atoms = []; }
+      state.smarts = "";
+      $("smarts").value = "";
+      $("matches").disabled = true;
+      $("matches").checked = false;
+    }
+    state.items = state.items.concat(addedItems);
+    state.rows = state.rows.concat(addedRows);
+    reindexAndDedupe(state.rows);
+    state.active = active;
+    state.picked.clear();
+    resetFilters();
+    reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
+    status(warning || (wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled.")),!wasm || !!warning);
+    render();
   }
   function tags(r) {
     if (!r.valid) return [t("无效","Invalid")];
@@ -226,6 +267,18 @@
     renderDetail();
     updateSelection();
   }
+  function showSvg(svg, r) {
+    const image = node("img");
+    image.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    image.alt = r.name + " · " + r.canonical;
+    $("picture").replaceChildren(image);
+  }
+  function abortDraw() {
+    drawController?.abort();
+    drawController = null;
+    drawKey = "";
+    drawSeq += 1;
+  }
   function renderDetail() {
     const r = state.rows[state.active];
     $("name").textContent = r?.name || t("没有匹配的分子","No matching molecules");
@@ -234,7 +287,7 @@
     $("edit").disabled = !r;
     $("view").disabled = !r?.valid;
     $("reference").disabled = !r?.valid || !!state.library || !wasm || r.index === state.ref;
-    if (!r) return;
+    if (!r) { abortDraw(); return; }
     function identifier(label, value) {
       if (!value) return;
       const group = node("div");
@@ -245,14 +298,50 @@
       $("strings").append(group);
     }
     if (!r.valid) {
+      abortDraw();
       $("picture").textContent = r.error;
       identifier("SMILES",r.smiles);
       return;
     }
-    const image = node("img");
-    image.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.svg);
-    image.alt = r.name + " · " + r.canonical;
-    $("picture").append(image);
+    const key = r.canonical + "\0" + state.smarts;
+    const cached = svgCache.get(key);
+    if (cached) {
+      abortDraw();
+      showSvg(cached, r);
+    } else if (!drawController || drawKey !== key) {
+      abortDraw();
+      const seq = drawSeq;
+      const controller = new AbortController();
+      drawController = controller;
+      drawKey = key;
+      fetch("/api/studio/draw", {
+        method: "POST",
+        cache: "no-store",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({smiles: r.canonical, smarts: state.smarts || null}),
+        signal: controller.signal,
+      }).then(async resp => {
+        if (!resp.ok) {
+          const error = (await resp.json().catch(() => ({}))).detail;
+          throw new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
+        }
+        return resp.json();
+      }).then(data => {
+        if (seq !== drawSeq) return;
+        drawController = null;
+        drawKey = "";
+        if (data.svg) {
+          svgCache.set(key, data.svg);
+          const active = state.rows[state.active];
+          if (active && active.valid && active.canonical === r.canonical) showSvg(data.svg, active);
+        }
+      }).catch(err => {
+        if (err?.name === "AbortError" || seq !== drawSeq) return;
+        drawController = null;
+        drawKey = "";
+        $("picture").textContent = t("无法渲染结构图。", "Could not render structure.");
+      });
+    }
     $("notice").textContent = [...tags(r),...r.alerts].join(" · ");
     for (const [key,val] of [
       [t("分子式","Formula"),r.formula],["MW",num(r.mw)],["cLogP",num(r.logp)],
@@ -440,14 +529,34 @@
   function sketch(edit) {
     if (state.busy) return;
     const current = edit && state.rows[state.active];
-    StudioViewer.draw({smiles:current?.smiles || "", onApply: smiles => task(() => {
+    StudioViewer.draw({smiles:current?.smiles || "", onApply: smiles => task(async () => {
       if (!current) return add([{smiles,name:"Sketch_" + (state.demo ? 1 : state.items.length + 1)}]);
       if (smiles === current.smiles) { status(); return; }
       if (state.library && !confirm(t("编辑后将退出近邻对照并保留这批结构，是否继续？",
           "Editing exits the ZAO comparison and keeps these structures. Continue?"))) { status(); return; }
-      const items = state.items.slice();
-      items[current.index] = {name:current.name,smiles};
-      return analyze(items,{active:current.index,ref:state.ref,pattern:state.smarts});
+      if (state.demo || state.library) {
+        const items = state.items.slice();
+        items[current.index] = {name:current.name,smiles};
+        return analyze(items,{active:current.index,ref:state.ref,pattern:state.smarts});
+      }
+      const molecules = normalizeMolecules([{name:current.name,smiles}], current.index);
+      wasm = await fp;
+      const {rows} = await request("studio/analyze", {
+        molecules, smarts:state.smarts || null, draw:false, fingerprints:true, query:null,
+      });
+      if (rows.length !== 1) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
+      sourceTask?.signal.throwIfAborted();
+      state.items[current.index] = {name:current.name, smiles:molecules[0].smiles};
+      state.rows[current.index] = {...rows[0], cosine:null, source:"", id:"", library_index:null};
+      reindexAndDedupe(state.rows);
+      state.active = current.index;
+      state.picked.clear();
+      resetFilters();
+      $("matches").disabled = !state.smarts;
+      $("matches").checked = !!state.smarts;
+      reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
+      status(wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled."),!wasm);
+      render();
     })});
   }
   $("view").onclick = () => StudioViewer.open3D(state.rows[state.active]);
@@ -470,15 +579,45 @@
     updateSelection();
   };
   for (const id of ["find","qed","unique","clean","passes","matches"]) $(id).oninput = render;
+  function clearSmarts() {
+    state.smarts = "";
+    for (const r of state.rows) { r.match = null; r.matched_atoms = []; }
+    $("smarts").value = "";
+    $("matches").disabled = true;
+    $("matches").checked = false;
+    status();
+    render();
+  }
   $("clear").onclick = () => {
     resetFilters();
     $("smarts").value = "";
-    if (state.smarts) rescan(""); else render();
+    if (state.smarts) clearSmarts(); else render();
   };
   for (const id of ["axis-x","axis-y"]) $(id).onchange = plot;
   new ResizeObserver(plot).observe($("plot"));
   function rescan(pattern) {
-    task(() => analyze(state.items, {pattern,rescanOnly:true,library:state.library,ref:state.ref,demo:state.demo,active:state.active}));
+    if (!pattern) {
+      if (state.busy) return;
+      clearSmarts();
+      return;
+    }
+    if (!state.items.length) return;
+    task(async () => {
+      const molecules = normalizeMolecules(state.items);
+      const {rows} = await request("studio/match", {molecules, smarts:pattern});
+      if (rows.length !== state.rows.length) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
+      sourceTask?.signal.throwIfAborted();
+      rows.forEach((m, i) => {
+        state.rows[i].match = state.rows[i].valid ? m.match : null;
+        state.rows[i].matched_atoms = state.rows[i].valid ? m.matched_atoms : [];
+      });
+      state.smarts = pattern;
+      $("smarts").value = pattern;
+      $("matches").disabled = false;
+      $("matches").checked = true;
+      status();
+      render();
+    });
   }
   $("find").onkeydown = e => { if (e.key === "Enter" && !e.isComposing) e.preventDefault(); };
   $("search").onsubmit = e => { e.preventDefault(); rescan($("smarts").value.trim()); };

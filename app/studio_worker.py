@@ -55,6 +55,12 @@ class _AnalysisData(_BatchData):
 
 
 @dataclass(frozen=True)
+class _DrawData:
+    smiles: str
+    smarts: str | None
+
+
+@dataclass
 class _ConformerData:
     smiles: str
     count: int = 4
@@ -267,8 +273,53 @@ def _drawing(mol: Any, pattern: Any, atoms: tuple) -> str:
     return drawer.GetDrawingText()
 
 
+def _parse_smarts(smarts: str | None) -> Any:
+    from rdkit import Chem
+
+    if not smarts:
+        return None
+    if not smarts.isascii() or not smarts.isprintable() or " " in smarts:
+        raise InputError("Expected a single SMARTS query.")
+    params = Chem.SmartsParserParams()
+    params.parseName = params.allowCXSMILES = False
+    pattern = Chem.MolFromSmarts(smarts, params)
+    if pattern is None or not 1 <= pattern.GetNumAtoms() <= 64:
+        raise InputError("Invalid SMARTS or more than 64 query atoms.")
+    return pattern
+
+
+def _draw(request: Any) -> dict:
+    mol = _parse(request.smiles)
+    pattern = _parse_smarts(request.smarts)
+    atoms = mol.GetSubstructMatch(pattern, useChirality=True) if pattern is not None else ()
+    return {
+        "svg": _drawing(mol, pattern, atoms),
+        "match": bool(atoms) if pattern is not None else None,
+        "matched_atoms": list(atoms),
+    }
+
+
+def _match(request: Any) -> dict:
+    pattern = _parse_smarts(request.smarts)
+    if pattern is None:
+        raise InputError("Expected a SMARTS query.")
+    rows = []
+    for index, item in enumerate(request.molecules):
+        match_value = None
+        matched_atoms: list[int] = []
+        try:
+            mol = _parse(item.smiles)
+            atoms = mol.GetSubstructMatch(pattern, useChirality=True)
+            match_value = bool(atoms)
+            matched_atoms = list(atoms)
+        except (InputError, ValueError, RuntimeError, OverflowError):
+            pass
+        rows.append({"index": index, "match": match_value, "matched_atoms": matched_atoms})
+    return {"rows": rows}
+
+
 def _analyze(request: Any) -> dict:
-    from rdkit import Chem, DataStructs
+    from rdkit import DataStructs
     from rdkit.Chem import rdFingerprintGenerator
 
     generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)
@@ -278,15 +329,7 @@ def _analyze(request: Any) -> dict:
             reference = generator.GetFingerprint(_parse(request.query))
         except (ValueError, RuntimeError, OverflowError) as exc:
             raise InputError("Invalid similarity reference SMILES.") from exc
-    pattern = None
-    if request.smarts:
-        if not request.smarts.isascii() or not request.smarts.isprintable() or " " in request.smarts:
-            raise InputError("Expected a single SMARTS query.")
-        params = Chem.SmartsParserParams()
-        params.parseName = params.allowCXSMILES = False
-        pattern = Chem.MolFromSmarts(request.smarts, params)
-        if pattern is None or not 1 <= pattern.GetNumAtoms() <= 64:
-            raise InputError("Invalid SMARTS or more than 64 query atoms.")
+    pattern = _parse_smarts(request.smarts)
 
     rows = []
     first: dict[str, int] = {}
@@ -460,6 +503,16 @@ def _import(data: bytes, suffix: str) -> dict:
 def _worker(operation: str, data: bytes) -> bytes:
     if operation == "analyze":
         result = _analyze(_parse_analysis(data))
+    elif operation == "draw":
+        obj = _load_json_object(data)
+        smiles, smarts = obj.get("smiles"), obj.get("smarts")
+        if not isinstance(smiles, str) or not 1 <= len(smiles) <= MAX_SMILES:
+            raise InputError("Invalid molecule SMILES.")
+        if smarts is not None and (not isinstance(smarts, str) or len(smarts) > 256):
+            raise InputError("Invalid SMARTS query.")
+        result = _draw(_DrawData(smiles, smarts))
+    elif operation == "match":
+        result = _match(_parse_analysis(data))
     elif operation == "conformers":
         result = _conformers(_parse_conformers(data))
     elif operation == "export":

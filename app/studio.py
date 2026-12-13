@@ -30,6 +30,8 @@ from app.studio_worker import (
     _analyze,
     _check_mol,
     _conformers,
+    _draw,
+    _match,
     _drawing,
     _export,
     _import,
@@ -68,6 +70,15 @@ class Analysis(Batch):
 class ConformerRequest(BaseModel):
     smiles: str = Field(min_length=1, max_length=MAX_SMILES)
     count: int = Field(default=4, ge=1, le=8, strict=True)
+
+
+class DrawRequest(BaseModel):
+    smiles: str = Field(min_length=1, max_length=MAX_SMILES)
+    smarts: str | None = Field(default=None, max_length=256)
+
+
+class MatchRequest(Batch):
+    smarts: str = Field(min_length=1, max_length=256)
 
 
 class _WorkerError(RuntimeError):
@@ -289,6 +300,16 @@ def _run(operation: str, body: bytes, media_type: str = "application/json") -> R
 @router.post("/analyze")
 def analyze(request: Analysis) -> Response:
     return _run("analyze", request.model_dump_json().encode())
+
+
+@router.post("/draw")
+def draw(request: DrawRequest) -> Response:
+    return _run("draw", request.model_dump_json().encode())
+
+
+@router.post("/match")
+def match(request: MatchRequest) -> Response:
+    return _run("match", request.model_dump_json().encode())
 
 
 @router.post("/conformers")
