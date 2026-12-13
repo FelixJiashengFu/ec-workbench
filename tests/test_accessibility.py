@@ -27,6 +27,7 @@ STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
 THEORY_JS = STATIC / "theory.js"
 THEORY_EN_JS = STATIC / "theory_en.js"
+ARCH_2D_HTML = ROOT / "docs" / "architecture" / "zao_architecture_2d.html"
 
 
 def _load_annotate_svg_label():
@@ -192,11 +193,21 @@ def _parse_rgb_or_hex(color: str) -> tuple[float, float, float, float]:
         r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)",
         color,
     )
-    if not match:
-        raise ValueError(f"Unsupported color format: {color!r}")
-    r, g, b = float(match.group(1)), float(match.group(2)), float(match.group(3))
-    a = float(match.group(4)) if match.group(4) is not None else 1.0
-    return (r, g, b, a)
+    if match:
+        r, g, b = float(match.group(1)), float(match.group(2)), float(match.group(3))
+        a = float(match.group(4)) if match.group(4) is not None else 1.0
+        return (r, g, b, a)
+    srgb_match = re.match(
+        r"color\(\s*srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*/\s*([\d.]+))?\s*\)",
+        color,
+    )
+    if srgb_match:
+        r = float(srgb_match.group(1)) * 255.0
+        g = float(srgb_match.group(2)) * 255.0
+        b = float(srgb_match.group(3)) * 255.0
+        a = float(srgb_match.group(4)) if srgb_match.group(4) is not None else 1.0
+        return (r, g, b, a)
+    raise ValueError(f"Unsupported color format: {color!r}")
 
 
 def _composite(fg: tuple[float, float, float, float], bg: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -275,6 +286,126 @@ class ContrastTokenRegressionTests(unittest.TestCase):
 
     def test_forced_colors_overrides_preserved(self):
         self.assertIn("@media (forced-colors: active)", self.glass_css)
+        self.assertIn("@media (prefers-contrast: more)", self.glass_css)
+
+    def test_control_border_and_track_tokens_applied_to_interactive_controls(self):
+        for selector in (
+            ".engine-btn.active",
+            ".queue-pill",
+            ".nav-item.active",
+            ".btn",
+            ".segmented",
+            ".segmented button.active",
+            ".chip",
+            ".result-filter-bar",
+            ".card-select-wrap",
+        ):
+            block = self._extract_block(self.glass_css, selector)
+            self.assertIn("var(--control-border)", block, f"{selector} should use --control-border")
+
+        for selector in (".queue-progress", ".job-progress-track"):
+            block = self._extract_block(self.glass_css, selector)
+            self.assertIn("var(--control-track)", block, f"{selector} should use --control-track")
+            self.assertNotIn("color-mix(", block, f"{selector} should not rely on color-mix()")
+
+    def test_chart_categorical_tokens_meet_3_to_1_in_both_themes(self):
+        cat_keys = [f"--cat-{i}" for i in range(8)] + ["--cat-other"]
+        themes = [
+            (":root", (244.0, 248.0, 251.0)),  # light surface #f4f8fb
+            (':root[data-theme="dark"]', (19.0, 33.0, 58.0)),  # dark surface #13213a
+        ]
+        for selector, surface in themes:
+            block = self._extract_block(self.glass_css, selector)
+            for key in cat_keys:
+                match = re.search(rf"{re.escape(key)}:\s*(#[0-9a-fA-F]{{6}})\s*;", block)
+                self.assertIsNotNone(match, f"{selector} missing solid hex token {key}")
+                rgb = _parse_rgb_or_hex(match.group(1))[:3]
+                ratio = _contrast_ratio(rgb, surface)
+                self.assertGreaterEqual(ratio, 3.0, f"{selector} {key} ({match.group(1)}) ratio {ratio:.2f} < 3.0")
+
+    def test_bridge_bar_accent_uses_opaque_light_surface_with_wcag_aa_contrast(self):
+        root_block = self._extract_block(self.glass_css, ":root")
+        self.assertRegex(root_block, r"--bridge-accent-bg:\s*#f9efed\s*;")
+
+        bridge_block = self._extract_block(self.glass_css, ".bridge-bar.bridge-bar-accent")
+        self.assertRegex(bridge_block, r"background:\s*#f9efed\s*;")
+        self.assertRegex(
+            bridge_block,
+            r"background:\s*var\(--bridge-accent-bg,\s*color-mix\(in srgb,\s*var\(--accent\)\s*8%,\s*#ffffff\)\)\s*;",
+        )
+
+        dark_bridge_block = self._extract_block(
+            self.glass_css, ':root[data-theme="dark"] .bridge-bar.bridge-bar-accent'
+        )
+        self.assertRegex(
+            dark_bridge_block,
+            r"background:\s*color-mix\(in srgb,\s*var\(--accent\)\s*14%,\s*var\(--bg-subtle\)\)\s*;",
+        )
+
+        surface = _parse_rgb_or_hex("#f9efed")[:3]
+        for token in ("--accent", "--text-secondary", "--text-primary"):
+            m = re.search(rf"{re.escape(token)}:\s*(#[0-9a-fA-F]{{6}})\s*;", root_block)
+            self.assertIsNotNone(m, f"Missing {token} hex value in :root")
+            ratio = _contrast_ratio(_parse_rgb_or_hex(m.group(1))[:3], surface)
+            self.assertGreaterEqual(ratio, 4.5, f"light {token} on --bridge-accent-bg: {ratio:.2f}")
+
+
+def _extract_media_block(css: str, query: str) -> str:
+    """Extract the full body of a @media (...) { ... } block, handling nested braces."""
+    marker = f"@media ({query})"
+    start = css.find(marker)
+    if start == -1:
+        raise AssertionError(f"Missing {marker} block")
+    brace_open = css.find("{", start)
+    depth = 0
+    for idx in range(brace_open, len(css)):
+        ch = css[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return css[brace_open + 1 : idx]
+    raise AssertionError(f"Unclosed {marker} block")
+
+
+class ReducedMotionRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.styles_css = STYLES_CSS.read_text(encoding="utf-8")
+        cls.glass_css = GLASS_CSS.read_text(encoding="utf-8")
+        cls.arch_2d_html = ARCH_2D_HTML.read_text(encoding="utf-8")
+
+    def test_styles_css_disables_btn_spinner_under_reduced_motion(self):
+        block = _extract_media_block(self.styles_css, "prefers-reduced-motion: reduce")
+        self.assertRegex(
+            block,
+            r"\.btn-spinner[^{]*\{[^}]*animation:\s*none\s*;",
+            "styles.css reduced-motion block must disable .btn-spinner animation",
+        )
+
+    def test_glass_css_disables_progress_and_queue_dot_under_reduced_motion(self):
+        block = _extract_media_block(self.glass_css, "prefers-reduced-motion: reduce")
+        for selector in (
+            r"\.queue-progress\.active::after",
+            r"\.queue-pill\.busy\s+\.q-dot",
+            r"\.job-progress-fill\.indeterminate",
+            r"\.queue-now\s+\.qn-dot",
+        ):
+            self.assertRegex(
+                block,
+                rf"{selector}[^{{]*\{{[^}}]*animation:\s*none\s*;",
+                f"glass.css reduced-motion block must disable {selector}",
+            )
+
+    def test_arch_2d_html_pauses_flow_edges_and_syncs_toggle_under_reduced_motion(self):
+        block = _extract_media_block(self.arch_2d_html, "prefers-reduced-motion: reduce")
+        self.assertRegex(block, r"\.flow-edge\s*\{[^}]*animation-play-state:\s*paused\s*;")
+        self.assertRegex(block, r"\.flow-force-run\s+\.flow-edge\s*\{[^}]*animation-play-state:\s*running\s*;")
+        self.assertRegex(block, r"\.zoom-wrap[^{]*\{[^}]*transition:\s*none\s*;")
+        self.assertRegex(block, r"\.node-group[^{]*\{[^}]*transition:\s*none\s*;")
+        self.assertIn('window.matchMedia("(prefers-reduced-motion: reduce)")', self.arch_2d_html)
+        self.assertIn('addEventListener("change"', self.arch_2d_html)
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run computed-style contrast regressions")
@@ -421,6 +552,162 @@ class ContrastComputedStyleTests(unittest.TestCase):
                     self.assertEqual(ph_rgb, expected_ph_rgb, f"{theme} #{ph['id']} ::placeholder color")
                     ratio = _contrast_ratio(ph_rgb, input_bg)
                     self.assertGreaterEqual(ratio, 4.5, f"{theme} #{ph['id']} ::placeholder ratio: {ratio:.2f}")
+
+    def test_cluster_bridge_bar_accent_text_meets_wcag_aa_in_both_themes(self):
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                page = self._open_page(theme)
+                page.locator("#tab-btn-cluster").click()
+                page.evaluate("""() => {
+                    const results = document.getElementById('cluster-results');
+                    if (results) results.classList.remove('hidden');
+                    const meta = document.getElementById('cluster-bridge-meta');
+                    if (meta && !meta.textContent.trim()) {
+                        meta.textContent = '12 of 12 MaxMin pick(s) selected';
+                    }
+                }""")
+                page.wait_for_selector("#cluster-bridge-bar", state="visible")
+
+                styles = page.evaluate("""() => {
+                    const rootCs = getComputedStyle(document.documentElement);
+                    const bar = document.getElementById('cluster-bridge-bar');
+                    const meta = document.getElementById('cluster-bridge-meta');
+                    const selectAll = document.getElementById('btn-cluster-select-all');
+                    return {
+                        sky0: rootCs.getPropertyValue('--sky-0').trim(),
+                        sky1: rootCs.getPropertyValue('--sky-1').trim(),
+                        glass: rootCs.getPropertyValue('--glass').trim(),
+                        barBg: getComputedStyle(bar).backgroundColor,
+                        metaColor: getComputedStyle(meta).color,
+                        selectAllColor: getComputedStyle(selectAll).color,
+                    };
+                }""")
+
+                bar_rgba = _parse_rgb_or_hex(styles["barBg"])
+                sky0_rgb = _parse_rgb_or_hex(styles["sky0"])[:3]
+                sky1_rgb = _parse_rgb_or_hex(styles["sky1"])[:3]
+                card_bg = _composite(_parse_rgb_or_hex(styles["glass"]), sky0_rgb)
+
+                if theme == "light":
+                    self.assertEqual(bar_rgba[3], 1.0, "light .bridge-bar-accent must be opaque")
+                    self.assertEqual(bar_rgba[:3], (249.0, 239.0, 237.0))
+
+                surfaces = {
+                    "sky0": _composite(bar_rgba, sky0_rgb),
+                    "sky1": _composite(bar_rgba, sky1_rgb),
+                    "card": _composite(bar_rgba, card_bg),
+                }
+                for label, color_str in (
+                    ("#cluster-bridge-meta", styles["metaColor"]),
+                    ("#btn-cluster-select-all", styles["selectAllColor"]),
+                ):
+                    fg_rgb = _parse_rgb_or_hex(color_str)[:3]
+                    for surf_name, bg_rgb in surfaces.items():
+                        ratio = _contrast_ratio(fg_rgb, bg_rgb)
+                        self.assertGreaterEqual(
+                            ratio,
+                            4.5,
+                            f"{theme} {label} on {surf_name}: {ratio:.2f}",
+                        )
+    def test_controls_tracks_and_chart_palette_meet_wcag_non_text_contrast_in_both_themes(self):
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                page = self._open_page(theme)
+
+                tokens = page.evaluate("""() => {
+                    const cs = getComputedStyle(document.documentElement);
+                    const out = {
+                        sky0: cs.getPropertyValue('--sky-0').trim(),
+                        glass: cs.getPropertyValue('--glass').trim(),
+                        glassStrong: cs.getPropertyValue('--glass-strong').trim(),
+                        chartFrame: cs.getPropertyValue('--chart-frame').trim(),
+                        controlBorder: cs.getPropertyValue('--control-border').trim(),
+                        controlTrack: cs.getPropertyValue('--control-track').trim(),
+                        focusColor: cs.getPropertyValue('--focus-color').trim(),
+                        focusRing: cs.getPropertyValue('--focus-ring').trim(),
+                    };
+                    for (let i = 0; i < 8; i++) {
+                        out[`cat${i}`] = cs.getPropertyValue(`--cat-${i}`).trim();
+                    }
+                    out.catOther = cs.getPropertyValue('--cat-other').trim();
+                    return out;
+                }""")
+
+                sky_rgb = _parse_rgb_or_hex(tokens["sky0"])[:3]
+                card_bg = _composite(_parse_rgb_or_hex(tokens["glass"]), sky_rgb)
+                strong_bg = _composite(_parse_rgb_or_hex(tokens["glassStrong"]), sky_rgb)
+                chart_canvas = _composite(_parse_rgb_or_hex(tokens["chartFrame"]), card_bg)
+
+                # Focus ring tokens remain distinct from control border token.
+                cb_rgb = _parse_rgb_or_hex(tokens["controlBorder"])[:3]
+                self.assertNotEqual(cb_rgb, _parse_rgb_or_hex(tokens["focusColor"])[:3])
+                self.assertNotEqual(cb_rgb, _parse_rgb_or_hex(tokens["focusRing"])[:3])
+
+                # Check computed borders on interactive controls across tabs.
+                page.locator("#tab-btn-search").click()
+                page.wait_for_selector(".segmented button.active")
+                page.locator("#tab-btn-history").click()
+                page.wait_for_selector(".chip")
+
+                control_borders = page.evaluate("""() => {
+                    const selectors = [
+                        '.btn:not(.btn-primary):not(.btn-danger-outline)',
+                        '.chip:not(.active)',
+                        '.queue-pill',
+                        '.engine-btn.active',
+                        '.nav-item.active',
+                        '.segmented',
+                        '.segmented button.active',
+                    ];
+                    return selectors.map(sel => {
+                        const el = document.querySelector(sel);
+                        if (!el) return { sel, missing: true };
+                        const cs = getComputedStyle(el);
+                        return { sel, borderColor: cs.borderTopColor, borderWidth: cs.borderTopWidth };
+                    });
+                }""")
+                for item in control_borders:
+                    self.assertFalse(item.get("missing"), f"{theme} missing element for {item['sel']}")
+                    self.assertNotEqual(item["borderWidth"], "0px", f"{theme} {item['sel']} has 0px border")
+                    border_rgb = _parse_rgb_or_hex(item["borderColor"])[:3]
+                    for surface_name, bg in (("sky", sky_rgb), ("card", card_bg), ("glass-strong", strong_bg)):
+                        ratio = _contrast_ratio(border_rgb, bg)
+                        self.assertGreaterEqual(
+                            ratio, 3.0,
+                            f"{theme} {item['sel']} border {item['borderColor']} vs {surface_name}: {ratio:.2f}",
+                        )
+
+                # Check progress track backgrounds (.queue-progress and .job-progress-track).
+                track_bgs = page.evaluate("""() => {
+                    const results = [];
+                    const qp = document.querySelector('.queue-progress');
+                    if (qp) results.push({ sel: '.queue-progress', bg: getComputedStyle(qp).backgroundColor });
+                    const track = document.createElement('div');
+                    track.className = 'job-progress-track';
+                    document.body.appendChild(track);
+                    results.push({ sel: '.job-progress-track', bg: getComputedStyle(track).backgroundColor });
+                    track.remove();
+                    return results;
+                }""")
+                self.assertEqual(len(track_bgs), 2)
+                for item in track_bgs:
+                    bg_rgba = _parse_rgb_or_hex(item["bg"])
+                    self.assertEqual(bg_rgba[3], 1.0, f"{theme} {item['sel']} track should be opaque")
+                    for surface_name, bg in (("sky", sky_rgb), ("card", card_bg)):
+                        ratio = _contrast_ratio(bg_rgba[:3], bg)
+                        self.assertGreaterEqual(
+                            ratio, 3.0,
+                            f"{theme} {item['sel']} track {item['bg']} vs {surface_name}: {ratio:.2f}",
+                        )
+
+                # Check all 9 categorical chart tokens against chart canvas.
+                for key in [f"cat{i}" for i in range(8)] + ["catOther"]:
+                    cat_rgb = _parse_rgb_or_hex(tokens[key])[:3]
+                    ratio = _contrast_ratio(cat_rgb, chart_canvas)
+                    self.assertGreaterEqual(
+                        ratio, 3.0,
+                        f"{theme} {key} ({tokens[key]}) vs chart canvas: {ratio:.2f}",
+                    )
 
 
 if __name__ == "__main__":

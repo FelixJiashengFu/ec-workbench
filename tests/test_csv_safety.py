@@ -203,8 +203,9 @@ class SanitizeCsvCellTests(unittest.TestCase):
                 "-c",
                 f"import sys; sys.path.insert(0, {app_dir!r}); "
                 "from csv_safety import sanitize_csv_cell; "
-                "from similarity import pca_2d; "
+                "from similarity import pca_2d, write_embeddings_csv; "
                 "assert callable(pca_2d); "
+                "assert callable(write_embeddings_csv); "
                 "assert sanitize_csv_cell('=1+1') == \"'=1+1\"; "
                 "assert sanitize_csv_cell('-1.23') == '-1.23'",
             ],
@@ -263,6 +264,141 @@ class SimilarityCsvRoundTripTests(unittest.TestCase):
             self.assertEqual(rows[2][1], "'@SUM(1,2)")
             self.assertEqual(rows[3][1], "Ethanol")
             self.assertEqual(rows[1][3], "-0.1")
+
+    def test_write_embeddings_csv_byte_identical_to_reference_csv_writer(self):
+        import math
+
+        nan = float("nan")
+        names = [
+            "NormalMol",
+            "=1+1",
+            "+SUM(A1:A2)",
+            "-cmd|' /C calc'!A0",
+            '@SUM(1,2),"quoted"',
+            "comma,name",
+            "multi\nline",
+            "\tTabName",
+            "\rCrName",
+        ]
+        smiles = [
+            "CCO",
+            "=BAD_SMI",
+            "c1ccccc1",
+            "+SMI",
+            'C"C,O',
+            "INVALID_ALL_NAN",
+            "PARTIAL_NAN",
+            "CC(=O)O",
+            "CCC",
+        ]
+        raw_rows = [
+            [0.0, -0.0, 1.23456789, -0.000123456789],
+            [-0.5, 0.5, 1e-5, 1e9],
+            [1.0, -2.5, 3.14159265, -42.0],
+            [0.25, -0.75, 12345678.0, -0.00001],
+            [0.125, -0.25, 0.5, -1.0],
+            [nan, nan, nan, nan],
+            [nan, -0.125, nan, 2.5],
+            [0.0, 1.0, -1.0, 0.33333334],
+            [-9.87654321, 0.0001, -1e-6, 4.2],
+        ]
+
+        def write_reference(path: Path, matrix_rows) -> bytes:
+            dim = len(matrix_rows[0]) if matrix_rows else 0
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["name", "smiles"] + [f"zao{i}" for i in range(dim)])
+                for nm, smi, row in zip(names, smiles, matrix_rows, strict=True):
+                    writer.writerow(
+                        sanitize_csv_row([nm, smi])
+                        + ["" if math.isnan(float(v)) else f"{float(v):.9g}" for v in row]
+                    )
+            return path.read_bytes()
+
+        with tempfile.TemporaryDirectory() as td:
+            ref_list_bytes = write_reference(Path(td) / "ref_list.csv", raw_rows)
+            out_list = Path(td) / "out_list.csv"
+            sim.write_embeddings_csv(out_list, names, smiles, raw_rows)
+            self.assertEqual(out_list.read_bytes(), ref_list_bytes)
+
+            # Verify library index round-trip restores original names and SMILES.
+            rt_names, rt_smiles = sim.read_library_index(out_list)
+            self.assertEqual(rt_names, names)
+            self.assertEqual(rt_smiles, smiles)
+
+            if HAS_NUMPY:
+                import numpy as np
+
+                for dtype in (np.float32, np.float64):
+                    with self.subTest(dtype=dtype):
+                        arr = np.asarray(raw_rows, dtype=dtype)
+                        ref_np_bytes = write_reference(Path(td) / f"ref_{dtype.__name__}.csv", arr.tolist())
+                        out_np = Path(td) / f"out_{dtype.__name__}.csv"
+                        sim.write_embeddings_csv(out_np, names, smiles, arr)
+                        self.assertEqual(out_np.read_bytes(), ref_np_bytes)
+
+    def test_write_embeddings_csv_edge_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Zero-column matrix (dim == 0): no trailing comma in header or rows.
+            zero_col_list = Path(td) / "zero_col_list.csv"
+            sim.write_embeddings_csv(zero_col_list, ["=1+1", "Ethanol"], ["CCO", "CCC"], [[], []])
+            self.assertEqual(
+                zero_col_list.read_bytes(),
+                b"name,smiles\r\n'=1+1,CCO\r\nEthanol,CCC\r\n",
+            )
+
+            # Zero-row matrix (empty sequence): header only.
+            zero_row_list = Path(td) / "zero_row_list.csv"
+            sim.write_embeddings_csv(zero_row_list, [], [], [])
+            self.assertEqual(zero_row_list.read_bytes(), b"name,smiles\r\n")
+
+            # Length mismatch raises ValueError (strict=True).
+            with self.assertRaises(ValueError):
+                sim.write_embeddings_csv(
+                    Path(td) / "mismatch_list.csv",
+                    ["A", "B"],
+                    ["CCO"],
+                    [[1.0, 2.0], [3.0, 4.0]],
+                )
+            with self.assertRaises(ValueError):
+                sim.write_embeddings_csv(
+                    Path(td) / "mismatch_rows.csv",
+                    ["A"],
+                    ["CCO"],
+                    [[1.0, 2.0], [3.0, 4.0]],
+                )
+
+            if HAS_NUMPY:
+                import numpy as np
+
+                zero_col_np = Path(td) / "zero_col_np.csv"
+                sim.write_embeddings_csv(
+                    zero_col_np,
+                    ["=1+1", "Ethanol"],
+                    ["CCO", "CCC"],
+                    np.empty((2, 0), dtype=np.float32),
+                )
+                self.assertEqual(
+                    zero_col_np.read_bytes(),
+                    b"name,smiles\r\n'=1+1,CCO\r\nEthanol,CCC\r\n",
+                )
+
+                zero_row_np = Path(td) / "zero_row_np.csv"
+                sim.write_embeddings_csv(
+                    zero_row_np,
+                    [],
+                    [],
+                    np.empty((0, 3), dtype=np.float32),
+                )
+                self.assertEqual(zero_row_np.read_bytes(), b"name,smiles,zao0,zao1,zao2\r\n")
+
+                with self.assertRaises(ValueError):
+                    sim.write_embeddings_csv(
+                        Path(td) / "mismatch_np.csv",
+                        ["A", "B"],
+                        ["CCO"],
+                        np.zeros((2, 3), dtype=np.float32),
+                    )
 
 
 @contextlib.contextmanager

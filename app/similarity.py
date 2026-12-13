@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import io
 import itertools
 import json
 import math
@@ -22,6 +23,7 @@ import re
 import struct
 import threading
 import time
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -317,6 +319,119 @@ def valid_row_mask(mat):
     return ~np.isnan(mat).any(axis=1)
 
 
+def finite_row_mask(mat):
+    """Rows whose embedding values are all finite (excludes NaN and Inf)."""
+    import numpy as np
+
+    if hasattr(np, "isfinite"):
+        return np.isfinite(mat).all(axis=1)
+    return valid_row_mask(mat)
+
+
+def match_library_smiles(
+    lib_smiles: list[str],
+    valid_mask: Any,
+    query_smiles: list[str],
+) -> dict[str, Any]:
+    """Match ``query_smiles`` against a library's index and validity mask without loading vectors."""
+    valid_lookup: dict[str, int] = {}
+    all_seen: set[str] = set()
+    for idx, raw_smi in enumerate(lib_smiles):
+        smi = raw_smi.strip() if isinstance(raw_smi, str) else ""
+        if not smi:
+            continue
+        all_seen.add(smi)
+        if bool(valid_mask[idx]) and smi not in valid_lookup:
+            valid_lookup[smi] = idx
+
+    matched_indices: dict[str, int] = {}
+    unmatched_smiles: list[str] = []
+    unmatched_seen: set[str] = set()
+    matched_count = 0
+    invalid_hits = 0
+
+    for raw_q in query_smiles:
+        q = raw_q.strip() if isinstance(raw_q, str) else ""
+        row_idx = valid_lookup.get(q) if q else None
+        if row_idx is not None:
+            matched_count += 1
+            matched_indices[raw_q] = row_idx
+            if q != raw_q and q not in matched_indices:
+                matched_indices[q] = row_idx
+        else:
+            if q and q in all_seen:
+                invalid_hits += 1
+            key = q or raw_q
+            if key not in unmatched_seen:
+                unmatched_seen.add(key)
+                unmatched_smiles.append(raw_q)
+
+    total = len(query_smiles)
+    return {
+        "matched": matched_count,
+        "total": total,
+        "unmatched": total - matched_count,
+        "invalid_hits": invalid_hits,
+        "matched_indices": matched_indices,
+        "unmatched_smiles": unmatched_smiles,
+    }
+
+
+def load_raw_library_embeddings_from_paths(
+    npy_path: Path,
+    csv_path: Path,
+    query_smiles: list[str],
+    *,
+    stem: str | None = None,
+) -> dict[str, Any]:
+    """Load raw unnormalized embeddings for ``query_smiles`` from an explicit ``.npy`` + CSV pair.
+
+    Never L2-normalizes vectors. Rows containing NaN or non-finite values are
+    excluded from the matched map so callers can fall back cleanly to fresh
+    encoding.
+    """
+    label = stem or npy_path.stem
+    _names, lib_smiles = read_library_index(csv_path)
+    matrix = load_matrix(npy_path)
+    if matrix.shape[0] != len(lib_smiles):
+        raise LibraryError(
+            f"{label}: .npy 有 {matrix.shape[0]} 行，.csv 有 {len(lib_smiles)} 行，两者不匹配"
+        )
+    mask = finite_row_mask(matrix)
+    valid_count = int(mask.sum()) if hasattr(mask, "sum") else sum(1 for v in mask if v)
+    if valid_count == 0:
+        raise LibraryError(f"{label}: 没有成功编码的分子（全部为 NaN）")
+
+    match_info = match_library_smiles(lib_smiles, mask, query_smiles)
+    embeddings: dict[str, Any] = {}
+    for smi_key, row_idx in match_info["matched_indices"].items():
+        row = matrix[row_idx]
+        embeddings[smi_key] = row.copy() if hasattr(row, "copy") else list(row)
+
+    return {
+        "stem": label,
+        "dim": int(matrix.shape[1]),
+        "library_rows": int(matrix.shape[0]),
+        "library_valid_rows": valid_count,
+        "matched": match_info["matched"],
+        "total": match_info["total"],
+        "unmatched": match_info["unmatched"],
+        "invalid_hits": match_info["invalid_hits"],
+        "unmatched_smiles": match_info["unmatched_smiles"],
+        "embeddings": embeddings,
+    }
+
+
+def load_raw_library_embeddings(
+    outputs_dir: Path,
+    stem: str,
+    query_smiles: list[str],
+) -> dict[str, Any]:
+    """Resolve ``outputs/<stem>.npy`` and return raw unnormalized embeddings for matched SMILES."""
+    npy_path, csv_path = resolve_library(outputs_dir, stem)
+    return load_raw_library_embeddings_from_paths(npy_path, csv_path, query_smiles, stem=stem)
+
+
 def valid_row_mask_chunked(npy_path: Path, chunk_rows: int = 4096):
     """Compute row validity from a ``.npy`` matrix in bounded mmap chunks."""
     import numpy as np
@@ -365,13 +480,44 @@ def top_k_indices(scores, k: int, exclude: set[int] | None = None) -> list[int]:
 
     exclude = exclude or set()
     k = max(int(k), 0)
-    if k == 0:
+    arr = np.asarray(scores, dtype=np.float32)
+    n = int(arr.size)
+    if k == 0 or n == 0:
         return []
-    order = np.argsort(-np.asarray(scores, dtype=np.float32), kind="stable")
-    picked: list[int] = []
+
+    valid_exclude = {i for i in exclude if 0 <= i < n}
+    need = min(n, k + len(valid_exclude))
+    neg = -arr
+
+    if need < n:
+        part = np.argpartition(neg, need - 1)
+        thresh = arr[part[need - 1]]
+        if not np.isnan(thresh):
+            picked: list[int] = []
+            above = np.flatnonzero(arr > thresh)
+            if above.size:
+                above_order = above[np.argsort(neg[above], kind="stable")]
+                for idx in above_order:
+                    i = int(idx)
+                    if i in valid_exclude:
+                        continue
+                    picked.append(i)
+                    if len(picked) >= k:
+                        return picked
+            for idx in np.flatnonzero(arr == thresh):
+                i = int(idx)
+                if i in valid_exclude:
+                    continue
+                picked.append(i)
+                if len(picked) >= k:
+                    break
+            return picked
+
+    order = np.argsort(neg, kind="stable")
+    picked = []
     for idx in order:
         i = int(idx)
-        if i in exclude:
+        if i in valid_exclude:
             continue
         picked.append(i)
         if len(picked) >= k:
@@ -467,42 +613,77 @@ def pca_2d(mat) -> tuple[list[list[float]], list[float]]:
 # ---------------------------------------------------------------------------
 
 
-def _kmeans_plus_plus(mat, k: int, rng):
+def _kmeans_plus_plus(mat, k: int, rng, sq_norms=None):
     import numpy as np
 
     n = mat.shape[0]
+    if sq_norms is None:
+        sq_norms = np.einsum("ij,ij->i", mat, mat)
+    two = np.float32(2.0)
+    zero = np.float32(0.0)
     centers = np.empty((k, mat.shape[1]), dtype=np.float32)
     centers[0] = mat[rng.integers(n)]
-    closest = np.sum((mat - centers[0]) ** 2, axis=1)
+    closest = sq_norms - two * (mat @ centers[0]) + np.float32(np.dot(centers[0], centers[0]))
+    np.maximum(closest, zero, out=closest)
     for j in range(1, k):
         total = float(closest.sum())
         if total <= 1e-12:
             centers[j] = mat[rng.integers(n)]
         else:
             centers[j] = mat[int(rng.choice(n, p=closest / total))]
-        closest = np.minimum(closest, np.sum((mat - centers[j]) ** 2, axis=1))
+        if j + 1 < k:
+            cj = centers[j]
+            dist_j = sq_norms - two * (mat @ cj) + np.float32(np.dot(cj, cj))
+            np.maximum(dist_j, zero, out=dist_j)
+            np.minimum(closest, dist_j, out=closest)
     return centers
 
 
-def _lloyd(mat, centers, max_iter: int):
+def _lloyd(mat, centers, max_iter: int, sq_norms=None):
     import numpy as np
 
-    labels = np.zeros(mat.shape[0], dtype=np.int32)
-    sq_norms = np.sum(mat ** 2, axis=1, keepdims=True)
+    n, d = int(mat.shape[0]), int(mat.shape[1])
+    k = int(centers.shape[0])
+    labels = np.zeros(n, dtype=np.int32)
+    if sq_norms is None:
+        sq_norms = np.einsum("ij,ij->i", mat, mat)
+    neg_two = np.float32(-2.0)
+    zero = np.float32(0.0)
+    one = np.float32(1.0)
+    chunk_size = min(n, 2048)
+    one_hot = np.empty((chunk_size, k), dtype=centers.dtype)
+    chunk_rows = np.arange(chunk_size, dtype=np.intp)
+    rel_dist = None
+    converged = False
+
     for _ in range(max_iter):
-        # ||x-c||² = ||x||² - 2x·c + ||c||²; the ||x||² term never changes the argmin.
-        dist = sq_norms - 2.0 * (mat @ centers.T) + np.sum(centers ** 2, axis=1)[None, :]
-        new_labels = np.argmin(dist, axis=1).astype(np.int32)
+        # ||x-c||² = ||x||² - 2x·c + ||c||²; omit ||x||² during argmin.
+        rel_dist = mat @ centers.T
+        rel_dist *= neg_two
+        rel_dist += np.einsum("ij,ij->i", centers, centers)[None, :]
+        new_labels = np.argmin(rel_dist, axis=1).astype(np.int32)
         if np.array_equal(new_labels, labels):
             labels = new_labels
+            converged = True
             break
         labels = new_labels
-        for j in range(centers.shape[0]):
-            members = mat[labels == j]
-            if members.shape[0]:
-                centers[j] = members.mean(axis=0)
-    dist = sq_norms - 2.0 * (mat @ centers.T) + np.sum(centers ** 2, axis=1)[None, :]
-    inertia = float(np.maximum(np.min(dist, axis=1), 0.0).sum())
+        counts = np.bincount(labels, minlength=k)
+        sums = np.zeros((k, d), dtype=centers.dtype)
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            size = end - start
+            oh = one_hot[:size]
+            oh.fill(zero)
+            oh[chunk_rows[:size], labels[start:end]] = one
+            sums += oh.T @ mat[start:end]
+        non_empty = counts > 0
+        centers[non_empty] = sums[non_empty] / counts[non_empty, None].astype(centers.dtype)
+
+    if not converged or rel_dist is None:
+        rel_dist = mat @ centers.T
+        rel_dist *= neg_two
+        rel_dist += np.einsum("ij,ij->i", centers, centers)[None, :]
+    inertia = float(np.maximum(np.min(rel_dist, axis=1) + sq_norms, zero).sum())
     return labels, centers, inertia
 
 
@@ -517,11 +698,12 @@ def kmeans(mat, k: int, seed: int = 0, n_init: int = 4, max_iter: int = 80):
     if n == 0:
         raise LibraryError("没有可用于聚类的分子")
     k = max(1, min(int(k), n))
+    sq_norms = np.einsum("ij,ij->i", mat, mat)
     best: tuple[Any, Any, float] | None = None
     for attempt in range(max(1, int(n_init))):
         rng = np.random.default_rng(seed + attempt)
-        centers = _kmeans_plus_plus(mat, k, rng)
-        labels, centers, inertia = _lloyd(mat, centers, max_iter)
+        centers = _kmeans_plus_plus(mat, k, rng, sq_norms=sq_norms)
+        labels, centers, inertia = _lloyd(mat, centers, max_iter, sq_norms=sq_norms)
         if best is None or inertia < best[2]:
             best = (labels, centers, inertia)
     return best  # type: ignore[return-value]
@@ -568,12 +750,15 @@ def cluster_representatives(mat, labels, centers) -> dict[int, int]:
     """For each cluster, the row index closest to its centroid."""
     import numpy as np
 
+    sq_norms = np.einsum("ij,ij->i", mat, mat)
+    sims = mat @ centers.T
+    two = np.float32(2.0)
     reps: dict[int, int] = {}
     for j in range(centers.shape[0]):
         members = np.flatnonzero(labels == j)
         if members.size == 0:
             continue
-        d = np.sum((mat[members] - centers[j]) ** 2, axis=1)
+        d = sq_norms[members] - two * sims[members, j]
         reps[j] = int(members[int(np.argmin(d))])
     return reps
 
@@ -600,20 +785,30 @@ def maxmin_pick(mat, n_pick: int, seed_index: int | None = None) -> list[int]:
 
     if seed_index is None:
         centroid = mat.mean(axis=0)
-        first = int(np.argmax(np.sum((mat - centroid) ** 2, axis=1)))
+        sq_norms = np.einsum("ij,ij->i", mat, mat)
+        first = int(np.argmax(sq_norms - np.float32(2.0) * (mat @ centroid)))
     else:
         first = int(seed_index) % n
 
     picked = [first]
-    nearest = np.clip(1.0 - (mat @ mat[first]), 0.0, 2.0)
-    nearest[first] = -1.0
+    neg_one = np.float32(-1.0)
+    pos_one = np.float32(1.0)
+    sentinel = np.float32(2.0)
+
+    max_sim = mat @ mat[first]
+    np.clip(max_sim, neg_one, pos_one, out=max_sim)
+    max_sim[first] = sentinel
     while len(picked) < n_pick:
-        nxt = int(np.argmax(nearest))
-        if nearest[nxt] < 0:
+        nxt = int(np.argmin(max_sim))
+        if max_sim[nxt] > pos_one:
             break
         picked.append(nxt)
-        nearest = np.minimum(nearest, np.clip(1.0 - (mat @ mat[nxt]), 0.0, 2.0))
-        nearest[nxt] = -1.0
+        if len(picked) >= n_pick:
+            break
+        sim = mat @ mat[nxt]
+        np.clip(sim, neg_one, pos_one, out=sim)
+        np.maximum(max_sim, sim, out=max_sim)
+        max_sim[nxt] = sentinel
     return picked
 
 
@@ -650,6 +845,137 @@ def write_rows_csv(path: Path, header: list[str], rows: list[list[Any]]) -> None
         writer = csv.writer(handle)
         writer.writerow(sanitize_csv_row(header))
         writer.writerows(sanitize_csv_row(row) for row in rows)
+
+
+def write_embeddings_csv(
+    path: Path | str,
+    names: Iterable[Any],
+    smiles: Iterable[Any],
+    matrix: Any,
+) -> None:
+    """Write ``name,smiles,zao0,...`` embedding CSV using row-batched formatting.
+
+    Produces output byte-for-byte identical to ``csv.writer`` with
+    ``sanitize_csv_row([nm, smi])`` and ``"" if isnan(v) else f"{float(v):.9g}"``,
+    while avoiding per-scalar Python loops on NumPy matrices.
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
+    ndarray_type = getattr(np, "ndarray", None) if np is not None else None
+    is_ndarray = (
+        isinstance(ndarray_type, type)
+        and isinstance(matrix, ndarray_type)
+        and hasattr(matrix, "ndim")
+        and hasattr(matrix, "shape")
+        and hasattr(matrix, "tolist")
+        and callable(getattr(np, "isnan", None))
+    )
+
+    out_path = Path(path)
+    prefix_buf = io.StringIO()
+    prefix_writer = csv.writer(prefix_buf, lineterminator="")
+    fmt_val = "{:.9g}".format
+
+    if is_ndarray:
+        if matrix.ndim != 2:
+            raise ValueError(f"Expected 2D embedding matrix, got shape {matrix.shape}")
+        dim = int(matrix.shape[1])
+        header = (
+            "name,smiles\r\n"
+            if dim == 0
+            else "name,smiles," + ",".join(f"zao{i}" for i in range(dim)) + "\r\n"
+        )
+        with out_path.open("w", encoding="utf-8", newline="", buffering=1 << 20) as handle:
+            write = handle.write
+            write(header)
+            if dim == 0:
+                for nm, smi, _ in zip(names, smiles, matrix, strict=True):
+                    prefix_buf.seek(0)
+                    prefix_buf.truncate(0)
+                    prefix_writer.writerow(sanitize_csv_row([nm, smi]))
+                    write(prefix_buf.getvalue())
+                    write("\r\n")
+                return
+
+            nan_mask = np.isnan(matrix)
+            all_nan = nan_mask.all(axis=1).tolist()
+            any_nan = nan_mask.any(axis=1).tolist()
+            empty_tail = "," * dim + "\r\n"
+            row_fmt = "," + ",".join(["%.9g"] * dim) + "\r\n"
+
+            for nm, smi, row, is_all_nan, is_any_nan in zip(
+                names, smiles, matrix, all_nan, any_nan, strict=True
+            ):
+                prefix_buf.seek(0)
+                prefix_buf.truncate(0)
+                prefix_writer.writerow(sanitize_csv_row([nm, smi]))
+                write(prefix_buf.getvalue())
+                if is_all_nan:
+                    write(empty_tail)
+                elif not is_any_nan:
+                    write(row_fmt % tuple(row.tolist()))
+                else:
+                    vals = row.tolist()
+                    write(",")
+                    write(",".join("" if math.isnan(v) else fmt_val(v) for v in vals))
+                    write("\r\n")
+        return
+
+    rows = matrix if isinstance(matrix, Sequence) else list(matrix)
+    shape = getattr(matrix, "shape", None)
+    if isinstance(shape, tuple) and len(shape) == 2:
+        dim = int(shape[1])
+    elif rows:
+        dim = len(rows[0])
+    else:
+        dim = 0
+
+    header = (
+        "name,smiles\r\n"
+        if dim == 0
+        else "name,smiles," + ",".join(f"zao{i}" for i in range(dim)) + "\r\n"
+    )
+    with out_path.open("w", encoding="utf-8", newline="", buffering=1 << 20) as handle:
+        write = handle.write
+        write(header)
+        if dim == 0:
+            for nm, smi, row in zip(names, smiles, rows, strict=True):
+                if len(row) != 0:
+                    raise ValueError(f"Expected 0 columns in embedding row, got {len(row)}")
+                prefix_buf.seek(0)
+                prefix_buf.truncate(0)
+                prefix_writer.writerow(sanitize_csv_row([nm, smi]))
+                write(prefix_buf.getvalue())
+                write("\r\n")
+            return
+
+        empty_tail = "," * dim + "\r\n"
+        row_fmt = "," + ",".join(["%.9g"] * dim) + "\r\n"
+        for nm, smi, row in zip(names, smiles, rows, strict=True):
+            vals = [float(v) for v in row]
+            if len(vals) != dim:
+                raise ValueError(f"Expected {dim} columns in embedding row, got {len(vals)}")
+            prefix_buf.seek(0)
+            prefix_buf.truncate(0)
+            prefix_writer.writerow(sanitize_csv_row([nm, smi]))
+            write(prefix_buf.getvalue())
+            nan_flags = [math.isnan(v) for v in vals]
+            if all(nan_flags):
+                write(empty_tail)
+            elif not any(nan_flags):
+                write(row_fmt % tuple(vals))
+            else:
+                write(",")
+                write(
+                    ",".join(
+                        "" if is_nan else fmt_val(v)
+                        for v, is_nan in zip(vals, nan_flags, strict=True)
+                    )
+                )
+                write("\r\n")
 
 
 def dump_json(path: Path, payload: dict[str, Any]) -> None:

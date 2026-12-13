@@ -200,6 +200,55 @@ class TheorySectionsTests(unittest.TestCase):
             for block in math_blocks(s["html"]):
                 self.assertRegex(block[:60], r'display="(block|inline)"')
 
+    def test_eq_math_and_sym_table_are_keyboard_focusable_named_regions(self):
+        node = shutil.which("node")
+        if node is None:
+            raise unittest.SkipTest("node is not installed")
+        en_js = STATIC / "theory_en.js"
+        proc = subprocess.run(
+            [node, "-e", f"console.log(JSON.stringify(require({json.dumps(str(en_js))}).SECTIONS_EN))"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"theory_en.js failed to load in node:\n{proc.stderr}")
+        sections_en = json.loads(proc.stdout)
+
+        for lang, sections in (("zh", self.sections), ("en", sections_en)):
+            eq_count = 0
+            sym_count = 0
+            for s in sections:
+                html = s["html"]
+                for tag in re.findall(r'<div\b[^>]*class="[^"]*\beq-math\b[^"]*"[^>]*>', html):
+                    eq_count += 1
+                    self.assertIn('tabindex="0"', tag, f"{lang}/{s['id']}: .eq-math missing tabindex=0")
+                    self.assertIn('role="region"', tag, f"{lang}/{s['id']}: .eq-math missing role=region")
+                    m = re.search(r'aria-label="([^"]+)"', tag)
+                    self.assertIsNotNone(m, f"{lang}/{s['id']}: .eq-math missing aria-label")
+                    self.assertTrue(m.group(1).strip(), f"{lang}/{s['id']}: empty .eq-math aria-label")
+                for match in re.finditer(
+                    r'<div\b([^>]*class="[^"]*\bsym-table\b[^"]*"[^>]*)>\s*<table\b[^>]*>\s*<caption class="sr-only">([^<]+)</caption>',
+                    html,
+                    flags=re.S,
+                ):
+                    sym_count += 1
+                    div_attrs, cap_text = match.groups()
+                    self.assertIn('tabindex="0"', div_attrs, f"{lang}/{s['id']}: .sym-table missing tabindex=0")
+                    self.assertIn('role="region"', div_attrs, f"{lang}/{s['id']}: .sym-table missing role=region")
+                    lbl = re.search(r'aria-label="([^"]+)"', div_attrs)
+                    self.assertIsNotNone(lbl, f"{lang}/{s['id']}: .sym-table missing aria-label")
+                    self.assertEqual(lbl.group(1), cap_text.strip(), f"{lang}/{s['id']}: .sym-table aria-label must match caption")
+                    self.assertTrue(cap_text.strip(), f"{lang}/{s['id']}: empty .sym-table caption")
+                # Ensure native table semantics are preserved for every .sym-table
+                sym_divs = re.findall(r'<div\b[^>]*class="[^"]*\bsym-table\b[^"]*"[^>]*>', html)
+                if sym_divs:
+                    self.assertIn('<thead>', html)
+                    self.assertIn('<th scope="col">', html)
+            self.assertGreater(eq_count, 40, f"{lang}: expected >40 .eq-math regions")
+            self.assertEqual(sym_count, 3, f"{lang}: expected 3 .sym-table regions")
+
 
 class LazyTheoryRenderTests(unittest.TestCase):
     """Verify theory.js defers DOM construction while #panel-theory is hidden."""

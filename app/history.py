@@ -141,6 +141,49 @@ def _record_path(hist_dir: Path, job_id: str) -> Path:
     return hist_dir / f"{job_id}.json"
 
 
+def _result_sidecar_path(hist_dir: Path, job_id: str) -> Path:
+    if not JOB_ID_RE.fullmatch(job_id or ""):
+        raise ValueError(f"非法的任务 ID: {job_id!r}")
+    return hist_dir / f"{job_id}.result.json"
+
+
+def save_result_sidecar(jobs_dir: Path, job_id: str, result: dict[str, Any]) -> Path:
+    """Atomically store a lightweight JSON result sidecar for reopening charts/tables."""
+    hist = history_dir(jobs_dir)
+    path = _result_sidecar_path(hist, job_id)
+    fd, name = tempfile.mkstemp(dir=hist, prefix=f".{path.stem}-", suffix=".json.tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(result, stream, ensure_ascii=False)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def load_result_sidecar(jobs_dir: Path, job_id: str) -> dict[str, Any] | None:
+    """Load a saved result sidecar if present and valid."""
+    hist = history_dir(jobs_dir)
+    path = _result_sidecar_path(hist, job_id)
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"), parse_constant=lambda _: None)
+        return parsed if isinstance(parsed, dict) else None
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return None
+
+
+def _unlink_result_sidecar(hist: Path, job_id: str) -> None:
+    if not JOB_ID_RE.fullmatch(job_id or ""):
+        return
+    try:
+        _result_sidecar_path(hist, job_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def build_record(
     job_id: str,
     kind: str,
@@ -198,7 +241,49 @@ def save_record(jobs_dir: Path, record: dict[str, Any]) -> Path:
 
 
 def _is_history_json_name(name: str) -> bool:
-    return os.path.normcase(name).endswith(".json") and not name.startswith("._")
+    norm = os.path.normcase(name)
+    return norm.endswith(".json") and not norm.endswith(".result.json") and not name.startswith("._")
+
+
+def _iter_search_fragments(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (str, int, float, bool)):
+        return [str(value)]
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for k, v in value.items():
+            parts.append(str(k))
+            parts.extend(_iter_search_fragments(v))
+        return parts
+    if isinstance(value, (list, tuple)):
+        parts = []
+        for item in value:
+            parts.extend(_iter_search_fragments(item))
+        return parts
+    return [str(value)]
+
+
+def _matches_query(rec: dict[str, Any], query: str | None) -> bool:
+    if not query:
+        return True
+    tokens = [tok for tok in str(query).strip().lower().split() if tok]
+    if not tokens:
+        return True
+    fields = [
+        rec.get("job_id"),
+        rec.get("kind"),
+        rec.get("kind_label"),
+        rec.get("status"),
+        rec.get("engine"),
+        rec.get("error"),
+        rec.get("finished_text"),
+        rec.get("params"),
+        rec.get("summary"),
+        rec.get("outputs"),
+    ]
+    haystack = " ".join(_iter_search_fragments(fields)).lower()
+    return all(tok in haystack for tok in tokens)
 
 
 def _history_files(hist: Path) -> list[Path]:
@@ -310,14 +395,19 @@ def list_records(
     limit: int = 50,
     kind: str | None = None,
     status: str | None = None,
+    *,
+    offset: int = 0,
+    q: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Records newest first, optionally filtered by kind and/or status."""
+    """Records newest first, optionally filtered by kind, status, and keyword query."""
     hist = history_dir(jobs_dir)
     cap = max(int(limit), 0)
+    skip = max(int(offset), 0)
     if cap == 0:
         return []
     resolved_prefix = _resolved_dir_prefix(hist)
     out: list[dict[str, Any]] = []
+    matched = 0
     for name, entry_path, st in _sorted_history_entries(hist, resolved_prefix):
         data = _read_record_cached(
             entry_path,
@@ -332,6 +422,12 @@ def list_records(
             continue
         if status and data.get("status") != status:
             continue
+        if q and not _matches_query(data, q):
+            continue
+        if matched < skip:
+            matched += 1
+            continue
+        matched += 1
         out.append(_clone_json_value(data))
         if len(out) >= cap:
             break
@@ -346,8 +442,10 @@ def delete_record(jobs_dir: Path, job_id: str) -> bool:
         path.unlink()
     except (FileNotFoundError, IsADirectoryError):
         _evict_record_cache(path, resolved_prefix=resolved_prefix, name=path.name)
+        _unlink_result_sidecar(hist, job_id)
         return False
     _evict_record_cache(path, resolved_prefix=resolved_prefix, name=path.name)
+    _unlink_result_sidecar(hist, job_id)
     return True
 
 
@@ -359,9 +457,18 @@ def clear_records(jobs_dir: Path) -> int:
         try:
             path.unlink()
             _evict_record_cache(path, resolved_prefix=resolved_prefix, name=path.name)
+            _unlink_result_sidecar(hist, path.stem)
             removed += 1
         except OSError:
             continue
+    # Clean up any orphaned result sidecar files as well.
+    with os.scandir(hist) as it:
+        for entry in it:
+            if os.path.normcase(entry.name).endswith(".result.json"):
+                try:
+                    os.unlink(entry.path)
+                except OSError:
+                    continue
     return removed
 
 
@@ -393,6 +500,7 @@ def prune_records(jobs_dir: Path, keep: int = DEFAULT_KEEP) -> int:
         try:
             os.unlink(entry_path)
             _evict_record_cache(entry_path, resolved_prefix=resolved_prefix, name=name)
+            _unlink_result_sidecar(hist, Path(name).stem)
             removed += 1
         except OSError:
             continue
@@ -432,27 +540,54 @@ def stats(jobs_dir: Path) -> dict[str, Any]:
     return compute_stats(_iter_valid_records(hist, resolved_prefix, DEFAULT_KEEP))
 
 
-def list_records_with_stats(
+def query_records_with_stats(
     jobs_dir: Path,
     limit: int = 50,
     kind: str | None = None,
     status: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Scan history once to return both filtered records and overall stats."""
+    *,
+    offset: int = 0,
+    q: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+    """Scan history once to return paginated filtered records, overall stats, and matched count."""
     hist = history_dir(jobs_dir)
     resolved_prefix = _resolved_dir_prefix(hist)
     cap = max(int(limit), 0)
-    all_records = _iter_valid_records(hist, resolved_prefix, max(DEFAULT_KEEP, cap))
+    skip = max(int(offset), 0)
+    all_records = _iter_valid_records(hist, resolved_prefix, max(DEFAULT_KEEP, skip + cap))
     summary = compute_stats(all_records[:DEFAULT_KEEP])
-    if cap == 0:
-        return [], summary
-    filtered: list[dict[str, Any]] = []
+    matched: list[dict[str, Any]] = []
     for rec in all_records:
         if kind and rec.get("kind") != kind:
             continue
         if status and rec.get("status") != status:
             continue
-        filtered.append(_clone_json_value(rec))
-        if len(filtered) >= cap:
-            break
-    return filtered, summary
+        if q and not _matches_query(rec, q):
+            continue
+        matched.append(rec)
+    total_matched = len(matched)
+    if cap == 0 or skip >= total_matched:
+        return [], summary, total_matched
+    page = [_clone_json_value(rec) for rec in matched[skip : skip + cap]]
+    return page, summary, total_matched
+
+
+def list_records_with_stats(
+    jobs_dir: Path,
+    limit: int = 50,
+    kind: str | None = None,
+    status: str | None = None,
+    *,
+    offset: int = 0,
+    q: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Scan history once to return both filtered records and overall stats."""
+    records, summary, _total_matched = query_records_with_stats(
+        jobs_dir,
+        limit=limit,
+        kind=kind,
+        status=status,
+        offset=offset,
+        q=q,
+    )
+    return records, summary

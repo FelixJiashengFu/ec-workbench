@@ -18,6 +18,8 @@
 | `GET` | `/api/presets` | 内置示例分子、24 分子 ESOL 数据、骨架示例 | `{encode_presets, train_demo_esol, scaffold_preset}` |
 | `POST` | `/api/inspect` | 校验 SMILES 并渲染 2D 结构 SVG | 最多 36 个分子的检查结果 |
 | `POST` | `/api/studio/analyze` | 描述符、重复、SMARTS 与指纹 | `{rows}` |
+| `POST` | `/api/studio/draw` | 单个分子的 2D 结构 SVG（支持可选 SMARTS 高亮） | `{svg, match, matched_atoms}` |
+| `POST` | `/api/studio/match` | 批量 SMARTS 子结构匹配（不计算描述符、指纹或 SVG） | `{rows}` |
 | `POST` | `/api/studio/conformers` | ETKDGv3 本机构象 | `{method, energy_unit, seed, canonical, unspecified_stereo, conformers}` |
 | `POST` | `/api/studio/import` | 解析 MOL、SDF、InChI 或 SELFIES | `{molecules, warnings}` |
 | `POST` | `/api/studio/export` | 重新生成二维坐标、写出结构与描述符 | `chemical/x-mdl-sdfile` |
@@ -284,6 +286,8 @@ curl -fsS -X POST http://127.0.0.1:8765/api/inspect \
 ```
 
 - 每批 1–200 行，名称最长 256 字符，SMILES 上限 2048 字符，每个结构最多 128 个解析原子。无效分子保留 `index`、`valid=false` 和 `error`。有效项返回描述符、结构标识、`alerts`、`duplicate_of`、`similarity`、`match`、`matched_atoms` 和可选图形。未提供查询时，对应结果为 `null`。SMARTS 上限 256 字符和 64 个原子。指纹参数和筛选依据见[操作指南](MOLECULAR_STUDIO.md)。
+- `/draw` 接受 `{"smiles":"CCO","smarts":null}`，为单个有效分子返回 320×190 的 RDKit SVG、匹配标志和命中原子索引。
+- `/match` 接受 `{"molecules":[...],"smarts":"c1ccccc1"}`，仅执行 SMARTS 子结构匹配并返回 `{rows:[{index,match,matched_atoms}]}`，不计算描述符、指纹或 SVG。
 - `/conformers` 使用 `{"smiles":"CCCO","count":4}`。一次 1–8 个候选，输入为连通结构，加氢后最多 120 个原子。返回包含 `molblock`、`energy`、`relative_energy`、`converged` 的列表，按能量升序排列。去重后可能少于请求数。
 - `/import` 接收 multipart 的 `file` 字段，扩展名为 `.mol`、`.sd`、`.sdf`、`.inchi` 或 `.selfies`，UTF-8、最大 5 MiB。只取结构和名称。CSV 与 SMI 沿用 `/api/parse-csv`。`/export` 接受与分析相同的 `molecules`。这四项化学操作使用本机独立工作进程，每个服务进程最多并发两个，25 秒超时，忙时 429，超时 408。
 - `/neighbors?library=demo&index=0&limit=30` 的 `index` 是原始库行号，从 0 开始。首行为参照，其后按余弦值降序排列，`limit` 为 1–199。无效参照返回 400。不会提交模型任务。

@@ -25,7 +25,7 @@
               <circle cx="12" cy="12" r="3"></circle>
             </svg>
           </span>
-          <span class="brand-text"><h1 data-i18n="brand.name">ZAO 分子工作台</h1><small class="brand-sub" data-i18n="brand.sub">MOLECULAR WORKBENCH</small></span>
+          <div class="brand-text"><h1 data-i18n="brand.name">ZAO 分子工作台</h1><small class="brand-sub" data-i18n="brand.sub">MOLECULAR WORKBENCH</small></div>
           <span class="version-pill" id="zao-version-pill" hidden></span>
         </div>
 
@@ -83,8 +83,12 @@
             <span class="shortcut-keys"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> / <kbd>⌘</kbd>+<kbd>Enter</kbd></span>
           </li>
           <li>
-            <span data-i18n="shortcuts.switch_tabs">切换工作流标签页</span>
-            <span class="shortcut-keys"><kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>5</kbd></span>
+            <span data-i18n="shortcuts.command_palette">打开命令面板（快速跳转与操作）</span>
+            <span class="shortcut-keys"><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>⌘</kbd>+<kbd>K</kbd></span>
+          </li>
+          <li>
+            <span data-i18n="shortcuts.switch_tabs">切换全部 9 个功能标签页</span>
+            <span class="shortcut-keys"><kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>9</kbd></span>
           </li>
           <li>
             <span data-i18n="shortcuts.toggle_help">打开 / 关闭此快捷键提示</span>
@@ -102,21 +106,24 @@
       <!-- Left Sidebar -->
       <aside class="sidebar">
         <nav class="nav-list" role="tablist" aria-orientation="vertical" aria-label="工作台功能模块" data-i18n-aria-label="nav.aria">
-          <div class="nav-eyebrow" role="presentation" data-i18n="nav.group.workflow">工作流 · Workflow</div>
+          <div class="nav-eyebrow" aria-hidden="true" data-i18n="nav.group.workflow">工作流 · Workflow</div>
           <button type="button" class="nav-item active" role="tab" id="tab-btn-encode" aria-selected="true" aria-controls="panel-encode" tabindex="0">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
               <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"></path>
               <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"></path>
             </svg>
             <span data-i18n="nav.encode">分子编码与分析</span>
+            <span class="tab-status-badge hidden" id="tab-badge-encode" aria-hidden="true"></span>
           </button>
           <button type="button" class="nav-item" role="tab" id="tab-btn-search" aria-selected="false" aria-controls="panel-search" tabindex="-1">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"></circle><path d="M20 20l-4.8-4.8"></path><circle cx="10.5" cy="10.5" r="2"></circle></svg>
             <span data-i18n="nav.search">相似性检索</span>
+            <span class="tab-status-badge hidden" id="tab-badge-search" aria-hidden="true"></span>
           </button>
           <button type="button" class="nav-item" role="tab" id="tab-btn-cluster" aria-selected="false" aria-controls="panel-cluster" tabindex="-1">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="7" cy="8" r="2.5"></circle><circle cx="16.5" cy="6.5" r="2.5"></circle><circle cx="12" cy="17" r="2.5"></circle><path d="M8.8 9.8l2 4.8M14.8 8.4l-1.8 6.2"></path></svg>
             <span data-i18n="nav.cluster">聚类与挑选</span>
+            <span class="tab-status-badge hidden" id="tab-badge-cluster" aria-hidden="true"></span>
           </button>
           <button type="button" class="nav-item" role="tab" id="tab-btn-train" aria-selected="false" aria-controls="panel-train" tabindex="-1">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -124,6 +131,7 @@
               <path d="M7 15l4-4 3 3 5-6"></path>
             </svg>
             <span data-i18n="nav.train">性质预测建模</span>
+            <span class="tab-status-badge hidden" id="tab-badge-train" aria-hidden="true"></span>
           </button>
           <button type="button" class="nav-item" role="tab" id="tab-btn-scaffold" aria-selected="false" aria-controls="panel-scaffold" tabindex="-1">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -132,16 +140,18 @@
               <rect x="8.5" y="14" width="7" height="7" rx="1"></rect>
             </svg>
             <span data-i18n="nav.scaffold">骨架划分工具</span>
+            <span class="tab-status-badge hidden" id="tab-badge-scaffold" aria-hidden="true"></span>
           </button>
-          <div class="nav-eyebrow" role="presentation" data-i18n="nav.group.extensions">拓展 · Extensions</div>
+          <div class="nav-eyebrow" aria-hidden="true" data-i18n="nav.group.extensions">拓展 · Extensions</div>
           <button type="button" class="nav-item" role="tab" id="tab-btn-egmof" aria-selected="false" aria-controls="panel-egmof" tabindex="-1">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
               <path d="M12 2l7 4v8l-7 4-7-4V6l7-4z"></path>
               <path d="M12 22v-4M5 14l-3 2M19 14l3 2"></path>
             </svg>
             <span data-i18n="nav.egmof">MOF 逆向生成</span>
+            <span class="tab-status-badge hidden" id="tab-badge-egmof" aria-hidden="true"></span>
           </button>
-          <div class="nav-eyebrow" role="presentation" data-i18n="nav.group.records">记录 · Records</div>
+          <div class="nav-eyebrow" aria-hidden="true" data-i18n="nav.group.records">记录 · Records</div>
           <button type="button" class="nav-item" role="tab" id="tab-btn-history" aria-selected="false" aria-controls="panel-history" tabindex="-1">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5V12l3 2"></path></svg>
             <span data-i18n="nav.history">任务与历史</span><span class="nav-badge hidden" id="nav-queue-badge">0</span>
@@ -185,6 +195,13 @@
         <div id="global-toast" class="toast hidden"></div>
         <div id="a11y-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
         <div id="a11y-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+        <div id="workflow-chain-banner" class="workflow-chain-banner hidden" role="status" aria-live="polite">
+          <div class="workflow-chain-main">
+            <span class="badge badge-info" data-i18n="chain.badge">工作流串联</span>
+            <span id="workflow-chain-text" class="workflow-chain-text"></span>
+          </div>
+          <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
+        </div>
 
         <!-- TAB 1: Encode & Explore -->
         <section id="panel-encode" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-encode" tabindex="-1">
@@ -231,7 +248,7 @@
             <label for="encode-smiles-input" class="field-label" data-i18n-html="encode.smiles_label_html">SMILES 列表（每行一个，支持 <code>名称,SMILES</code> 或 <code>SMILES 名称</code>）</label>
             <textarea id="encode-smiles-input" class="code-textarea" rows="6" placeholder="例如：&#10;Aspirin,CC(=O)Oc1ccccc1C(=O)O&#10;Caffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C" data-i18n-placeholder="encode.smiles_placeholder"></textarea>
 
-            <div id="encode-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+            <div id="encode-rec-card" class="rec-card hidden" role="region" aria-labelledby="encode-rec-title" aria-live="polite">
               <div class="rec-header">
                 <div class="rec-title-wrap">
                   <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -303,7 +320,7 @@
               </div>
             </div>
             <div id="encode-progress-meta" class="job-progress-wrap hidden">
-              <div class="job-progress-track"><div id="encode-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+              <div class="job-progress-track"><div id="encode-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="分子编码进度" data-i18n-aria-label="a11y.progress_encode" style="width: 0%"></div></div>
               <div id="encode-progress-text" class="job-progress-caption"></div>
             </div>
             <pre id="encode-log-box" class="log-box" tabindex="0"></pre>
@@ -356,15 +373,47 @@
                 <h3 data-i18n="encode.table_title">编码明细表</h3>
                 <div class="pagination-bar hidden" id="encode-pagination">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-prev" data-i18n="common.prev_page">上一页</button>
-                  <span class="muted-text pagination-info" id="encode-page-info"></span>
+                  <span class="muted-text pagination-info" id="encode-page-info" role="status" aria-live="polite"></span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
+              <div class="result-filter-bar" id="encode-filter-bar" style="margin-top: 10px;">
+                <div class="toolbar-group">
+                  <label for="encode-status-filter" class="inline-label" data-i18n="encode.status_label">状态</label>
+                  <select id="encode-status-filter" class="input-select input-sm">
+                    <option value="all" data-i18n="encode.status_all">全部</option>
+                    <option value="valid" data-i18n="encode.status_valid">有效</option>
+                    <option value="nan" data-i18n="encode.status_nan">NaN</option>
+                  </select>
+                </div>
+                <div class="toolbar-group">
+                  <label for="encode-search-input" class="inline-label" data-i18n="encode.search_label">搜索</label>
+                  <input id="encode-search-input" type="search" class="input-text input-sm encode-search-input" placeholder="按名称或 SMILES 筛选…" data-i18n-placeholder="encode.search_ph" aria-label="按名称或 SMILES 搜索编码结果" data-i18n-aria-label="encode.search_aria" />
+                </div>
+              </div>
+              <div class="bridge-bar bridge-bar-accent" id="encode-selection-bar">
+                <div class="bridge-bar-left">
+                  <div class="bridge-bar-head">
+                    <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong id="encode-selection-meta"></strong></span>
+                    <span class="bridge-sel-actions">
+                      <button type="button" class="bridge-link-btn" id="btn-encode-select-all" data-i18n="handoff.select_all">全选</button>
+                      <span class="bridge-sep" aria-hidden="true">|</span>
+                      <button type="button" class="bridge-link-btn muted" id="btn-encode-clear" data-i18n="handoff.clear_sel">清空</button>
+                    </span>
+                  </div>
+                </div>
+                <div class="toolbar-group">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                 </div>
               </div>
               <div class="table-wrap" tabindex="0">
                 <table class="data-table">
                   <caption class="sr-only" data-i18n="encode.table_caption">分子编码明细与向量范数表</caption>
                   <thead>
-                    <tr><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" data-i18n="common.col_status">状态</th><th scope="col" data-i18n="encode.col_norm">L2 范数</th><th scope="col" data-i18n="encode.col_preview">前 4 维预览</th></tr>
+                    <tr><th scope="col" class="col-check"><input type="checkbox" id="encode-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" data-i18n="common.col_status">状态</th><th scope="col" data-i18n="encode.col_norm">L2 范数</th><th scope="col" data-i18n="encode.col_preview">前 4 维预览</th></tr>
                   </thead>
                   <tbody id="encode-result-tbody"></tbody>
                 </table>
@@ -410,7 +459,9 @@
                 </span>
               </div>
 
-              <div id="train-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div id="train-hw-auto-badge" class="hw-auto-badge hidden" role="status" aria-live="polite"></div>
+
+              <div id="train-rec-card" class="rec-card hidden" role="region" aria-labelledby="train-rec-title" aria-live="polite">
                 <div class="rec-header">
                   <div class="rec-title-wrap">
                     <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -477,6 +528,16 @@
                 </div>
               </div>
 
+              <div class="library-reuse-box" id="train-library-reuse-box">
+                <div class="param-field">
+                  <label for="tr-library-select" data-i18n="train.reuse_library">复用已保存的表征库（可选）</label>
+                  <select id="tr-library-select" class="input-select">
+                    <option value="" data-i18n="train.reuse_library_none">不使用（重新计算 4D 表征）</option>
+                  </select>
+                </div>
+                <div id="tr-library-match-status" class="library-match-status muted-text" aria-live="polite" data-i18n="train.reuse_library_hint">匹配的 SMILES 将跳过 3D 构象编码，直接复用 .npy 向量</div>
+              </div>
+
               <fieldset class="checkbox-row">
                 <legend class="sr-only" data-i18n="train.features_legend">特征选项</legend>
                 <label class="check-item"><input type="checkbox" id="tr-use-zao" checked /> <span data-i18n="train.use_zao">启用 ZAO 4D 表征</span></label>
@@ -497,7 +558,7 @@
                   </div>
                 </div>
                 <div id="train-progress-meta" class="job-progress-wrap hidden">
-                  <div class="job-progress-track"><div id="train-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+                  <div class="job-progress-track"><div id="train-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="模型训练进度" data-i18n-aria-label="a11y.progress_train" style="width: 0%"></div></div>
                   <div id="train-progress-text" class="job-progress-caption"></div>
                 </div>
                 <pre id="train-log-box" class="log-box" tabindex="0"></pre>
@@ -536,6 +597,33 @@
                 </select>
               </div>
 
+              <div class="param-field" style="margin-bottom: 10px;">
+                <label for="pred-library-select" data-i18n="predict.reuse_library">复用已保存的表征库（可选）</label>
+                <select id="pred-library-select" class="input-select">
+                  <option value="" data-i18n="predict.reuse_library_none">不使用（重新计算 4D 表征）</option>
+                </select>
+                <div id="pred-library-match-status" class="library-match-status muted-text" aria-live="polite" data-i18n="predict.reuse_library_hint">匹配的 SMILES 将直接从 .npy 读取</div>
+              </div>
+
+              <div id="pred-model-summary" class="model-summary-strip hidden" role="status" aria-live="polite"></div>
+
+              <div id="predict-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+                <div class="rec-header">
+                  <div class="rec-title-wrap">
+                    <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                      <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                    </svg>
+                    <span class="rec-title" id="predict-rec-title" data-i18n="rec.title">智能推荐</span>
+                  </div>
+                  <div class="rec-actions">
+                    <button type="button" class="btn btn-primary btn-sm hidden" id="btn-exclude-pred-ineligible" data-i18n="rec.exclude_ineligible">排除不合格分子</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-predict-rec" data-i18n="rec.dismiss">忽略</button>
+                  </div>
+                </div>
+                <ul class="rec-bullets" id="predict-rec-bullets"></ul>
+              </div>
+
               <div class="toolbar-row">
                 <label for="pred-file-input" class="btn btn-secondary btn-sm file-label">
                   <span data-i18n="predict.import_file">导入 .csv / .smi</span>
@@ -558,6 +646,10 @@
               </div>
 
               <label for="pred-smiles-input" class="field-label" data-i18n-html="predict.smiles_label_html">待预测 SMILES（每行一个，支持 <code>名称,SMILES</code>）</label>
+              <div id="pred-holdout-badge" class="pred-holdout-badge hidden" role="status" aria-live="polite">
+                <span class="badge badge-info" id="pred-holdout-badge-text"></span>
+                <button type="button" class="bridge-link-btn muted" id="btn-pred-clear-holdout" data-i18n="predict.holdout_clear" data-i18n-aria-label="predict.holdout_clear_aria">清除标签</button>
+              </div>
               <textarea id="pred-smiles-input" class="code-textarea" rows="6" placeholder="Aspirin,CC(=O)Oc1ccccc1C(=O)O&#10;Naproxen,COc1ccc2cc(C(C)C(=O)O)ccc2c1"></textarea>
 
               <div class="action-row">
@@ -569,18 +661,19 @@
                 <div class="card-header-row">
                   <span class="field-label" data-i18n="predict.log_label">预测日志</span>
                   <div class="job-header-actions">
-                    <span class="badge badge-running" id="pred-status-badge">运行中</span>
+                    <span class="badge badge-running" id="pred-status-badge" role="status" aria-live="polite">运行中</span>
                     <button type="button" class="btn btn-danger-outline btn-sm hidden" id="btn-cancel-predict" data-i18n="common.cancel_job">取消任务</button>
                   </div>
                 </div>
                 <div id="pred-progress-meta" class="job-progress-wrap hidden">
-                  <div class="job-progress-track"><div id="pred-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+                  <div class="job-progress-track"><div id="pred-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="性质预测进度" data-i18n-aria-label="a11y.progress_predict" style="width: 0%"></div></div>
                   <div id="pred-progress-text" class="job-progress-caption"></div>
                 </div>
                 <pre id="pred-log-box" class="log-box" tabindex="0"></pre>
               </div>
 
               <div id="pred-results" class="hidden" style="margin-top: 12px;">
+                <div id="pred-holdout-metrics" class="metrics-strip hidden" style="margin-bottom: 12px;"></div>
                 <div class="result-filter-bar" id="pred-filter-bar">
                   <div class="toolbar-group">
                     <label for="pred-sort-select" class="inline-label" data-i18n="predict.sort_label">排序</label>
@@ -597,7 +690,7 @@
                     <label for="pred-filter-max" class="inline-label" data-i18n="predict.filter_max">最大</label>
                     <input id="pred-filter-max" type="number" step="any" class="input-text input-xs" placeholder="+∞" aria-label="最大预测值" data-i18n-aria-label="predict.filter_max_aria" />
                     <label for="pred-filter-top-n" class="inline-label" data-i18n="predict.filter_top_n">Top N</label>
-                    <input id="pred-filter-top-n" type="number" min="1" step="1" class="input-text input-xs" placeholder="全部" data-i18n-placeholder="predict.filter_all_ph" aria-label="仅保留前 N 条" data-i18n-aria-label="predict.filter_top_n_aria" />
+                    <input id="pred-filter-top-n" type="number" min="1" step="1" class="input-text input-xs" placeholder="全部" data-i18n-placeholder="predict.filter_all_ph" aria-label="Top N（仅保留前 N 条）" data-i18n-aria-label="predict.filter_top_n_aria" />
                   </div>
                 </div>
                 <div class="bridge-bar bridge-bar-accent" id="pred-bridge-bar">
@@ -612,16 +705,26 @@
                     </div>
                   </div>
                   <div class="toolbar-group">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
                     <button type="button" class="btn btn-primary btn-sm" id="btn-pred-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-cluster" data-i18n="predict.encode_for_cluster">编码后聚类</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-search" data-i18n="handoff.send_search">送入相似检索</button>
                   </div>
                 </div>
+                <div class="pagination-row">
+                  <div class="pagination-bar hidden" id="pred-pagination">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-prev" data-i18n="common.prev_page">上一页</button>
+                    <span class="muted-text pagination-info" id="pred-page-info"></span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-next" data-i18n="common.next_page">下一页</button>
+                  </div>
+                </div>
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
-                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" data-i18n="predict.col_pred">预测结果</th></tr></thead>
+                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
+
                     <tbody id="pred-result-tbody"></tbody>
                   </table>
                 </div>
@@ -685,6 +788,23 @@
               </span>
             </div>
 
+            <div id="scaffold-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div class="rec-header">
+                <div class="rec-title-wrap">
+                  <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                  </svg>
+                  <span class="rec-title" id="scaffold-rec-title" data-i18n="rec.title">智能推荐</span>
+                </div>
+                <div class="rec-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-apply-scaffold-rec" data-i18n="rec.apply">应用推荐</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-scaffold-rec" data-i18n="rec.dismiss">忽略</button>
+                </div>
+              </div>
+              <ul class="rec-bullets" id="scaffold-rec-bullets"></ul>
+            </div>
+
             <label for="scaffold-smiles-input" class="field-label" data-i18n-html="scaffold.smiles_label_html">SMILES 列表（每行一个，支持 <code>名称,SMILES</code>）</label>
             <textarea id="scaffold-smiles-input" class="code-textarea" rows="5" placeholder="点击「载入骨架对比示例」或粘贴自己的 SMILES 列表…" data-i18n-placeholder="scaffold.smiles_ph"></textarea>
           </div>
@@ -705,7 +825,14 @@
             </div>
 
             <div class="card">
-              <h3 data-i18n="scaffold.table_title">逐分子划分结果</h3>
+              <div class="card-header-row">
+                <h3 data-i18n="scaffold.table_title">逐分子划分结果</h3>
+                <div class="pagination-bar hidden" id="scaffold-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="scaffold-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
               <div class="bridge-bar bridge-bar-accent" id="scaffold-bridge-bar" style="margin-top: 10px;">
                 <div class="bridge-bar-left">
                   <div class="bridge-bar-head">
@@ -722,7 +849,10 @@
                   </div>
                 </div>
                 <div class="toolbar-group">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btn-scaffold-to-train" data-i18n="handoff.send_train">送入模型训练</button>
+                  <span id="scaffold-train-hint" class="sr-only" data-i18n="scaffold.send_train_disabled">当前选中子集没有目标值，请先在导入 CSV 时映射目标列</span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                 </div>
@@ -783,7 +913,7 @@
                 </div>
               </div>
               <div class="action-row">
-                <button type="button" class="btn btn-primary btn-sm" id="btn-save-egmof-config" data-i18n="egmof.cfg_save">保存并重新检测</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-save-egmof-config" aria-describedby="egmof-config-hint" data-i18n="egmof.cfg_save">保存并重新检测</button>
                 <span class="muted-text" id="egmof-config-hint" data-i18n-html="egmof.cfg_hint_html">配置保存在本地 <code>egmof_config.json</code>（不写入 Git）。</span>
               </div>
             </details>
@@ -843,12 +973,29 @@
               </div>
             </div>
 
+            <div id="egmof-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div class="rec-header">
+                <div class="rec-title-wrap">
+                  <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                  </svg>
+                  <span class="rec-title" id="egmof-rec-title" data-i18n="rec.title">智能推荐</span>
+                </div>
+                <div class="rec-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-apply-egmof-rec" data-i18n="rec.apply">应用推荐</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-egmof-rec" data-i18n="rec.dismiss">忽略</button>
+                </div>
+              </div>
+              <ul class="rec-bullets" id="egmof-rec-bullets"></ul>
+            </div>
+
             <div class="action-row">
-              <button type="button" class="btn btn-primary" id="btn-run-egmof-gen" data-i18n="egmof.run_gen">启动 egmof-rs 生成 MOF</button>
+              <button type="button" class="btn btn-primary" id="btn-run-egmof-gen" aria-describedby="egmof-gen-note" data-i18n="egmof.run_gen">启动 egmof-rs 生成 MOF</button>
               <button type="button" class="btn btn-secondary hidden" id="btn-cancel-egmof-gen" data-i18n="common.cancel">取消</button>
               <label for="egmof-timeout" class="inline-label" data-i18n="egmof.timeout">超时 (s)</label>
-              <input id="egmof-timeout" type="number" value="1800" min="30" max="86400" step="60" class="input-text input-sm" style="width: 90px;" />
-              <span class="muted-text" data-i18n="egmof.gen_note">执行前自动释放本机 ZAO GPU/MPS 显存，避免多模型显存竞争。</span>
+              <input id="egmof-timeout" type="number" value="1800" min="30" max="86400" step="60" aria-describedby="egmof-gen-note" class="input-text input-sm" style="width: 90px;" />
+              <span class="muted-text" id="egmof-gen-note" data-i18n="egmof.gen_note">执行前自动释放本机 ZAO GPU/MPS 显存，避免多模型显存竞争。</span>
             </div>
 
             <div id="egmof-gen-progress-wrap" class="hidden" style="margin-top: 12px;">
@@ -857,7 +1004,7 @@
                 <span class="badge badge-running" id="egmof-gen-status-badge" role="status" aria-live="polite">运行中</span>
               </div>
               <div id="egmof-gen-progress-meta" class="job-progress-wrap hidden">
-                <div class="job-progress-track"><div id="egmof-gen-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+                <div class="job-progress-track"><div id="egmof-gen-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="EG-MOF 生成进度" data-i18n-aria-label="a11y.progress_egmof_gen" style="width: 0%"></div></div>
                 <div id="egmof-gen-progress-text" class="job-progress-caption"></div>
               </div>
               <pre id="egmof-gen-log-box" class="log-box" tabindex="0"></pre>
@@ -892,10 +1039,17 @@
                   <span id="egmof-cif-status-badge" class="badge" role="status" aria-live="polite"></span>
                 </div>
                 <div id="egmof-cif-progress-meta" class="job-progress-wrap hidden">
-                  <div class="job-progress-track"><div id="egmof-cif-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+                  <div class="job-progress-track"><div id="egmof-cif-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="MOF CIF 组装进度" data-i18n-aria-label="a11y.progress_egmof_cif" style="width: 0%"></div></div>
                   <div id="egmof-cif-progress-text" class="job-progress-caption"></div>
                 </div>
                 <pre id="egmof-cif-log-box" class="log-box" tabindex="0"></pre>
+              </div>
+              <div class="pagination-row">
+                <div class="pagination-bar hidden" id="egmof-mof-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-mof-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="egmof-mof-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-mof-next" data-i18n="common.next_page">下一页</button>
+                </div>
               </div>
               <div class="table-wrap" style="max-height: 240px;" tabindex="0">
                 <table class="data-table">
@@ -919,7 +1073,7 @@
           </div>
 
           <!-- Card 2: Linker Extraction + ZAO 4D Bridge -->
-          <div class="card">
+          <div class="card" id="card-egmof-linkers">
             <div class="card-header-row">
               <h3 data-i18n-html="egmof.card2_html">2. 有机配体提取、<code>[Lr]</code> 封端与 ZAO 4D 联用</h3>
               <div class="toolbar-group">
@@ -961,14 +1115,39 @@
                   <label class="check-item"><input type="checkbox" id="egmof-only-eligible" checked /> <span data-i18n="egmof.only_eligible">仅发送通过 ZAO 校验的配体（100~1000 Da / ≤100 原子 / MMFF94）</span></label>
                 </div>
                 <div class="toolbar-group">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btn-send-zao-encode" data-i18n="egmof.send_encode">送入「分子编码与分析」(4D PCA / 相似度)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-predict" data-i18n="egmof.send_predict">送入「性质预测建模」(溶解度 / QSAR)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-scaffold" data-i18n="egmof.send_scaffold">送入「骨架划分工具」(Murcko 去重)</button>
                 </div>
               </div>
 
+              <div id="egmof-linker-preview-note" class="egmof-preview-note hidden" role="status" aria-live="polite">
+                <svg class="egmof-preview-note-icon" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                  <circle cx="10" cy="10" r="8"></circle>
+                  <line x1="10" y1="9" x2="10" y2="14"></line>
+                  <circle cx="10" cy="6.2" r="0.7" fill="currentColor" stroke="none"></circle>
+                </svg>
+                <span id="egmof-linker-preview-note-text"></span>
+              </div>
+
+              <div class="pagination-row">
+                <div class="pagination-bar hidden" id="egmof-linker-grid-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-linker-grid-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="egmof-linker-grid-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-linker-grid-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
               <div id="egmof-linker-grid" class="mol-grid" style="margin-bottom: 14px;"></div>
 
+              <div class="pagination-row">
+                <div class="pagination-bar hidden" id="egmof-linker-table-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-linker-table-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="egmof-linker-table-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-linker-table-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
               <div class="table-wrap" tabindex="0">
                 <table class="data-table">
                   <caption class="sr-only" data-i18n="egmof.linker_table_caption">提取的有机配体与 ZAO 域校验结果表</caption>
@@ -1007,7 +1186,7 @@
             <div class="control-grid">
               <div class="control-stack span-2">
                 <label for="search-library" data-i18n="search.lib_label">表征库</label>
-                <select id="search-library" class="input-select"><option value="" data-i18n="search.reading_libs">正在读取 outputs/ …</option></select>
+                <select id="search-library" class="input-select" aria-describedby="search-library-meta"><option value="" data-i18n="search.reading_libs">正在读取 outputs/ …</option></select>
                 <span class="lib-meta" id="search-library-meta"></span>
               </div>
               <div class="control-stack span-2">
@@ -1033,8 +1212,9 @@
                 </div>
               </div>
               <div class="control-stack span-2 hidden" id="search-query-new-wrap">
-                <label for="search-query-smiles" data-i18n="search.query_smiles">查询 SMILES（使用本机引擎编码，约数秒）</label>
-                <input id="search-query-smiles" type="text" class="input-text" placeholder="例如 CC(=O)Nc1ccc(O)cc1" data-i18n-placeholder="search.query_smiles_ph" spellcheck="false" />
+                <label for="search-query-smiles" data-i18n="search.query_smiles_multi">查询 SMILES（每行一个，支持 名称,SMILES 批量检索）</label>
+                <textarea id="search-query-smiles" class="code-textarea" rows="3" placeholder="例如 CC(=O)Nc1ccc(O)cc1&#10;Aspirin,CC(=O)Oc1ccccc1C(=O)O" data-i18n-placeholder="search.query_smiles_multi_ph" spellcheck="false"></textarea>
+                <span class="lib-meta hidden" id="search-query-count" role="status" aria-live="polite"></span>
               </div>
               <div class="control-stack">
                 <label for="search-topk" data-i18n="search.topk">返回 Top-K</label>
@@ -1044,6 +1224,23 @@
                 <label for="search-min-score"><span data-i18n="search.min_score_label">最低相似度</span> <span class="range-val" id="search-min-score-val">不限</span></label>
                 <input id="search-min-score" type="range" min="-0.05" max="1" step="0.05" value="-0.05" aria-valuetext="不限" class="slider" />
               </div>
+            </div>
+
+            <div id="search-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div class="rec-header">
+                <div class="rec-title-wrap">
+                  <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+                  </svg>
+                  <span class="rec-title" id="search-rec-title" data-i18n="rec.title">智能推荐</span>
+                </div>
+                <div class="rec-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-apply-search-rec" data-i18n="rec.apply">应用推荐</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-search-rec" data-i18n="rec.dismiss">忽略</button>
+                </div>
+              </div>
+              <ul class="rec-bullets" id="search-rec-bullets"></ul>
             </div>
 
             <div class="control-row" style="margin-top: 16px;">
@@ -1065,7 +1262,7 @@
               </div>
             </div>
             <div id="search-progress-meta" class="job-progress-wrap hidden">
-              <div class="job-progress-track"><div id="search-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+              <div class="job-progress-track"><div id="search-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="相似性检索进度" data-i18n-aria-label="a11y.progress_search" style="width: 0%"></div></div>
               <div id="search-progress-text" class="job-progress-caption"></div>
             </div>
             <pre id="search-log-box" class="log-box" tabindex="0"></pre>
@@ -1093,6 +1290,8 @@
                   </div>
                 </div>
                 <div class="toolbar-group">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btn-search-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
@@ -1114,7 +1313,7 @@
           </div>
 
           <div class="card">
-            <div id="cluster-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+            <div id="cluster-rec-card" class="rec-card hidden" role="region" aria-labelledby="cluster-rec-title" aria-live="polite">
               <div class="rec-header">
                 <div class="rec-title-wrap">
                   <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1134,7 +1333,7 @@
             <div class="control-grid">
               <div class="control-stack span-2">
                 <label for="cluster-library" data-i18n="search.lib_label">表征库</label>
-                <select id="cluster-library" class="input-select"><option value="" data-i18n="search.reading_libs">正在读取 outputs/ …</option></select>
+                <select id="cluster-library" class="input-select" aria-describedby="cluster-library-meta"><option value="" data-i18n="search.reading_libs">正在读取 outputs/ …</option></select>
                 <span class="lib-meta" id="cluster-library-meta"></span>
               </div>
               <div class="control-stack">
@@ -1155,8 +1354,8 @@
               </div>
             </div>
             <div class="control-row" style="margin-top: 16px; justify-content: flex-end;">
-              <span class="muted-text" data-i18n="cluster.hint">k-means 重启 4 次取惯性最小者；超出上限时按种子随机抽样。</span>
-              <button type="button" class="btn btn-primary" id="btn-run-cluster" data-i18n="cluster.run_btn">开始聚类</button>
+              <span class="muted-text" id="cluster-kmeans-hint" data-i18n="cluster.hint">k-means 重启 4 次取惯性最小者；超出上限时按种子随机抽样。</span>
+              <button type="button" class="btn btn-primary" id="btn-run-cluster" aria-describedby="cluster-kmeans-hint" data-i18n="cluster.run_btn">开始聚类</button>
             </div>
           </div>
 
@@ -1169,7 +1368,7 @@
               </div>
             </div>
             <div id="cluster-progress-meta" class="job-progress-wrap hidden">
-              <div class="job-progress-track"><div id="cluster-progress-bar" class="job-progress-fill" style="width: 0%"></div></div>
+              <div class="job-progress-track"><div id="cluster-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="聚类与挑选进度" data-i18n-aria-label="a11y.progress_cluster" style="width: 0%"></div></div>
               <div id="cluster-progress-text" class="job-progress-caption"></div>
             </div>
             <pre id="cluster-log-box" class="log-box" tabindex="0"></pre>
@@ -1197,11 +1396,13 @@
                   </span>
                 </div>
                 <div class="segmented segmented-sm" role="group" aria-label="下游分子来源" data-i18n-aria-label="cluster.bridge_source_aria">
-                  <button type="button" class="active" id="cluster-bridge-src-picked" data-src="picked" data-i18n="cluster.bridge_src_picked">MaxMin 挑选</button>
-                  <button type="button" id="cluster-bridge-src-reps" data-src="reps" data-i18n="cluster.bridge_src_reps">簇代表分子</button>
+                  <button type="button" class="active" id="cluster-bridge-src-picked" data-src="picked" aria-pressed="true" data-i18n="cluster.bridge_src_picked">MaxMin 挑选</button>
+                  <button type="button" id="cluster-bridge-src-reps" data-src="reps" aria-pressed="false" data-i18n="cluster.bridge_src_reps">簇代表分子</button>
                 </div>
               </div>
               <div class="toolbar-group">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
@@ -1284,6 +1485,7 @@
                   <span class="btn-spinner" aria-hidden="true"></span>
                   <span data-i18n="common.loading">加载中…</span>
                 </span>
+                <input type="search" id="history-search" class="input-text input-sm history-search-input" placeholder="搜索任务 ID、引擎、参数或结果…" data-i18n-placeholder="history.search_placeholder" aria-label="搜索历史记录" data-i18n-aria-label="history.search_aria" />
                 <select id="history-status" class="input-select input-sm" aria-label="按状态筛选" data-i18n-aria-label="history.filter_status_aria">
                   <option value="" data-i18n="history.status_all">全部状态</option>
                   <option value="done" data-i18n="common.success">成功</option>
@@ -1293,8 +1495,41 @@
                 <button type="button" class="btn btn-danger-outline btn-sm" id="btn-clear-history" data-i18n="history.clear_btn">清空历史</button>
               </div>
             </div>
+            <div id="history-compare-bar" class="history-compare-bar hidden" role="region" aria-live="polite">
+              <div class="history-compare-bar-info">
+                <strong id="history-compare-count"></strong>
+                <span id="history-compare-hint" class="muted-text"></span>
+              </div>
+              <div class="control-row">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-history-compare" disabled></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-history-clear-selection" data-i18n="history.compare_clear">清空选择</button>
+              </div>
+            </div>
             <div class="history-list" id="history-list" style="margin-top: 12px;">
               <div class="empty-state" data-i18n="common.loading">加载中…</div>
+            </div>
+            <div class="history-pagination hidden" id="history-pagination">
+              <span class="muted-text" id="history-page-info"></span>
+              <div class="control-row">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-history-prev" data-i18n="history.prev_page">上一页</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-history-next" data-i18n="history.next_page">下一页</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="history-compare-drawer" class="compare-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-compare-title" tabindex="-1">
+            <div class="compare-drawer-panel">
+              <div class="compare-drawer-header">
+                <h3 id="history-compare-title"></h3>
+                <div class="control-row">
+                  <label class="compare-diff-toggle">
+                    <input type="checkbox" id="history-compare-diff-only" />
+                    <span data-i18n="history.compare_diff_only">仅看差异项</span>
+                  </label>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-close" data-i18n="history.compare_close">关闭对比</button>
+                </div>
+              </div>
+              <div id="history-compare-body" class="compare-drawer-body" tabindex="0"></div>
             </div>
           </div>
         </section>
@@ -1313,14 +1548,14 @@
             </div>
           </div>
 
-          <div class="theory-legend card" aria-label="读图说明" data-i18n-aria-label="theory.legend_aria">
-            <strong data-i18n="theory.legend_title">读图说明 · 每个公式右上角的徽章表明它的来源</strong>
+          <section class="theory-legend card" aria-labelledby="theory-legend-title">
+            <strong id="theory-legend-title" data-i18n="theory.legend_title">读图说明 · 每个公式右上角的徽章表明它的来源</strong>
             <div class="theory-legend-row">
               <span class="kind-badge kind-impl" data-i18n="theory.badge_impl">与代码一致</span><span data-i18n="theory.badge_impl_desc">与本仓库源码逐项对应，可在每节「源码定位」中核对。</span>
               <span class="kind-badge kind-std" data-i18n="theory.badge_std">标准形式</span><span data-i18n="theory.badge_std_desc">教科书 / 原论文的标准写法，ZAO 或第三方库按此思路实现。</span>
               <span class="kind-badge kind-est" data-i18n="theory.badge_est">依架构图整理</span><span data-i18n="theory.badge_est_desc">依据官方 2D 架构图与文档整理的示意形式，非 zao 源码的逐行转写。</span>
             </div>
-          </div>
+          </section>
 
           <div class="theory-layout">
             <nav id="theory-toc" class="theory-toc" aria-label="原理章节目录" data-i18n-aria-label="theory.toc_aria"></nav>
@@ -1376,6 +1611,41 @@
       </main>
     </div>
   </div>
+
+  <dialog id="command-palette" class="command-palette" aria-labelledby="command-palette-title">
+    <div class="command-palette-inner">
+      <h2 id="command-palette-title" class="sr-only" data-i18n="cmd.title">命令面板</h2>
+      <div class="command-palette-search">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"></circle>
+          <path d="M20 20l-4.2-4.2"></path>
+        </svg>
+        <input
+          type="search"
+          id="command-palette-input"
+          class="command-palette-input"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls="command-palette-list"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="搜索面板或快捷操作…"
+          data-i18n-placeholder="cmd.search_ph"
+          aria-label="搜索面板或快捷操作"
+          data-i18n-aria-label="cmd.search_aria"
+        />
+        <kbd>Esc</kbd>
+      </div>
+      <ul id="command-palette-list" class="command-palette-list" role="listbox"></ul>
+      <div id="command-palette-empty" class="command-palette-empty hidden" data-i18n="cmd.empty">没有匹配的面板或操作</div>
+      <div class="command-palette-footer">
+        <span><kbd>↑</kbd><kbd>↓</kbd> <span data-i18n="cmd.footer_nav">选择</span></span>
+        <span><kbd>Enter</kbd> <span data-i18n="cmd.footer_run">执行</span></span>
+        <span><kbd>Esc</kbd> <span data-i18n="cmd.footer_close">关闭</span></span>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="studio-shell" aria-label="分子工作室" data-i18n-aria-label="studio.open">
     <iframe id="studio-frame" title="ZAO Molecular Studio"></iframe>

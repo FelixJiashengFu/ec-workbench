@@ -11,14 +11,15 @@
       --secondary: #eef2f6;
       --secondary-foreground: #334155;
       --border: #dde3ea;
+      --control-border: #64748b;
       --foreground: #111827;
       --muted-foreground: #556275;
       --primary: #0f766e;
       --primary-foreground: #ffffff;
       --chart-1: #0369a1;
       --chart-2: #0f766e;
-      --chart-3: #7c3aed;
-      --chart-4: #b45309;
+      --chart-3: #6d28d9;
+      --chart-4: #9a4408;
       --chart-5: #047857;
       --focus-ring: #0f766e;
       --focus-ring-offset: #ffffff;
@@ -29,13 +30,14 @@
       --secondary: #1e293b;
       --secondary-foreground: #cbd5e1;
       --border: #263244;
+      --control-border: #73849c;
       --foreground: #f1f5f9;
       --muted-foreground: #94a3b8;
       --primary: #14b8a6;
       --primary-foreground: #042f2e;
       --chart-1: #38bdf8;
       --chart-2: #2dd4bf;
-      --chart-3: #a78bfa;
+      --chart-3: #b49afa;
       --chart-4: #fbbf24;
       --chart-5: #34d399;
       --focus-ring: #5eead4;
@@ -64,10 +66,11 @@
       white-space: nowrap;
       border: 0;
     }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; min-width: 0; }
     .header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .header > div { min-width: 0; max-width: 100%; }
     .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    h1 { margin: 0; font-size: 17px; font-weight: 700; }
+    h1 { margin: 0; font-size: 17px; font-weight: 700; overflow-wrap: anywhere; }
     .pill {
       font-family: "Cascadia Code", Consolas, monospace;
       font-size: 11.5px;
@@ -76,15 +79,17 @@
       background: var(--secondary);
       color: var(--secondary-foreground);
       border: 1px solid var(--border);
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }
     .sub { margin: 3px 0 0; font-size: 12px; color: var(--muted-foreground); }
-    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .seg { display: inline-flex; background: var(--background); border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
+    .seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--background); border: 1px solid var(--control-border); border-radius: 6px; padding: 2px; gap: 2px; }
     button {
       font-family: inherit;
       font-size: 12px;
       cursor: pointer;
-      border: 1px solid var(--border);
+      border: 1px solid var(--control-border);
       background: var(--background);
       color: var(--foreground);
       border-radius: 5px;
@@ -103,8 +108,32 @@
     @keyframes dashFlow { to { stroke-dashoffset: -24; } }
     .flow-edge { stroke-dasharray: 6 6; animation: dashFlow 1.2s linear infinite; }
     .flow-paused .flow-edge { animation-play-state: paused; }
-    .node-group { cursor: pointer; transition: opacity 0.2s ease; }
+    .node-group { cursor: pointer; opacity: 1; }
+    .node-rect { transition: fill 0.18s ease, stroke 0.18s ease, stroke-width 0.18s ease; }
+    @media (prefers-reduced-motion: reduce) {
+      .zoom-wrap, .node-group, .node-rect { transition: none; }
+      .flow-edge { animation-play-state: paused; }
+      .flow-force-run .flow-edge { animation-play-state: running; }
+    }
     .node-group:hover .node-rect { stroke-width: 2.6px; }
+    .node-group.is-dimmed .node-rect {
+      fill: var(--secondary);
+      stroke: var(--border);
+      stroke-dasharray: 4 3;
+      stroke-width: 1.5px;
+    }
+    .node-group.is-highlighted .node-rect {
+      fill: var(--card);
+    }
+    .node-group[aria-pressed="true"] .node-rect {
+      stroke-width: 2.6px;
+    }
+    .node-group.is-highlighted[aria-pressed="true"] .node-rect {
+      filter: drop-shadow(0 3px 8px rgba(15, 23, 42, 0.14));
+    }
+    html.dark .node-group.is-highlighted[aria-pressed="true"] .node-rect {
+      filter: drop-shadow(0 3px 10px rgba(0, 0, 0, 0.45));
+    }
     .node-group:focus { outline: none; }
     .node-group:focus-visible {
       outline: 2.5px solid var(--focus-ring);
@@ -115,20 +144,132 @@
       stroke-width: 3.2px;
       filter: drop-shadow(0 0 3px var(--focus-ring-offset)) drop-shadow(0 0 2px var(--focus-ring));
     }
-    .bottom-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
-    .insp-head { display: flex; justify-content: space-between; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--border); gap: 8px; }
-    .insp-title-wrap { display: flex; align-items: center; gap: 8px; }
-    .insp-title-wrap h2 { margin: 0; font-size: 14px; font-weight: 600; }
+    .lane-header-fo,
+    .node-fo {
+      overflow: visible;
+      pointer-events: none;
+    }
+    .lane-header {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .node-content {
+      width: 100%;
+      height: auto;
+      padding: 10px 13px;
+      color: var(--foreground);
+      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      font-size: 11px;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .node-content--compact {
+      padding: 9px 10px;
+    }
+    .node-content--banner {
+      padding: 0;
+    }
+    .node-banner {
+      padding: 6px 13px;
+      font-size: 11.5px;
+      font-weight: 700;
+      line-height: 1.35;
+      color: var(--chart-3);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .node-body {
+      padding: 10px 13px 12px;
+    }
+    .node-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 6px 10px;
+      flex-wrap: wrap;
+    }
+    .node-title {
+      font-size: 13px;
+      font-weight: 700;
+      line-height: 1.35;
+      color: var(--foreground);
+      flex: 1 1 130px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .node-title--sm {
+      font-size: 12.2px;
+    }
+    .node-param {
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.35;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .node-line {
+      margin-top: 4px;
+      font-size: 10.9px;
+      line-height: 1.4;
+      color: var(--muted-foreground);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .node-accent {
+      margin-top: 6px;
+      font-size: 10.8px;
+      font-weight: 600;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .node-code {
+      margin-top: 7px;
+      padding: 6px 8px;
+      border-radius: 5px;
+      background: var(--background);
+      border: 1px solid var(--border);
+      font-size: 10.4px;
+      line-height: 1.4;
+      color: var(--foreground);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .node-code-sub {
+      margin-top: 3px;
+      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--chart-3);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .bottom-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 14px; }
+    .insp-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--border); gap: 8px; }
+    .insp-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+    .insp-title-wrap h2 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
     .insp-params { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; font-weight: 600; color: var(--primary); }
-    .insp-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; font-size: 12px; }
-    .kv-box { background: var(--background); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; }
+    .insp-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; font-size: 12px; }
+    .kv-box { background: var(--background); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; overflow-wrap: anywhere; }
     .mono { font-family: "Cascadia Code", Consolas, monospace; }
     .muted { color: var(--muted-foreground); }
     .bar-wrap { width: 100%; height: 18px; border-radius: 5px; overflow: hidden; display: flex; border: 1px solid var(--border); margin: 8px 0 10px; }
     .bar-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
-    .bar-list li { display: flex; justify-content: space-between; align-items: center; }
+    .bar-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 8px; }
     .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 6px; }
-    @media (max-width: 980px) { .bottom-grid, .insp-cols { grid-template-columns: 1fr; } }
+    @media (max-width: 980px) { .bottom-grid, .insp-cols { grid-template-columns: minmax(0, 1fr); } }
+    @media (max-width: 480px) {
+      body { padding: 10px 12px; }
+      .card { padding: 10px 12px; }
+      .seg { gap: 4px; padding: 3px; }
+      .seg button { padding: 6px 9px; }
+    }
   </style>
 </head>
 <body>
@@ -164,7 +305,7 @@
       <div id="live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="card svg-box">
         <div id="svg-zoom-wrap" class="zoom-wrap">
-          <svg id="arch-svg" role="group" aria-labelledby="arch-svg-title" viewBox="0 0 1380 740" style="width:100%;height:auto;min-width:1020px;display:block;user-select:none" xmlns="http://www.w3.org/2000/svg">
+          <svg id="arch-svg" role="group" aria-labelledby="arch-svg-title" viewBox="0 0 1440 740" style="width:100%;height:auto;min-width:1060px;display:block;user-select:none" xmlns="http://www.w3.org/2000/svg">
             <title id="arch-svg-title" data-i18n="svg_title">ZAO 4D 分子基础模型 2D 技术架构交互图</title>
           <defs>
             <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -176,205 +317,291 @@
           </defs>
 
           <!-- Swimlanes -->
-          <g>
-            <rect x="12" y="14" width="290" height="712" rx="10" fill="var(--background)" stroke="var(--border)" stroke-dasharray="4 4" />
-            <text x="26" y="38" font-size="12" font-weight="700" fill="var(--chart-1)" data-i18n="s0_head">STAGE 0 · 输入与物理构象生成（非 AI）</text>
+          <g id="swimlanes-layer">
+            <rect class="lane-rect" data-lane="0" x="12" y="14" width="316" height="712" rx="10" fill="var(--background)" stroke="var(--border)" stroke-dasharray="4 4" />
+            <foreignObject class="lane-header-fo" data-lane="0" x="26" y="24" width="288" height="36">
+              <div xmlns="http://www.w3.org/1999/xhtml" class="lane-header" style="color:var(--chart-1)" data-i18n="s0_head">STAGE 0 · 输入与物理构象生成（非 AI）</div>
+            </foreignObject>
 
-            <rect x="318" y="14" width="388" height="712" rx="10" fill="var(--background)" stroke="var(--border)" stroke-dasharray="4 4" />
-            <text x="332" y="38" font-size="12" font-weight="700" fill="var(--chart-2)" data-i18n="s1_head">STAGE 1 · 单构象双路编码 (19.13M / 8.59%)</text>
+            <rect class="lane-rect" data-lane="1" x="348" y="14" width="384" height="712" rx="10" fill="var(--background)" stroke="var(--border)" stroke-dasharray="4 4" />
+            <foreignObject class="lane-header-fo" data-lane="1" x="362" y="24" width="356" height="36">
+              <div xmlns="http://www.w3.org/1999/xhtml" class="lane-header" style="color:var(--chart-2)" data-i18n="s1_head">STAGE 1 · 单构象双路编码 (19.13M / 8.59%)</div>
+            </foreignObject>
 
-            <rect x="722" y="14" width="318" height="712" rx="10" fill="var(--background)" stroke="var(--border)" stroke-dasharray="4 4" />
-            <text x="736" y="38" font-size="12" font-weight="700" fill="var(--chart-3)" data-i18n="s2_head">STAGE 2 · 构象系综聚合 (203.57M / 91.41%)</text>
+            <rect class="lane-rect" data-lane="2" x="756" y="14" width="332" height="712" rx="10" fill="var(--background)" stroke="var(--border)" stroke-dasharray="4 4" />
+            <foreignObject class="lane-header-fo" data-lane="2" x="770" y="24" width="304" height="36">
+              <div xmlns="http://www.w3.org/1999/xhtml" class="lane-header" style="color:var(--chart-3)" data-i18n="s2_head">STAGE 2 · 构象系综聚合 (203.57M / 91.41%)</div>
+            </foreignObject>
 
-            <rect x="1056" y="14" width="312" height="712" rx="10" fill="var(--background)" stroke="var(--border)" stroke-dasharray="4 4" />
-            <text x="1070" y="38" font-size="12" font-weight="700" fill="var(--chart-4)" data-i18n="s3_head">STAGE 3 · 下游应用生态与出口</text>
+            <rect class="lane-rect" data-lane="3" x="1108" y="14" width="320" height="712" rx="10" fill="var(--background)" stroke="var(--border)" stroke-dasharray="4 4" />
+            <foreignObject class="lane-header-fo" data-lane="3" x="1122" y="24" width="292" height="36">
+              <div xmlns="http://www.w3.org/1999/xhtml" class="lane-header" style="color:var(--chart-4)" data-i18n="s3_head">STAGE 3 · 下游应用生态与出口</div>
+            </foreignObject>
           </g>
 
           <!-- Edges Layer -->
           <g id="edges-layer" fill="none" stroke="var(--muted-foreground)" stroke-width="1.8">
-            <path class="edge flow-edge" data-from="smiles" data-to="nvmolkit" d="M 157 126 L 95 178" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="smiles" data-to="rdkit" d="M 157 126 L 220 178" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="nvmolkit" data-to="conformers" d="M 95 270 L 145 316" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="rdkit" data-to="conformers" d="M 220 270 L 170 316" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="conformers" data-to="tensors" d="M 157 444 L 157 492" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="smiles" data-to="nvmolkit" d="M 170 132 L 96 176" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="smiles" data-to="rdkit" d="M 170 132 L 244 176" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="nvmolkit" data-to="conformers" d="M 96 274 L 154 316" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="rdkit" data-to="conformers" d="M 244 274 L 186 316" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="conformers" data-to="tensors" d="M 170 444 L 170 492" marker-end="url(#arrow)" />
 
-            <path class="edge flow-edge" data-from="tensors" data-to="egnn" d="M 284 548 C 312 548, 308 166, 340 166" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="tensors" data-to="gin" d="M 284 580 C 310 580, 312 362, 340 362" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="tensors" data-to="boltzmann" d="M 157 656 L 157 714 L 712 714 L 712 192 L 740 192" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="tensors" data-to="egnn" d="M 314 548 C 342 548, 334 166, 358 166" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="tensors" data-to="gin" d="M 314 580 C 340 580, 336 362, 358 362" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="tensors" data-to="boltzmann" d="M 170 656 L 170 714 L 740 714 L 740 192 L 766 192" marker-end="url(#arrow)" />
 
-            <path class="edge flow-edge" data-from="egnn" data-to="queries" d="M 684 196 L 696 196 L 696 474 L 686 474" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="gin" data-to="queries" d="M 512 418 L 512 444" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="queries" data-to="conf_tx" d="M 512 534 L 512 572" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="egnn" data-to="queries" d="M 718 196 L 728 196 L 728 474 L 722 474" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="gin" data-to="queries" d="M 540 418 L 540 444" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="queries" data-to="conf_tx" d="M 540 534 L 540 572" marker-end="url(#arrow)" />
 
-            <path class="edge flow-edge" data-from="conf_tx" data-to="boltzmann" d="M 684 630 L 728 630 L 728 156 L 740 156" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="boltzmann" data-to="ensemble_tx" d="M 881 226 L 881 276" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="ensemble_tx" data-to="emb_out" d="M 881 482 L 881 538" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="conf_tx" data-to="boltzmann" d="M 718 630 L 748 630 L 748 156 L 766 156" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="boltzmann" data-to="ensemble_tx" d="M 922 226 L 922 276" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="ensemble_tx" data-to="emb_out" d="M 922 482 L 922 538" marker-end="url(#arrow)" />
 
-            <path class="edge flow-edge" data-from="emb_out" data-to="descriptors" d="M 1018 574 C 1046 574, 1046 166, 1076 166" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="descriptors" data-to="estimators" d="M 1212 246 L 1212 286" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="emb_out" data-to="hopping" d="M 1018 594 C 1046 594, 1046 488, 1076 488" marker-end="url(#arrow)" />
-            <path class="edge flow-edge" data-from="emb_out" data-to="multimodal" d="M 1018 618 C 1046 618, 1046 618, 1076 618" marker-end="url(#arrow)" />
-          </g>
-
-          <!-- Edge Pills -->
-          <g font-size="10.5" font-family="Cascadia Code, Consolas, monospace" fill="var(--muted-foreground)">
-            <rect x="436" y="704" width="118" height="19" rx="4" fill="var(--card)" stroke="var(--border)" />
-            <text x="495" y="717" text-anchor="middle">MMFF94 Energy</text>
-
-            <rect x="676" y="246" width="96" height="19" rx="4" fill="var(--card)" stroke="var(--border)" />
-            <text x="724" y="259" text-anchor="middle">(B, 10, 1024)</text>
-
-            <rect x="843" y="500" width="76" height="19" rx="4" fill="var(--card)" stroke="var(--border)" />
-            <text x="881" y="513" text-anchor="middle">(B, 2048)</text>
+            <path class="edge flow-edge" data-from="emb_out" data-to="descriptors" d="M 1074 574 C 1102 574, 1094 166, 1118 166" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="descriptors" data-to="estimators" d="M 1268 246 L 1268 286" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="emb_out" data-to="hopping" d="M 1074 594 C 1102 594, 1094 488, 1118 488" marker-end="url(#arrow)" />
+            <path class="edge flow-edge" data-from="emb_out" data-to="multimodal" d="M 1074 618 C 1102 618, 1094 618, 1118 618" marker-end="url(#arrow)" />
           </g>
 
           <!-- Nodes Layer -->
           <g id="nodes-layer">
             <g class="node-group" data-id="smiles" data-stage="prep" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 0 · SMILES 输入与标准化">
-              <rect class="node-rect" x="30" y="56" width="254" height="70" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.6" />
-              <text x="44" y="80" font-size="13" font-weight="700" fill="var(--foreground)" data-i18n="n_smiles_t">SMILES 输入与标准化</text>
-              <text x="44" y="100" font-size="10.8" fill="var(--muted-foreground)" data-i18n="n_smiles_1">主核去盐 · 100 &lt; MW &lt; 1000 Da · ≤100 原子</text>
+              <rect class="node-rect" x="26" y="64" width="288" height="68" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="26" y="64" width="288" height="68">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title" data-i18n="n_smiles_t">SMILES 输入与标准化</div>
+                  <div class="node-line" data-i18n="n_smiles_1">主核去盐 · 100 &lt; MW &lt; 1000 Da · ≤100 原子</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="nvmolkit" data-stage="prep" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 0 · nvMolKit (GPU)">
-              <rect class="node-rect" x="28" y="182" width="128" height="88" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.6" />
-              <text x="40" y="205" font-size="12.5" font-weight="700" fill="var(--foreground)">nvMolKit (GPU)</text>
-              <text x="40" y="224" font-size="10.5" fill="var(--muted-foreground)">Linux / WSL2</text>
-              <text x="40" y="241" font-size="10.5" fill="var(--muted-foreground)" data-i18n="n_nvm_2">~20x 构象加速</text>
-              <text x="40" y="258" font-size="10.5" fill="var(--chart-1)" data-i18n="n_nvm_3">110亿语料同款</text>
+              <rect class="node-rect" x="26" y="180" width="140" height="94" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="26" y="180" width="140" height="94">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content node-content--compact">
+                  <div class="node-title node-title--sm">nvMolKit (GPU)</div>
+                  <div class="node-line">Linux / WSL2</div>
+                  <div class="node-line" data-i18n="n_nvm_2">~20x 构象加速</div>
+                  <div class="node-accent" style="color:var(--chart-1)" data-i18n="n_nvm_3">110亿语料同款</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="rdkit" data-stage="prep" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 0 · RDKit (CPU)">
-              <rect class="node-rect" x="164" y="182" width="122" height="88" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.6" />
-              <text x="176" y="205" font-size="12.5" font-weight="700" fill="var(--foreground)">RDKit (CPU)</text>
-              <text x="176" y="224" font-size="10.5" fill="var(--muted-foreground)" data-i18n="n_rdk_1">Win / macOS 兜底</text>
-              <text x="176" y="241" font-size="10.5" fill="var(--muted-foreground)">ETKDGv3 + MMFF94</text>
-              <text x="176" y="258" font-size="10.5" fill="var(--muted-foreground)" data-i18n="n_rdk_3">C++ 多线程</text>
+              <rect class="node-rect" x="174" y="180" width="140" height="94" rx="8" fill="var(--card)" stroke="var(--control-border)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="174" y="180" width="140" height="94">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content node-content--compact">
+                  <div class="node-title node-title--sm">RDKit (CPU)</div>
+                  <div class="node-line" data-i18n="n_rdk_1">Win / macOS 兜底</div>
+                  <div class="node-line">ETKDGv3 + MMFF94</div>
+                  <div class="node-line" data-i18n="n_rdk_3">C++ 多线程</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="conformers" data-stage="prep" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 0 · 10 个 3D 构象系综 (4D)">
-              <rect class="node-rect" x="30" y="320" width="254" height="124" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.6" />
-              <text x="44" y="344" font-size="13" font-weight="700" fill="var(--foreground)" data-i18n="n_conf_t">10 个 3D 构象系综 (4D)</text>
-              <text x="44" y="364" font-size="10.8" fill="var(--muted-foreground)" data-i18n="n_conf_1">ETKDGv3 采样 + MMFF94 力场优化 (1000步)</text>
-              <text x="44" y="382" font-size="10.8" fill="var(--muted-foreground)" data-i18n="n_conf_2">按能量排序 · 计算原子 MMFF 局部电荷</text>
-              <rect x="44" y="396" width="226" height="34" rx="5" fill="var(--background)" stroke="var(--border)" />
-              <text x="52" y="417" font-size="10.3" font-family="Cascadia Code, Consolas, monospace" fill="var(--foreground)" data-i18n="n_conf_3">同分子重原子 RMSD 平均 ~1.81 Å</text>
+              <rect class="node-rect" x="26" y="320" width="288" height="124" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="26" y="320" width="288" height="124">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title" data-i18n="n_conf_t">10 个 3D 构象系综 (4D)</div>
+                  <div class="node-line" data-i18n="n_conf_1">ETKDGv3 采样 + MMFF94 力场优化 (1000步)</div>
+                  <div class="node-line" data-i18n="n_conf_2">按能量排序 · 计算原子 MMFF 局部电荷</div>
+                  <div class="node-code mono" data-i18n="n_conf_3">同分子重原子 RMSD 平均 ~1.81 Å</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="tensors" data-stage="prep" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 0 · 输入张量构建">
-              <rect class="node-rect" x="30" y="496" width="254" height="160" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.6" />
-              <text x="44" y="520" font-size="13" font-weight="700" fill="var(--foreground)" data-i18n="n_ten_t">输入张量构建</text>
-              <text x="44" y="544" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--muted-foreground)">feats: (B·K, 100, 7)</text>
-              <text x="44" y="564" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--muted-foreground)">coors: (B·K, 100, 3)</text>
-              <text x="44" y="584" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--muted-foreground)">bonds: (B·K, 100, 100)</text>
-              <text x="44" y="604" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--muted-foreground)">energy: (B·K, 1) kcal/mol</text>
-              <text x="44" y="628" font-size="10.8" fill="var(--chart-1)" data-i18n="n_ten_5">+ 9 维局部几何 (手性/键角/二面角)</text>
+              <rect class="node-rect" x="26" y="496" width="288" height="160" rx="8" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="26" y="496" width="288" height="160">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title" data-i18n="n_ten_t">输入张量构建</div>
+                  <div class="node-line mono">feats: (B·K, 100, 7)</div>
+                  <div class="node-line mono">coors: (B·K, 100, 3)</div>
+                  <div class="node-line mono">bonds: (B·K, 100, 100)</div>
+                  <div class="node-line mono">energy: (B·K, 1) kcal/mol</div>
+                  <div class="node-accent" style="color:var(--chart-1)" data-i18n="n_ten_5">+ 9 维局部几何 (手性/键角/二面角)</div>
+                </div>
+              </foreignObject>
             </g>
 
             <!-- Stage 1 -->
             <g class="node-group" data-id="egnn" data-stage="backbone" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 1 · 3D 几何分支：3 层 EGNN">
-              <rect class="node-rect" x="342" y="88" width="342" height="156" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
-              <text x="356" y="114" font-size="13.5" font-weight="700" fill="var(--foreground)" data-i18n="n_egnn_t">3D 几何分支：3 层 EGNN</text>
-              <text x="670" y="114" text-anchor="end" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--chart-2)">2.48M (1.11%)</text>
-              <text x="356" y="138" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_egnn_1">• egnn-pytorch · hidden_dim = 256 · k = 16 近邻</text>
-              <text x="356" y="158" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_egnn_2">• 输入 7 维原子特征 + 9 维局部 3D 几何 + 5 类键边</text>
-              <text x="356" y="178" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_egnn_3">• 严格保持 E(3) 旋转/平移等变性与坐标归一化</text>
-              <rect x="356" y="194" width="314" height="34" rx="5" fill="var(--background)" stroke="var(--border)" />
-              <text x="364" y="215" font-size="10" font-family="Cascadia Code, Consolas, monospace" fill="var(--foreground)" data-i18n="n_egnn_4">输出: h_out (B·K,100,256) + coors_out (B·K,100,3)</text>
+              <rect class="node-rect" x="362" y="88" width="356" height="156" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
+              <foreignObject class="node-fo" x="362" y="88" width="356" height="156">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-head">
+                    <div class="node-title" data-i18n="n_egnn_t">3D 几何分支：3 层 EGNN</div>
+                    <span class="node-param mono" style="color:var(--chart-2)">2.48M (1.11%)</span>
+                  </div>
+                  <div class="node-line" data-i18n="n_egnn_1">• egnn-pytorch · hidden_dim = 256 · k = 16 近邻</div>
+                  <div class="node-line" data-i18n="n_egnn_2">• 输入 7 维原子特征 + 9 维局部 3D 几何 + 5 类键边</div>
+                  <div class="node-line" data-i18n="n_egnn_3">• 严格保持 E(3) 旋转/平移等变性与坐标归一化</div>
+                  <div class="node-code mono" data-i18n="n_egnn_4">输出: h_out (B·K,100,256) + coors_out (B·K,100,3)</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="gin" data-stage="backbone" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 1 · 2D 拓扑分支：3 层 GIN">
-              <rect class="node-rect" x="342" y="278" width="342" height="140" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
-              <text x="356" y="304" font-size="13.5" font-weight="700" fill="var(--foreground)" data-i18n="n_gin_t">2D 拓扑分支：3 层 GIN</text>
-              <text x="670" y="304" text-anchor="end" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--chart-2)">0.47M (0.21%)</text>
-              <text x="356" y="328" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_gin_1">• MolGraphEncoder · 5 种化学键类型 Embedding</text>
-              <text x="356" y="348" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_gin_2">• 每个分子仅计算 1 次，广播至全部 10 个构象</text>
-              <rect x="356" y="366" width="314" height="34" rx="5" fill="var(--background)" stroke="var(--border)" />
-              <text x="366" y="387" font-size="10.8" font-family="Cascadia Code, Consolas, monospace" fill="var(--foreground)" data-i18n="n_gin_3">输出: h_gin (B·K, 100, 256)</text>
+              <rect class="node-rect" x="362" y="278" width="356" height="140" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
+              <foreignObject class="node-fo" x="362" y="278" width="356" height="140">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-head">
+                    <div class="node-title" data-i18n="n_gin_t">2D 拓扑分支：3 层 GIN</div>
+                    <span class="node-param mono" style="color:var(--chart-2)">0.47M (0.21%)</span>
+                  </div>
+                  <div class="node-line" data-i18n="n_gin_1">• MolGraphEncoder · 5 种化学键类型 Embedding</div>
+                  <div class="node-line" data-i18n="n_gin_2">• 每个分子仅计算 1 次，广播至全部 10 个构象</div>
+                  <div class="node-code mono" data-i18n="n_gin_3">输出: h_gin (B·K, 100, 256)</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="queries" data-stage="backbone" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 1 · 64-Query 子结构交叉注意力">
-              <rect class="node-rect" x="342" y="446" width="342" height="88" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
-              <text x="356" y="472" font-size="13" font-weight="700" fill="var(--foreground)" data-i18n="n_q_t">64-Query 子结构交叉注意力</text>
-              <text x="670" y="472" text-anchor="end" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--chart-2)">0.42M (0.19%)</text>
-              <text x="356" y="494" font-size="11" fill="var(--muted-foreground)" data-i18n="n_q_1">• 64 个正交可学习 Query 聚合 3D+2D 原子特征</text>
-              <text x="356" y="514" font-size="11" fill="var(--muted-foreground)" data-i18n="n_q_2">• 同步计算 64 个子结构 3D 质心与两两欧氏距离 (64×64)</text>
+              <rect class="node-rect" x="362" y="446" width="356" height="88" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
+              <foreignObject class="node-fo" x="362" y="446" width="356" height="88">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-head">
+                    <div class="node-title" data-i18n="n_q_t">64-Query 子结构交叉注意力</div>
+                    <span class="node-param mono" style="color:var(--chart-2)">0.42M (0.19%)</span>
+                  </div>
+                  <div class="node-line" data-i18n="n_q_1">• 64 个正交可学习 Query 聚合 3D+2D 原子特征</div>
+                  <div class="node-line" data-i18n="n_q_2">• 同步计算 64 个子结构 3D 质心与两两欧氏距离 (64×64)</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="conf_tx" data-stage="backbone" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 1 · 单构象 RBF 距离 Transformer">
-              <rect class="node-rect" x="342" y="574" width="342" height="114" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
-              <text x="356" y="600" font-size="13" font-weight="700" fill="var(--foreground)" data-i18n="n_ctx_t">单构象 RBF 距离 Transformer</text>
-              <text x="670" y="600" text-anchor="end" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--chart-2)">15.76M (7.08%)</text>
-              <text x="356" y="624" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_ctx_1">• 16 中心高斯 RBF 距离注意力偏置 (0~20 Å)</text>
-              <text x="356" y="644" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_ctx_2">• 3 层 Transformer (d=1024, 8头) + [CLS] 池化</text>
-              <text x="356" y="666" font-size="10.8" font-family="Cascadia Code, Consolas, monospace" fill="var(--chart-2)" data-i18n="n_ctx_3">输出单构象向量: (B, 10, 1024)</text>
+              <rect class="node-rect" x="362" y="574" width="356" height="114" rx="8" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.8" />
+              <foreignObject class="node-fo" x="362" y="574" width="356" height="114">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-head">
+                    <div class="node-title" data-i18n="n_ctx_t">单构象 RBF 距离 Transformer</div>
+                    <span class="node-param mono" style="color:var(--chart-2)">15.76M (7.08%)</span>
+                  </div>
+                  <div class="node-line" data-i18n="n_ctx_1">• 16 中心高斯 RBF 距离注意力偏置 (0~20 Å)</div>
+                  <div class="node-line" data-i18n="n_ctx_2">• 3 层 Transformer (d=1024, 8头) + [CLS] 池化</div>
+                  <div class="node-accent mono" style="color:var(--chart-2)" data-i18n="n_ctx_3">输出单构象向量: (B, 10, 1024)</div>
+                </div>
+              </foreignObject>
             </g>
 
             <!-- Stage 2 -->
             <g class="node-group" data-id="boltzmann" data-stage="backbone" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 2 · 玻尔兹曼能量加权聚合">
-              <rect class="node-rect" x="742" y="106" width="276" height="120" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.8" />
-              <text x="756" y="132" font-size="13.5" font-weight="700" fill="var(--foreground)" data-i18n="n_bol_t">玻尔兹曼能量加权聚合</text>
-              <text x="756" y="156" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_bol_1">以构象相对 MMFF94 能量定权重：</text>
-              <rect x="756" y="168" width="248" height="42" rx="5" fill="var(--background)" stroke="var(--border)" />
-              <text x="766" y="186" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--foreground)">w = softmax(-(E - E_min) / T)</text>
-              <text x="766" y="202" font-size="10.5" fill="var(--chart-3)" data-i18n="n_bol_2">低能优势构象占主导 (T = 1.0)</text>
+              <rect class="node-rect" x="770" y="106" width="304" height="120" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.8" />
+              <foreignObject class="node-fo" x="770" y="106" width="304" height="120">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title" data-i18n="n_bol_t">玻尔兹曼能量加权聚合</div>
+                  <div class="node-line" data-i18n="n_bol_1">以构象相对 MMFF94 能量定权重：</div>
+                  <div class="node-code mono">
+                    <div>w = softmax(-(E - E_min) / T)</div>
+                    <div class="node-code-sub" data-i18n="n_bol_2">低能优势构象占主导 (T = 1.0)</div>
+                  </div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="ensemble_tx" data-stage="backbone" tabindex="0" role="button" aria-pressed="true" aria-label="STAGE 2 · 6 层宽幅系综 Transformer">
-              <rect class="node-rect" x="742" y="278" width="276" height="204" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="2.6" />
-              <rect x="742" y="278" width="276" height="28" rx="8" fill="var(--chart-3)" fill-opacity="0.16" />
-              <text x="756" y="297" font-size="11.5" font-weight="700" fill="var(--chart-3)" data-i18n="n_ens_b">核心重参数主干 · 91.41% 模型体量</text>
-              <text x="756" y="330" font-size="13.5" font-weight="700" fill="var(--foreground)" data-i18n="n_ens_t">6 层宽幅系综 Transformer</text>
-              <text x="756" y="354" font-size="11" font-family="Cascadia Code, Consolas, monospace" fill="var(--chart-3)" data-i18n="n_ens_p">203.57M 参数 (主层 201.46M / 90.47%)</text>
-              <text x="756" y="380" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_ens_1">• 投影升维: 1024 → 2048 (2.10M)</text>
-              <text x="756" y="400" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_ens_2">• 6 层 Post-Norm Transformer</text>
-              <text x="756" y="420" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_ens_3">• d_model = 2048 · 8 头 · FFN = 4096</text>
-              <text x="756" y="440" font-size="11.2" fill="var(--muted-foreground)" data-i18n="n_ens_4">• GELU 激活 + [CLS] 聚合 10 构象</text>
-              <text x="756" y="464" font-size="10.8" fill="var(--chart-3)" data-i18n="n_ens_5">注: CC≥8.0 用 BF16, RTX 2080 用 FP32</text>
+              <rect class="node-rect" x="770" y="278" width="304" height="204" rx="8" fill="var(--card)" stroke="var(--chart-3)" stroke-width="2.6" />
+              <rect class="node-banner-rect" x="771" y="279" width="302" height="28" rx="7" fill="var(--chart-3)" fill-opacity="0.12" />
+              <foreignObject class="node-fo" x="770" y="278" width="304" height="204">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content node-content--banner">
+                  <div class="node-banner" data-i18n="n_ens_b">核心重参数主干 · 91.41% 模型体量</div>
+                  <div class="node-body">
+                    <div class="node-title" data-i18n="n_ens_t">6 层宽幅系综 Transformer</div>
+                    <div class="node-accent mono" style="color:var(--chart-3);margin-top:4px" data-i18n="n_ens_p">203.57M 参数 (主层 201.46M / 90.47%)</div>
+                    <div class="node-line" data-i18n="n_ens_1">• 投影升维: 1024 → 2048 (2.10M)</div>
+                    <div class="node-line" data-i18n="n_ens_2">• 6 层 Post-Norm Transformer</div>
+                    <div class="node-line" data-i18n="n_ens_3">• d_model = 2048 · 8 头 · FFN = 4096</div>
+                    <div class="node-line" data-i18n="n_ens_4">• GELU 激活 + [CLS] 聚合 10 构象</div>
+                    <div class="node-accent" style="color:var(--chart-3)" data-i18n="n_ens_5">注: CC≥8.0 用 BF16, RTX 2080 用 FP32</div>
+                  </div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="emb_out" data-stage="backbone" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 2 · 2,048 维 4D 分子表征向量">
-              <rect class="node-rect" x="742" y="540" width="276" height="106" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="2.2" />
-              <text x="756" y="566" font-size="13.5" font-weight="700" fill="var(--foreground)" data-i18n="n_out_t">2,048 维 4D 分子表征向量</text>
-              <text x="756" y="588" font-size="11.5" font-family="Cascadia Code, Consolas, monospace" fill="var(--primary)">Embedding: (B, 2048) float32</text>
-              <text x="756" y="610" font-size="11" fill="var(--muted-foreground)" data-i18n="n_out_1">冻结主干特征输出 · 支持 .npy / .csv</text>
-              <text x="756" y="628" font-size="11" fill="var(--muted-foreground)" data-i18n="n_out_2">流式 .stream() 支持百万级大库</text>
+              <rect class="node-rect" x="770" y="540" width="304" height="106" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="2.2" />
+              <foreignObject class="node-fo" x="770" y="540" width="304" height="106">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title" data-i18n="n_out_t">2,048 维 4D 分子表征向量</div>
+                  <div class="node-accent mono" style="color:var(--primary);margin-top:4px">Embedding: (B, 2048) float32</div>
+                  <div class="node-line" data-i18n="n_out_1">冻结主干特征输出 · 支持 .npy / .csv</div>
+                  <div class="node-line" data-i18n="n_out_2">流式 .stream() 支持百万级大库</div>
+                </div>
+              </foreignObject>
             </g>
 
             <!-- Stage 3 -->
             <g class="node-group" data-id="descriptors" data-stage="downstream" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 3 · 拼接 9 组经典化学描述符">
-              <rect class="node-rect" x="1078" y="88" width="268" height="158" rx="8" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.6" />
-              <text x="1092" y="114" font-size="13" font-weight="700" fill="var(--foreground)" data-i18n="n_desc_t">拼接 9 组经典化学描述符</text>
-              <text x="1092" y="136" font-size="11" fill="var(--muted-foreground)">• ECFP4 / FCFP4 / AtomPair / Torsion</text>
-              <text x="1092" y="156" font-size="11" fill="var(--muted-foreground)">• Avalon / MACCS (167) / ErG (315)</text>
-              <text x="1092" y="176" font-size="11" fill="var(--muted-foreground)" data-i18n="n_desc_3">• RDKit 2D 全分子理化描述符</text>
-              <text x="1092" y="196" font-size="11" fill="var(--muted-foreground)" data-i18n="n_desc_4">• Mordred 1,613 维 (可选)</text>
-              <text x="1092" y="224" font-size="10.8" fill="var(--chart-4)" data-i18n="n_desc_5">FeatureUnion 自动与 ZAO 2048 拼接</text>
+              <rect class="node-rect" x="1122" y="88" width="292" height="158" rx="8" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="1122" y="88" width="292" height="158">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title" data-i18n="n_desc_t">拼接 9 组经典化学描述符</div>
+                  <div class="node-line">• ECFP4 / FCFP4 / AtomPair / Torsion</div>
+                  <div class="node-line">• Avalon / MACCS (167) / ErG (315)</div>
+                  <div class="node-line" data-i18n="n_desc_3">• RDKit 2D 全分子理化描述符</div>
+                  <div class="node-line" data-i18n="n_desc_4">• Mordred 1,613 维 (可选)</div>
+                  <div class="node-accent" style="color:var(--chart-4)" data-i18n="n_desc_5">FeatureUnion 自动与 ZAO 2048 拼接</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="estimators" data-stage="downstream" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 3 · ZAORegressor / Classifier">
-              <rect class="node-rect" x="1078" y="288" width="268" height="128" rx="8" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.6" />
-              <text x="1092" y="314" font-size="13" font-weight="700" fill="var(--foreground)">ZAORegressor / Classifier</text>
-              <text x="1092" y="336" font-size="11" fill="var(--muted-foreground)" data-i18n="n_est_1">• scaffold_groups 骨架防泄漏交叉验证</text>
-              <text x="1092" y="356" font-size="11" fill="var(--muted-foreground)" data-i18n="n_est_2">• Optuna 自动调参 + 自动开关特征块</text>
-              <text x="1092" y="376" font-size="11" fill="var(--muted-foreground)" data-i18n="n_est_3">• SVM (RBF) + LightGBM 软投票集成</text>
-              <text x="1092" y="398" font-size="11" fill="var(--chart-4)" data-i18n="n_est_4">ADMET / 清除率 / 毒性 / pIC50</text>
+              <rect class="node-rect" x="1122" y="288" width="292" height="128" rx="8" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="1122" y="288" width="292" height="128">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title">ZAORegressor / Classifier</div>
+                  <div class="node-line" data-i18n="n_est_1">• scaffold_groups 骨架防泄漏交叉验证</div>
+                  <div class="node-line" data-i18n="n_est_2">• Optuna 自动调参 + 自动开关特征块</div>
+                  <div class="node-line" data-i18n="n_est_3">• SVM (RBF) + LightGBM 软投票集成</div>
+                  <div class="node-accent" style="color:var(--chart-4)" data-i18n="n_est_4">ADMET / 清除率 / 毒性 / pIC50</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="hopping" data-stage="downstream" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 3 · 4D 骨架跃迁虚拟筛选">
-              <rect class="node-rect" x="1078" y="442" width="268" height="96" rx="8" fill="var(--card)" stroke="var(--chart-5)" stroke-width="1.6" />
-              <text x="1092" y="468" font-size="13" font-weight="700" fill="var(--foreground)" data-i18n="n_hop_t">4D 骨架跃迁虚拟筛选</text>
-              <text x="1092" y="490" font-size="10.8" fill="var(--muted-foreground)" data-i18n="n_hop_1">在百万级 .npy 库中检索高 ZAO 余弦</text>
-              <text x="1092" y="508" font-size="10.8" fill="var(--muted-foreground)" data-i18n="n_hop_2">但低 2D ECFP4 Tanimoto 的新母核</text>
-              <text x="1092" y="526" font-size="10.5" fill="var(--chart-5)">examples/scaffold_hopping_screen.py</text>
+              <rect class="node-rect" x="1122" y="442" width="292" height="96" rx="8" fill="var(--card)" stroke="var(--chart-5)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="1122" y="442" width="292" height="96">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title" data-i18n="n_hop_t">4D 骨架跃迁虚拟筛选</div>
+                  <div class="node-line" data-i18n="n_hop_1">在百万级 .npy 库中检索高 ZAO 余弦</div>
+                  <div class="node-line" data-i18n="n_hop_2">但低 2D ECFP4 Tanimoto 的新母核</div>
+                  <div class="node-accent mono" style="color:var(--chart-5)">examples/scaffold_hopping_screen.py</div>
+                </div>
+              </foreignObject>
             </g>
 
             <g class="node-group" data-id="multimodal" data-stage="downstream" tabindex="0" role="button" aria-pressed="false" aria-label="STAGE 3 · 多模态拼接与自定义模型">
-              <rect class="node-rect" x="1078" y="566" width="268" height="96" rx="8" fill="var(--card)" stroke="var(--chart-5)" stroke-width="1.6" />
-              <text x="1092" y="592" font-size="13" font-weight="700" fill="var(--foreground)" data-i18n="n_mm_t">多模态拼接与自定义模型</text>
-              <text x="1092" y="614" font-size="10.8" fill="var(--muted-foreground)" data-i18n="n_mm_1">ZAO 2048-d + 蛋白表征 (如 ESM-2)</text>
-              <text x="1092" y="632" font-size="10.8" fill="var(--muted-foreground)" data-i18n="n_mm_2">或实验特征 → XGBoost / PyTorch MLP</text>
-              <text x="1092" y="650" font-size="10.5" fill="var(--chart-5)" data-i18n="n_mm_3">DTI 药物-靶点互作 / 酶底物预测</text>
+              <rect class="node-rect" x="1122" y="566" width="292" height="96" rx="8" fill="var(--card)" stroke="var(--chart-5)" stroke-width="1.6" />
+              <foreignObject class="node-fo" x="1122" y="566" width="292" height="96">
+                <div xmlns="http://www.w3.org/1999/xhtml" class="node-content">
+                  <div class="node-title" data-i18n="n_mm_t">多模态拼接与自定义模型</div>
+                  <div class="node-line" data-i18n="n_mm_1">ZAO 2048-d + 蛋白表征 (如 ESM-2)</div>
+                  <div class="node-line" data-i18n="n_mm_2">或实验特征 → XGBoost / PyTorch MLP</div>
+                  <div class="node-accent" style="color:var(--chart-5)" data-i18n="n_mm_3">DTI 药物-靶点互作 / 酶底物预测</div>
+                </div>
+              </foreignObject>
+            </g>
+          </g>
+
+          <!-- Edge Pills -->
+          <g id="edge-pills-layer" font-size="10.5" font-family="Cascadia Code, Consolas, monospace" fill="var(--muted-foreground)">
+            <g class="edge-pill" data-pill="energy">
+              <rect x="404" y="704" width="118" height="19" rx="4" fill="var(--card)" stroke="var(--border)" />
+              <text x="463" y="717" text-anchor="middle">MMFF94 Energy</text>
+            </g>
+
+            <g class="edge-pill" data-pill="conformer">
+              <rect x="700" y="246" width="96" height="19" rx="4" fill="var(--card)" stroke="var(--border)" />
+              <text x="748" y="259" text-anchor="middle">(B, 10, 1024)</text>
+            </g>
+
+            <g class="edge-pill" data-pill="embedding">
+              <rect x="884" y="500" width="76" height="19" rx="4" fill="var(--card)" stroke="var(--border)" />
+              <text x="922" y="513" text-anchor="middle">(B, 2048)</text>
             </g>
           </g>
         </svg>
@@ -571,6 +798,220 @@
       let selectedId = "ensemble_tx";
       let flowPaused = false;
 
+      const svg = document.getElementById("arch-svg");
+      const zoomWrap = document.getElementById("svg-zoom-wrap");
+      const zoomLabel = document.getElementById("zoom-label");
+      let zoom = 1.0;
+
+      const SVG_WIDTH = 1440;
+      const MIN_SVG_HEIGHT = 740;
+      const LANE_TOP = 14;
+      const HEADER_Y = 24;
+      const NODE_LAYOUT = {
+        smiles: { x: 26, w: 288, minH: 68 },
+        nvmolkit: { x: 26, w: 140, minH: 92 },
+        rdkit: { x: 174, w: 140, minH: 92 },
+        conformers: { x: 26, w: 288, minH: 120 },
+        tensors: { x: 26, w: 288, minH: 152 },
+        egnn: { x: 362, w: 356, minH: 150 },
+        gin: { x: 362, w: 356, minH: 134 },
+        queries: { x: 362, w: 356, minH: 88 },
+        conf_tx: { x: 362, w: 356, minH: 112 },
+        boltzmann: { x: 770, w: 304, minH: 120 },
+        ensemble_tx: { x: 770, w: 304, minH: 204 },
+        emb_out: { x: 770, w: 304, minH: 106 },
+        descriptors: { x: 1122, w: 292, minH: 152 },
+        estimators: { x: 1122, w: 292, minH: 126 },
+        hopping: { x: 1122, w: 292, minH: 96 },
+        multimodal: { x: 1122, w: 292, minH: 96 },
+      };
+
+      const LANE_STACKS = [
+        { lane: "0", gap: 30, items: [["smiles"], ["nvmolkit", "rdkit"], ["conformers"], ["tensors"]] },
+        { lane: "1", gap: 26, items: [["egnn"], ["gin"], ["queries"], ["conf_tx"]] },
+        { lane: "2", gap: 44, items: [["boltzmann"], ["ensemble_tx"], ["emb_out"]] },
+        { lane: "3", gap: 26, items: [["descriptors"], ["estimators"], ["hopping"], ["multimodal"]] },
+      ];
+
+      function measureHeight(el, minH) {
+        if (!el) return minH;
+        const measured = Math.ceil(Math.max(el.scrollHeight || 0, el.offsetHeight || 0));
+        return measured > 0 ? Math.max(minH, measured) : minH;
+      }
+
+      function setAttrIfChanged(el, name, val) {
+        const s = String(val);
+        if (el.getAttribute(name) !== s) el.setAttribute(name, s);
+      }
+
+      function setEdgePath(from, to, d) {
+        const edge = svg.querySelector(`#edges-layer .edge[data-from="${from}"][data-to="${to}"]`);
+        if (edge) setAttrIfChanged(edge, "d", d);
+      }
+
+      function positionPill(name, cx, cy, minW) {
+        const pill = svg.querySelector(`#edge-pills-layer .edge-pill[data-pill="${name}"]`);
+        if (!pill) return;
+        const rect = pill.querySelector("rect");
+        const text = pill.querySelector("text");
+        let w = minW;
+        if (text && typeof text.getComputedTextLength === "function") {
+          const textW = text.getComputedTextLength();
+          if (textW > 0) w = Math.max(minW, Math.ceil(textW + 16));
+        }
+        const h = 20;
+        if (rect) {
+          setAttrIfChanged(rect, "x", Math.round(cx - w / 2));
+          setAttrIfChanged(rect, "y", Math.round(cy - h / 2));
+          setAttrIfChanged(rect, "width", w);
+          setAttrIfChanged(rect, "height", h);
+        }
+        if (text) {
+          setAttrIfChanged(text, "x", Math.round(cx));
+          setAttrIfChanged(text, "y", Math.round(cy + 4));
+        }
+      }
+
+      function syncLayout() {
+        const boxes = {};
+        let maxContentBottom = 670;
+
+        LANE_STACKS.forEach(({ lane, gap, items }) => {
+          const headerFo = svg.querySelector(`.lane-header-fo[data-lane="${lane}"]`);
+          const headerDiv = headerFo ? headerFo.querySelector(".lane-header") : null;
+          const headerH = measureHeight(headerDiv, 22);
+          if (headerFo) setAttrIfChanged(headerFo, "height", headerH + 4);
+
+          let y = HEADER_Y + headerH + 18;
+          items.forEach((row) => {
+            let rowH = 0;
+            row.forEach((id) => {
+              const g = svg.querySelector(`.node-group[data-id="${id}"]`);
+              const spec = NODE_LAYOUT[id];
+              const content = g ? g.querySelector(".node-content") : null;
+              const h = measureHeight(content, spec.minH);
+              rowH = Math.max(rowH, h);
+            });
+
+            row.forEach((id) => {
+              const g = svg.querySelector(`.node-group[data-id="${id}"]`);
+              const spec = NODE_LAYOUT[id];
+              if (g) {
+                const rect = g.querySelector(".node-rect");
+                const fo = g.querySelector(".node-fo");
+                if (rect) {
+                  setAttrIfChanged(rect, "x", spec.x);
+                  setAttrIfChanged(rect, "y", y);
+                  setAttrIfChanged(rect, "width", spec.w);
+                  setAttrIfChanged(rect, "height", rowH);
+                }
+                if (fo) {
+                  setAttrIfChanged(fo, "x", spec.x);
+                  setAttrIfChanged(fo, "y", y);
+                  setAttrIfChanged(fo, "width", spec.w);
+                  setAttrIfChanged(fo, "height", rowH);
+                }
+                const bannerRect = g.querySelector(".node-banner-rect");
+                const bannerEl = g.querySelector(".node-banner");
+                if (bannerRect && bannerEl) {
+                  const bannerH = measureHeight(bannerEl, 28);
+                  setAttrIfChanged(bannerRect, "x", spec.x + 1);
+                  setAttrIfChanged(bannerRect, "y", y + 1);
+                  setAttrIfChanged(bannerRect, "width", spec.w - 2);
+                  setAttrIfChanged(bannerRect, "height", bannerH);
+                }
+              }
+              boxes[id] = {
+                x: spec.x,
+                y,
+                w: spec.w,
+                h: rowH,
+                cx: spec.x + spec.w / 2,
+                cy: y + rowH / 2,
+                right: spec.x + spec.w,
+                bottom: y + rowH,
+              };
+            });
+
+            y += rowH + gap;
+          });
+
+          maxContentBottom = Math.max(maxContentBottom, y - gap);
+        });
+
+        const bottomTrackY = maxContentBottom + 24;
+        const laneHeight = bottomTrackY + 20 - LANE_TOP;
+        const totalHeight = Math.max(MIN_SVG_HEIGHT, bottomTrackY + 34);
+
+        svg.querySelectorAll(".lane-rect").forEach((rect) => {
+          setAttrIfChanged(rect, "height", laneHeight);
+        });
+        setAttrIfChanged(svg, "viewBox", `0 0 ${SVG_WIDTH} ${totalHeight}`);
+
+        const b = boxes;
+        if (b.smiles && b.nvmolkit && b.rdkit && b.conformers && b.tensors) {
+          setEdgePath("smiles", "nvmolkit", `M ${b.smiles.cx} ${b.smiles.bottom} L ${b.nvmolkit.cx} ${b.nvmolkit.y - 4}`);
+          setEdgePath("smiles", "rdkit", `M ${b.smiles.cx} ${b.smiles.bottom} L ${b.rdkit.cx} ${b.rdkit.y - 4}`);
+          setEdgePath("nvmolkit", "conformers", `M ${b.nvmolkit.cx} ${b.nvmolkit.bottom} L ${b.conformers.cx - 18} ${b.conformers.y - 4}`);
+          setEdgePath("rdkit", "conformers", `M ${b.rdkit.cx} ${b.rdkit.bottom} L ${b.conformers.cx + 18} ${b.conformers.y - 4}`);
+          setEdgePath("conformers", "tensors", `M ${b.conformers.cx} ${b.conformers.bottom} L ${b.tensors.cx} ${b.tensors.y - 4}`);
+        }
+        if (b.tensors && b.egnn && b.gin && b.boltzmann) {
+          const tY1 = Math.round(b.tensors.y + b.tensors.h * 0.35);
+          const tY2 = Math.round(b.tensors.y + b.tensors.h * 0.58);
+          setEdgePath("tensors", "egnn", `M ${b.tensors.right} ${tY1} C ${b.tensors.right + 28} ${tY1}, ${b.egnn.x - 28} ${b.egnn.cy}, ${b.egnn.x - 4} ${b.egnn.cy}`);
+          setEdgePath("tensors", "gin", `M ${b.tensors.right} ${tY2} C ${b.tensors.right + 26} ${tY2}, ${b.gin.x - 26} ${b.gin.cy}, ${b.gin.x - 4} ${b.gin.cy}`);
+          const trackX = 740;
+          const bolY2 = Math.round(b.boltzmann.y + b.boltzmann.h * 0.68);
+          setEdgePath("tensors", "boltzmann", `M ${b.tensors.cx} ${b.tensors.bottom} L ${b.tensors.cx} ${bottomTrackY} L ${trackX} ${bottomTrackY} L ${trackX} ${bolY2} L ${b.boltzmann.x - 4} ${bolY2}`);
+          positionPill("energy", (b.tensors.cx + trackX) / 2, bottomTrackY, 118);
+        }
+        if (b.egnn && b.gin && b.queries && b.conf_tx) {
+          const gx = b.egnn.right + 10;
+          setEdgePath("egnn", "queries", `M ${b.egnn.right} ${b.egnn.cy} L ${gx} ${b.egnn.cy} L ${gx} ${b.queries.cy} L ${b.queries.right + 4} ${b.queries.cy}`);
+          setEdgePath("gin", "queries", `M ${b.gin.cx} ${b.gin.bottom} L ${b.queries.cx} ${b.queries.y - 4}`);
+          setEdgePath("queries", "conf_tx", `M ${b.queries.cx} ${b.queries.bottom} L ${b.conf_tx.cx} ${b.conf_tx.y - 4}`);
+        }
+        if (b.conf_tx && b.boltzmann && b.ensemble_tx && b.emb_out) {
+          const gx12 = 748;
+          const bolY1 = Math.round(b.boltzmann.y + b.boltzmann.h * 0.34);
+          setEdgePath("conf_tx", "boltzmann", `M ${b.conf_tx.right} ${b.conf_tx.cy} L ${gx12} ${b.conf_tx.cy} L ${gx12} ${bolY1} L ${b.boltzmann.x - 4} ${bolY1}`);
+          setEdgePath("boltzmann", "ensemble_tx", `M ${b.boltzmann.cx} ${b.boltzmann.bottom} L ${b.ensemble_tx.cx} ${b.ensemble_tx.y - 4}`);
+          setEdgePath("ensemble_tx", "emb_out", `M ${b.ensemble_tx.cx} ${b.ensemble_tx.bottom} L ${b.emb_out.cx} ${b.emb_out.y - 4}`);
+          const confPillY = (b.boltzmann.bottom + b.ensemble_tx.y) / 2;
+          positionPill("conformer", 796, confPillY, 96);
+          positionPill("embedding", b.emb_out.cx, (b.ensemble_tx.bottom + b.emb_out.y) / 2, 76);
+        }
+        if (b.emb_out && b.descriptors && b.estimators && b.hopping && b.multimodal) {
+          const eY1 = Math.round(b.emb_out.y + b.emb_out.h * 0.3);
+          const eY2 = Math.round(b.emb_out.y + b.emb_out.h * 0.55);
+          const eY3 = Math.round(b.emb_out.y + b.emb_out.h * 0.78);
+          setEdgePath("emb_out", "descriptors", `M ${b.emb_out.right} ${eY1} C ${b.emb_out.right + 28} ${eY1}, ${b.descriptors.x - 28} ${b.descriptors.cy}, ${b.descriptors.x - 4} ${b.descriptors.cy}`);
+          setEdgePath("descriptors", "estimators", `M ${b.descriptors.cx} ${b.descriptors.bottom} L ${b.estimators.cx} ${b.estimators.y - 4}`);
+          setEdgePath("emb_out", "hopping", `M ${b.emb_out.right} ${eY2} C ${b.emb_out.right + 28} ${eY2}, ${b.hopping.x - 28} ${b.hopping.cy}, ${b.hopping.x - 4} ${b.hopping.cy}`);
+          setEdgePath("emb_out", "multimodal", `M ${b.emb_out.right} ${eY3} C ${b.emb_out.right + 28} ${eY3}, ${b.multimodal.x - 28} ${b.multimodal.cy}, ${b.multimodal.x - 4} ${b.multimodal.cy}`);
+        }
+      }
+
+      let layoutRaf = 0;
+      function scheduleSyncLayout() {
+        if (layoutRaf) return;
+        layoutRaf = window.requestAnimationFrame(() => {
+          layoutRaf = 0;
+          syncLayout();
+        });
+      }
+      window.__syncLayout = syncLayout;
+
+      if (typeof ResizeObserver === "function") {
+        const ro = new ResizeObserver(scheduleSyncLayout);
+        svg.querySelectorAll(".node-content, .lane-header").forEach((el) => ro.observe(el));
+      }
+      window.addEventListener("load", syncLayout);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(syncLayout).catch(() => {});
+      }
+
       function applyLang(lang) {
         currentLang = lang === "en" ? "en" : "zh";
         document.documentElement.lang = currentLang === "en" ? "en" : "zh-CN";
@@ -586,10 +1027,13 @@
         });
         document.querySelectorAll(".node-group").forEach((g) => {
           const info = MODULE_INFO[currentLang][g.dataset.id];
-          const visibleText = Array.from(g.querySelectorAll("text"))
-            .map((t) => t.textContent.trim())
-            .filter(Boolean)
-            .join(" ");
+          const contentEl = g.querySelector(".node-content");
+          const visibleText = contentEl
+            ? contentEl.textContent.replace(/\s+/g, " ").trim()
+            : Array.from(g.querySelectorAll("text"))
+                .map((t) => t.textContent.trim())
+                .filter(Boolean)
+                .join(" ");
           if (info) {
             g.setAttribute("aria-label", `${info.stage}: ${visibleText || info.title}`);
           }
@@ -601,13 +1045,9 @@
         const isDark = document.documentElement.classList.contains("dark");
         document.getElementById("toggle-theme").textContent = isDark ? dict.theme_light : dict.theme_dark;
         selectNode(selectedId, false, false);
+        syncLayout();
       }
       window.__setLang = applyLang;
-
-      const svg = document.getElementById("arch-svg");
-      const zoomWrap = document.getElementById("svg-zoom-wrap");
-      const zoomLabel = document.getElementById("zoom-label");
-      let zoom = 1.0;
 
       function setZoom(val) {
         zoom = Math.max(0.65, Math.min(1.6, val));
@@ -622,12 +1062,39 @@
       document.getElementById("zoom-out").addEventListener("click", () => setZoom(zoom - 0.1));
       document.getElementById("zoom-reset").addEventListener("click", () => setZoom(1.0));
 
-      document.getElementById("toggle-flow").addEventListener("click", () => {
-        flowPaused = svg.classList.toggle("flow-paused");
+      const reducedMotion = typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+
+      function setFlowPaused(paused) {
+        flowPaused = Boolean(paused);
+        svg.classList.toggle("flow-paused", flowPaused);
+        svg.classList.toggle("flow-force-run", !flowPaused && Boolean(reducedMotion && reducedMotion.matches));
         const dict = UI_TEXT[currentLang];
         const flowBtn = document.getElementById("toggle-flow");
         flowBtn.textContent = flowPaused ? dict.flow_resume : dict.flow_pause;
         flowBtn.setAttribute("aria-pressed", String(flowPaused));
+      }
+
+      function applyMotionPreference() {
+        if (reducedMotion && reducedMotion.matches) {
+          setFlowPaused(true);
+        } else {
+          svg.classList.remove("flow-force-run");
+        }
+      }
+
+      applyMotionPreference();
+      if (reducedMotion) {
+        if (typeof reducedMotion.addEventListener === "function") {
+          reducedMotion.addEventListener("change", applyMotionPreference);
+        } else if (typeof reducedMotion.addListener === "function") {
+          reducedMotion.addListener(applyMotionPreference);
+        }
+      }
+
+      document.getElementById("toggle-flow").addEventListener("click", () => {
+        setFlowPaused(!flowPaused);
       });
 
       document.getElementById("toggle-theme").addEventListener("click", () => {
@@ -678,7 +1145,9 @@
           }
         });
         document.querySelectorAll(".node-group").forEach((g) => {
-          g.style.opacity = connected.has(g.dataset.id) ? "1" : "0.42";
+          const isConnected = connected.has(g.dataset.id);
+          g.classList.toggle("is-highlighted", isConnected);
+          g.classList.toggle("is-dimmed", !isConnected);
         });
       }
 
@@ -702,7 +1171,9 @@
           btn.setAttribute("aria-pressed", "true");
           const f = btn.dataset.filter;
           document.querySelectorAll(".node-group").forEach((g) => {
-            g.style.opacity = f === "all" || g.dataset.stage === f ? "1" : "0.25";
+            const matches = f === "all" || g.dataset.stage === f;
+            g.classList.toggle("is-highlighted", f !== "all" && matches);
+            g.classList.toggle("is-dimmed", !matches);
           });
           document.querySelectorAll("#edges-layer .edge").forEach((edge) => {
             edge.setAttribute("stroke", "var(--muted-foreground)");

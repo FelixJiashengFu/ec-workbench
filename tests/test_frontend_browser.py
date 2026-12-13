@@ -16,6 +16,7 @@ except ImportError:
 
 
 STATIC = Path(__file__).resolve().parents[1] / "app" / "static"
+ARCH_2D_HTML = Path(__file__).resolve().parents[1] / "docs" / "architecture" / "zao_architecture_2d.html"
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
@@ -38,6 +39,8 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page = self.context.new_page()
         self.page.set_default_timeout(5000)
         self.errors = []
+        self.requested_paths = []
+        self.aborted_paths = []
         self.inspect_inputs = []
         self.preflight_inputs = []
         self.scaffold_inputs = []
@@ -46,11 +49,14 @@ class FrontendBrowserTests(unittest.TestCase):
         self.parse_csv_handler = None
         self.preflight_handler = None
         self.scaffold_handler = None
+        self.presets_response = {}
+        self.libraries_response = None
         self.queue = {"running": None, "queued": [], "background": [], "total": 0, "active_total": 0}
         self.records = []
         self.hold_molecule_page = False
         self.held_molecule_page = None
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.on("requestfailed", lambda req: self.aborted_paths.append(urlsplit(req.url).path))
         self.page.route("http://workbench.test/**", self.route)
         self.page.goto("http://workbench.test/")
         expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
@@ -61,6 +67,8 @@ class FrontendBrowserTests(unittest.TestCase):
     def route(self, route):
         url = urlsplit(route.request.url)
         path = url.path
+        if path.startswith("/api/"):
+            self.requested_paths.append(path + (("?" + url.query) if url.query else ""))
         if path == "/":
             return route.fulfill(path=STATIC / "index.html")
         if path.startswith("/static/"):
@@ -70,7 +78,9 @@ class FrontendBrowserTests(unittest.TestCase):
                                        "ram": {"avail_gb": 8, "total_gb": 16}})
         if path == "/api/system/telemetry":
             return route.fulfill(json={"windows": {"zao": "0.1.0"}, "ram": {"avail_gb": 8, "total_gb": 16}})
-        if path in ("/api/presets", "/api/egmof/status"):
+        if path == "/api/presets":
+            return route.fulfill(json=self.presets_response)
+        if path == "/api/egmof/status":
             return route.fulfill(json={})
         if path == "/api/queue":
             return route.fulfill(json=self.queue)
@@ -109,6 +119,8 @@ class FrontendBrowserTests(unittest.TestCase):
                 return self.scaffold_handler(route, payload)
             return route.fulfill(status=404, json={"detail": "Absent in browser test"})
         if path == "/api/libraries":
+            if self.libraries_response is not None:
+                return route.fulfill(json={"libraries": self.libraries_response})
             return route.fulfill(json={"libraries": [
                 {"stem": stem, "usable": True, "n_molecules": 401, "dim": 2, "size_kb": 1, "mtime": ""}
                 for stem in ("first", "second")
@@ -520,6 +532,11 @@ class FrontendBrowserTests(unittest.TestCase):
                 dedup_parents.append(parent)
         coll_groups = {p: idxs for p, idxs in collisions.items() if len(idxs) > 1}
         eligible = len(smiles) - len(ineligible)
+        scaffolds = payload.get("scaffolds")
+        if scaffolds is None:
+            scaffolds = ["generic", "murcko"]
+        gen_scaf = min(5, len(dedup)) if "generic" in scaffolds else 0
+        mur_scaf = min(5, len(dedup)) if "murcko" in scaffolds else 0
         res = {
             "total_rows": len(smiles),
             "evaluated_rows": len(smiles),
@@ -533,21 +550,22 @@ class FrontendBrowserTests(unittest.TestCase):
             "salt_collision_rows": sum(len(v) for v in coll_groups.values()),
             "salt_collision_examples": [],
             "target_conflicts": 1 if coll_groups else 0,
-            "generic_scaffolds": min(5, len(dedup)),
-            "murcko_scaffolds": min(5, len(dedup)),
-            "max_scaffold_count": 1 if dedup else 0,
-            "max_scaffold_pct": round(100.0 / len(dedup), 1) if dedup else 0.0,
+            "generic_scaffolds": gen_scaf,
+            "murcko_scaffolds": mur_scaf,
+            "max_scaffold_count": (1 if dedup else 0) if "generic" in scaffolds else 0,
+            "max_scaffold_pct": (round(100.0 / len(dedup), 1) if dedup else 0.0) if "generic" in scaffolds else 0.0,
             "dominant_scaffold_warning": False,
-            "recommended_cv": min(5, len(dedup)),
-            "cv_feasible": len(dedup) >= 2,
+            "recommended_cv": gen_scaf,
+            "cv_feasible": gen_scaf >= 2,
             "elapsed_ms": 1.0,
         }
-        if payload.get("include_groups"):
+        if payload.get("include_indices") or payload.get("include_groups"):
             res["dedup_indices"] = dedup
-            res["dedup_parents"] = dedup_parents
             res["ineligible_indices"] = ineligible
-            res["gen_groups"] = [f"G{i}" for i in range(len(dedup))]
-            res["mur_groups"] = [f"M{i}" for i in range(len(dedup))]
+        if payload.get("include_groups"):
+            res["dedup_parents"] = dedup_parents
+            res["gen_groups"] = [f"G{i}" for i in range(len(dedup))] if "generic" in scaffolds else []
+            res["mur_groups"] = [f"M{i}" for i in range(len(dedup))] if "murcko" in scaffolds else []
         return res
 
     def test_train_clean_deduplicate_and_undo(self):
@@ -582,14 +600,23 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(self.page.locator("#train-clean-summary")).to_contain_text("1 ineligible")
         expect(self.page.locator("#train-dataset-status")).to_contain_text("5 valid")
 
+        self.assertEqual(len(self.preflight_inputs), 1)
+        self.assertEqual(self.preflight_inputs[0].get("scaffolds"), ["generic"])
+
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             clean_btn.click()
 
-        full_calls = [p for p in self.preflight_inputs if p.get("full_audit") and p.get("include_groups")]
-        self.assertTrue(full_calls, "Expected full_audit + include_groups preflight call")
+        # Train Clean reuses full-audit generic scaffold stats without firing a second /api/preflight.
+        self.assertEqual(len(self.preflight_inputs), 2)
+        clean_call = self.preflight_inputs[-1]
+        self.assertTrue(clean_call.get("full_audit"))
+        self.assertTrue(clean_call.get("include_indices"))
+        self.assertFalse(clean_call.get("include_groups"))
+        self.assertEqual(clean_call.get("scaffolds"), ["generic"])
         expect(self.page.locator("#train-dataset-status")).to_contain_text("3 valid")
         expect(clean_bar).to_be_hidden()
         expect(clean_btn).to_be_disabled()
+        expect(self.page.locator("#train-rec-bullets")).to_contain_text("3")
 
         toast = self.page.locator("#global-toast")
         expect(toast).to_contain_text("1 invalid")
@@ -631,7 +658,9 @@ class FrontendBrowserTests(unittest.TestCase):
             clean_btn.click()
 
         self.assertTrue(self.preflight_inputs[-1].get("full_audit"))
-        self.assertTrue(self.preflight_inputs[-1].get("include_groups"))
+        self.assertTrue(self.preflight_inputs[-1].get("include_indices"))
+        self.assertFalse(self.preflight_inputs[-1].get("include_groups"))
+        self.assertEqual(self.preflight_inputs[-1].get("scaffolds"), [])
         cleaned_lines = textarea.input_value().splitlines()
         self.assertEqual(len(cleaned_lines), 38)
         self.assertNotIn("Mol_2,BAD_SMI", cleaned_lines)
@@ -672,6 +701,10 @@ class FrontendBrowserTests(unittest.TestCase):
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             recovery_btn.click()
 
+        self.assertTrue(self.preflight_inputs[-1].get("full_audit"))
+        self.assertTrue(self.preflight_inputs[-1].get("include_indices"))
+        self.assertFalse(self.preflight_inputs[-1].get("include_groups"))
+        self.assertEqual(self.preflight_inputs[-1].get("scaffolds"), [])
         expect(textarea).to_have_value("Good1,CCO\nGood2,CCC")
 
         # Now split succeeds
@@ -694,6 +727,771 @@ class FrontendBrowserTests(unittest.TestCase):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
+
+    def test_reduced_motion_disables_workbench_infinite_animations(self):
+        self.queue = {
+            "running": {
+                "job_id": "fifo",
+                "kind": "encode",
+                "label": "FIFO task",
+                "job_status": "running",
+                "progress": {},
+                "running_sec": 3,
+            },
+            "queued": [],
+            "background": [],
+            "total": 1,
+            "active_total": 1,
+        }
+
+        def measure_animations(page):
+            page.locator("#tab-btn-history").click()
+            expect(page.locator("#queue-now-fill")).to_have_class(re.compile(r"\bindeterminate\b"))
+            return page.evaluate("""() => {
+                const loading = document.getElementById('history-loading');
+                loading.classList.remove('hidden');
+                const spinner = loading.querySelector('.btn-spinner');
+                const fill = document.getElementById('queue-now-fill');
+                const dot = document.querySelector('.queue-now .qn-dot');
+                const sStyle = getComputedStyle(spinner);
+                const fStyle = getComputedStyle(fill);
+                const dStyle = getComputedStyle(dot);
+                return {
+                    spinnerAnim: sStyle.animationName,
+                    spinnerBorderWidth: sStyle.borderTopWidth,
+                    fillAnim: fStyle.animationName,
+                    fillWidthPx: fill.getBoundingClientRect().width,
+                    dotAnim: dStyle.animationName,
+                    dotWidth: dStyle.width,
+                };
+            }""")
+
+        # Default motion preference preserves existing animations.
+        default_metrics = measure_animations(self.page)
+        self.assertEqual(default_metrics["spinnerAnim"], "zao-spin")
+        self.assertEqual(default_metrics["fillAnim"], "job-progress-slide")
+        self.assertEqual(default_metrics["dotAnim"], "pulse")
+
+        # Reduced motion disables all three workbench infinite animations while keeping static indicators visible.
+        rm_context = self.browser.new_context(reduced_motion="reduce")
+        self.addCleanup(rm_context.close)
+        rm_context.add_init_script("localStorage.setItem('zao-lang', 'en')")
+        rm_page = rm_context.new_page()
+        rm_page.set_default_timeout(5000)
+        rm_errors = []
+        rm_page.on("pageerror", lambda error: rm_errors.append(str(error)))
+        rm_page.route("http://workbench.test/**", self.route)
+        rm_page.goto("http://workbench.test/")
+        expect(rm_page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        reduced_metrics = measure_animations(rm_page)
+        self.assertEqual(rm_errors, [])
+        self.assertEqual(reduced_metrics["spinnerAnim"], "none")
+        self.assertEqual(reduced_metrics["spinnerBorderWidth"], "2px")
+        self.assertEqual(reduced_metrics["fillAnim"], "none")
+        self.assertGreater(reduced_metrics["fillWidthPx"], 0)
+        self.assertEqual(reduced_metrics["dotAnim"], "none")
+        self.assertEqual(reduced_metrics["dotWidth"], "8px")
+
+    def test_reduced_motion_pauses_2d_architecture_flow_and_allows_manual_resume(self):
+        # Under prefers-reduced-motion: reduce, diagram starts paused and toggle reports aria-pressed="true".
+        rm_context = self.browser.new_context(reduced_motion="reduce")
+        self.addCleanup(rm_context.close)
+        rm_page = rm_context.new_page()
+        rm_page.set_default_timeout(5000)
+        rm_errors = []
+        rm_page.on("pageerror", lambda error: rm_errors.append(str(error)))
+        rm_page.goto(f"{ARCH_2D_HTML.as_uri()}?lang=en")
+
+        toggle = rm_page.locator("#toggle-flow")
+        svg = rm_page.locator("#arch-svg")
+        expect(toggle).to_have_attribute("aria-pressed", "true")
+        expect(svg).to_have_class(re.compile(r"\bflow-paused\b"))
+
+        initial = rm_page.evaluate("""() => ({
+            edgePlayState: getComputedStyle(document.querySelector('.flow-edge')).animationPlayState,
+            zoomTransition: getComputedStyle(document.querySelector('.zoom-wrap')).transitionProperty,
+            nodeTransition: getComputedStyle(document.querySelector('.node-group')).transitionProperty,
+        })""")
+        self.assertEqual(initial["edgePlayState"], "paused")
+        self.assertEqual(initial["zoomTransition"], "none")
+        self.assertEqual(initial["nodeTransition"], "none")
+
+        # Explicit user click resumes edge flow even under reduced motion.
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        expect(svg).to_have_class(re.compile(r"\bflow-force-run\b"))
+        resumed_state = rm_page.evaluate(
+            "() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"
+        )
+        self.assertEqual(resumed_state, "running")
+
+        # Clicking again pauses it back.
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-pressed", "true")
+        expect(svg).to_have_class(re.compile(r"\bflow-paused\b"))
+        repaused_state = rm_page.evaluate(
+            "() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"
+        )
+        self.assertEqual(repaused_state, "paused")
+        self.assertEqual(rm_errors, [])
+
+        # Under no-preference, flow runs by default and auto-pauses if reduced motion turns on.
+        normal_context = self.browser.new_context(reduced_motion="no-preference")
+        self.addCleanup(normal_context.close)
+        normal_page = normal_context.new_page()
+        normal_page.set_default_timeout(5000)
+        normal_page.goto(f"{ARCH_2D_HTML.as_uri()}?lang=en")
+
+        normal_toggle = normal_page.locator("#toggle-flow")
+        normal_svg = normal_page.locator("#arch-svg")
+        expect(normal_toggle).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(
+            normal_page.evaluate("() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"),
+            "running",
+        )
+
+        normal_page.emulate_media(reduced_motion="reduce")
+        expect(normal_toggle).to_have_attribute("aria-pressed", "true")
+        expect(normal_svg).to_have_class(re.compile(r"\bflow-paused\b"))
+        self.assertEqual(
+            normal_page.evaluate("() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"),
+            "paused",
+        )
+    def test_cold_boot_defers_egmof_status_until_egmof_tab_opened(self):
+        self.assertEqual([p for p in self.requested_paths if p == "/api/egmof/status"], [])
+
+        with self.page.expect_response(lambda r: r.url.endswith("/api/egmof/status")):
+            self.page.locator("#tab-btn-egmof").click()
+        self.assertEqual([p for p in self.requested_paths if p == "/api/egmof/status"], ["/api/egmof/status"])
+
+        self.page.locator("#tab-btn-encode").click()
+        self.page.locator("#tab-btn-egmof").click()
+        self.assertEqual([p for p in self.requested_paths if p == "/api/egmof/status"], ["/api/egmof/status"])
+
+        self.requested_paths.clear()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/egmof/status")):
+            self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        self.assertEqual([p for p in self.requested_paths if p == "/api/egmof/status"], ["/api/egmof/status"])
+
+    def test_search_replay_and_cluster_handoff_deduplicate_library_fetches(self):
+        self.records = [
+            {
+                "job_id": "replay-search-200",
+                "kind": "search",
+                "status": "done",
+                "replay": {"library": "second", "query_mode": "library", "query_index": 200},
+            },
+            {
+                "job_id": "replay-cluster-lib",
+                "kind": "cluster",
+                "status": "done",
+                "replay": {"library": "second", "k": 3},
+            },
+        ]
+        self.page.locator("#tab-btn-history").click()
+        self.page.locator("details[data-id='replay-search-200'] > summary").click()
+
+        self.requested_paths.clear()
+        self.aborted_paths.clear()
+        with self.page.expect_response(lambda r: "/molecules" in r.url):
+            self.page.locator("[data-replay-load='replay-search-200']").click()
+        expect(self.page.locator("#search-query-index")).to_have_value("200")
+        self.assertEqual([p for p in self.requested_paths if p == "/api/libraries"], ["/api/libraries"])
+        mol_calls = [p for p in self.requested_paths if "/molecules" in p]
+        self.assertEqual(len(mol_calls), 1)
+        self.assertIn("offset=200", mol_calls[0])
+        self.assertNotIn("offset=0", mol_calls[0])
+        self.assertEqual(self.aborted_paths, [])
+
+        self.page.locator("#tab-btn-history").click()
+        self.page.locator("details[data-id='replay-cluster-lib'] > summary").click()
+
+        self.requested_paths.clear()
+        self.aborted_paths.clear()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/libraries")):
+            self.page.locator("[data-replay-load='replay-cluster-lib']").click()
+        expect(self.page.locator("#cluster-library")).to_have_value("second")
+        self.assertEqual([p for p in self.requested_paths if p == "/api/libraries"], ["/api/libraries"])
+        self.assertEqual([p for p in self.requested_paths if "/molecules" in p], [])
+        self.assertEqual(self.aborted_paths, [])
+    def test_job_polling_pauses_while_hidden_and_resumes_immediately(self):
+        poll_count = 0
+        finish_on_next = False
+
+        def handle_encode(route):
+            return route.fulfill(json={"job_id": "job-vis"})
+
+        def handle_job(route):
+            nonlocal poll_count
+            poll_count += 1
+            if finish_on_next:
+                return route.fulfill(json={
+                    "kind": "encode",
+                    "status": "done",
+                    "logs": ["tick", "finished"],
+                    "result": {
+                        "valid_count": 1,
+                        "total_count": 1,
+                        "embedding_dim": 2,
+                        "elapsed_sec": 0.1,
+                        "preview": [],
+                        "outputs": {},
+                    },
+                })
+            return route.fulfill(json={
+                "kind": "encode",
+                "status": "running",
+                "logs": ["tick"],
+            })
+
+        self.page.route("http://workbench.test/api/encode", handle_encode)
+        self.page.route("http://workbench.test/api/jobs/job-vis", handle_job)
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "total_received": len(payload["smiles"]),
+            "inspected": len(payload["smiles"]),
+            "items": [],
+        })
+
+        self.page.locator("#encode-smiles-input").fill("Ethanol,CCO")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/jobs/job-vis")):
+            self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-log-box")).to_have_text("tick")
+
+        self.page.evaluate("""() => {
+            Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        self.page.wait_for_timeout(100)
+        count_when_hidden = poll_count
+        self.page.wait_for_timeout(1500)
+        self.assertEqual(poll_count, count_when_hidden, "Job polling must pause while document.hidden is true")
+
+        finish_on_next = True
+        with self.page.expect_response(lambda r: r.url.endswith("/api/jobs/job-vis"), timeout=1500):
+            self.page.evaluate("""() => {
+                Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }""")
+        self.assertEqual(poll_count, count_when_hidden + 1)
+        expect(self.page.locator("#encode-log-box")).to_have_text("tick\nfinished")
+
+    def test_job_polling_skips_redundant_log_dom_writes_and_scroll_reads(self):
+        ticks = 0
+
+        def handle_encode(route):
+            return route.fulfill(json={"job_id": "job-log"})
+
+        def handle_job(route):
+            nonlocal ticks
+            ticks += 1
+            if ticks <= 3:
+                return route.fulfill(json={
+                    "kind": "encode",
+                    "status": "running",
+                    "logs": ["line 1", "line 2"],
+                })
+            if ticks == 4:
+                return route.fulfill(json={
+                    "kind": "encode",
+                    "status": "running",
+                    "logs": ["line 1", "line 2", "line 3"],
+                })
+            return route.fulfill(json={
+                "kind": "encode",
+                "status": "done",
+                "logs": ["line 1", "line 2", "line 3"],
+                "result": {
+                    "valid_count": 1,
+                    "total_count": 1,
+                    "embedding_dim": 2,
+                    "elapsed_sec": 0.1,
+                    "preview": [],
+                    "outputs": {},
+                },
+            })
+
+        self.page.route("http://workbench.test/api/encode", handle_encode)
+        self.page.route("http://workbench.test/api/jobs/job-log", handle_job)
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "total_received": len(payload["smiles"]),
+            "inspected": len(payload["smiles"]),
+            "items": [],
+        })
+
+        self.page.evaluate("""() => {
+            const box = document.getElementById('encode-log-box');
+            const textDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+            const scrollDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight');
+            window.__logMetrics = { writes: [], scrollReads: 0 };
+            Object.defineProperty(box, 'textContent', {
+                configurable: true,
+                get() { return textDesc.get.call(this); },
+                set(v) {
+                    window.__logMetrics.writes.push(String(v));
+                    return textDesc.set.call(this, v);
+                },
+            });
+            Object.defineProperty(box, 'scrollHeight', {
+                configurable: true,
+                get() {
+                    window.__logMetrics.scrollReads += 1;
+                    return scrollDesc.get.call(this);
+                },
+            });
+        }""")
+
+        self.page.locator("#encode-smiles-input").fill("Ethanol,CCO")
+        self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-log-box")).to_have_text("line 1\nline 2\nline 3", timeout=6000)
+        expect(self.page.locator("#btn-run-encode")).to_be_enabled(timeout=6000)
+        self.assertEqual(ticks, 5)
+
+        metrics = self.page.evaluate("() => window.__logMetrics")
+        poll_writes = [w for w in metrics["writes"] if w.startswith("line 1")]
+        self.assertEqual(poll_writes, ["line 1\nline 2", "line 1\nline 2\nline 3"])
+        self.assertEqual(metrics["scrollReads"], 2)
+
+    def test_train_preflight_aborts_superseded_requests_on_rapid_column_changes(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles_a", "smiles_b", "smiles_c", "logS"],
+            "smiles_col": "smiles_a",
+            "target_candidates": ["logS"],
+            "target_profiles": {
+                "logS": {"inferred_task": "regression", "non_empty_count": 3, "unique_count": 3, "recommended_scoring": "r2"},
+            },
+            "row_count": 3,
+            "rows": [
+                {"smiles_a": "CCO", "smiles_b": "CCC", "smiles_c": "CCCC", "logS": "-1.0"},
+                {"smiles_a": "CCN", "smiles_b": "CCCN", "smiles_c": "CCCCN", "logS": "-1.5"},
+                {"smiles_a": "CCS", "smiles_b": "CCCS", "smiles_c": "CCCCS", "logS": "-2.0"},
+            ],
+        })
+
+        held_routes = []
+        failed_requests = []
+        self.page.on(
+            "requestfailed",
+            lambda req: failed_requests.append(req.post_data_json) if req.url.endswith("/api/preflight") else None,
+        )
+
+        def hold_preflight(route, payload):
+            held_routes.append((route, payload))
+
+        self.preflight_handler = hold_preflight
+
+        def wait_for_routes(expected):
+            for _ in range(100):
+                if len(held_routes) >= expected:
+                    return
+                self.page.wait_for_timeout(20)
+
+        self.page.locator("#tab-btn-train").click()
+        with self.page.expect_request("**/api/preflight"):
+            self.page.locator("#train-file-input").set_input_files({
+                "name": "multi.csv",
+                "mimeType": "text/csv",
+                "buffer": b"smiles_a,smiles_b,smiles_c,logS\nCCO,CCC,CCCC,-1.0\n",
+            })
+        wait_for_routes(1)
+
+        with self.page.expect_event("requestfailed", predicate=lambda r: r.url.endswith("/api/preflight")):
+            with self.page.expect_request("**/api/preflight"):
+                self.page.locator("#train-smiles-col").select_option("smiles_b")
+        wait_for_routes(2)
+
+        with self.page.expect_event("requestfailed", predicate=lambda r: r.url.endswith("/api/preflight")):
+            with self.page.expect_request("**/api/preflight"):
+                self.page.locator("#train-smiles-col").select_option("smiles_c")
+        wait_for_routes(3)
+
+        self.assertEqual(len(held_routes), 3)
+        self.assertEqual(len(failed_requests), 2)
+        self.assertEqual(failed_requests[0]["smiles"], ["CCO", "CCN", "CCS"])
+        self.assertEqual(failed_requests[1]["smiles"], ["CCC", "CCCN", "CCCS"])
+
+        # Release aborted routes cleanly and fulfill only the latest request.
+        for route, _ in held_routes[:-1]:
+            route.abort()
+        latest_route, latest_payload = held_routes[-1]
+        self.assertEqual(latest_payload["smiles"], ["CCCC", "CCCCN", "CCCCS"])
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            latest_route.fulfill(json=self._mock_preflight_eval(latest_payload))
+
+        expect(self.page.locator("#train-rec-card")).to_be_visible()
+        expect(self.page.locator("#train-rec-card")).not_to_contain_text("Preflight failed")
+    def test_inline_field_validation_all_panels_and_hint_linking(self):
+        # Reload with presets available and empty libraries so all 7 panels can hit empty-state validation
+        self.presets_response = {
+            "encode_presets": {
+                "classic_drugs": {
+                    "label": "Classic Drugs",
+                    "items": [{"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"}],
+                }
+            },
+            "train_demo_esol": [
+                {"name": "Ethanol", "smiles": "CCO", "logS": 0.4},
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "logS": -1.6},
+            ],
+            "scaffold_preset": [{"name": "Benzene", "smiles": "c1ccccc1"}],
+        }
+        self.libraries_response = []
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # 1. Encode: empty SMILES -> inline error, aria-invalid, focus, single alert, no duplicate toast
+        encode_input = self.page.locator("#encode-smiles-input")
+        encode_input.fill("")
+        self.page.locator("#btn-run-encode").click()
+        encode_err = self.page.locator("#encode-smiles-input-error")
+        expect(encode_err).to_be_visible()
+        expect(encode_err).to_contain_text("Please enter at least one SMILES first")
+        expect(encode_input).to_have_attribute("aria-invalid", "true")
+        expect(encode_input).to_have_attribute("aria-describedby", "encode-smiles-input-error")
+        expect(encode_input).to_be_focused()
+        expect(self.page.locator("#a11y-alert-announcer")).to_contain_text("Please enter at least one SMILES first")
+        expect(self.page.locator("#global-toast")).to_have_class(re.compile(r"\bhidden\b"))
+
+        # Language switch EN -> ZH -> EN updates visible inline error without stale strings
+        self.page.locator("#btn-lang-toggle").click()
+        expect(encode_err).to_contain_text("请先输入至少一个 SMILES")
+        self.page.locator("#btn-lang-toggle").click()
+        expect(encode_err).to_contain_text("Please enter at least one SMILES first")
+
+        # Typing clears the inline error
+        encode_input.fill("CCO")
+        expect(encode_err).to_have_count(0)
+        self.assertIsNone(encode_input.get_attribute("aria-invalid"))
+        self.assertIsNone(encode_input.get_attribute("aria-describedby"))
+
+        # Preset loader also clears the inline error
+        encode_input.fill("")
+        self.page.locator("#btn-run-encode").click()
+        expect(encode_err).to_be_visible()
+        self.page.locator("#btn-load-encode-preset").click()
+        expect(encode_err).to_have_count(0)
+        self.assertIsNone(encode_input.get_attribute("aria-invalid"))
+
+        # 2. Train: missing dataset -> flags #train-file-input, import label, and #train-dataset-status
+        self.page.locator("#tab-btn-train").click()
+        train_input = self.page.locator("#train-file-input")
+        self.page.locator("#btn-run-train").click()
+        train_err = self.page.locator("#train-file-input-error")
+        expect(train_err).to_be_visible()
+        expect(train_err).to_contain_text("Load the ESOL demo or import a training CSV first")
+        expect(train_input).to_have_attribute("aria-invalid", "true")
+        expect(train_input).to_have_attribute("aria-describedby", "train-file-input-error")
+        expect(train_input).to_be_focused()
+        expect(self.page.locator('label[for="train-file-input"]')).to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(self.page.locator("#train-dataset-status")).to_have_class(re.compile(r"\bfield-status-invalid\b"))
+
+        # Loading ESOL demo clears Train error
+        self.page.locator("#btn-load-esol-demo").click()
+        expect(train_err).to_have_count(0)
+        self.assertIsNone(train_input.get_attribute("aria-invalid"))
+        expect(self.page.locator('label[for="train-file-input"]')).not_to_have_class(re.compile(r"\bis-invalid\b"))
+
+        # 3. Predict: missing model then missing SMILES
+        pred_model = self.page.locator("#pred-model-select")
+        pred_smiles = self.page.locator("#pred-smiles-input")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-model-select-error")).to_be_visible()
+        expect(pred_model).to_have_attribute("aria-invalid", "true")
+        expect(pred_model).to_be_focused()
+
+        # Select a model -> clears model error, then empty SMILES flags #pred-smiles-input
+        self.page.evaluate(
+            """() => {
+                const sel = document.getElementById('pred-model-select');
+                sel.innerHTML = '<option value="demo_model">demo_model</option>';
+                sel.value = 'demo_model';
+                sel.dispatchEvent(new Event('change', { bubbles: true }));
+            }"""
+        )
+        expect(self.page.locator("#pred-model-select-error")).to_have_count(0)
+        pred_smiles.fill("")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-smiles-input-error")).to_be_visible()
+        expect(pred_smiles).to_have_attribute("aria-invalid", "true")
+        expect(pred_smiles).to_be_focused()
+        pred_smiles.fill("CCO")
+        expect(self.page.locator("#pred-smiles-input-error")).to_have_count(0)
+
+        # 4. Scaffold: empty SMILES
+        self.page.locator("#tab-btn-scaffold").click()
+        scaf_input = self.page.locator("#scaffold-smiles-input")
+        scaf_input.fill("")
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-smiles-input-error")).to_be_visible()
+        expect(scaf_input).to_have_attribute("aria-invalid", "true")
+        expect(scaf_input).to_be_focused()
+        scaf_input.fill("c1ccccc1")
+        expect(self.page.locator("#scaffold-smiles-input-error")).to_have_count(0)
+
+        # 5. EG-MOF: empty MOF list
+        self.page.locator("#tab-btn-egmof").click()
+        egmof_input = self.page.locator("#egmof-mof-input")
+        egmof_input.fill("")
+        self.page.locator("#btn-extract-linkers").click()
+        expect(self.page.locator("#egmof-mof-input-error")).to_be_visible()
+        expect(egmof_input).to_have_attribute("aria-invalid", "true")
+        expect(egmof_input).to_be_focused()
+        egmof_input.fill("pcu+N1+E1")
+        expect(self.page.locator("#egmof-mof-input-error")).to_have_count(0)
+
+        # 6. Search: empty library preserves search-library-meta in aria-describedby
+        self.page.locator("#tab-btn-search").click()
+        search_lib = self.page.locator("#search-library")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-library-error")).to_be_visible()
+        expect(search_lib).to_have_attribute("aria-invalid", "true")
+        expect(search_lib).to_have_attribute("aria-describedby", "search-library-meta search-library-error")
+        expect(search_lib).to_be_focused()
+
+        # Selecting a library clears error while keeping search-library-meta
+        self.libraries_response = [
+            {"stem": "first", "usable": True, "n_molecules": 10, "dim": 2, "size_kb": 1, "mtime": ""}
+        ]
+        self.page.locator("#btn-refresh-libraries").click()
+        expect(self.page.locator("#search-library-error")).to_have_count(0)
+        self.assertIsNone(search_lib.get_attribute("aria-invalid"))
+        expect(search_lib).to_have_attribute("aria-describedby", "search-library-meta")
+
+        # Search: new SMILES mode empty submit
+        self.page.locator("#search-mode-new").click()
+        search_smi = self.page.locator("#search-query-smiles")
+        search_smi.fill("")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-query-smiles-error")).to_be_visible()
+        expect(search_smi).to_have_attribute("aria-invalid", "true")
+        expect(search_smi).to_be_focused()
+        search_smi.fill("CCO")
+        expect(self.page.locator("#search-query-smiles-error")).to_have_count(0)
+
+        # 7. Cluster: empty library preserves cluster-library-meta in aria-describedby
+        self.page.locator("#tab-btn-cluster").click()
+        cluster_lib = self.page.locator("#cluster-library")
+        self.page.evaluate(
+            """() => {
+                const sel = document.getElementById('cluster-library');
+                sel.innerHTML = '<option value="">None</option>';
+                sel.value = '';
+            }"""
+        )
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-library-error")).to_be_visible()
+        expect(cluster_lib).to_have_attribute("aria-invalid", "true")
+        expect(cluster_lib).to_have_attribute("aria-describedby", "cluster-library-meta cluster-library-error")
+        expect(cluster_lib).to_be_focused()
+
+        # Verify all five hint aria-describedby links resolve to DOM elements
+        hint_pairs = [
+            ("btn-save-egmof-config", "egmof-config-hint"),
+            ("btn-run-egmof-gen", "egmof-gen-note"),
+            ("egmof-timeout", "egmof-gen-note"),
+            ("search-library", "search-library-meta"),
+            ("cluster-library", "cluster-library-meta"),
+            ("btn-run-cluster", "cluster-kmeans-hint"),
+        ]
+        for control_id, hint_id in hint_pairs:
+            tokens = (self.page.locator(f"#{control_id}").get_attribute("aria-describedby") or "").split()
+            self.assertIn(hint_id, tokens, f"#{control_id} missing #{hint_id} in aria-describedby")
+            expect(self.page.locator(f"#{hint_id}")).to_have_count(1)
+    def test_reload_restores_egmof_search_cluster_and_predict_controls(self):
+        # Configure Predict filter controls (unhide results container to interact with filter bar)
+        self.page.locator("#tab-btn-train").click()
+        self.page.evaluate("document.getElementById('pred-results').classList.remove('hidden')")
+        self.page.locator("#pred-sort-select").select_option("pred_desc")
+        self.page.locator("#pred-filter-exclude-nan").check()
+        self.page.locator("#pred-filter-min").fill("-2.5")
+        self.page.locator("#pred-filter-max").fill("4.5")
+        self.page.locator("#pred-filter-top-n").fill("15")
+
+        # Configure all 14 EG-MOF controls
+        self.page.locator("#tab-btn-egmof").click()
+        self.page.evaluate(
+            """
+            document.getElementById('egmof-mof-results').classList.remove('hidden');
+            document.getElementById('egmof-linker-results').classList.remove('hidden');
+            """
+        )
+        self.page.locator("#egmof-target").fill("32.5")
+        self.page.locator("#egmof-num-samples").fill("128")
+        self.page.locator("#egmof-sampler").select_option("ddpm")
+        self.page.locator("#egmof-steps").fill("80")
+        self.page.locator("#egmof-topk").fill("7")
+        self.page.locator("#egmof-wmse-target").fill("0.35")
+        self.page.locator("#egmof-device").select_option("cpu")
+        self.page.locator("#egmof-seed").fill("777")
+        self.page.locator("#egmof-timeout").fill("2400")
+        self.page.locator("#egmof-cif-opt").select_option("uff")
+        self.page.locator("#egmof-cap-mode").select_option("cooh")
+        self.page.locator("#egmof-dedup").uncheck()
+        self.page.locator("#egmof-only-eligible").uncheck()
+        self.page.locator("#egmof-mof-input").fill("pcu+N1+E1,0.12,28.4")
+
+        # Configure Cluster async library dropdown & params
+        self.page.locator("#tab-btn-cluster").click()
+        expect(self.page.locator("#cluster-library")).to_have_value("first")
+        self.page.locator("#cluster-library").select_option("second")
+        self.page.locator("#cluster-k").fill("8")
+
+        # Configure Search async library, molecule index (page 2), mode, and query SMILES
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-library").select_option("second")
+        expect(self.page.locator("#search-mol-next")).to_be_enabled()
+        self.page.locator("#search-mol-next").click()
+        expect(self.page.locator("#search-query-index")).to_have_value("200")
+        self.page.locator("#search-mode-new").click()
+        self.page.locator("#search-query-smiles").fill("CC(=O)Oc1ccccc1C(=O)O")
+
+        # Reload and verify everything restores
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#tab-btn-search")).to_have_class(re.compile(r"\bactive\b"))
+        expect(self.page.locator("#search-mode-new")).to_have_class(re.compile(r"\bactive\b"))
+        expect(self.page.locator("#search-query-smiles")).to_have_value("CC(=O)Oc1ccccc1C(=O)O")
+        expect(self.page.locator("#search-library")).to_have_value("second")
+        expect(self.page.locator("#search-query-index")).to_have_value("200")
+
+        self.page.locator("#tab-btn-cluster").click()
+        expect(self.page.locator("#cluster-library")).to_have_value("second")
+        expect(self.page.locator("#cluster-k")).to_have_value("8")
+
+        self.page.locator("#tab-btn-egmof").click()
+        expect(self.page.locator("#egmof-target")).to_have_value("32.5")
+        expect(self.page.locator("#egmof-num-samples")).to_have_value("128")
+        expect(self.page.locator("#egmof-sampler")).to_have_value("ddpm")
+        expect(self.page.locator("#egmof-steps")).to_have_value("80")
+        expect(self.page.locator("#egmof-topk")).to_have_value("7")
+        expect(self.page.locator("#egmof-wmse-target")).to_have_value("0.35")
+        expect(self.page.locator("#egmof-device")).to_have_value("cpu")
+        expect(self.page.locator("#egmof-seed")).to_have_value("777")
+        expect(self.page.locator("#egmof-timeout")).to_have_value("2400")
+        expect(self.page.locator("#egmof-cif-opt")).to_have_value("uff")
+        expect(self.page.locator("#egmof-cap-mode")).to_have_value("cooh")
+        expect(self.page.locator("#egmof-dedup")).not_to_be_checked()
+        expect(self.page.locator("#egmof-only-eligible")).not_to_be_checked()
+        expect(self.page.locator("#egmof-mof-input")).to_have_value("pcu+N1+E1,0.12,28.4")
+
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#pred-sort-select")).to_have_value("pred_desc")
+        expect(self.page.locator("#pred-filter-exclude-nan")).to_be_checked()
+        expect(self.page.locator("#pred-filter-min")).to_have_value("-2.5")
+        expect(self.page.locator("#pred-filter-max")).to_have_value("4.5")
+        expect(self.page.locator("#pred-filter-top-n")).to_have_value("15")
+
+    def test_indexeddb_snapshots_restore_train_dataset_and_panel_results_without_clobbering_active_job(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "solubility", "label"],
+            "smiles_col": "smiles",
+            "target_candidates": ["solubility", "label"],
+            "row_count": 3,
+            "rows": [
+                {"smiles": "CCO", "solubility": "-0.5", "label": "active"},
+                {"smiles": "c1ccccc1", "solubility": "-2.1", "label": "inactive"},
+                {"smiles": "CC(=O)O", "solubility": "0.1", "label": "active"},
+            ],
+        })
+        self.scaffold_handler = lambda route, payload: route.fulfill(json={
+            "total_molecules": 2,
+            "unique_scaffolds": 2,
+            "max_cluster_count": 1,
+            "max_cluster_pct": 50.0,
+            "output_csv_name": "scaf_test.csv",
+            "top_scaffolds": [],
+            "rows": [
+                {"index": 0, "name": "MolA", "smiles": "CCO", "scaffold": "", "cluster_id": 0, "split": "train"},
+                {"index": 1, "name": "MolB", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "cluster_id": 1, "split": "test"},
+            ],
+        })
+
+        # Load training CSV and select custom target column
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files(
+            {"name": "train.csv", "mimeType": "text/csv", "buffer": b"smiles,solubility,label\nCCO,-0.5,active\n"}
+        )
+        expect(self.page.locator("#train-csv-mapper")).to_be_visible()
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("3")
+
+        # Run scaffold split to produce a completed panel result
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("MolA,CCO\nMolB,c1ccccc1")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaf-stat-total")).to_have_text("2")
+
+        # Reload and verify both train dataset + mapper and scaffold results are hydrated from IndexedDB
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaf-stat-total")).to_have_text("2")
+
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#train-csv-mapper")).to_be_visible()
+        expect(self.page.locator("#train-smiles-col")).to_have_value("smiles")
+        expect(self.page.locator("#train-target-col")).to_have_value("solubility")
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("3")
+
+    def test_train_scoring_filters_and_resets_across_task_switches(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "activity"],
+            "smiles_col": "smiles",
+            "target_candidates": ["activity"],
+            "row_count": 2,
+            "rows": [
+                {"smiles": "CCO", "activity": "active"},
+                {"smiles": "c1ccccc1", "activity": "inactive"},
+            ],
+        })
+
+        self.page.locator("#tab-btn-train").click()
+        # Default is regression: regression options enabled, classification options disabled
+        expect(self.page.locator("#tr-task-type")).to_have_value("regression")
+        self.assertTrue(self.page.locator("#tr-scoring option[value='roc_auc']").is_disabled())
+        self.assertFalse(self.page.locator("#tr-scoring option[value='r2']").is_disabled())
+
+        # Pick r2, then manually switch to classification -> resets to auto & disables r2
+        self.page.locator("#tr-scoring").select_option("r2")
+        self.page.locator("#tr-task-type").select_option("classification")
+        expect(self.page.locator("#tr-scoring")).to_have_value("auto")
+        self.assertTrue(self.page.locator("#tr-scoring option[value='r2']").is_disabled())
+        self.assertFalse(self.page.locator("#tr-scoring option[value='roc_auc']").is_disabled())
+        expect(self.page.locator("#global-toast")).to_contain_text("r2")
+
+        # Switch back to regression, choose r2, then upload classification CSV -> auto-detect resets to auto
+        self.page.locator("#tr-task-type").select_option("regression")
+        self.page.locator("#tr-scoring").select_option("r2")
+        self.page.locator("#train-file-input").set_input_files(
+            {"name": "clf.csv", "mimeType": "text/csv", "buffer": b"smiles,activity\nCCO,active\nc1ccccc1,inactive\n"}
+        )
+        expect(self.page.locator("#tr-task-type")).to_have_value("classification")
+        expect(self.page.locator("#tr-scoring")).to_have_value("auto")
+        self.assertTrue(self.page.locator("#tr-scoring option[value='r2']").is_disabled())
+
+    def test_session_status_reflects_blocked_indexeddb_in_en_and_zh(self):
+        ctx = self.browser.new_context()
+        self.addCleanup(ctx.close)
+        ctx.add_init_script(
+            """
+            localStorage.setItem('zao-lang', 'en');
+            Object.defineProperty(window, 'indexedDB', {
+              get() { throw new DOMException('Blocked', 'SecurityError'); }
+            });
+            """
+        )
+        page = ctx.new_page()
+        page.set_default_timeout(5000)
+        page.route("http://workbench.test/**", self.route)
+        page.goto("http://workbench.test/")
+        expect(page.locator("#session-save-status")).to_have_class(re.compile(r"\bunavailable\b"))
+        expect(page.locator("#session-save-text")).to_contain_text("Snapshot storage unavailable")
+
+        # Switch to Chinese and verify localized status updates too
+        page.locator("#btn-lang-toggle").click()
+        expect(page.locator("#session-save-text")).to_contain_text("结果快照存储不可用")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import math
 import os
 import time
 from collections import Counter, defaultdict
+from functools import lru_cache
 from typing import Any, Callable, Sequence
 
 HIGH_VRAM_MIB_THRESHOLD = 20 * 1024  # 20 GiB -> 24 GB+ GPU tier (RTX 3090/4090/A100/H100)
@@ -215,11 +216,13 @@ def infer_target_profile(values: Sequence[Any], column: str = "") -> dict[str, A
 def infer_csv_target_profiles(
     rows: Sequence[dict[str, Any]],
     target_candidates: Sequence[str],
+    max_rows: int | None = 5000,
 ) -> dict[str, dict[str, Any]]:
     """Infer target profiles for every candidate target column in parsed CSV rows."""
+    sample_rows = rows if max_rows is None else rows[: max(0, max_rows)]
     profiles: dict[str, dict[str, Any]] = {}
     for col in target_candidates:
-        vals = [r.get(col) for r in rows]
+        vals = [r.get(col) for r in sample_rows]
         profiles[col] = infer_target_profile(vals, column=col)
     return profiles
 
@@ -260,26 +263,34 @@ def recommend_cluster_params(n_molecules: int) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
-def inspect_smiles_eligibility(smi: str) -> tuple[bool, str, str | None]:
-    """Return ``(eligible, reason_code, canonical_parent_smiles)`` for one SMILES."""
+@lru_cache(maxsize=1)
+def _get_eligibility_deps():
     from rdkit import Chem
     from rdkit.Chem import AllChem, Descriptors
     from zao.preprocess.standardize import standardize_smiles
 
+    return Chem, AllChem, Descriptors, standardize_smiles
+
+
+def inspect_smiles_eligibility(smi: str) -> tuple[bool, str, str | None]:
+    """Return ``(eligible, reason_code, canonical_parent_smiles)`` for one SMILES."""
     if not smi:
         return False, "empty_smiles", None
+
+    Chem, AllChem, Descriptors, standardize_smiles = _get_eligibility_deps()
+
     raw_mol = Chem.MolFromSmiles(smi)
     if raw_mol is None:
         return False, "invalid_smiles", None
 
-    mw_raw = Descriptors.MolWt(raw_mol)
     std = standardize_smiles(smi)
     if std is None:
+        mw_raw = Descriptors.MolWt(raw_mol)
         if not (100.0 < mw_raw < 1000.0):
             return False, "mw_out_of_range", None
         return False, "standardize_failed", None
 
-    std_mol_no_h = Chem.MolFromSmiles(std)
+    std_mol_no_h = raw_mol if std == smi else Chem.MolFromSmiles(std)
     if std_mol_no_h is None:
         return False, "standardize_failed", None
     std_mol = Chem.AddHs(std_mol_no_h)
@@ -316,6 +327,8 @@ def audit_dataset(
     max_rows: int | None = None,
     max_seconds: float | None = None,
     include_groups: bool = False,
+    include_indices: bool = False,
+    scaffolds: Sequence[str] = ("generic", "murcko"),
     inspect_fn: Callable[[str], tuple[bool, str, str | None]] | None = None,
     scaffold_fn: Callable[[Sequence[str], str], Sequence[Any]] | None = None,
 ) -> dict[str, Any]:
@@ -335,8 +348,14 @@ def audit_dataset(
     max_seconds:
         Optional wall-clock budget in seconds for the per-row inspection loop.
     include_groups:
-        When ``True``, also return ``dedup_indices``, ``dedup_parents``, ``ineligible_indices``,
-        ``gen_groups``, and ``mur_groups`` for CLI clean export and UI cleaning.
+        When ``True``, return ``dedup_indices``, ``ineligible_indices``, ``dedup_parents``,
+        ``gen_groups``, and ``mur_groups`` for CLI clean export.
+    include_indices:
+        When ``True``, return ``dedup_indices`` and ``ineligible_indices`` without
+        serializing SMILES group arrays (unless ``include_groups`` is also ``True``).
+    scaffolds:
+        Scaffold types to compute (subset of ``("generic", "murcko")``). Pass ``()``
+        to skip scaffold extraction entirely.
     inspect_fn / scaffold_fn:
         Optional injectable callbacks for dependency-free unit testing.
     """
@@ -420,16 +439,19 @@ def audit_dataset(
     max_cluster_pct = 0.0
     rec_cv = 0
 
+    requested_scaffolds = set(scaffolds)
     if dedup_parents:
-        gen_groups = list(scaf_runner(dedup_parents, "generic"))
-        mur_groups = list(scaf_runner(dedup_parents, "murcko"))
-        gen_counts = Counter(gen_groups)
-        mur_counts = Counter(mur_groups)
-        gen_unique = len(gen_counts)
-        mur_unique = len(mur_counts)
-        max_cluster_cnt = max(gen_counts.values()) if gen_counts else 0
-        max_cluster_pct = round(100.0 * max_cluster_cnt / len(dedup_parents), 1)
-        rec_cv = min(5, gen_unique)
+        if "generic" in requested_scaffolds:
+            gen_groups = list(scaf_runner(dedup_parents, "generic"))
+            gen_counts = Counter(gen_groups)
+            gen_unique = len(gen_counts)
+            max_cluster_cnt = max(gen_counts.values()) if gen_counts else 0
+            max_cluster_pct = round(100.0 * max_cluster_cnt / len(dedup_parents), 1)
+            rec_cv = min(5, gen_unique)
+        if "murcko" in requested_scaffolds:
+            mur_groups = list(scaf_runner(dedup_parents, "murcko"))
+            mur_counts = Counter(mur_groups)
+            mur_unique = len(mur_counts)
 
     result: dict[str, Any] = {
         "total_rows": total,
@@ -453,10 +475,236 @@ def audit_dataset(
         "cv_feasible": bool(rec_cv >= 2),
         "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
     }
-    if include_groups:
+    if include_indices or include_groups:
         result["dedup_indices"] = dedup_indices
-        result["dedup_parents"] = dedup_parents
         result["ineligible_indices"] = ineligible_indices
+    if include_groups:
+        result["dedup_parents"] = dedup_parents
         result["gen_groups"] = gen_groups
         result["mur_groups"] = mur_groups
     return result
+
+
+# ---------------------------------------------------------------------------
+# Predict, Scaffold, Search, and EGMOF recommendations
+# ---------------------------------------------------------------------------
+
+
+def assess_predict_applicability(
+    preflight: dict[str, Any],
+    model_meta: dict[str, Any] | None = None,
+    *,
+    query_scaffolds: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """Assess prediction-set eligibility and chemical-space overlap against a saved model."""
+    evaluated = max(0, int(preflight.get("evaluated_rows") or 0))
+    eligible = max(0, int(preflight.get("eligible_count") or 0))
+    ineligible = max(0, evaluated - eligible)
+    failure_breakdown = dict(preflight.get("failure_breakdown") or {})
+
+    meta = model_meta or {}
+    raw_train_scaffolds = meta.get("training_scaffolds")
+    train_scaffold_set = (
+        {str(s) for s in raw_train_scaffolds if s is not None and str(s) != ""}
+        if isinstance(raw_train_scaffolds, (list, tuple, set))
+        else set()
+    )
+
+    scaffolds_to_check = (
+        list(query_scaffolds)
+        if query_scaffolds is not None
+        else list(preflight.get("gen_groups") or [])
+    )
+    novel_scaffold_molecules = 0
+    novel_unique_scaffolds: set[str] = set()
+    if train_scaffold_set and scaffolds_to_check:
+        for scaf in scaffolds_to_check:
+            key = str(scaf) if scaf is not None else ""
+            if key and key not in train_scaffold_set:
+                novel_scaffold_molecules += 1
+                novel_unique_scaffolds.add(key)
+
+    mw_min = meta.get("mw_min")
+    mw_max = meta.get("mw_max")
+    has_domain_meta = bool(
+        train_scaffold_set
+        or mw_min is not None
+        or mw_max is not None
+        or meta.get("generic_scaffold_count") is not None
+    )
+
+    warnings: list[str] = []
+    if ineligible > 0:
+        warnings.append("ineligible_molecules")
+    if novel_scaffold_molecules > 0:
+        warnings.append("novel_scaffolds")
+
+    return {
+        "evaluated_rows": evaluated,
+        "eligible_count": eligible,
+        "ineligible_count": ineligible,
+        "all_ineligible": bool(evaluated > 0 and eligible == 0),
+        "can_exclude_ineligible": bool(ineligible > 0 and eligible > 0),
+        "failure_breakdown": failure_breakdown,
+        "has_domain_meta": has_domain_meta,
+        "novel_scaffold_molecules": int(novel_scaffold_molecules),
+        "novel_scaffold_unique": len(novel_unique_scaffolds),
+        "mw_min": mw_min,
+        "mw_max": mw_max,
+        "warnings": warnings,
+    }
+
+
+def recommend_scaffold_params(
+    generic_scaffolds: int,
+    murcko_scaffolds: int,
+    *,
+    scaffold_type: str = "generic",
+    split_mode: str = "kfold",
+) -> dict[str, Any]:
+    """Recommend safe ``GroupKFold`` fold counts or ``GroupShuffleSplit`` test ratios."""
+    gen_n = max(0, int(generic_scaffolds or 0))
+    mur_n = max(0, int(murcko_scaffolds or 0))
+    scaf_type = "murcko" if scaffold_type == "murcko" else "generic"
+    mode = "shuffle" if split_mode in ("shuffle", "train_test") else "kfold"
+    unique_n = mur_n if scaf_type == "murcko" else gen_n
+
+    feasible = unique_n >= 2
+    if not feasible:
+        return {
+            "scaffold_type": scaf_type,
+            "split_mode": mode,
+            "unique_scaffolds": unique_n,
+            "generic_scaffolds": gen_n,
+            "murcko_scaffolds": mur_n,
+            "feasible": False,
+            "recommended_n_splits": 0,
+            "max_n_splits": 0,
+            "recommended_test_size": None,
+            "max_test_size": None,
+            "warning": "insufficient_scaffolds",
+        }
+
+    max_n_splits = min(20, unique_n)
+    recommended_n_splits = min(5, unique_n)
+
+    # GroupShuffleSplit requires at least 1 test group and 1 train group:
+    # ceil(test_size * unique_n) <= unique_n - 1
+    max_test_ratio = min(0.8, (unique_n - 1) / unique_n)
+    # Snap down to 0.05 step to match the UI control.
+    max_test_size = max(0.1, math.floor(max_test_ratio * 20.0) / 20.0)
+    if unique_n >= 5:
+        rec_test_size = 0.2
+    elif unique_n == 4:
+        rec_test_size = 0.25
+    elif unique_n == 3:
+        rec_test_size = 0.35
+    else:
+        rec_test_size = 0.5
+    rec_test_size = round(min(rec_test_size, max_test_size), 2)
+
+    return {
+        "scaffold_type": scaf_type,
+        "split_mode": mode,
+        "unique_scaffolds": unique_n,
+        "generic_scaffolds": gen_n,
+        "murcko_scaffolds": mur_n,
+        "feasible": True,
+        "recommended_n_splits": int(recommended_n_splits),
+        "max_n_splits": int(max_n_splits),
+        "recommended_test_size": rec_test_size,
+        "max_test_size": round(max_test_size, 2),
+        "warning": None,
+    }
+
+
+def recommend_search_params(n_molecules: int) -> dict[str, Any]:
+    """Recommend library-size-aware ``top_k`` and ``min_score`` defaults for similarity search."""
+    n = max(0, int(n_molecules or 0))
+    if n <= 0:
+        return {"top_k": 12, "min_score": -0.05}
+
+    if n <= 20:
+        top_k = max(1, min(10, n))
+        min_score = -0.05
+    elif n < 50:
+        top_k = 12
+        min_score = -0.05
+    elif n < 500:
+        top_k = 12
+        min_score = 0.5
+    elif n < 2000:
+        top_k = 20
+        min_score = 0.65
+    else:
+        top_k = 30
+        min_score = 0.75
+
+    return {
+        "top_k": int(min(200, max(1, top_k))),
+        "min_score": float(min_score),
+    }
+
+
+def recommend_egmof_sampler_steps(sampler: str) -> dict[str, Any]:
+    """Recommend diffusion denoising steps matched to the selected EGMOF sampler."""
+    norm = str(sampler or "ddim").strip().lower()
+    if norm == "ddpm":
+        return {
+            "sampler": "ddpm",
+            "recommended_steps": 1000,
+            "reason": "ddpm_standard_schedule",
+        }
+    return {
+        "sampler": "ddim",
+        "recommended_steps": 50,
+        "reason": "ddim_fast_schedule",
+    }
+
+
+def recommend_egmof_capping_mode(
+    linkers: Sequence[dict[str, Any]],
+    current_mode: str = "auto",
+) -> dict[str, Any]:
+    """Inspect extracted EGMOF linkers for low/unknown capping confidence and suggest a mode."""
+    mode = str(current_mode or "auto").strip().lower()
+    total = len(linkers)
+    low_count = 0
+    unknown_count = 0
+    for item in linkers:
+        if not isinstance(item, dict):
+            continue
+        conf = str(item.get("cap_confidence") or "").strip().lower()
+        if conf == "low":
+            low_count += 1
+        elif conf == "unknown":
+            unknown_count += 1
+
+    flagged = low_count + unknown_count
+    if flagged == 0:
+        return {
+            "needs_review": False,
+            "total_linkers": total,
+            "low_confidence_count": 0,
+            "unknown_confidence_count": 0,
+            "current_mode": mode,
+            "recommended_mode": None,
+        }
+
+    # Carboxylate (-COOH) caps are inaccurate for non-carboxylate / N-donor / unknown nodes;
+    # neutral hydrogen (-H) capping avoids introducing spurious carboxylate groups.
+    if mode in ("auto", "cooh"):
+        recommended_mode = "h"
+    elif mode == "h":
+        recommended_mode = "ch3"
+    else:
+        recommended_mode = "h"
+
+    return {
+        "needs_review": True,
+        "total_linkers": total,
+        "low_confidence_count": low_count,
+        "unknown_confidence_count": unknown_count,
+        "current_mode": mode,
+        "recommended_mode": recommended_mode,
+    }

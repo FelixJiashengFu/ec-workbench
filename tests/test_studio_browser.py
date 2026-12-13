@@ -1,6 +1,7 @@
 """Exercise the real Studio iframe, Rust WebAssembly and panel handoffs offline."""
 
 import csv
+import re
 import shutil
 import unittest
 from pathlib import Path
@@ -34,10 +35,34 @@ def analysis_fixture(request):
             mw=46 + i, exact_mass=46 + i, logp=i / 2, tpsa=20, hbd=1, hba=1, rotors=0, fsp3=1,
             heavy_atoms=3, scaffold="", unspecified_stereo=0, alerts=[], lipinski_violations=0,
             qed=0.5, similarity=None, bits=bits.get(canonical, [32]), duplicate_of=first.get(canonical),
-            match="N" in canonical if request.get("smarts") else None, matched_atoms=[],
-            svg='<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
+            match="N" in canonical if request.get("smarts") else None, matched_atoms=[2] if request.get("smarts") and "N" in canonical else [],
+            svg="" if request.get("draw") is False else '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
         )
         first.setdefault(canonical, i)
+    return {"rows": rows}
+
+
+def draw_fixture(request):
+    smiles = request["smiles"]
+    smarts = request.get("smarts")
+    matched = ("N" in smiles) if smarts else None
+    atoms = [2] if matched else []
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="320" height="190" '
+        f'data-smiles="{smiles}" data-smarts="{smarts or ""}"/>'
+    )
+    return {"svg": svg, "match": matched, "matched_atoms": atoms}
+
+
+def match_fixture(request):
+    rows = []
+    for i, item in enumerate(request["molecules"]):
+        canonical = "CCO" if item["smiles"] == "OCC" else item["smiles"]
+        if canonical == "BAD":
+            rows.append({"index": i, "match": None, "matched_atoms": []})
+        else:
+            matched = "N" in canonical
+            rows.append({"index": i, "match": matched, "matched_atoms": [2] if matched else []})
     return {"rows": rows}
 
 
@@ -57,8 +82,12 @@ class StudioBrowserTests(unittest.TestCase):
     def setUp(self):
         self.errors = []
         self.batches = []
+        self.draws = []
+        self.matches = []
         self.lookups = []
         self.wasm_requests = 0
+        self.ocl_requests = 0
+        self.draw_hook = None
         self.page = self.browser.new_page(viewport={"width": 1400, "height": 1000})
         self.addCleanup(self.page.close)
         self.page.set_default_timeout(6000)
@@ -72,7 +101,11 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio = self.page.frame_locator("#studio-frame")
         self.rows = self.studio.locator("#rows tr")
         expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#picture img")).to_have_count(1)
         self.assertTrue(self.batches[0]["fingerprints"])
+        self.assertIs(self.batches[0].get("draw"), False)
+        self.assertEqual(self.draws, [{"smiles": "CCO", "smarts": None}])
+        self.assertEqual(self.ocl_requests, 0)
         self.assertNotIn("Seed", self.page.locator("#studio-frame").get_attribute("src"))
         self.assertEqual(self.batches[0]["molecules"], [
             dict(zip(("name", "smiles"), line.split(","))) for line in DRAFT.splitlines()
@@ -94,6 +127,8 @@ class StudioBrowserTests(unittest.TestCase):
             self.wasm_requests += 1
             return route.fulfill(path=STATIC / "space.wasm", content_type="application/wasm")
         if path.startswith("/static/"):
+            if "openchemlib" in path:
+                self.ocl_requests += 1
             return route.fulfill(path=STATIC / path.removeprefix("/static/"))
         if path in ("/api/system", "/api/system/telemetry"):
             return route.fulfill(json={"workbench_version": "0.8.0", "windows": {"zao": "0.1.0"},
@@ -105,6 +140,16 @@ class StudioBrowserTests(unittest.TestCase):
         if path == "/api/studio/analyze":
             self.batches.append(req.post_data_json)
             return route.fulfill(json=analysis_fixture(self.batches[-1]))
+        if path == "/api/studio/draw":
+            payload = req.post_data_json
+            self.draws.append(payload)
+            if self.draw_hook is not None:
+                return self.draw_hook(route, payload)
+            return route.fulfill(json=draw_fixture(payload))
+        if path == "/api/studio/match":
+            payload = req.post_data_json
+            self.matches.append(payload)
+            return route.fulfill(json=match_fixture(payload))
         if path == "/api/studio/lookup":
             self.lookups.append((req.method, req.headers.get("x-zao-lookup"), req.post_data_json))
             return route.fulfill(json={"molecules": [{
@@ -147,7 +192,12 @@ class StudioBrowserTests(unittest.TestCase):
             self.assertCountEqual([row["name"] for row in csv.DictReader(table)], ["Seed", "Ring"])
         self.assertEqual(len(self.batches), 1)
 
-    def test_smart_query_reanalyzes_while_text_filter_stays_local(self):
+    def test_smart_query_uses_match_endpoint_and_clear_stays_local(self):
+        # Pre-cache Near's unhighlighted SVG before SMARTS search.
+        self.rows.filter(has_text="Near").click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
+        self.assertEqual(len(self.draws), 2)
+
         self.studio.locator("#find").fill("near")
         expect(self.rows).to_have_count(1)
         expect(self.rows).to_contain_text("Near")
@@ -163,8 +213,22 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#unique")).to_be_checked()
         expect(self.rows).to_have_count(1)
         expect(self.rows).to_contain_text("Near")
-        self.assertEqual(self.batches[-1]["smarts"], "[#7]")
+        expect(self.studio.locator("#picture img")).to_have_attribute("src", re.compile(r"data-smarts%3D%22%5B%237%5D%22"))
+        self.assertEqual(len(self.batches), 1)
+        self.assertEqual(len(self.matches), 1)
+        self.assertEqual(self.matches[0]["smarts"], "[#7]")
+        self.assertEqual(self.draws[-1], {"smiles": "CCN", "smarts": "[#7]"})
         self.assertEqual(self.lookups, [])
+
+        # Reset clears SMARTS locally with zero network requests and restores cached unhighlighted SVG.
+        draws_before_clear = len(self.draws)
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#matches")).to_be_disabled()
+        expect(self.studio.locator("#picture img")).to_have_attribute("src", re.compile(r"data-smarts%3D%22%22"))
+        self.assertEqual(len(self.batches), 1)
+        self.assertEqual(len(self.matches), 1)
+        self.assertEqual(len(self.draws), draws_before_clear)
 
     def test_only_explicit_catalog_query_leaves_the_local_filter(self):
         self.studio.locator("#catalog").click()
@@ -177,5 +241,55 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows).to_have_count(5)
         self.studio.locator("#hits button").click()
         expect(self.rows.filter(has_text="Aspirin")).to_have_count(1)
+        expect(self.rows).to_have_count(6)
+        expect(self.studio.locator("#counter")).to_have_text("#6")
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Aspirin · CC(=O)Oc1ccccc1C(=O)O")
+        self.assertEqual(len(self.batches), 2)
+        self.assertEqual(len(self.batches[1]["molecules"]), 1)
+        self.assertIs(self.batches[1].get("draw"), False)
+        self.assertEqual(self.batches[1]["molecules"][0]["smiles"], "CC(=O)Oc1ccccc1C(=O)O")
+        expect(self.rows.filter(has_text="Repeat")).to_contain_text("Duplicate #1")
+        expect(self.rows.filter(has_text="Near").locator("td").nth(2)).to_have_text("0.500")
         self.assertEqual(len(self.lookups), 1)
         expect(self.draft).to_have_value(DRAFT)
+
+    def test_sketch_edit_sends_single_molecule_delta_and_recomputes_duplicates(self):
+        self.studio.locator("#edit").click()
+        text = self.studio.locator("#sv-draw").get_by_role("textbox", name="SMILES", exact=True)
+        expect(text).to_be_enabled(timeout=15000)
+        text.fill("CCN")
+        text.press("Enter")
+        apply = self.studio.get_by_role("button", name="Use structure")
+        expect(apply).to_be_enabled()
+        apply.click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Seed · CCN")
+        self.assertEqual(len(self.batches), 2)
+        self.assertEqual(len(self.batches[1]["molecules"]), 1)
+        self.assertIs(self.batches[1].get("draw"), False)
+        self.assertEqual(self.batches[1]["molecules"][0], {"name": "Seed", "smiles": "CCN"})
+        # Seed (row 0) is now CCN, so Repeat (row 1, CCO) is no longer a duplicate, while Near (row 2, CCN) is Duplicate #1.
+        expect(self.rows.filter(has_text="Repeat")).not_to_contain_text("Duplicate")
+        expect(self.rows.filter(has_text="Near")).to_contain_text("Duplicate #1")
+        expect(self.rows.filter(has_text="Near").locator("td").nth(2)).to_have_text("1.000")
+
+    def test_rapid_row_clicks_ignore_superseded_draw_responses(self):
+        held = []
+
+        def hold_ccn(route, payload):
+            if payload["smiles"] == "CCN":
+                held.append((route, payload))
+                return
+            return route.fulfill(json=draw_fixture(payload))
+
+        self.draw_hook = hold_ccn
+        self.rows.filter(has_text="Near").click()
+        self.rows.filter(has_text="Ring").click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Ring · c1ccccc1")
+        # Release any held stale response (may already be aborted by AbortController).
+        for route, payload in held:
+            try:
+                route.fulfill(json=draw_fixture(payload))
+            except Error:
+                pass
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Ring · c1ccccc1")
+        expect(self.studio.locator("#picture img")).to_have_attribute("src", re.compile(r"data-smiles%3D%22c1ccccc1%22"))

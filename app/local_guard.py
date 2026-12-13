@@ -35,6 +35,7 @@ ALLOW_REMOTE_EGMOF_CONFIG_ENV = "ZAO_ALLOW_REMOTE_EGMOF_CONFIG"
 ALLOW_REMOTE_HOST_CONTROL_ENV = "ZAO_ALLOW_REMOTE_HOST_CONTROL"
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _INVALID_HOST_CHARS = frozenset("/\\@?#")
+_UNSET: Any = object()
 
 Scope = dict[str, Any]
 Receive = Callable[[], Awaitable[dict[str, Any]]]
@@ -54,12 +55,43 @@ def is_exposed_beyond_loopback(env: Mapping[str, str] | None = None) -> bool:
     return bool(allowed_hosts_from_env(env) - DEFAULT_ALLOWED_HOSTS)
 
 
-def is_egmof_http_config_allowed(env: Mapping[str, str] | None = None) -> bool:
+def _is_loopback_peer(client_host: str | None) -> bool:
+    """Return True when ``client_host`` is a loopback IPv4/IPv6 (or IPv4-mapped IPv6) address."""
+    if not isinstance(client_host, str) or not client_host:
+        return False
+    try:
+        peer = ipaddress.ip_address(client_host)
+    except ValueError:
+        return False
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
+        peer = peer.ipv4_mapped
+    return peer.is_loopback
+
+
+def is_egmof_http_config_allowed(
+    host_header: str | Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    *,
+    client_host: str | None = None,
+) -> bool:
     """Allow HTTP mutation of ``egmof_config.json`` on loopback, or with explicit opt-in."""
-    if not is_exposed_beyond_loopback(env):
-        return True
+    if isinstance(host_header, Mapping) and env is None:
+        env = host_header
+        host_header = None
     source = os.environ if env is None else env
-    return source.get(ALLOW_REMOTE_EGMOF_CONFIG_ENV, "").strip().lower() in _TRUTHY_ENV_VALUES
+    opt_in = source.get(ALLOW_REMOTE_EGMOF_CONFIG_ENV, "").strip().lower() in _TRUTHY_ENV_VALUES
+    if host_header is None:
+        return opt_in or not is_exposed_beyond_loopback(source)
+    if not isinstance(host_header, str):
+        return False
+    parsed = parse_host_header(host_header)
+    if parsed is None or parsed[0] not in allowed_hosts_from_env(source):
+        return False
+    if opt_in:
+        return True
+    if is_exposed_beyond_loopback(source):
+        return False
+    return _is_loopback_peer(client_host)
 
 
 def is_host_control_allowed(
@@ -80,13 +112,7 @@ def is_host_control_allowed(
         return True
     if is_exposed_beyond_loopback(source):
         return False
-    try:
-        peer = ipaddress.ip_address(client_host or "")
-    except ValueError:
-        return False
-    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
-        peer = peer.ipv4_mapped
-    return peer.is_loopback
+    return _is_loopback_peer(client_host)
 
 
 def _parse_port(port_str: str) -> int | None:
@@ -182,6 +208,7 @@ def check_request(
     *,
     scheme: str = "http",
     is_websocket: bool = False,
+    client_host: str | None = _UNSET,
 ) -> str | None:
     """Return why a request must be rejected, or ``None`` when it is allowed.
 
@@ -191,6 +218,8 @@ def check_request(
         allowed_hosts: Lower-cased host names that may be used to reach the server.
         scheme: Request URL scheme (used to resolve omitted default port in ``Host``).
         is_websocket: Whether the request is a WebSocket handshake (always enforces Origin / Sec-Fetch-Site).
+        client_host: Peer IP address from the ASGI scope (enforced to be loopback unless ``allowed_hosts``
+            includes non-loopback hosts beyond ``DEFAULT_ALLOWED_HOSTS``).
     """
     allowed = frozenset(h.lower() for h in allowed_hosts)
     host_header = headers.get("host")
@@ -199,6 +228,10 @@ def check_request(
     parsed_host = parse_host_header(host_header)
     if parsed_host is None or parsed_host[0] not in allowed:
         return f"Host {host_header!r} 不是本机地址"
+    if client_host is not _UNSET and not (allowed - DEFAULT_ALLOWED_HOSTS):
+        is_testclient = client_host == "testclient" and parsed_host[0] == "testserver"
+        if not is_testclient and not _is_loopback_peer(client_host):
+            return f"客户端地址 {client_host!r} 不是本机回环地址"
     if is_websocket or method.upper() in UNSAFE_METHODS:
         if headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
             return "跨站请求"
@@ -233,7 +266,16 @@ class LocalOnlyGuard:
         is_websocket = scope_type == "websocket"
         method = scope.get("method", "GET") if not is_websocket else "GET"
         scheme = scope.get("scheme") or ("ws" if is_websocket else "http")
-        reason = check_request(method, headers, self.allowed_hosts, scheme=scheme, is_websocket=is_websocket)
+        client = scope.get("client")
+        client_host = client[0] if isinstance(client, (tuple, list)) and client else None
+        reason = check_request(
+            method,
+            headers,
+            self.allowed_hosts,
+            scheme=scheme,
+            is_websocket=is_websocket,
+            client_host=client_host,
+        )
         if reason is None:
             await self.app(scope, receive, send)
             return

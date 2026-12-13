@@ -383,6 +383,7 @@ class ServerLimitsTests(unittest.TestCase):
             loop_thread_id = threading.get_ident()
             ticks = 0
             health_codes: list[int] = []
+            telemetry_codes: list[int] = []
             done = False
 
             async def _heartbeat():
@@ -396,34 +397,126 @@ class ServerLimitsTests(unittest.TestCase):
                 resp = await self.client.async_get("/api/health")
                 health_codes.append(resp.status_code)
 
+            async def _probe_telemetry():
+                await asyncio.sleep(0)
+                resp = await self.client.async_get("/api/system/telemetry")
+                telemetry_codes.append(resp.status_code)
+
             hb_task = asyncio.create_task(_heartbeat())
             health_task = asyncio.create_task(_probe_health())
+            telemetry_task = asyncio.create_task(_probe_telemetry())
             result = await parse_coro
             done = True
-            await asyncio.gather(hb_task, health_task)
-            return result, ticks, health_codes
+            await asyncio.gather(hb_task, health_task, telemetry_task)
+            return result, ticks, health_codes, telemetry_codes
 
         with (
             mock.patch.object(self.server, "_parse_csv_payload", side_effect=_spy_parse_csv),
             mock.patch.object(self.server, "_parse_egmof_csv_payload", side_effect=_spy_parse_mof),
+            mock.patch.object(self.server, "get_gpu_info", return_value={"available": False}),
+            mock.patch.object(self.server, "get_ram_info", return_value={"total_gb": 16.0, "avail_gb": 8.0}),
         ):
-            csv_res, csv_ticks, csv_health = asyncio.run(
+            csv_res, csv_ticks, csv_health, csv_telemetry = asyncio.run(
                 _run_concurrent(self.server.parse_csv(_AsyncUpload(mol_csv, "bulk.csv")))
             )
             self.assertEqual(csv_res["row_count"], n_rows)
             self.assertEqual(csv_health, [200])
+            self.assertEqual(csv_telemetry, [200])
             self.assertGreaterEqual(csv_ticks, 1)
             self.assertIn("csv", worker_threads)
             self.assertNotEqual(worker_threads["csv"], loop_thread_id)
 
-            mof_res, mof_ticks, mof_health = asyncio.run(
+            mof_res, mof_ticks, mof_health, mof_telemetry = asyncio.run(
                 _run_concurrent(self.server.egmof_parse_mof_csv(_AsyncUpload(mof_csv, "bulk_mof.csv")))
             )
             self.assertEqual(mof_res["row_count"], n_rows)
             self.assertEqual(mof_health, [200])
+            self.assertEqual(mof_telemetry, [200])
             self.assertGreaterEqual(mof_ticks, 1)
             self.assertIn("mof", worker_threads)
             self.assertNotEqual(worker_threads["mof"], loop_thread_id)
+
+    def test_egmof_parse_mof_csv_rejects_rows_over_max_egmof_mofs(self):
+        limit = 10
+        with mock.patch.object(self.server, "MAX_EGMOF_MOFS", limit):
+            ok_csv = (
+                "filename,wmse,pred_value\n"
+                + "\n".join(f"pcu+N101+E{i},0.1,25.0" for i in range(limit))
+                + "\n"
+            ).encode("utf-8")
+            resp_ok = self.client.post(
+                "/api/egmof/parse-mof-csv", files={"file": ("ok_mof.csv", ok_csv, "text/csv")}
+            )
+            self.assertEqual(resp_ok.status_code, 200)
+            self.assertEqual(resp_ok.json()["row_count"], limit)
+
+            too_many_csv = (
+                "filename,wmse,pred_value\n"
+                + "\n".join(f"pcu+N101+E{i},0.1,25.0" for i in range(limit + 1))
+                + "\n"
+            ).encode("utf-8")
+            resp_err = self.client.post(
+                "/api/egmof/parse-mof-csv", files={"file": ("too_many.csv", too_many_csv, "text/csv")}
+            )
+            self.assertEqual(resp_err.status_code, 400)
+            self.assertIn(str(limit), resp_err.json()["detail"])
+
+    def test_inspect_single_molecule_render_svg_false_skips_mol_to_svg(self):
+        fake_mol = types.SimpleNamespace(GetNumAtoms=lambda: 12)
+        with (
+            mock.patch.object(self.server.Chem, "MolFromSmiles", return_value=fake_mol),
+            mock.patch.object(self.server.Chem, "AddHs", return_value=fake_mol, create=True),
+            mock.patch.object(self.server.Descriptors, "MolWt", return_value=250.0, create=True),
+            mock.patch.object(
+                self.server.rdMolDescriptors, "CalcMolFormula", return_value="C10H12O2", create=True
+            ),
+            mock.patch.object(self.server, "standardize_smiles", return_value="CCO"),
+            mock.patch.object(
+                self.server.AllChem, "MMFFGetMoleculeProperties", return_value=object(), create=True
+            ),
+            mock.patch.object(self.server, "mol_to_svg", return_value="<svg/>") as spy_svg,
+        ):
+            without_svg = self.server.inspect_single_molecule("CCO", "Ethanol", render_svg=False)
+            self.assertTrue(without_svg["eligible"])
+            self.assertIsNone(without_svg["svg"])
+            self.assertEqual(without_svg["mw"], 250.0)
+            self.assertEqual(spy_svg.call_count, 0)
+
+            with_svg = self.server.inspect_single_molecule("CCO", "Ethanol", render_svg=True)
+            self.assertTrue(with_svg["eligible"])
+            self.assertEqual(with_svg["svg"], "<svg/>")
+            self.assertEqual(spy_svg.call_count, 1)
+
+    def test_egmof_extract_linkers_passes_max_svg_render(self):
+        captured: dict[str, object] = {}
+
+        def _fake_extract(mofs, **kwargs):
+            captured.update(kwargs)
+            return {
+                "capping_mode": kwargs.get("capping_mode", "auto"),
+                "deduplicate": kwargs.get("deduplicate", True),
+                "summary": {
+                    "total_mofs": len(mofs),
+                    "unique_linkers": 0,
+                    "known_linkers": 0,
+                    "novel_linkers": 0,
+                    "zao_eligible_count": 0,
+                    "low_confidence_count": 0,
+                    "error_count": 0,
+                },
+                "mofs": [],
+                "linkers": [],
+                "errors": [],
+            }
+
+        with mock.patch.object(self.server, "extract_organic_linkers", side_effect=_fake_extract):
+            resp = self.client.post(
+                "/api/egmof/extract-linkers",
+                json={"mofs": ["pcu+N101+E1"], "save_csv": False},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(captured.get("max_svg_render"), self.server.MAX_EGMOF_SVG_RENDER)
+        self.assertIs(captured.get("inspect_fn"), self.server.inspect_single_molecule)
 
     # -- Requirement 2: schema list caps ------------------------------------
 
@@ -504,8 +597,14 @@ class ServerLimitsTests(unittest.TestCase):
         try:
             with (
                 mock.patch.object(self.server, "_job_lock", tiny_lock),
-                mock.patch.object(self.server, "get_library", return_value=fake_lib),
+                mock.patch.object(self.server, "get_library_index", return_value=fake_lib),
+                mock.patch.object(self.server, "get_library", side_effect=AssertionError("get_library called on 429")),
                 mock.patch.object(self.server, "detect_egmof_environment", return_value=fake_egmof_env),
+                mock.patch.object(
+                    self.server,
+                    "inspect_single_molecule",
+                    return_value={"eligible": True, "reason": "可编码", "canonical_smiles": "C", "svg": None},
+                ),
                 # AnyIO needs its own threads to dispatch synchronous request handlers.
                 mock.patch.object(self.server, "_start_job_worker", side_effect=AssertionError("Job started on 429")),
             ):
@@ -652,6 +751,132 @@ class ServerLimitsTests(unittest.TestCase):
             self.assertEqual(self.client.get(f"/api/jobs/{queued_id}").status_code, 200)
             # Active cancellable job still has its cancel event; finished ones do not
             self.assertEqual(set(self.server._cancel_events.keys()), {running_id})
+
+    def test_preflight_decoupled_indices_and_scaffolds(self):
+        from app import advisor
+
+        smiles = ["BAD", "A.Cl", "A.Na", "B", "C"]
+        scaffold_calls: list[str] = []
+
+        def fake_inspect(smi: str):
+            if smi == "BAD":
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append(kind)
+            return [f"{kind}_{p}" for p in parents]
+
+        with (
+            mock.patch.object(advisor, "inspect_smiles_eligibility", side_effect=fake_inspect),
+            mock.patch.object(advisor, "_default_scaffold_groups", side_effect=spy_scaffolds),
+        ):
+            # 1. Encode / Scaffold Clean: indices only, no scaffolds, no group arrays
+            resp_clean = self.client.post(
+                "/api/preflight",
+                json={
+                    "smiles": smiles,
+                    "include_indices": True,
+                    "include_groups": False,
+                    "scaffolds": [],
+                    "full_audit": True,
+                },
+            )
+            self.assertEqual(resp_clean.status_code, 200)
+            body_clean = resp_clean.json()
+            self.assertEqual(scaffold_calls, [])
+            self.assertEqual(body_clean["ineligible_indices"], [0])
+            self.assertEqual(body_clean["dedup_indices"], [1, 3, 4])
+            for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
+                self.assertNotIn(omitted, body_clean)
+
+            # 2. Train Clean: indices + generic scaffolds only, no Murcko, no group arrays
+            resp_train = self.client.post(
+                "/api/preflight",
+                json={
+                    "smiles": smiles,
+                    "include_indices": True,
+                    "include_groups": False,
+                    "scaffolds": ["generic"],
+                    "full_audit": True,
+                },
+            )
+            self.assertEqual(resp_train.status_code, 200)
+            body_train = resp_train.json()
+            self.assertEqual(scaffold_calls, ["generic"])
+            self.assertEqual(body_train["generic_scaffolds"], 3)
+            self.assertEqual(body_train["murcko_scaffolds"], 0)
+            for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
+                self.assertNotIn(omitted, body_train)
+
+            # 3. Default include_groups=True preserves full backward-compatible schema
+            scaffold_calls.clear()
+            resp_default = self.client.post(
+                "/api/preflight",
+                json={"smiles": smiles, "include_groups": True, "full_audit": True},
+            )
+            self.assertEqual(resp_default.status_code, 200)
+            body_default = resp_default.json()
+            self.assertEqual(scaffold_calls, ["generic", "murcko"])
+            for present in ("dedup_indices", "ineligible_indices", "dedup_parents", "gen_groups", "mur_groups"):
+                self.assertIn(present, body_default)
+
+            # 4. Invalid scaffold kind is rejected by request schema
+            resp_bad = self.client.post(
+                "/api/preflight",
+                json={"smiles": smiles, "scaffolds": ["unknown"]},
+            )
+            self.assertEqual(resp_bad.status_code, 422)
+    # -- Requirement 7: training scoring compatibility validation
+
+    def test_train_rejects_incompatible_scoring_with_400_without_queuing(self):
+        srv = self.server
+        base_payload = {
+            "smiles": ["CCO", "c1ccccc1", "CC(=O)O", "CCN", "CCOC"],
+            "y": [1, 0, 1, 0, 1],
+            "cv": 2,
+            "n_trials": 5,
+        }
+        invalid_cases = [
+            ("classification", "r2"),
+            ("classification", "neg_root_mean_squared_error"),
+            ("regression", "roc_auc"),
+            ("regression", "average_precision"),
+            ("regression", "f1_macro"),
+            ("regression", "nonexistent_metric"),
+            ("classification", "nonexistent_metric"),
+        ]
+        with mock.patch.object(srv, "_start_job_worker") as start_worker:
+            for task_type, scoring in invalid_cases:
+                resp = self.client.post(
+                    "/api/train",
+                    json={**base_payload, "task_type": task_type, "scoring": scoring},
+                )
+                self.assertEqual(
+                    resp.status_code,
+                    400,
+                    f"expected 400 for task_type={task_type!r}, scoring={scoring!r}, got {resp.status_code}: {resp.json()!r}",
+                )
+            start_worker.assert_not_called()
+            self.assertEqual(srv.get_queue()["active_total"], 0)
+            self.assertEqual(len(srv._jobs), 0)
+
+    def test_train_accepts_compatible_and_auto_scoring(self):
+        srv = self.server
+        self.assertIsNone(srv.validate_train_scoring("regression", None))
+        self.assertIsNone(srv.validate_train_scoring("regression", "auto"))
+        self.assertIsNone(srv.validate_train_scoring("classification", "auto"))
+        self.assertEqual(srv.validate_train_scoring("regression", " r2 "), "r2")
+        self.assertEqual(
+            srv.validate_train_scoring("regression", "neg_root_mean_squared_error"),
+            "neg_root_mean_squared_error",
+        )
+        self.assertEqual(srv.validate_train_scoring("classification", "roc_auc"), "roc_auc")
+        self.assertEqual(
+            srv.validate_train_scoring("classification", "average_precision"),
+            "average_precision",
+        )
+        self.assertEqual(srv.validate_train_scoring("classification", "f1_macro"), "f1_macro")
 
 
 if __name__ == "__main__":

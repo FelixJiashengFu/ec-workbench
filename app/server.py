@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -45,6 +45,7 @@ from . import catalog
 from . import history as job_history
 from . import similarity as sim
 from .advisor import (
+    assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
     infer_csv_target_profiles,
@@ -53,6 +54,7 @@ from .advisor import (
 from .csv_safety import sanitize_csv_row, unsanitize_csv_cell
 from .decimer import router as decimer_router
 from .egmof_bridge import (
+    DEFAULT_MAX_SVG_RENDER,
     CAPPING_MODES,
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     DEMO_EGMOF_MOFS,
@@ -69,6 +71,7 @@ from .egmof_bridge import (
     validate_egmof_config,
 )
 from .hf_cache import check_weights, resolve_hf_hub_dir
+from .holdout import build_predict_outputs
 from .jobqueue import FifoJobLock, QueueFullError
 from .local_guard import (
     ALLOW_REMOTE_EGMOF_CONFIG_ENV,
@@ -78,7 +81,13 @@ from .local_guard import (
     is_host_control_allowed,
 )
 from .studio import router as studio_router
-from .model_io import load_verified_model, save_signed_model, signature_path_for
+from .train_cache import (
+    fit_with_optional_groups,
+    predict_with_cached_features,
+    serialize_scaffold_groups,
+)
+from .model_io import load_verified_model, resolve_key_path, save_signed_model, signature_path_for
+from .precomputed_zao import PrecomputedZAOTransformer, replace_transformer_instances
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -115,8 +124,10 @@ def _env_positive_int(name: str, default: int) -> int:
 UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 MAX_UPLOAD_BYTES = _env_positive_int("ZAO_MAX_UPLOAD_BYTES", 50 * 1024 * 1024)  # 50 MiB
 MAX_SMILES_PER_REQUEST = _env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
+MAX_BATCH_SEARCH_QUERIES = _env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
 MAX_QUEUE_SIZE = _env_positive_int("ZAO_MAX_QUEUE_SIZE", 32)
 MAX_RETAINED_JOBS = _env_positive_int("ZAO_MAX_RETAINED_JOBS", 50)
+LOCAL_PREDICT_CHUNK_SIZE = 256
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled"})
 
 # One heavy task at a time, handed out in submission order and introspectable
@@ -140,7 +151,13 @@ _cancel_events: dict[str, threading.Event] = {}
 _job_tickets: dict[str, Any] = {}
 _job_meta: dict[str, dict[str, Any]] = {}
 _win_transformer: ZAOTransformer | None = None
-_win_transformer_key: tuple[int, int, int, int] | None = None
+_win_transformer_key: tuple[str, str] | None = None
+_VERIFIED_MODEL_CACHE_MAX_ENTRIES = 2
+_verified_model_cache: OrderedDict[
+    tuple[str, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]],
+    Any,
+] = OrderedDict()
+_verified_model_cache_lock = threading.Lock()
 _wsl_status_cache: dict[str, Any] | None = None
 
 
@@ -481,11 +498,68 @@ def get_egmof_environment(probe_binary: bool = False, force: bool = False) -> di
     return dict(res)
 
 
+def _file_stat_key(path: Path) -> tuple[int, int, int, int]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _verified_model_cache_key(
+    model_path: Path,
+) -> tuple[str, tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]] | None:
+    try:
+        resolved = model_path.resolve()
+        return (
+            str(resolved),
+            _file_stat_key(model_path),
+            _file_stat_key(signature_path_for(model_path)),
+            _file_stat_key(resolve_key_path()),
+        )
+    except OSError:
+        return None
+
+
+def _clear_verified_model_cache() -> None:
+    with _verified_model_cache_lock:
+        _verified_model_cache.clear()
+
+
+def _evict_verified_model_cache(model_path: Path | str) -> None:
+    target = str(Path(model_path).resolve())
+    with _verified_model_cache_lock:
+        stale_keys = [k for k in _verified_model_cache if k[0] == target]
+        for k in stale_keys:
+            _verified_model_cache.pop(k, None)
+
+
+def _get_cached_verified_model(model_path: Path | str) -> Any:
+    path = Path(model_path)
+    cache_key = _verified_model_cache_key(path)
+    if cache_key is None:
+        return load_verified_model(path)
+    with _verified_model_cache_lock:
+        if cache_key in _verified_model_cache:
+            _verified_model_cache.move_to_end(cache_key)
+            return _verified_model_cache[cache_key]
+    est = load_verified_model(path)
+    post_key = _verified_model_cache_key(path)
+    if post_key == cache_key:
+        with _verified_model_cache_lock:
+            stale_keys = [k for k in _verified_model_cache if k[0] == cache_key[0] and k != cache_key]
+            for stale in stale_keys:
+                _verified_model_cache.pop(stale, None)
+            _verified_model_cache[cache_key] = est
+            _verified_model_cache.move_to_end(cache_key)
+            while len(_verified_model_cache) > _VERIFIED_MODEL_CACHE_MAX_ENTRIES:
+                _verified_model_cache.popitem(last=False)
+    return est
+
+
 def unload_windows_model() -> bool:
     global _win_transformer, _win_transformer_key
     was_loaded = _win_transformer is not None
     _win_transformer = None
     _win_transformer_key = None
+    _clear_verified_model_cache()
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -505,18 +579,25 @@ def _pick_local_device() -> str:
 
 def get_windows_transformer(num_conformers: int, batch_size: int, chunk_size: int, n_jobs: int) -> ZAOTransformer:
     global _win_transformer, _win_transformer_key
-    key = (num_conformers, batch_size, chunk_size, n_jobs)
+    device = _pick_local_device()
+    conformer_backend = "cpu"
+    key = (device, conformer_backend)
     if _win_transformer is None or _win_transformer_key != key:
         unload_windows_model()
         _win_transformer = ZAOTransformer(
-            device=_pick_local_device(),
-            conformer_backend="cpu",
+            device=device,
+            conformer_backend=conformer_backend,
             num_conformers=num_conformers,
             batch_size=batch_size,
             chunk_size=chunk_size,
             n_jobs=n_jobs,
         )
         _win_transformer_key = key
+    else:
+        _win_transformer.num_conformers = num_conformers
+        _win_transformer.batch_size = batch_size
+        _win_transformer.chunk_size = chunk_size
+        _win_transformer.n_jobs = n_jobs
     return _win_transformer
 
 
@@ -549,7 +630,7 @@ def mol_to_svg(mol: Chem.Mol, width: int = 190, height: int = 125, label: str | 
     return annotate_svg_label(drawer.GetDrawingText(), label=label)
 
 
-def inspect_single_molecule(smi: str, name: str) -> dict[str, Any]:
+def inspect_single_molecule(smi: str, name: str, render_svg: bool = True) -> dict[str, Any]:
     raw_mol = Chem.MolFromSmiles(smi)
     if raw_mol is None:
         return {
@@ -564,7 +645,7 @@ def inspect_single_molecule(smi: str, name: str) -> dict[str, Any]:
             "svg": None,
         }
 
-    svg = mol_to_svg(raw_mol, label=name or smi)
+    svg = mol_to_svg(raw_mol, label=name or smi) if render_svg else None
     mw_raw = Descriptors.MolWt(raw_mol)
     formula = rdMolDescriptors.CalcMolFormula(raw_mol)
     std = standardize_smiles(smi)
@@ -747,7 +828,14 @@ def list_saved_models() -> list[dict[str, Any]]:
                 "task_type": meta.get("task_type", "regression"),
                 "n_samples": meta.get("n_samples"),
                 "cv_scores": meta.get("cv_scores", {}),
+                "blocks": meta.get("blocks", {}),
                 "metrics": meta.get("metrics", {}),
+                "scoring": meta.get("scoring"),
+                "mw_min": meta.get("mw_min"),
+                "mw_max": meta.get("mw_max"),
+                "atom_count_max": meta.get("atom_count_max"),
+                "generic_scaffold_count": meta.get("generic_scaffold_count"),
+                "training_scaffolds": meta.get("training_scaffolds"),
                 "created_at": meta.get(
                     "created_at",
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
@@ -757,6 +845,45 @@ def list_saved_models() -> list[dict[str, Any]]:
     with _saved_models_cache_lock:
         _saved_models_cache[resolved_dir] = (sig, [dict(item) for item in models])
     return models
+
+
+def _compute_training_domain_meta(
+    smiles: Sequence[str],
+    groups: Sequence[Any],
+    scoring: str | None = None,
+    *,
+    max_scaffolds: int = 2000,
+) -> dict[str, Any]:
+    """Compute chemical-space bounds for a trained model's .meta.json."""
+    mws: list[float] = []
+    max_atoms: int | None = None
+    for raw in smiles:
+        smi = (raw or "").strip()
+        if not smi:
+            continue
+        try:
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                continue
+            mw = float(Descriptors.MolWt(mol))
+            mws.append(mw)
+            atoms_h = int(Chem.AddHs(mol).GetNumAtoms())
+            if max_atoms is None or atoms_h > max_atoms:
+                max_atoms = atoms_h
+        except Exception:
+            continue
+
+    # Reuse the generic scaffold partition validated before queueing.
+    unique_scaffolds = sorted({str(g) for g in groups if g is not None and str(g) != ""})
+
+    return {
+        "scoring": scoring or "auto",
+        "mw_min": round(min(mws), 1) if mws else None,
+        "mw_max": round(max(mws), 1) if mws else None,
+        "atom_count_max": max_atoms,
+        "generic_scaffold_count": len(unique_scaffolds),
+        "training_scaffolds": unique_scaffolds[:max_scaffolds],
+    }
 
 
 def _append_job_log_lines(job_id: str, lines: list[str]) -> None:
@@ -864,6 +991,8 @@ def record_history(
                 started_at=started_at,
             ),
         )
+        if status == "done" and isinstance(result, dict):
+            job_history.save_result_sidecar(JOBS_DIR, job_id, result)
     except Exception:  # pragma: no cover - history must never break a job
         pass
     invalidate_system_caches()
@@ -1192,8 +1321,11 @@ class PreflightRequest(BaseModel):
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     y: list[Any] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
+    model_name: str | None = None
     max_rows: int = Field(default=500, ge=20, le=2000)
     include_groups: bool = False
+    include_indices: bool = False
+    scaffolds: list[Literal["generic", "murcko"]] | None = None
     full_audit: bool = False
 
 
@@ -1206,6 +1338,77 @@ class EncodeRequest(BaseModel):
     chunk_size: int = Field(default=200, ge=10, le=5000)
     n_jobs: int = Field(default=4, ge=1, le=16)
     save_prefix: str = "zao_embeddings"
+
+
+VALID_SCORING_BY_TASK_TYPE: dict[str, frozenset[str]] = {
+    "regression": frozenset(
+        {
+            "r2",
+            "neg_root_mean_squared_error",
+            "neg_mean_squared_error",
+            "neg_mean_absolute_error",
+            "neg_mean_absolute_percentage_error",
+            "neg_median_absolute_error",
+            "explained_variance",
+            "max_error",
+            "neg_mean_squared_log_error",
+            "neg_root_mean_squared_log_error",
+        }
+    ),
+    "classification": frozenset(
+        {
+            "roc_auc",
+            "roc_auc_ovr",
+            "roc_auc_ovo",
+            "roc_auc_ovr_weighted",
+            "roc_auc_ovo_weighted",
+            "average_precision",
+            "f1",
+            "f1_macro",
+            "f1_micro",
+            "f1_weighted",
+            "f1_samples",
+            "accuracy",
+            "balanced_accuracy",
+            "precision",
+            "precision_macro",
+            "precision_micro",
+            "precision_weighted",
+            "recall",
+            "recall_macro",
+            "recall_micro",
+            "recall_weighted",
+            "neg_log_loss",
+            "neg_brier_score",
+            "matthews_corrcoef",
+            "jaccard",
+            "jaccard_macro",
+            "jaccard_weighted",
+        }
+    ),
+}
+
+
+def validate_train_scoring(task_type: str, scoring: str | None) -> str | None:
+    """Validate and normalize a training scoring metric against task_type.
+
+    Returns None for default/auto scoring, or the normalized metric name.
+    Raises HTTPException(400) if task_type or scoring is incompatible.
+    """
+    allowed = VALID_SCORING_BY_TASK_TYPE.get(task_type)
+    if allowed is None:
+        raise HTTPException(status_code=400, detail="task_type 必须为 regression 或 classification")
+    if scoring is None:
+        return None
+    normalized = scoring.strip()
+    if not normalized or normalized == "auto":
+        return None
+    if normalized not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"评估指标 scoring='{normalized}' 与任务类型 task_type='{task_type}' 不兼容，请选择兼容指标或使用 auto",
+        )
+    return normalized
 
 
 class TrainRequest(BaseModel):
@@ -1224,12 +1427,23 @@ class TrainRequest(BaseModel):
     batch_size: int = Field(default=16, ge=1, le=128)
     chunk_size: int = Field(default=200, ge=10, le=5000)
     n_jobs: int = Field(default=4, ge=1, le=16)
+    library: str | None = None
+
+    def validated_scoring(self) -> str | None:
+        return validate_train_scoring(self.task_type, self.scoring)
 
 
 class PredictRequest(BaseModel):
     model_name: str
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
+    targets: list[str | float | int | None] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
+    target_col: str | None = Field(default=None, max_length=128)
+    library: str | None = None
+
+
+class LibraryMatchRequest(BaseModel):
+    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
 
 
 VALID_SCAFFOLD_TYPES = ("generic", "murcko")
@@ -1251,6 +1465,8 @@ class SearchRequest(BaseModel):
 
     library: str
     query_smiles: str | None = None
+    query_smiles_list: list[str] | None = Field(default=None, max_length=MAX_BATCH_SEARCH_QUERIES)
+    query_names: list[str] | None = Field(default=None, max_length=MAX_BATCH_SEARCH_QUERIES)
     query_index: int | None = None
     top_k: int = Field(default=20, ge=1, le=200)
     min_score: float = Field(default=-1.0, ge=-1.0, le=1.0)
@@ -1289,6 +1505,7 @@ class EgmofConfigRequest(BaseModel):
 MAX_EGMOF_MOFS = 5000
 MAX_EGMOF_CIF_MOFS = 500
 MAX_EGMOF_NAME_LEN = 4096
+MAX_EGMOF_SVG_RENDER = DEFAULT_MAX_SVG_RENDER
 
 
 class EgmofGenerateRequest(BaseModel):
@@ -1681,6 +1898,24 @@ def _write_egmof_linkers_csv(linkers: list[dict[str, Any]], csv_path: Path) -> N
             )
 
 
+def _trim_egmof_payload(
+    extracted: dict[str, Any], *, svg_preview_limit: int = MAX_EGMOF_SVG_RENDER
+) -> dict[str, Any]:
+    """Trim EGMOF JSON payload after full CSV export: keep top source_mofs[:1] and SVG cap metadata."""
+    svg_count = 0
+    for item in extracted.get("linkers", []):
+        sources = item.get("source_mofs")
+        if isinstance(sources, list) and len(sources) > 1:
+            item["source_mofs"] = sources[:1]
+        insp = item.get("inspection")
+        if isinstance(insp, dict) and insp.get("svg"):
+            svg_count += 1
+    summary = extracted.setdefault("summary", {})
+    summary["svg_preview_limit"] = svg_preview_limit
+    summary["svg_preview_count"] = svg_count
+    return extracted
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -1763,16 +1998,41 @@ def inspect_molecules(req: InspectRequest):
 def preflight_audit(req: PreflightRequest):
     if not req.smiles:
         raise HTTPException(status_code=400, detail="请至少提供一个 SMILES")
+    need_groups = bool(req.include_groups or req.model_name)
     result = audit_dataset(
         req.smiles,
         names=req.names,
         targets=req.y,
         max_rows=None if req.full_audit else req.max_rows,
         max_seconds=None if req.full_audit else 4.0,
-        include_groups=req.include_groups,
+        include_groups=need_groups,
+        include_indices=req.include_indices,
+        scaffolds=("generic", "murcko") if req.scaffolds is None else req.scaffolds,
     )
     if req.y is not None:
         result["target_profile"] = infer_target_profile(req.y)
+    if req.model_name:
+        model_stem = safe_filename(req.model_name, "")
+        meta: dict[str, Any] | None = None
+        if model_stem:
+            meta_path = MODELS_DIR / f"{model_stem}.meta.json"
+            try:
+                meta_st = meta_path.stat()
+            except OSError:
+                meta_st = None
+            if meta_st is not None:
+                meta = _read_model_meta_cached(meta_path, meta_st)
+        result["applicability"] = assess_predict_applicability(
+            result,
+            model_meta=meta,
+            query_scaffolds=result.get("gen_groups"),
+        )
+    if not req.include_groups:
+        if not req.include_indices:
+            result.pop("dedup_indices", None)
+            result.pop("ineligible_indices", None)
+        for key in ("dedup_parents", "gen_groups", "mur_groups"):
+            result.pop(key, None)
     return result
 
 
@@ -1907,7 +2167,7 @@ def start_encode(req: EncodeRequest):
                     _set_job_progress(job_id, "done", len(req.smiles), len(req.smiles), 100.0)
                 else:
                     total = len(req.smiles)
-                    step = max(1, min(req.chunk_size, max(req.batch_size, 16), 64))
+                    step = max(1, min(req.chunk_size, max(req.batch_size * 4, 256)))
                     n_chunks = (total + step - 1) // step
                     append_job_log(
                         job_id,
@@ -1939,14 +2199,7 @@ def start_encode(req: EncodeRequest):
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "saving", total, total, 98.0)
                     np.save(npy_path, X)
-                    with csv_path.open("w", newline="", encoding="utf-8") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(["name", "smiles"] + [f"zao{i}" for i in range(X.shape[1])])
-                        for nm, smi, row in zip(names, req.smiles, X, strict=True):
-                            writer.writerow(
-                                sanitize_csv_row([nm, smi])
-                                + ["" if np.isnan(v) else f"{float(v):.9g}" for v in row]
-                            )
+                    sim.write_embeddings_csv(csv_path, names, req.smiles, X)
 
                     valid_mask = ~np.isnan(X[:, 0])
                     valid_indices = [int(i) for i in np.flatnonzero(valid_mask)]
@@ -2045,6 +2298,7 @@ def start_train(req: TrainRequest):
         raise HTTPException(status_code=400, detail="SMILES 与标签数量不匹配，或样本数少于交叉验证折数")
     if req.task_type not in ("regression", "classification"):
         raise HTTPException(status_code=400, detail="task_type 必须为 regression 或 classification")
+    scoring_arg = req.validated_scoring()
     if req.engine == "wsl2" and not IS_WINDOWS:
         raise HTTPException(status_code=400, detail="WSL2 引擎仅支持 Windows 系统，请使用本机引擎")
 
@@ -2060,6 +2314,15 @@ def start_train(req: TrainRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"存在无法解析的 SMILES：{exc}") from exc
 
+    groups_list = serialize_scaffold_groups(groups)
+    library_stem = (req.library or "").strip() or None
+    library_paths: tuple[Path, Path] | None = None
+    if library_stem:
+        try:
+            library_paths = sim.resolve_library(OUTPUTS_DIR, library_stem)
+        except sim.LibraryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     model_stem = safe_filename(req.model_name, f"zao_{req.task_type}")
     model_path = MODELS_DIR / f"{model_stem}.joblib"
     meta_path = MODELS_DIR / f"{model_stem}.meta.json"
@@ -2071,6 +2334,8 @@ def start_train(req: TrainRequest):
         "n_trials": req.n_trials,
         "cv": req.cv,
     }
+    if library_stem:
+        params["表征库"] = library_stem
     replay = {
         "engine": req.engine,
         "smiles": req.smiles,
@@ -2079,7 +2344,7 @@ def start_train(req: TrainRequest):
         "model_name": model_stem,
         "n_trials": req.n_trials,
         "cv": req.cv,
-        "scoring": req.scoring,
+        "scoring": scoring_arg,
         "search_blocks": req.search_blocks,
         "use_zao": req.use_zao,
         "use_mordred": req.use_mordred,
@@ -2087,6 +2352,7 @@ def start_train(req: TrainRequest):
         "batch_size": req.batch_size,
         "chunk_size": req.chunk_size,
         "n_jobs": req.n_jobs,
+        "library": library_stem,
     }
     job_id, cancel_event, ticket = _register_cancellable_job(
         "train",
@@ -2106,29 +2372,48 @@ def start_train(req: TrainRequest):
             if not _begin_running_job(job_id, cancel_event, ticket):
                 return
             started = time.time()
-            scoring_arg = None if (not req.scoring or req.scoring == "auto") else req.scoring
             try:
+                if len(req.smiles) > job_history.MAX_INLINE_REPLAY_ROWS:
+                    train_csv_name = f"train_input_{model_stem}_{job_id}.csv"
+                    train_csv_path = OUTPUTS_DIR / train_csv_name
+                    try:
+                        OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                        with train_csv_path.open("w", encoding="utf-8", newline="") as stream:
+                            writer = csv.writer(stream)
+                            writer.writerow(["smiles", "target"])
+                            for smi, target_val in zip(req.smiles, req.y, strict=True):
+                                writer.writerow(sanitize_csv_row((smi, target_val)))
+                        replay["source_csv"] = train_csv_name
+                    except (OSError, csv.Error) as exc:
+                        append_job_log(job_id, f"无法保存历史训练输入：{exc}")
+
                 if req.engine == "wsl2":
                     _set_job_progress(job_id, "running_wsl", 0, 4, 10.0)
+                    wsl_payload: dict[str, Any] = {
+                        "task": "train",
+                        "groups": groups_list,
+                        "smiles": req.smiles,
+                        "y": req.y,
+                        "task_type": req.task_type,
+                        "n_trials": req.n_trials,
+                        "cv": req.cv,
+                        "scoring": scoring_arg,
+                        "search_blocks": req.search_blocks,
+                        "use_zao": req.use_zao,
+                        "use_mordred": req.use_mordred,
+                        "num_conformers": req.num_conformers,
+                        "batch_size": req.batch_size,
+                        "chunk_size": req.chunk_size,
+                        "n_jobs": req.n_jobs,
+                        "model_path": to_wsl_path(staged_model),
+                    }
+                    if library_stem and library_paths is not None:
+                        wsl_payload["library"] = library_stem
+                        wsl_payload["library_npy"] = to_wsl_path(library_paths[0])
+                        wsl_payload["library_csv"] = to_wsl_path(library_paths[1])
                     res = run_wsl_job(
                         job_id,
-                        {
-                            "task": "train",
-                            "smiles": req.smiles,
-                            "y": req.y,
-                            "task_type": req.task_type,
-                            "n_trials": req.n_trials,
-                            "cv": req.cv,
-                            "scoring": scoring_arg,
-                            "search_blocks": req.search_blocks,
-                            "use_zao": req.use_zao,
-                            "use_mordred": req.use_mordred,
-                            "num_conformers": req.num_conformers,
-                            "batch_size": req.batch_size,
-                            "chunk_size": req.chunk_size,
-                            "n_jobs": req.n_jobs,
-                            "model_path": to_wsl_path(staged_model),
-                        },
+                        wsl_payload,
                         cancel_event=cancel_event,
                     )
                     _set_job_progress(job_id, "saving", 3, 4, 90.0)
@@ -2139,16 +2424,88 @@ def start_train(req: TrainRequest):
                         f"n_trials={req.n_trials}, cv={req.cv}, use_zao={req.use_zao}, use_mordred={req.use_mordred}",
                     )
                     _check_cancelled(cancel_event)
-                    _set_job_progress(job_id, "preparing", 0, 4, 10.0)
+                    _set_job_progress(job_id, "preparing", 0, 4, 5.0)
                     if torch.cuda.is_available():
                         torch.cuda.reset_peak_memory_stats()
-                    zao_arg = (
-                        get_windows_transformer(req.num_conformers, req.batch_size, req.chunk_size, req.n_jobs)
-                        if req.use_zao
-                        else False
-                    )
+                    t0 = time.perf_counter()
+                    library_matched: int | None = None
+                    if req.use_zao:
+                        embedding_lookup: dict[str, Any] = {}
+                        emb_dim = 2048
+                        if library_stem:
+                            lib_info = sim.load_raw_library_embeddings(OUTPUTS_DIR, library_stem, req.smiles)
+                            embedding_lookup.update(lib_info["embeddings"])
+                            emb_dim = int(lib_info["dim"])
+                            library_matched = int(lib_info["matched"])
+                            unmatched = list(lib_info["unmatched_smiles"])
+                            msg = f"已从表征库 {library_stem} 复用 {lib_info['matched']}/{lib_info['total']} 个分子向量"
+                            if lib_info["invalid_hits"]:
+                                msg += f"（{lib_info['invalid_hits']} 条库内无效/NaN 向量将回退重新编码）"
+                            append_job_log(job_id, msg)
+                        else:
+                            unmatched = []
+                            seen_smi: set[str] = set()
+                            for smi in req.smiles:
+                                key = smi.strip() if isinstance(smi, str) else smi
+                                if key not in seen_smi:
+                                    seen_smi.add(key)
+                                    unmatched.append(smi)
+
+                        if unmatched:
+                            n_to_encode = len(unmatched)
+                            step = max(1, min(req.chunk_size, max(req.batch_size, 16), 64))
+                            n_chunks = (n_to_encode + step - 1) // step
+                            _check_cancelled(cancel_event)
+                            _set_job_progress(job_id, "loading_model", 0, n_to_encode, 8.0)
+                            tf = get_windows_transformer(req.num_conformers, req.batch_size, req.chunk_size, req.n_jobs)
+                            append_job_log(
+                                job_id,
+                                f"阶段 1/4：分块提取 ZAO 4D 表征，共 {n_to_encode} 个待编码分子（分 {n_chunks} 批，可随时取消）",
+                            )
+                            for chunk_idx, start in enumerate(range(0, n_to_encode, step), start=1):
+                                _check_cancelled(cancel_event)
+                                end = min(start + step, n_to_encode)
+                                batch = unmatched[start:end]
+                                _set_job_progress(
+                                    job_id,
+                                    "encoding",
+                                    start,
+                                    n_to_encode,
+                                    10.0 + 35.0 * start / n_to_encode,
+                                )
+                                chunk_X = tf.transform(batch)
+                                if hasattr(chunk_X, "shape") and len(chunk_X.shape) == 2:
+                                    emb_dim = int(chunk_X.shape[1])
+                                for smi, row in zip(batch, chunk_X, strict=True):
+                                    embedding_lookup[smi] = row
+                                    if isinstance(smi, str):
+                                        stripped = smi.strip()
+                                        if stripped != smi:
+                                            embedding_lookup[stripped] = row
+                                _set_job_progress(
+                                    job_id,
+                                    "encoding",
+                                    end,
+                                    n_to_encode,
+                                    10.0 + 35.0 * end / n_to_encode,
+                                )
+                                append_job_log(
+                                    job_id,
+                                    f"编码批次 {chunk_idx}/{n_chunks} 完成：已编码 {end}/{n_to_encode} 个分子",
+                                )
+                                _check_cancelled(cancel_event)
+                        else:
+                            _set_job_progress(job_id, "encoding", len(req.smiles), len(req.smiles), 45.0)
+                            append_job_log(job_id, "全部训练分子均命中已保存表征库，跳过 3D 构象编码")
+
+                        zao_arg: Any = PrecomputedZAOTransformer(embeddings=embedding_lookup, dim=emb_dim)
+                    else:
+                        zao_arg = False
+
                     features = default_features(zao=zao_arg, mordred=req.use_mordred, n_jobs=req.n_jobs)
                     cls = ZAOClassifier if req.task_type == "classification" else ZAORegressor
+                    cache_dir = staging_dir / "feature_cache"
+                    cache_dir.mkdir(parents=True, exist_ok=True)
                     est = cls(
                         features=features,
                         n_trials=req.n_trials,
@@ -2156,25 +2513,39 @@ def start_train(req: TrainRequest):
                         scoring=scoring_arg,
                         search_blocks=req.search_blocks,
                         n_jobs=req.n_jobs,
+                        cache_dir=str(cache_dir),
                     )
                     _check_cancelled(cancel_event)
-                    _set_job_progress(job_id, "fitting", 1, 4, 25.0)
-                    append_job_log(job_id, "阶段 1/3：提取分子特征并执行骨架交叉验证与 Optuna 调参…")
-                    t0 = time.perf_counter()
+                    _set_job_progress(job_id, "fitting", 1, 4, 50.0)
+                    append_job_log(job_id, "阶段 2/4：执行骨架交叉验证与 Optuna 调参…")
                     y_arr = [float(v) for v in req.y] if req.task_type == "regression" else list(req.y)
-                    est.fit(req.smiles, y_arr)
+                    fit_with_optional_groups(est, req.smiles, y_arr, groups_list)
                     _check_cancelled(cancel_event)
-                    _set_job_progress(job_id, "evaluating", 2, 4, 75.0)
-                    append_job_log(job_id, "阶段 2/3：评估训练集拟合指标…")
-                    pred = est.predict(req.smiles)
+                    _set_job_progress(job_id, "evaluating", 2, 4, 80.0)
+                    append_job_log(job_id, "阶段 3/4：评估训练集拟合指标（复用已计算表征）…")
+                    pred = predict_with_cached_features(est, req.smiles)
+                    est.cache_dir = None
                     elapsed = time.perf_counter() - t0
                     peak_vram = (
                         torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0
                     )
 
                     _check_cancelled(cancel_event)
+                    if req.use_zao:
+                        replace_transformer_instances(
+                            est,
+                            lambda obj: isinstance(obj, PrecomputedZAOTransformer),
+                            lambda _obj: ZAOTransformer(
+                                device=_pick_local_device(),
+                                conformer_backend="cpu",
+                                num_conformers=req.num_conformers,
+                                batch_size=req.batch_size,
+                                chunk_size=req.chunk_size,
+                                n_jobs=req.n_jobs,
+                            ),
+                        )
                     _set_job_progress(job_id, "saving", 3, 4, 90.0)
-                    append_job_log(job_id, "阶段 3/3：保存模型与评估摘要…")
+                    append_job_log(job_id, "阶段 4/4：保存模型与评估摘要…")
                     save_signed_model(est, staged_model)
                     cv_scores = {
                         name: round(float(learner.best_score_), 4)
@@ -2222,10 +2593,12 @@ def start_train(req: TrainRequest):
                         "parity": parity,
                         "elapsed_sec": round(elapsed, 2),
                         "peak_vram_mib": round(peak_vram, 1),
+                        **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
                     }
                     append_job_log(job_id, f"训练完成：耗时 {elapsed:.2f}s，CV={cv_scores}，已保存至 {model_path.name}")
 
                 _check_cancelled(cancel_event)
+                domain_meta = _compute_training_domain_meta(req.smiles, groups_list, scoring=req.scoring)
                 meta = {
                     "engine": res["engine"],
                     "task_type": res["task_type"],
@@ -2233,6 +2606,7 @@ def start_train(req: TrainRequest):
                     "cv_scores": res["cv_scores"],
                     "blocks": res["blocks"],
                     "metrics": res["metrics"],
+                    **domain_meta,
                     "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 staged_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2240,6 +2614,7 @@ def start_train(req: TrainRequest):
                 staged_model.replace(model_path)
                 signature_path_for(staged_model).replace(signature_path_for(model_path))
                 staged_meta.replace(meta_path)
+                _evict_verified_model_cache(model_path)
                 _set_job_progress(job_id, "done", 4, 4, 100.0)
                 _finish_job(job_id, "done", result=res)
                 record_history(
@@ -2287,23 +2662,46 @@ def start_predict(req: PredictRequest):
 
     meta_path = model_path.with_suffix(".meta.json")
     engine = "windows"
+    task_type: str | None = None
     if meta_path.exists():
         try:
-            engine = json.loads(meta_path.read_text(encoding="utf-8")).get("engine", "windows")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            engine = meta.get("engine", "windows")
+            raw_task = meta.get("task_type")
+            if raw_task in ("regression", "classification"):
+                task_type = raw_task
         except Exception:
             engine = "windows"
+
+    if req.targets is not None and len(req.targets) != len(req.smiles):
+        raise HTTPException(status_code=400, detail="targets 长度必须与 smiles 一致")
+    library_stem = (req.library or "").strip() or None
+    library_paths: tuple[Path, Path] | None = None
+    if library_stem:
+        try:
+            library_paths = sim.resolve_library(OUTPUTS_DIR, library_stem)
+        except sim.LibraryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     names = req.names or [f"Mol_{i + 1}" for i in range(len(req.smiles))]
     if len(names) != len(req.smiles):
         names = [f"Mol_{i + 1}" for i in range(len(req.smiles))]
 
-
-    params = {"模型": model_stem, "分子数": len(req.smiles)}
-    replay = {
+    target_col = (req.target_col or "").strip() or ("target" if req.targets is not None else None)
+    params: dict[str, Any] = {"模型": model_stem, "分子数": len(req.smiles)}
+    if target_col:
+        params["验证标签"] = target_col
+    if library_stem:
+        params["表征库"] = library_stem
+    replay: dict[str, Any] = {
         "model_name": model_stem,
         "smiles": req.smiles,
         "names": names,
+        "library": library_stem,
     }
+    if req.targets is not None:
+        replay["targets"] = req.targets
+        replay["target_col"] = target_col
     job_id, cancel_event, ticket = _register_cancellable_job(
         "predict",
         label=f"预测 {len(req.smiles)} 个分子",
@@ -2324,21 +2722,30 @@ def start_predict(req: PredictRequest):
             try:
                 if engine == "wsl2":
                     _set_job_progress(job_id, "running_wsl", 0, len(req.smiles), 0.0)
+                    wsl_payload: dict[str, Any] = {
+                        "task": "predict",
+                        "smiles": req.smiles,
+                        "names": names,
+                        "model_path": to_wsl_path(model_path),
+                        "output_csv": to_wsl_path(out_csv),
+                    }
+                    if req.targets is not None:
+                        wsl_payload["targets"] = req.targets
+                        wsl_payload["target_col"] = target_col
+                        wsl_payload["task_type"] = task_type
+                    if library_stem and library_paths is not None:
+                        wsl_payload["library"] = library_stem
+                        wsl_payload["library_npy"] = to_wsl_path(library_paths[0])
+                        wsl_payload["library_csv"] = to_wsl_path(library_paths[1])
                     res = run_wsl_job(
                         job_id,
-                        {
-                            "task": "predict",
-                            "smiles": req.smiles,
-                            "names": names,
-                            "model_path": to_wsl_path(model_path),
-                            "output_csv": to_wsl_path(out_csv),
-                        },
+                        wsl_payload,
                         cancel_event=cancel_event,
                     )
                     _set_job_progress(job_id, "done", len(req.smiles), len(req.smiles), 100.0)
                 else:
                     total = len(req.smiles)
-                    step = 32
+                    step = LOCAL_PREDICT_CHUNK_SIZE
                     n_chunks = (total + step - 1) // step
                     append_job_log(
                         job_id,
@@ -2347,7 +2754,27 @@ def start_predict(req: PredictRequest):
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "loading_model", 0, total, 0.0)
                     t0 = time.perf_counter()
-                    est = load_verified_model(model_path)
+                    # Installing a lookup mutates the estimator. Never share it with other jobs.
+                    est = load_verified_model(model_path) if library_stem else _get_cached_verified_model(model_path)
+                    library_matched: int | None = None
+                    if library_stem:
+                        lib_info = sim.load_raw_library_embeddings(OUTPUTS_DIR, library_stem, req.smiles)
+                        library_matched = int(lib_info["matched"])
+                        msg = f"已从表征库 {library_stem} 复用 {lib_info['matched']}/{lib_info['total']} 个分子向量"
+                        if lib_info["invalid_hits"]:
+                            msg += f"（{lib_info['invalid_hits']} 条库内无效/NaN 向量将回退重新编码）"
+                        append_job_log(job_id, msg)
+                        if lib_info["embeddings"]:
+                            replace_transformer_instances(
+                                est,
+                                lambda obj: isinstance(obj, ZAOTransformer)
+                                and not isinstance(obj, PrecomputedZAOTransformer),
+                                lambda orig: PrecomputedZAOTransformer(
+                                    embeddings=lib_info["embeddings"],
+                                    dim=int(lib_info["dim"]),
+                                    fallback=orig,
+                                ),
+                            )
                     pred: list[Any] = []
                     for chunk_idx, start in enumerate(range(0, total, step), start=1):
                         _check_cancelled(cancel_event)
@@ -2362,30 +2789,29 @@ def start_predict(req: PredictRequest):
 
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "saving", total, total, 98.0)
-                    rows = []
-                    with out_csv.open("w", newline="", encoding="utf-8") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(["name", "smiles", "prediction"])
-                        for i, (nm, smi, p) in enumerate(zip(names, req.smiles, pred, strict=True)):
-                            if p is None or (isinstance(p, (float, np.floating)) and np.isnan(p)):
-                                val = None
-                                str_val = ""
-                            elif isinstance(p, (float, np.floating)):
-                                val = round(float(p), 5)
-                                str_val = f"{float(p):.6g}"
-                            else:
-                                val = str(p)
-                                str_val = str(p)
-                            writer.writerow(sanitize_csv_row([nm, smi, str_val]))
-                            rows.append({"index": i, "name": nm, "smiles": smi, "prediction": val})
+                    out = build_predict_outputs(
+                        names,
+                        req.smiles,
+                        pred,
+                        out_csv,
+                        targets=req.targets,
+                        target_col=target_col,
+                        task_type=task_type,
+                    )
 
                     res = {
                         "ok": True,
                         "engine": "windows",
                         "elapsed_sec": round(elapsed, 2),
                         "output_csv_name": out_csv.name,
-                        "rows": rows,
+                        "rows": out["rows"],
+                        **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
                     }
+                    if req.targets is not None:
+                        res["target_col"] = out["target_col"]
+                        res["task_type"] = out["task_type"]
+                        res["n_evaluated"] = out["n_evaluated"]
+                        res["metrics"] = out["metrics"]
                     _set_job_progress(job_id, "done", total, total, 100.0)
                     append_job_log(job_id, f"预测完成：耗时 {elapsed:.2f}s，已导出 {out_csv.name}")
 
@@ -2649,6 +3075,28 @@ def list_libraries():
     }
 
 
+@app.post("/api/libraries/{stem}/match")
+def match_library(stem: str, req: LibraryMatchRequest):
+    """Count how many input SMILES match valid rows in a saved embedding library."""
+    try:
+        entry = get_library_index(stem)
+    except sim.LibraryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    valid_mask = entry.get("valid_mask")
+    if valid_mask is None:
+        ok_set = set(entry["valid_idx"])
+        valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
+    info = sim.match_library_smiles(entry["smiles"], valid_mask, req.smiles)
+    return {
+        "library": stem,
+        "matched": info["matched"],
+        "total": info["total"],
+        "unmatched": info["unmatched"],
+        "invalid_hits": info["invalid_hits"],
+        "dim": entry.get("dim") or 2048,
+    }
+
+
 @app.get("/api/libraries/{stem}/molecules")
 def library_molecules(
     stem: str,
@@ -2759,54 +3207,252 @@ def studio_neighbors(library: str, index: int, limit: int = 50):
 
 @app.post("/api/search")
 def start_search(req: SearchRequest):
-    if req.query_smiles is None and req.query_index is None:
+    batch_pairs: list[tuple[str, str]] = []
+    if req.query_smiles_list is not None:
+        if len(req.query_smiles_list) > MAX_BATCH_SEARCH_QUERIES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"单次批量检索最多支持 {MAX_BATCH_SEARCH_QUERIES} 个查询分子",
+            )
+        raw_names = req.query_names if req.query_names and len(req.query_names) == len(req.query_smiles_list) else None
+        for idx, raw_smi in enumerate(req.query_smiles_list):
+            smi = raw_smi.strip() if isinstance(raw_smi, str) else ""
+            if not smi:
+                continue
+            nm = (raw_names[idx].strip() if raw_names and raw_names[idx] else "") or f"Query_{len(batch_pairs) + 1}"
+            batch_pairs.append((smi, nm))
+        if not batch_pairs:
+            raise HTTPException(status_code=400, detail="请至少提供一个有效的查询 SMILES")
+
+    is_batch = len(batch_pairs) > 0
+    if not is_batch and req.query_smiles is None and req.query_index is None:
         raise HTTPException(status_code=400, detail="请提供查询 SMILES 或库内分子序号")
     try:
-        entry = get_library(req.library)
+        meta = get_library_index(req.library)
     except sim.LibraryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    needs_model = bool(req.query_smiles and req.query_smiles.strip())
-    if not needs_model:
-        if req.query_index is None or not (0 <= req.query_index < len(entry["names"])):
+    needs_model = is_batch or bool(req.query_smiles and req.query_smiles.strip())
+    prechecked_query: dict[str, Any] | None = None
+    if needs_model and not is_batch:
+        smi = req.query_smiles.strip()
+        prechecked_query = inspect_single_molecule(smi, "查询分子")
+        if not prechecked_query["eligible"]:
+            raise HTTPException(status_code=400, detail=f"查询分子无法编码：{prechecked_query['reason']}")
+    elif not is_batch:
+        if req.query_index is None or not (0 <= req.query_index < len(meta["names"])):
             raise HTTPException(status_code=400, detail="库内分子序号超出范围")
 
     params = {
         "库": req.library,
         "Top-K": req.top_k,
-        "查询": "新分子" if needs_model else f"库内 #{req.query_index}",
+        "查询": f"批量 {len(batch_pairs)} 个分子" if is_batch else ("新分子" if needs_model else f"库内 #{req.query_index}"),
     }
     # Only a brand-new query molecule needs the shared model, so an in-library
     # lookup stays instant even while a long encode job holds the queue.
-    replay = {
-        "library": req.library,
-        "query_mode": "new" if needs_model else "library",
-        "query_smiles": req.query_smiles.strip() if needs_model else None,
-        "query_index": req.query_index if not needs_model else None,
-        "top_k": req.top_k,
-        "min_score": req.min_score,
-        "exclude_self": req.exclude_self,
-        "num_conformers": req.num_conformers,
-        "batch_size": req.batch_size,
-        "n_jobs": req.n_jobs,
-    }
+    if is_batch:
+        replay = {
+            "library": req.library,
+            "query_mode": "batch",
+            "query_smiles_list": [s for s, _ in batch_pairs],
+            "query_names": [n for _, n in batch_pairs],
+            "top_k": req.top_k,
+            "min_score": req.min_score,
+            "exclude_self": req.exclude_self,
+            "num_conformers": req.num_conformers,
+            "batch_size": req.batch_size,
+            "n_jobs": req.n_jobs,
+        }
+    else:
+        replay = {
+            "library": req.library,
+            "query_mode": "new" if needs_model else "library",
+            "query_smiles": req.query_smiles.strip() if needs_model else None,
+            "query_index": req.query_index if not needs_model else None,
+            "top_k": req.top_k,
+            "min_score": req.min_score,
+            "exclude_self": req.exclude_self,
+            "num_conformers": req.num_conformers,
+            "batch_size": req.batch_size,
+            "n_jobs": req.n_jobs,
+        }
+    job_label = (
+        f"批量检索 {len(batch_pairs)} 个分子"
+        if is_batch
+        else ("检索（需编码查询分子）" if needs_model else f"检索 {req.library}")
+    )
     job_id, cancel_event, ticket = _register_cancellable_job(
         "search",
-        label="检索（需编码查询分子）" if needs_model else f"检索 {req.library}",
+        label=job_label,
         engine="local",
         replay=replay,
         params=params,
         queue=needs_model,
     )
 
+    def run_batch(entry: dict[str, Any]) -> dict[str, Any]:
+        unit = entry["unit"]
+        total_q = len(batch_pairs)
+        _check_cancelled(cancel_event)
+        _set_job_progress(job_id, "encoding_query", 0, total_q, 15.0)
+
+        inspected: list[dict[str, Any]] = []
+        eligible_indices: list[int] = []
+        eligible_smiles: list[str] = []
+        for q_idx, (q_smi, q_name) in enumerate(batch_pairs):
+            check = inspect_single_molecule(q_smi, q_name)
+            inspected.append(check)
+            if check["eligible"]:
+                eligible_indices.append(q_idx)
+                eligible_smiles.append(q_smi)
+
+        if not eligible_smiles:
+            raise RuntimeError("批量查询中没有可编码的有效分子")
+
+        _check_cancelled(cancel_event)
+        append_job_log(
+            job_id,
+            f"单批编码 {len(eligible_smiles)}/{total_q} 个查询分子（{req.num_conformers} 构象）…",
+        )
+        tf = get_windows_transformer(req.num_conformers, req.batch_size, 200, req.n_jobs)
+        vecs = tf.transform(eligible_smiles)
+
+        _check_cancelled(cancel_event)
+        _set_job_progress(job_id, "scoring", 0, total_q, 65.0)
+
+        vec_by_qidx = {q_idx: vecs[pos] for pos, q_idx in enumerate(eligible_indices)}
+        queries_out: list[dict[str, Any]] = []
+        csv_rows: list[list[Any]] = []
+        total_hits = 0
+        overall_top: float | None = None
+        valid_encoded = 0
+
+        for q_idx, (q_smi, q_name) in enumerate(batch_pairs):
+            _check_cancelled(cancel_event)
+            check = inspected[q_idx]
+            label = q_name or check.get("canonical_smiles") or q_smi
+            if q_idx not in vec_by_qidx:
+                queries_out.append(
+                    {
+                        "query_index": q_idx,
+                        "query_name": q_name,
+                        "query_smiles": q_smi,
+                        "query_label": label,
+                        "query_svg": check.get("svg"),
+                        "ok": False,
+                        "error": check.get("reason") or "查询分子无法编码",
+                        "returned": 0,
+                        "top_score": None,
+                        "hits": [],
+                    }
+                )
+                continue
+
+            vec = vec_by_qidx[q_idx]
+            if np.isnan(vec).any():
+                queries_out.append(
+                    {
+                        "query_index": q_idx,
+                        "query_name": q_name,
+                        "query_smiles": q_smi,
+                        "query_label": label,
+                        "query_svg": check.get("svg"),
+                        "ok": False,
+                        "error": "查询分子编码失败（返回 NaN）",
+                        "returned": 0,
+                        "top_score": None,
+                        "hits": [],
+                    }
+                )
+                continue
+
+            valid_encoded += 1
+            scores = sim.cosine_scores(vec, unit)
+            rows = sim.top_k_indices(scores, req.top_k, set())
+            q_hits = []
+            for row_idx in rows:
+                score = float(scores[row_idx])
+                if score < req.min_score:
+                    break
+                hit = library_hit(entry, row_idx, score, len(q_hits) + 1, req.render_svg)
+                q_hits.append(hit)
+                csv_rows.append(
+                    [
+                        q_idx + 1,
+                        q_name,
+                        q_smi,
+                        hit["rank"],
+                        hit["name"],
+                        hit["smiles"],
+                        hit["score"],
+                        hit["index"],
+                    ]
+                )
+            total_hits += len(q_hits)
+            q_top = q_hits[0]["score"] if q_hits else None
+            if q_top is not None and (overall_top is None or q_top > overall_top):
+                overall_top = q_top
+            queries_out.append(
+                {
+                    "query_index": q_idx,
+                    "query_name": q_name,
+                    "query_smiles": q_smi,
+                    "query_label": label,
+                    "query_svg": check.get("svg"),
+                    "ok": True,
+                    "error": None,
+                    "returned": len(q_hits),
+                    "top_score": q_top,
+                    "hits": q_hits,
+                }
+            )
+            _set_job_progress(job_id, "scoring", q_idx + 1, total_q, 65.0 + 30.0 * (q_idx + 1) / total_q)
+
+        if valid_encoded == 0:
+            raise RuntimeError("所有查询分子编码均失败（返回 NaN）")
+
+        _check_cancelled(cancel_event)
+        csv_name = None
+        if req.save_csv and csv_rows:
+            out_csv = OUTPUTS_DIR / f"search_batch_{safe_filename(req.library)}_{_output_stamp(job_id)}.csv"
+            sim.write_rows_csv(
+                out_csv,
+                ["query_index", "query_name", "query_smiles", "rank", "name", "smiles", "cosine_similarity", "library_index"],
+                csv_rows,
+            )
+            csv_name = out_csv.name
+
+        _set_job_progress(job_id, "done", total_q, total_q, 100.0)
+        append_job_log(
+            job_id,
+            f"批量检索完成：{total_q} 个查询共 {total_hits} 条命中（库中 {len(entry['valid_idx'])} 个可用分子）",
+        )
+        return {
+            "ok": True,
+            "batch": True,
+            "library": req.library,
+            "library_size": len(entry["valid_idx"]),
+            "query_is_new": True,
+            "query_count": total_q,
+            "returned": total_hits,
+            "top_score": overall_top,
+            "queries": queries_out,
+            "output_csv_name": csv_name,
+        }
+
     def run() -> dict[str, Any]:
+        _check_cancelled(cancel_event)
+        entry = get_library(req.library)
+        _check_cancelled(cancel_event)
+        if is_batch:
+            return run_batch(entry)
         unit = entry["unit"]
         exclude: set[int] = set()
         if needs_model:
             _check_cancelled(cancel_event)
             _set_job_progress(job_id, "encoding_query", 0, 2, 20.0)
             smi = req.query_smiles.strip()
-            check = inspect_single_molecule(smi, "查询分子")
+            check = prechecked_query or inspect_single_molecule(smi, "查询分子")
             if not check["eligible"]:
                 raise RuntimeError(f"查询分子无法编码：{check['reason']}")
             append_job_log(job_id, f"编码查询分子（{req.num_conformers} 构象）…")
@@ -2817,12 +3463,15 @@ def start_search(req: SearchRequest):
             query_label = check["canonical_smiles"] or smi
             query_svg = check["svg"]
         else:
-            row = entry["valid_idx"].index(int(req.query_index)) if int(req.query_index) in entry["valid_idx"] else None
+            q_idx = int(req.query_index)
+            if not (0 <= q_idx < len(entry["names"])):
+                raise RuntimeError("库内分子序号超出范围")
+            row = entry["valid_idx"].index(q_idx) if q_idx in entry["valid_idx"] else None
             if row is None:
                 raise RuntimeError("该分子在编码时失败，没有可用向量")
             vec = unit[row]
-            query_label = entry["names"][int(req.query_index)] or f"Mol_{int(req.query_index) + 1}"
-            query_smi = entry["smiles"][int(req.query_index)]
+            query_label = entry["names"][q_idx] or f"Mol_{q_idx + 1}"
+            query_smi = entry["smiles"][q_idx]
             mol = Chem.MolFromSmiles(query_smi) if query_smi else None
             query_svg = mol_to_svg(mol, 170, 110, label=query_label) if mol is not None else None
             if req.exclude_self:
@@ -2896,13 +3545,13 @@ def start_search(req: SearchRequest):
 @app.post("/api/cluster")
 def start_cluster(req: ClusterRequest):
     try:
-        entry = get_library(req.library)
+        meta = get_library_index(req.library)
     except sim.LibraryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if len(entry["valid_idx"]) < req.k:
+    if len(meta["valid_idx"]) < req.k:
         raise HTTPException(
             status_code=400,
-            detail=f"库内只有 {len(entry['valid_idx'])} 个可用分子，少于簇数 k={req.k}",
+            detail=f"库内只有 {len(meta['valid_idx'])} 个可用分子，少于簇数 k={req.k}",
         )
     if req.max_molecules < req.k:
         raise HTTPException(
@@ -2937,6 +3586,12 @@ def start_cluster(req: ClusterRequest):
         try:
             _check_cancelled(cancel_event)
             _set_job_progress(job_id, "clustering", 0, 4, 15.0)
+            entry = get_library(req.library)
+            _check_cancelled(cancel_event)
+            if len(entry["valid_idx"]) < req.k:
+                raise sim.LibraryError(
+                    f"库内只有 {len(entry['valid_idx'])} 个可用分子，少于簇数 k={req.k}"
+                )
             unit = entry["unit"]
             n_total = unit.shape[0]
             rng = np.random.default_rng(req.seed)
@@ -3100,14 +3755,31 @@ def get_queue():
 
 
 @app.get("/api/history")
-def get_history(limit: int = 50, kind: str | None = None, status: str | None = None):
-    limit = max(1, min(int(limit), 300))
-    records, summary = job_history.list_records_with_stats(
-        JOBS_DIR, limit=limit, kind=kind, status=status
+def get_history(
+    limit: int = 50,
+    offset: int = 0,
+    kind: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
+):
+    limit = max(1, min(int(limit), job_history.DEFAULT_KEEP))
+    offset = max(0, int(offset))
+    query = q.strip() if isinstance(q, str) and q.strip() else None
+    records, summary, total = job_history.query_records_with_stats(
+        JOBS_DIR,
+        limit=limit,
+        offset=offset,
+        kind=kind,
+        status=status,
+        q=query,
     )
     return {
         "records": records,
         "stats": summary,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(records) < total,
     }
 
 
@@ -3136,6 +3808,228 @@ def _restore_scaffold_inputs(replay: dict[str, Any]) -> dict[str, Any]:
     return {**replay, "names": names, "smiles": smiles, "targets": targets}
 
 
+def _restore_train_inputs(replay: dict[str, Any]) -> dict[str, Any]:
+    """Recover smiles and targets from a large training run's saved CSV in OUTPUTS_DIR."""
+    source_csv = str(replay.get("source_csv") or "")
+    base = OUTPUTS_DIR.resolve()
+    path = (base / source_csv).resolve()
+    if not source_csv or path.parent != base or path.suffix != ".csv" or not path.is_file():
+        raise HTTPException(status_code=404, detail=f"找不到训练输入 CSV：{source_csv or '未知文件'}")
+    names: list[str] = []
+    smiles: list[str] = []
+    y_vals: list[Any] = []
+    is_regression = replay.get("task_type") == "regression"
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
+            header = next(reader, None)
+            if header == ["smiles", "target"]:
+                has_name = False
+            elif header == ["name", "smiles", "target"]:
+                has_name = True
+            else:
+                raise ValueError("表头不符合预期（需为 smiles,target）")
+            expected_cols = 3 if has_name else 2
+            for idx, row in enumerate(reader):
+                if len(row) != expected_cols or len(smiles) >= MAX_SMILES_PER_REQUEST:
+                    raise ValueError("列数或行数不符合预期")
+                if has_name:
+                    names.append(unsanitize_csv_cell(row[0]) or f"Mol_{idx + 1}")
+                    smi_cell, y_cell = unsanitize_csv_cell(row[1]), unsanitize_csv_cell(row[2])
+                else:
+                    names.append(f"Mol_{idx + 1}")
+                    smi_cell, y_cell = unsanitize_csv_cell(row[0]), unsanitize_csv_cell(row[1])
+                smiles.append(smi_cell)
+                if is_regression:
+                    val = float(y_cell)
+                    if not math.isfinite(val):
+                        raise ValueError("回归目标值包含非有限数字")
+                    y_vals.append(val)
+                else:
+                    y_vals.append(y_cell)
+            expected_rows = replay.get("total_rows")
+            if expected_rows is not None and len(smiles) != expected_rows:
+                raise ValueError("行数与历史记录不匹配")
+    except (OSError, ValueError, csv.Error) as exc:
+        raise HTTPException(status_code=400, detail=f"无法恢复训练数据：{exc}") from exc
+    return {**replay, "names": names, "smiles": smiles, "y": y_vals}
+
+
+def _check_history_outputs_exist(outputs: list[dict[str, Any]]) -> list[str]:
+    """Return names of any referenced output/model files that are missing on disk."""
+    missing: list[str] = []
+    for item in outputs or []:
+        if not isinstance(item, dict):
+            continue
+        folder = item.get("folder")
+        name = item.get("name")
+        if folder not in ("outputs", "models") or not isinstance(name, str) or not name:
+            continue
+        base = (OUTPUTS_DIR if folder == "outputs" else MODELS_DIR).resolve()
+        target = (base / name).resolve()
+        if not target.is_relative_to(base) or not target.is_file():
+            missing.append(name)
+    return missing
+
+
+def _reconstruct_legacy_result(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Best-effort result reconstruction for older history records lacking a .result.json sidecar."""
+    kind = record.get("kind")
+    outputs = record.get("outputs") or []
+    first_csv = next(
+        (o["name"] for o in outputs if isinstance(o, dict) and o.get("folder") == "outputs" and str(o.get("name", "")).endswith(".csv")),
+        None,
+    )
+    if kind == "train":
+        model_file = next(
+            (o["name"] for o in outputs if isinstance(o, dict) and o.get("folder") == "models" and str(o.get("name", "")).endswith(".joblib")),
+            None,
+        )
+        if not model_file:
+            return None
+        base = MODELS_DIR.resolve()
+        meta_path = (base / Path(model_file).with_suffix(".meta.json").name).resolve()
+        if not meta_path.is_relative_to(base) or not meta_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return {
+            "ok": True,
+            "engine": meta.get("engine", record.get("engine", "windows")),
+            "task_type": meta.get("task_type", "regression"),
+            "model_name": Path(model_file).stem,
+            "n_samples": meta.get("n_samples"),
+            "cv_scores": meta.get("cv_scores", {}),
+            "blocks": meta.get("blocks", {}),
+            "metrics": meta.get("metrics", {}),
+            "parity": [],
+            "elapsed_sec": record.get("duration_sec") or 0,
+        }
+    if kind == "predict" and first_csv:
+        base = OUTPUTS_DIR.resolve()
+        csv_path = (base / first_csv).resolve()
+        if not csv_path.is_relative_to(base) or not csv_path.is_file():
+            return None
+        rows = []
+        try:
+            with csv_path.open(encoding="utf-8", newline="") as stream:
+                reader = csv.DictReader(stream)
+                for idx, row in enumerate(reader):
+                    pred_raw = row.get("prediction", row.get("predicted", ""))
+                    pred_val: Any = unsanitize_csv_cell(pred_raw)
+                    try:
+                        parsed = float(pred_val)
+                        if math.isfinite(parsed):
+                            pred_val = parsed
+                    except (TypeError, ValueError):
+                        pass
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": unsanitize_csv_cell(row.get("name", "")) or f"Mol_{idx + 1}",
+                            "smiles": unsanitize_csv_cell(row.get("smiles", "")),
+                            "prediction": pred_val,
+                        }
+                    )
+        except (OSError, csv.Error):
+            return None
+        return {
+            "ok": True,
+            "count": len(rows),
+            "model_name": (record.get("params") or {}).get("模型") or (record.get("summary") or {}).get("模型") or "",
+            "output_csv_name": first_csv,
+            "rows": rows,
+        }
+    if kind == "scaffold" and first_csv:
+        base = OUTPUTS_DIR.resolve()
+        csv_path = (base / first_csv).resolve()
+        if not csv_path.is_relative_to(base) or not csv_path.is_file():
+            return None
+        rows = []
+        scaf_counts: dict[str, int] = {}
+        target_col = None
+        try:
+            with csv_path.open(encoding="utf-8", newline="") as stream:
+                reader = csv.reader(stream)
+                header = next(reader, None) or []
+                if len(header) >= 5:
+                    target_col = header[4]
+                for idx, row in enumerate(reader):
+                    if len(row) < 4:
+                        continue
+                    scaf = unsanitize_csv_cell(row[2])
+                    scaf_counts[scaf] = scaf_counts.get(scaf, 0) + 1
+                    item = {
+                        "index": idx,
+                        "name": unsanitize_csv_cell(row[0]),
+                        "smiles": unsanitize_csv_cell(row[1]),
+                        "scaffold": scaf,
+                        "split": unsanitize_csv_cell(row[3]),
+                    }
+                    if len(row) >= 5:
+                        item["target"] = unsanitize_csv_cell(row[4])
+                    rows.append(item)
+        except (OSError, csv.Error):
+            return None
+        total = len(rows)
+        max_cnt = max(scaf_counts.values()) if scaf_counts else 0
+        return {
+            "ok": True,
+            "total_molecules": total,
+            "unique_scaffolds": len(scaf_counts),
+            "max_cluster_count": max_cnt,
+            "max_cluster_pct": round(100.0 * max_cnt / total, 1) if total else 0.0,
+            "output_csv_name": first_csv,
+            "target_col": target_col,
+            "top_scaffolds": [],
+            "rows": rows,
+        }
+    if kind == "egmof_cif":
+        zip_file = next(
+            (o["name"] for o in outputs if isinstance(o, dict) and o.get("folder") == "outputs" and str(o.get("name", "")).endswith(".zip")),
+            None,
+        )
+        if not zip_file:
+            return None
+        return {
+            "ok": True,
+            "zip_filename": zip_file,
+            "success_count": (record.get("summary") or {}).get("success_count"),
+            "requested_count": (record.get("summary") or {}).get("requested_count"),
+        }
+    return None
+
+
+@app.get("/api/history/{job_id}/result")
+def get_history_result(job_id: str):
+    try:
+        record = job_history.load_record(JOBS_DIR, job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="找不到该历史记录")
+    if record.get("status") != "done":
+        raise HTTPException(status_code=400, detail="仅支持重新打开已成功完成的任务结果")
+    missing_files = _check_history_outputs_exist(record.get("outputs") or [])
+    if missing_files:
+        raise HTTPException(
+            status_code=404,
+            detail=f"结果产物文件已被删除或移动：{', '.join(missing_files)}",
+        )
+    sidecar = job_history.load_result_sidecar(JOBS_DIR, job_id)
+    if sidecar is not None:
+        return {"job_id": job_id, "kind": record.get("kind"), "result": sidecar, "source": "sidecar"}
+    reconstructed = _reconstruct_legacy_result(record)
+    if reconstructed is not None:
+        return {"job_id": job_id, "kind": record.get("kind"), "result": reconstructed, "source": "artifact"}
+    raise HTTPException(
+        status_code=404,
+        detail="该历史记录没有可恢复的结果快照或产物文件（可能是旧版本记录）",
+    )
+
+
 @app.get("/api/history/{job_id}")
 def get_history_record(job_id: str, restore_inputs: bool = False):
     try:
@@ -3147,6 +4041,8 @@ def get_history_record(job_id: str, restore_inputs: bool = False):
     replay = record.get("replay") or {}
     if restore_inputs and record.get("kind") == "scaffold" and replay.get("truncated") and replay.get("csv_target_col"):
         record["replay"] = _restore_scaffold_inputs(replay)
+    elif restore_inputs and record.get("kind") == "train" and replay.get("truncated") and replay.get("source_csv"):
+        record["replay"] = _restore_train_inputs(replay)
     return record
 
 
@@ -3238,12 +4134,14 @@ def egmof_status():
 
 
 @app.post("/api/egmof/config")
-def egmof_update_config(req: EgmofConfigRequest):
-    if not is_egmof_http_config_allowed():
+def egmof_update_config(req: EgmofConfigRequest, request: Request = None):
+    host_header = request.headers.get("host", "") if request is not None else None
+    client_host = request.client.host if request is not None and request.client else None
+    if not is_egmof_http_config_allowed(host_header, client_host=client_host):
         raise HTTPException(
             status_code=403,
             detail=(
-                "当前服务已通过 ZAO_ALLOWED_HOSTS 允许非本机访问，已禁用通过 HTTP 修改 EGMOF 路径配置。"
+                "当前访问条件不允许通过 HTTP 修改 EGMOF 路径配置。"
                 f"如确需启用，请设置环境变量 {ALLOW_REMOTE_EGMOF_CONFIG_ENV}=1。"
             ),
         )
@@ -3265,9 +4163,11 @@ def _parse_egmof_csv_payload(raw_bytes: bytes) -> dict[str, Any]:
     text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
     if not text:
         raise HTTPException(status_code=400, detail="上传文件为空")
-    mofs = parse_egmof_csv(text)
+    mofs = parse_egmof_csv(text, max_rows=MAX_EGMOF_MOFS + 1)
     if not mofs:
         raise HTTPException(status_code=400, detail="未能从文件中解析出任何 MOF 序列")
+    if len(mofs) > MAX_EGMOF_MOFS:
+        raise HTTPException(status_code=400, detail=f"MOF 数量超过单次上限（{MAX_EGMOF_MOFS}）")
     return {"row_count": len(mofs), "mofs": mofs}
 
 
@@ -3290,6 +4190,7 @@ def egmof_extract_linkers(req: EgmofExtractRequest):
             capping_mode=req.capping_mode,
             deduplicate=req.deduplicate,
             inspect_fn=inspect_single_molecule,
+            max_svg_render=MAX_EGMOF_SVG_RENDER,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3299,6 +4200,8 @@ def egmof_extract_linkers(req: EgmofExtractRequest):
         out_csv = OUTPUTS_DIR / f"egmof_linkers_{req.capping_mode}_{_output_stamp()}.csv"
         _write_egmof_linkers_csv(extracted["linkers"], out_csv)
         csv_name = out_csv.name
+
+    _trim_egmof_payload(extracted, svg_preview_limit=MAX_EGMOF_SVG_RENDER)
 
     return {
         "ok": True,
@@ -3399,7 +4302,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
 
                 _check_cancelled(cancel_event)
                 _set_job_progress(job_id, "extracting", req.num_samples, req.num_samples, 90.0)
-                mofs = parse_egmof_csv(mof_csv) if mof_csv.is_file() else []
+                mofs = parse_egmof_csv(mof_csv, max_rows=MAX_EGMOF_MOFS) if mof_csv.is_file() else []
                 metrics = parse_egmof_stdout_metrics("\n".join(stdout_lines))
                 metrics.setdefault("wall_sec", round(elapsed, 2))
                 extracted = extract_organic_linkers(
@@ -3407,11 +4310,14 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     capping_mode=req.capping_mode,
                     deduplicate=req.deduplicate,
                     inspect_fn=inspect_single_molecule,
+                    max_svg_render=MAX_EGMOF_SVG_RENDER,
                 )
                 linkers_csv_name = None
                 if extracted["linkers"]:
                     _write_egmof_linkers_csv(extracted["linkers"], linkers_csv)
                     linkers_csv_name = linkers_csv.name
+
+                _trim_egmof_payload(extracted, svg_preview_limit=MAX_EGMOF_SVG_RENDER)
 
                 _set_job_progress(job_id, "done", req.num_samples, req.num_samples, 100.0)
                 append_job_log(
@@ -3427,7 +4333,6 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                         "mofs_count": len(mofs),
                         "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
                         "output_linkers_csv_name": linkers_csv_name,
-                        "raw_mofs": mofs,
                         **extracted,
                     },
                 )

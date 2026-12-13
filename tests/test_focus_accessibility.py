@@ -138,8 +138,27 @@ class FocusTokenAndRuleTests(unittest.TestCase):
 
     def test_scrollable_regions_have_focus_visible_rules(self) -> None:
         for name, css in (("styles.css", self.styles), ("glass.css", self.glass)):
-            for sel in (".table-wrap:focus-visible", ".log-box:focus-visible", ".qn-log-box:focus-visible"):
+            for sel in (
+                ".table-wrap:focus-visible",
+                ".sym-table:focus-visible",
+                ".eq-math:focus-visible",
+                ".log-box:focus-visible",
+                ".qn-log-box:focus-visible",
+            ):
                 self.assertIn(sel, css, f"{name}: missing {sel}")
+
+    def test_theory_containers_use_scroll_wrappers_instead_of_overflow_hidden(self) -> None:
+        def block(selector: str) -> str:
+            m = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", self.styles, flags=re.S)
+            self.assertIsNotNone(m, f"styles.css: missing {selector}")
+            return m.group(1)
+
+        self.assertNotRegex(block(".theory-section"), r"\boverflow\s*:\s*hidden\b")
+        self.assertNotRegex(block(".eq-block"), r"\boverflow\s*:\s*hidden\b")
+        self.assertRegex(block(".eq-head"), r"\bflex-wrap\s*:\s*wrap\b")
+        sym_block = block(".sym-table")
+        self.assertNotRegex(sym_block, r"\boverflow\s*:\s*hidden\b")
+        self.assertRegex(sym_block, r"\boverflow-x\s*:\s*auto\b")
 
 
 class ScrollFocusAndShortcutTests(unittest.TestCase):

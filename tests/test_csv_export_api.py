@@ -85,7 +85,7 @@ class CsvExportApiTests(unittest.TestCase):
         server.MODELS_DIR.mkdir()
         server.JOBS_DIR.mkdir()
         server._library_cache.clear()
-        cls.client = TestClient(server.app, base_url="http://127.0.0.1")
+        cls.client = TestClient(server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
 
     @classmethod
     def tearDownClass(cls):
@@ -263,6 +263,59 @@ class CsvExportApiTests(unittest.TestCase):
         self.assertEqual(rows[1][pred_idx], "-24.850000")
         self.assertEqual(rows[1][wmse_idx], "0.142100")
 
+    def test_egmof_extract_csv_keeps_all_source_mofs_while_json_trims_and_caps_svgs(self):
+        from app.egmof_bridge import load_bb_catalog
+
+        organic_bbs = load_bb_catalog()["organic_bbs"]
+        seen_smiles = {organic_bbs["E1"]["smiles_lr"]}
+        extra_ids: list[str] = []
+        for bb_id in sorted(
+            (k for k in organic_bbs if k.startswith("E") and k[1:].isdigit() and k != "E1"),
+            key=lambda s: int(s[1:]),
+        ):
+            smi_lr = organic_bbs[bb_id]["smiles_lr"]
+            if smi_lr in seen_smiles:
+                continue
+            seen_smiles.add(smi_lr)
+            extra_ids.append(bb_id)
+            if len(extra_ids) == 41:
+                break
+        self.assertEqual(len(extra_ids), 41)
+
+        mofs = [
+            {"filename": "pcu+N101+E1", "wmse": 0.10, "pred_value": 25.0},
+            {"filename": "pcu+N102+E1", "wmse": 0.20, "pred_value": 24.0},
+            {"filename": "pcu+N103+E1", "wmse": 0.30, "pred_value": 23.0},
+        ] + [
+            {"filename": f"pcu+N101+{bb_id}", "wmse": 0.15, "pred_value": 20.0}
+            for bb_id in extra_ids
+        ]
+        resp = self.client.post(
+            "/api/egmof/extract-linkers",
+            json={"mofs": mofs, "capping_mode": "auto", "deduplicate": True, "save_csv": True},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertGreater(len(data["linkers"]), 36)
+        self.assertEqual(data["summary"]["svg_preview_limit"], 36)
+        self.assertEqual(data["summary"]["svg_preview_count"], 36)
+        with_svg = [l for l in data["linkers"] if (l.get("inspection") or {}).get("svg")]
+        without_svg = [l for l in data["linkers"] if not (l.get("inspection") or {}).get("svg")]
+        self.assertEqual(len(with_svg), 36)
+        self.assertEqual(len(without_svg), len(data["linkers"]) - 36)
+        self.assertTrue(all((l.get("inspection") or {}).get("formula") for l in without_svg))
+        e1 = next(l for l in data["linkers"] if l["linker_id"] == "E1")
+        self.assertEqual(e1["mof_count"], 3)
+        self.assertEqual(len(e1["source_mofs"]), 1)
+        self.assertEqual(e1["source_mofs"][0]["filename"], "pcu+N101+E1")
+
+        rows = self._download_csv_rows(data["output_linkers_csv_name"])
+        header = rows[0]
+        id_idx = header.index("linker_id")
+        src_idx = header.index("source_mofs")
+        e1_row = next(r for r in rows[1:] if r[id_idx] == "E1")
+        self.assertEqual(e1_row[src_idx], "pcu+N101+E1; pcu+N102+E1; pcu+N103+E1")
+
     def test_wsl_worker_encode_and_predict_csv_sanitization(self):
         from app import wsl_worker
         from app.model_io import save_signed_model
@@ -306,6 +359,50 @@ class CsvExportApiTests(unittest.TestCase):
         self.assertEqual(pred_rows[1][2], "-1.25")
         self.assertEqual(pred_rows[2][0], "Ethanol")
         self.assertEqual(pred_rows[2][2], "-1.75")
+
+    def test_encode_local_and_wsl_worker_produce_identical_csv_with_nan_rows(self):
+        from app import wsl_worker
+
+        names = ["=1+1", "comma,mol", "InvalidMol", "Ethanol"]
+        smiles = ["c1ccccc1", "Cc1ccccc1", "NOT_A_VALID_SMILES", "CCO"]
+
+        with mock.patch.object(
+            self.server,
+            "get_windows_transformer",
+            return_value=_NegativeEmbeddingTransformer(),
+        ):
+            enc_job = self.wait(
+                self.client.post(
+                    "/api/encode",
+                    json={"smiles": smiles, "names": names, "save_prefix": "parity"},
+                ).json()["job_id"]
+            )
+        self.assertEqual(enc_job["status"], "done", enc_job.get("error"))
+        local_csv = self.server.OUTPUTS_DIR / enc_job["result"]["output_csv_name"]
+
+        wsl_npy = self.tmp / "wsl_parity.npy"
+        wsl_csv = self.tmp / "wsl_parity.csv"
+        log_file = self.tmp / "wsl_parity.log"
+        with mock.patch.object(wsl_worker, "ZAOTransformer", _NegativeEmbeddingTransformer):
+            wsl_res = wsl_worker.run_encode(
+                {
+                    "smiles": smiles,
+                    "names": names,
+                    "output_npy": str(wsl_npy),
+                    "output_csv": str(wsl_csv),
+                },
+                log_file,
+            )
+        self.assertEqual(wsl_res["failed_indices"], [2])
+        self.assertEqual(local_csv.read_bytes(), wsl_csv.read_bytes())
+
+        rows = list(csv.reader(io.StringIO(local_csv.read_text(encoding="utf-8"))))
+        self.assertEqual(rows[0], ["name", "smiles"] + [f"zao{i}" for i in range(16)])
+        self.assertEqual(rows[1][0], "'=1+1")
+        self.assertEqual(rows[2][0], "comma,mol")
+        # Invalid SMILES row has all-empty embedding columns.
+        self.assertEqual(rows[3], ["InvalidMol", "NOT_A_VALID_SMILES"] + [""] * 16)
+        self.assertEqual(rows[4][0], "Ethanol")
 
 
 if __name__ == "__main__":

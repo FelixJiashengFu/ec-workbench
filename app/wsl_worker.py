@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -20,14 +21,31 @@ except ImportError:
     from csv_safety import sanitize_csv_row
 
 try:
-    from .similarity import pca_2d as _pca_2d
+    from .holdout import build_predict_outputs
 except ImportError:
-    from similarity import pca_2d as _pca_2d
+    from holdout import build_predict_outputs
+
+try:
+    from .similarity import load_raw_library_embeddings_from_paths as _load_raw_library_embeddings_from_paths
+    from .similarity import pca_2d as _pca_2d, write_embeddings_csv
+except ImportError:
+    from similarity import load_raw_library_embeddings_from_paths as _load_raw_library_embeddings_from_paths
+    from similarity import pca_2d as _pca_2d, write_embeddings_csv
+
+try:
+    from .precomputed_zao import PrecomputedZAOTransformer, replace_transformer_instances
+except ImportError:
+    from precomputed_zao import PrecomputedZAOTransformer, replace_transformer_instances
 
 try:
     from app.model_io import load_verified_model, save_signed_model
 except ImportError:
     from model_io import load_verified_model, save_signed_model
+
+try:
+    from .train_cache import fit_with_optional_groups, predict_with_cached_features
+except ImportError:
+    from train_cache import fit_with_optional_groups, predict_with_cached_features
 
 
 PROGRESS_PREFIX = "@@ZAO_PROGRESS "
@@ -123,14 +141,7 @@ def run_encode(req: dict, log_file: Path) -> dict:
     emit_progress(log_file, "saving", total, total, 90.0)
     output_npy.parent.mkdir(parents=True, exist_ok=True)
     np.save(output_npy, X)
-    with output_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["name", "smiles"] + [f"zao{i}" for i in range(X.shape[1])])
-        for nm, smi, row in zip(names, smiles, X, strict=True):
-            writer.writerow(
-                sanitize_csv_row([nm, smi])
-                + ["" if np.isnan(v) else f"{float(v):.9g}" for v in row]
-            )
+    write_embeddings_csv(output_csv, names, smiles, X)
 
     valid_mask = ~np.isnan(X[:, 0])
     valid_indices = [int(i) for i in np.flatnonzero(valid_mask)]
@@ -210,6 +221,7 @@ def run_train(req: dict, log_file: Path) -> dict:
     chunk_size = int(req.get("chunk_size", 200))
     n_jobs = int(req.get("n_jobs", 4))
     model_path = Path(req["model_path"])
+    groups = req.get("groups")
 
     log_line(
         log_file,
@@ -220,38 +232,108 @@ def run_train(req: dict, log_file: Path) -> dict:
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
-    emit_progress(log_file, "preparing", 0, 4, 10.0)
-    zao_arg = (
-        ZAOTransformer(
-            device="cuda",
-            conformer_backend="gpu",
-            num_conformers=num_conformers,
-            batch_size=batch_size,
-            chunk_size=chunk_size,
-            n_jobs=n_jobs,
-        )
-        if use_zao
-        else False
-    )
+    emit_progress(log_file, "preparing", 0, 4, 5.0)
+    t0 = time.perf_counter()
+    library_stem = req.get("library") or None
+    library_matched: int | None = None
+    if use_zao:
+        embedding_lookup: dict[str, object] = {}
+        emb_dim = 2048
+        if req.get("library_npy") and req.get("library_csv"):
+            lib_info = _load_raw_library_embeddings_from_paths(
+                Path(req["library_npy"]),
+                Path(req["library_csv"]),
+                smiles,
+                stem=library_stem,
+            )
+            embedding_lookup.update(lib_info["embeddings"])
+            emb_dim = int(lib_info["dim"])
+            library_matched = int(lib_info["matched"])
+            unmatched = list(lib_info["unmatched_smiles"])
+            msg = f"已从表征库 {lib_info['stem']} 复用 {lib_info['matched']}/{lib_info['total']} 个分子向量"
+            if lib_info["invalid_hits"]:
+                msg += f"（{lib_info['invalid_hits']} 条库内无效/NaN 向量将回退重新编码）"
+            log_line(log_file, msg)
+        else:
+            unmatched = []
+            seen_smi: set[str] = set()
+            for smi in smiles:
+                key = smi.strip() if isinstance(smi, str) else smi
+                if key not in seen_smi:
+                    seen_smi.add(key)
+                    unmatched.append(smi)
+
+        if unmatched:
+            n_to_encode = len(unmatched)
+            step = max(1, chunk_size)
+            n_chunks = (n_to_encode + step - 1) // step
+            emit_progress(log_file, "encoding", 0, n_to_encode, 10.0)
+            zao_encoder = ZAOTransformer(
+                device="cuda",
+                conformer_backend="gpu",
+                num_conformers=num_conformers,
+                batch_size=batch_size,
+                chunk_size=chunk_size,
+                n_jobs=n_jobs,
+            )
+            for chunk_idx, start in enumerate(range(0, n_to_encode, step), start=1):
+                end = min(start + step, n_to_encode)
+                batch = unmatched[start:end]
+                chunk_X = zao_encoder.transform(batch)
+                if hasattr(chunk_X, "shape") and len(chunk_X.shape) == 2:
+                    emb_dim = int(chunk_X.shape[1])
+                for smi, row in zip(batch, chunk_X, strict=True):
+                    embedding_lookup[smi] = row
+                    if isinstance(smi, str):
+                        stripped = smi.strip()
+                        if stripped != smi:
+                            embedding_lookup[stripped] = row
+                emit_progress(log_file, "encoding", end, n_to_encode, 10.0 + 35.0 * end / n_to_encode)
+                log_line(log_file, f"WSL2 编码批次 {chunk_idx}/{n_chunks} 完成：已编码 {end}/{n_to_encode} 个分子")
+        else:
+            emit_progress(log_file, "encoding", len(smiles), len(smiles), 45.0)
+            log_line(log_file, "全部训练分子均命中已保存表征库，跳过 3D 构象编码")
+
+        zao_arg: object = PrecomputedZAOTransformer(embeddings=embedding_lookup, dim=emb_dim)
+    else:
+        zao_arg = False
+
     features = default_features(zao=zao_arg, mordred=use_mordred, n_jobs=n_jobs)
     cls = ZAOClassifier if task_type == "classification" else ZAORegressor
-    est = cls(
-        features=features,
-        n_trials=n_trials,
-        cv=cv,
-        scoring=scoring,
-        search_blocks=search_blocks,
-        n_jobs=n_jobs,
-    )
 
-    t0 = time.perf_counter()
-    y_arr = [float(v) for v in y_raw] if task_type == "regression" else list(y_raw)
-    emit_progress(log_file, "fitting", 1, 4, 25.0)
-    est.fit(smiles, y_arr)
-    emit_progress(log_file, "evaluating", 2, 4, 75.0)
-    pred = est.predict(smiles)
-    elapsed = time.perf_counter() - t0
-    peak_vram = torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0
+    with tempfile.TemporaryDirectory(prefix="zao-train-cache-") as cache_dir:
+        est = cls(
+            features=features,
+            n_trials=n_trials,
+            cv=cv,
+            scoring=scoring,
+            search_blocks=search_blocks,
+            n_jobs=n_jobs,
+            cache_dir=cache_dir,
+        )
+
+        y_arr = [float(v) for v in y_raw] if task_type == "regression" else list(y_raw)
+        emit_progress(log_file, "fitting", 1, 4, 50.0)
+        fit_with_optional_groups(est, smiles, y_arr, groups)
+        emit_progress(log_file, "evaluating", 2, 4, 80.0)
+        pred = predict_with_cached_features(est, smiles)
+        est.cache_dir = None
+        elapsed = time.perf_counter() - t0
+        peak_vram = torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0
+
+    if use_zao:
+        replace_transformer_instances(
+            est,
+            lambda obj: isinstance(obj, PrecomputedZAOTransformer),
+            lambda _obj: ZAOTransformer(
+                device="cuda",
+                conformer_backend="gpu",
+                num_conformers=num_conformers,
+                batch_size=batch_size,
+                chunk_size=chunk_size,
+                n_jobs=n_jobs,
+            ),
+        )
 
     emit_progress(log_file, "saving", 3, 4, 90.0)
     model_path.parent.mkdir(parents=True, exist_ok=True)
@@ -304,12 +386,16 @@ def run_train(req: dict, log_file: Path) -> dict:
         "parity": parity,
         "elapsed_sec": round(elapsed, 2),
         "peak_vram_mib": round(peak_vram, 1),
+        **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
     }
 
 
 def run_predict(req: dict, log_file: Path) -> dict:
     smiles: list[str] = req["smiles"]
     names: list[str] = req["names"]
+    targets = req.get("targets")
+    target_col = req.get("target_col")
+    task_type = req.get("task_type")
     model_path = Path(req["model_path"])
     output_csv = Path(req["output_csv"])
 
@@ -318,6 +404,30 @@ def run_predict(req: dict, log_file: Path) -> dict:
     emit_progress(log_file, "loading_model", 0, total, 5.0)
     t0 = time.perf_counter()
     est = load_verified_model(model_path)
+    library_stem = req.get("library") or None
+    library_matched: int | None = None
+    if req.get("library_npy") and req.get("library_csv"):
+        lib_info = _load_raw_library_embeddings_from_paths(
+            Path(req["library_npy"]),
+            Path(req["library_csv"]),
+            smiles,
+            stem=library_stem,
+        )
+        library_matched = int(lib_info["matched"])
+        msg = f"已从表征库 {lib_info['stem']} 复用 {lib_info['matched']}/{lib_info['total']} 个分子向量"
+        if lib_info["invalid_hits"]:
+            msg += f"（{lib_info['invalid_hits']} 条库内无效/NaN 向量将回退重新编码）"
+        log_line(log_file, msg)
+        if lib_info["embeddings"]:
+            replace_transformer_instances(
+                est,
+                lambda obj: isinstance(obj, ZAOTransformer) and not isinstance(obj, PrecomputedZAOTransformer),
+                lambda orig: PrecomputedZAOTransformer(
+                    embeddings=lib_info["embeddings"],
+                    dim=int(lib_info["dim"]),
+                    fallback=orig,
+                ),
+            )
     step = 64
     emit_progress(log_file, "predicting", 0, total, 20.0)
     if total > step:
@@ -330,38 +440,37 @@ def run_predict(req: dict, log_file: Path) -> dict:
             emit_progress(log_file, "predicting", end, total, 20.0 + 65.0 * end / total)
             log_line(log_file, f"WSL2 批次 {chunk_idx}/{n_chunks} 完成：已预测 {end}/{total} 个分子")
     else:
-        pred = est.predict(smiles)
+        pred = list(est.predict(smiles))
         emit_progress(log_file, "predicting", total, total, 85.0)
     elapsed = time.perf_counter() - t0
 
     emit_progress(log_file, "saving", total, total, 95.0)
-    rows = []
-    output_csv.parent.mkdir(parents=True, exist_ok=True)
-    with output_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["name", "smiles", "prediction"])
-        for i, (nm, smi, p) in enumerate(zip(names, smiles, pred, strict=True)):
-            if p is None or (isinstance(p, (float, np.floating)) and np.isnan(p)):
-                val = None
-                str_val = ""
-            elif isinstance(p, (float, np.floating)):
-                val = round(float(p), 5)
-                str_val = f"{float(p):.6g}"
-            else:
-                val = str(p)
-                str_val = str(p)
-            writer.writerow(sanitize_csv_row([nm, smi, str_val]))
-            rows.append({"index": i, "name": nm, "smiles": smi, "prediction": val})
+    out = build_predict_outputs(
+        names,
+        smiles,
+        pred,
+        output_csv,
+        targets=targets,
+        target_col=target_col,
+        task_type=task_type,
+    )
 
     emit_progress(log_file, "done", total, total, 100.0)
     log_line(log_file, f"预测完成：耗时 {elapsed:.2f}s，结果已导出 {output_csv.name}")
-    return {
+    res = {
         "ok": True,
         "engine": "wsl2",
         "elapsed_sec": round(elapsed, 2),
         "output_csv_name": output_csv.name,
-        "rows": rows,
+        "rows": out["rows"],
+        **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
     }
+    if targets is not None:
+        res["target_col"] = out["target_col"]
+        res["task_type"] = out["task_type"]
+        res["n_evaluated"] = out["n_evaluated"]
+        res["metrics"] = out["metrics"]
+    return res
 
 
 def main():

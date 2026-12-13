@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import unittest
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,6 +71,59 @@ def _placeholders(text: str) -> set[str]:
 
 def _local(tag: str) -> str:
     return tag[len(MATHML_NS):] if tag.startswith(MATHML_NS) else tag
+
+
+def _normalize_accessible_name(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+class _LabelAriaParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.labels: dict[str, dict[str, str | None]] = {}
+        self.controls: dict[str, dict[str, str | None]] = {}
+        self._active_label: dict[str, object] | None = None
+        self._hidden_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        if self._active_label is not None:
+            if self._hidden_depth > 0 or attr_map.get("aria-hidden") == "true":
+                self._hidden_depth += 1
+            elif self._active_label["i18n_key"] is None and attr_map.get("data-i18n"):
+                self._active_label["i18n_key"] = attr_map["data-i18n"]
+        elif tag == "label" and attr_map.get("for"):
+            self._active_label = {
+                "for": attr_map["for"],
+                "i18n_key": attr_map.get("data-i18n"),
+                "text_parts": [],
+            }
+            self._hidden_depth = 0
+
+        control_id = attr_map.get("id")
+        if control_id and ("aria-label" in attr_map or "data-i18n-aria-label" in attr_map):
+            self.controls[control_id] = {
+                "aria_label": attr_map.get("aria-label"),
+                "aria_i18n_key": attr_map.get("data-i18n-aria-label"),
+            }
+
+    def handle_data(self, data: str) -> None:
+        if self._active_label is not None and self._hidden_depth == 0:
+            self._active_label["text_parts"].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._active_label is None:
+            return
+        if tag == "label":
+            target_id = str(self._active_label["for"])
+            self.labels[target_id] = {
+                "text": "".join(self._active_label["text_parts"]).strip(),
+                "i18n_key": self._active_label["i18n_key"],
+            }
+            self._active_label = None
+            self._hidden_depth = 0
+        elif self._hidden_depth > 0:
+            self._hidden_depth -= 1
 
 
 class I18nStaticWiringTests(unittest.TestCase):
@@ -151,6 +205,38 @@ class I18nDictionaryTests(unittest.TestCase):
             self.assertIn(key, self.dicts["en"], f"missing en key {key}")
             self.assertEqual(_placeholders(self.dicts["zh"][key]), expected_vars, f"zh placeholders for {key}")
             self.assertEqual(_placeholders(self.dicts["en"][key]), expected_vars, f"en placeholders for {key}")
+
+    def test_aria_label_overrides_include_visible_label_in_name(self):
+        parser = _LabelAriaParser()
+        parser.feed(self.index)
+
+        paired_ids = [cid for cid in parser.controls if cid in parser.labels]
+        self.assertGreaterEqual(len(paired_ids), 3, "Expected labeled controls with aria-label overrides")
+
+        for cid in paired_ids:
+            label = parser.labels[cid]
+            control = parser.controls[cid]
+            static_label = label["text"] or ""
+            static_aria = control["aria_label"] or ""
+
+            if static_label and control["aria_label"] is not None:
+                self.assertIn(
+                    _normalize_accessible_name(static_label),
+                    _normalize_accessible_name(static_aria),
+                    f"#{cid}: static aria-label {static_aria!r} must include visible label {static_label!r}",
+                )
+
+            for lang in ("zh", "en"):
+                label_key = label["i18n_key"]
+                aria_key = control["aria_i18n_key"]
+                visible_text = self.dicts[lang][label_key] if label_key else static_label
+                aria_text = self.dicts[lang][aria_key] if aria_key else static_aria
+                if visible_text:
+                    self.assertIn(
+                        _normalize_accessible_name(visible_text),
+                        _normalize_accessible_name(aria_text),
+                        f"#{cid} ({lang}): aria-label {aria_text!r} must include visible label {visible_text!r}",
+                    )
 
 
 class TheoryEnglishTests(unittest.TestCase):

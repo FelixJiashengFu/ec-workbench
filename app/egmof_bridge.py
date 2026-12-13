@@ -11,7 +11,9 @@ from __future__ import annotations
 import csv
 import functools
 import importlib.util
+import inspect
 import io
+import itertools
 import json
 import os
 import platform
@@ -42,6 +44,7 @@ OPTIONAL_ONNX_FILES: tuple[str, ...] = ("rf_model.onnx",)
 CONFIG_KEYS: tuple[str, ...] = ("egmof_rs_bin", "models_dir", "egmof_repo_dir", "egmof_python_bin")
 MAX_CONFIG_PATH_LEN = 4096
 DEFAULT_SUBPROCESS_TIMEOUT_SEC = 1800
+DEFAULT_MAX_SVG_RENDER = 36
 ALLOWED_EGMOF_RS_NAMES: frozenset[str] = frozenset({"egmof-rs", "egmof-rs.exe"})
 _PYTHON_BIN_NAME_RE = re.compile(r"^python(?:3(?:\.\d+)?)?(?:\.exe)?$")
 EGMOF_BUILDER_RELPATH = Path("src") / "egmof" / "builder" / "build_MOFs.py"
@@ -642,60 +645,82 @@ def _parse_optional_float(val: Any) -> float | None:
     return parsed
 
 
-def parse_egmof_csv(csv_path_or_text: Path | str) -> list[dict[str, Any]]:
+def parse_egmof_csv(
+    csv_path_or_text: Path | str,
+    max_rows: int | None = None,
+) -> list[dict[str, Any]]:
     """Parse ``egmof-rs`` CSV output (``filename,wmse,pred_value``) or plain MOF lines."""
-    if isinstance(csv_path_or_text, Path):
-        text = csv_path_or_text.read_text(encoding="utf-8-sig", errors="replace")
-    else:
-        text = csv_path_or_text
-
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    if not lines:
+    if max_rows is not None and max_rows <= 0:
         return []
 
-    header_tokens = [tok.strip().lower() for tok in lines[0].split(",")]
-    rows: list[dict[str, Any]] = []
-    if "filename" in header_tokens or "mof" in header_tokens or "name" in header_tokens:
-        reader = csv.DictReader(io.StringIO("\n".join(lines)))
-        fields = list(reader.fieldnames or [])
-        fn_col = next(
-            (c for c in fields if c.strip().lower() in ("filename", "mof", "mof_name", "name")),
-            fields[0],
-        )
-        wmse_col = next((c for c in fields if c.strip().lower() == "wmse"), None)
-        pred_col = next(
-            (c for c in fields if c.strip().lower() in ("pred_value", "prediction", "pred")),
-            None,
-        )
-        for rec in reader:
-            fname = str(rec.get(fn_col, "") or "").strip()
-            if not fname:
-                continue
-            rows.append(
-                {
-                    "filename": fname,
-                    "wmse": _parse_optional_float(rec.get(wmse_col)) if wmse_col else None,
-                    "pred_value": _parse_optional_float(rec.get(pred_col)) if pred_col else None,
-                }
-            )
-        return rows
-
-    for line in lines:
-        if "," in line:
-            parts = [p.strip() for p in line.split(",")]
-            fname = parts[0]
-            if not fname:
-                continue
-            rows.append(
-                {
-                    "filename": fname,
-                    "wmse": _parse_optional_float(parts[1]) if len(parts) > 1 else None,
-                    "pred_value": _parse_optional_float(parts[2]) if len(parts) > 2 else None,
-                }
-            )
+    def _iter_nonempty_lines():
+        if isinstance(csv_path_or_text, Path):
+            with csv_path_or_text.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                for raw in fh:
+                    ln = raw.strip()
+                    if ln and not ln.startswith("#"):
+                        yield ln
         else:
-            rows.append({"filename": line, "wmse": None, "pred_value": None})
-    return rows
+            for raw in io.StringIO(csv_path_or_text):
+                ln = raw.strip()
+                if ln and not ln.startswith("#"):
+                    yield ln
+
+    line_iter = _iter_nonempty_lines()
+    try:
+        first_line = next(line_iter, None)
+        if first_line is None:
+            return []
+
+        header_tokens = [tok.strip().lower() for tok in first_line.split(",")]
+        rows: list[dict[str, Any]] = []
+        if "filename" in header_tokens or "mof" in header_tokens or "name" in header_tokens:
+            reader = csv.DictReader(itertools.chain([first_line], line_iter))
+            fields = list(reader.fieldnames or [])
+            fn_col = next(
+                (c for c in fields if c.strip().lower() in ("filename", "mof", "mof_name", "name")),
+                fields[0],
+            )
+            wmse_col = next((c for c in fields if c.strip().lower() == "wmse"), None)
+            pred_col = next(
+                (c for c in fields if c.strip().lower() in ("pred_value", "prediction", "pred")),
+                None,
+            )
+            for rec in reader:
+                fname = str(rec.get(fn_col, "") or "").strip()
+                if not fname:
+                    continue
+                rows.append(
+                    {
+                        "filename": fname,
+                        "wmse": _parse_optional_float(rec.get(wmse_col)) if wmse_col else None,
+                        "pred_value": _parse_optional_float(rec.get(pred_col)) if pred_col else None,
+                    }
+                )
+                if max_rows is not None and len(rows) >= max_rows:
+                    break
+            return rows
+
+        for line in itertools.chain([first_line], line_iter):
+            if "," in line:
+                parts = [p.strip() for p in line.split(",")]
+                fname = parts[0]
+                if not fname:
+                    continue
+                rows.append(
+                    {
+                        "filename": fname,
+                        "wmse": _parse_optional_float(parts[1]) if len(parts) > 1 else None,
+                        "pred_value": _parse_optional_float(parts[2]) if len(parts) > 2 else None,
+                    }
+                )
+            else:
+                rows.append({"filename": line, "wmse": None, "pred_value": None})
+            if max_rows is not None and len(rows) >= max_rows:
+                break
+        return rows
+    finally:
+        line_iter.close()
 
 
 def parse_egmof_stdout_metrics(stdout_text: str) -> dict[str, Any]:
@@ -1000,6 +1025,19 @@ def _source_rank_key(src: dict[str, Any]) -> tuple[int, float, str]:
     return (1 if wmse is None else 0, float(wmse) if wmse is not None else 0.0, src.get("filename", ""))
 
 
+def _svg_keyword(fn: Callable[..., Any]) -> str | None:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    for name in ("render_svg", "include_svg"):
+        if name in params and params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
+        ):
+            return name
+    return "render_svg" if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else None
+
+
 def extract_organic_linkers(
     mof_rows: list[Any],
     *,
@@ -1008,7 +1046,8 @@ def extract_organic_linkers(
     catalog: dict[str, Any] | None = None,
     cap_fn: Callable[[str, str], dict[str, Any]] | None = None,
     decode_fn: Callable[[str], str] | None = None,
-    inspect_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    inspect_fn: Callable[..., dict[str, Any]] | None = None,
+    max_svg_render: int | None = DEFAULT_MAX_SVG_RENDER,
 ) -> dict[str, Any]:
     """Extract, cap, deduplicate, and optionally ZAO-inspect organic linkers from MOFs."""
     if capping_mode not in CAPPING_MODES:
@@ -1138,6 +1177,12 @@ def extract_organic_linkers(
     novel_count = 0
     zao_eligible_count = 0
     low_confidence_count = 0
+    svg_preview_limit = max_svg_render
+    svg_preview_count = 0
+    inspect_cache: dict[str, dict[str, Any]] = {}
+    svg_keyword = (
+        _svg_keyword(inspect_fn) if inspect_fn else None
+    )
 
     for idx, key in enumerate(ordered_keys):
         grp = linker_groups[key]
@@ -1159,10 +1204,25 @@ def extract_organic_linkers(
         grp["mean_pred_value"] = round(sum(preds) / len(preds), 4) if preds else None
 
         if inspect_fn is not None:
-            inspection = inspect_fn(grp["capped_smiles"], grp["linker_id"])
+            want_svg = svg_preview_limit is None or idx < svg_preview_limit
+            capped_smi = grp["capped_smiles"]
+            cached_inspection = inspect_cache.get(capped_smi)
+            if cached_inspection is None:
+                if svg_keyword:
+                    cached_inspection = inspect_fn(capped_smi, grp["linker_id"], **{svg_keyword: want_svg})
+                else:
+                    cached_inspection = inspect_fn(capped_smi, grp["linker_id"])
+                inspect_cache[capped_smi] = cached_inspection
+            inspection = dict(cached_inspection)
+            if "name" in inspection:
+                inspection["name"] = grp["linker_id"]
+            if not want_svg and "svg" in inspection:
+                inspection["svg"] = None
             grp["inspection"] = inspection
             if inspection.get("eligible"):
                 zao_eligible_count += 1
+            if inspection.get("svg"):
+                svg_preview_count += 1
         else:
             grp["inspection"] = None
 
@@ -1172,18 +1232,23 @@ def extract_organic_linkers(
             known_count += 1
         linkers.append(grp)
 
+    summary: dict[str, Any] = {
+        "total_mofs": len(normalized_rows),
+        "unique_linkers": len(linkers),
+        "known_linkers": known_count,
+        "novel_linkers": novel_count,
+        "zao_eligible_count": zao_eligible_count,
+        "low_confidence_count": low_confidence_count,
+        "error_count": len(errors),
+    }
+    if svg_preview_limit is not None:
+        summary["svg_preview_limit"] = svg_preview_limit
+        summary["svg_preview_count"] = svg_preview_count
+
     return {
         "capping_mode": capping_mode,
         "deduplicate": deduplicate,
-        "summary": {
-            "total_mofs": len(normalized_rows),
-            "unique_linkers": len(linkers),
-            "known_linkers": known_count,
-            "novel_linkers": novel_count,
-            "zao_eligible_count": zao_eligible_count,
-            "low_confidence_count": low_confidence_count,
-            "error_count": len(errors),
-        },
+        "summary": summary,
         "mofs": mof_records,
         "linkers": linkers,
         "errors": errors,

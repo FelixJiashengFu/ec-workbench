@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from app.advisor import (
     ALLOWED_SCORING_VALUES,
+    assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
     infer_csv_target_profiles,
     infer_target_profile,
+    inspect_smiles_eligibility,
     recommend_cluster_params,
+    recommend_egmof_capping_mode,
+    recommend_egmof_sampler_steps,
+    recommend_scaffold_params,
+    recommend_search_params,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -256,6 +263,29 @@ class TargetInferenceTests(unittest.TestCase):
         self.assertEqual(with_nans["non_empty_count"], 15)
         self.assertEqual(with_nans["unique_count"], 3)
 
+    def test_csv_target_profiles_respects_max_rows_cap(self):
+        # 6,000 rows: first 5,000 are numeric, trailing rows have non-numeric text
+        rows = [{"smiles": "CCO", "y": f"{i * 0.1:.2f}"} for i in range(5200)]
+        rows.extend({"smiles": "CCO", "y": "text_after_cap"} for _ in range(800))
+
+        # Default cap (5000) scans at most 5000 rows
+        default_prof = infer_csv_target_profiles(rows, ["y"])["y"]
+        self.assertEqual(default_prof["non_empty_count"], 5000)
+        self.assertEqual(default_prof["inferred_task"], "regression")
+
+        # Explicit smaller cap
+        small_prof = infer_csv_target_profiles(rows, ["y"], max_rows=25)["y"]
+        self.assertEqual(small_prof["non_empty_count"], 25)
+
+        # max_rows=None scans all rows
+        full_prof = infer_csv_target_profiles(rows, ["y"], max_rows=None)["y"]
+        self.assertEqual(full_prof["non_empty_count"], 6000)
+        self.assertEqual(full_prof["inferred_task"], "classification")
+
+        # max_rows=0 yields empty profile
+        zero_prof = infer_csv_target_profiles(rows, ["y"], max_rows=0)["y"]
+        self.assertEqual(zero_prof["non_empty_count"], 0)
+
 
 class ClusterRecommendationTests(unittest.TestCase):
     def test_small_library_scales_down(self):
@@ -375,17 +405,342 @@ class PreflightAuditTests(unittest.TestCase):
         self.assertTrue(res["sampled"])
         self.assertEqual(res["recommended_cv"], 5)
 
+    def test_include_indices_without_groups_and_empty_scaffolds(self):
+        smiles = ["BAD", "A.Cl", "A.Na", "B"]
+        scaffold_calls: list[tuple[list[str], str]] = []
+
+        def fake_inspect(smi: str):
+            if smi == "BAD":
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append((list(parents), kind))
+            return [f"{kind}_{p}" for p in parents]
+
+        res = audit_dataset(
+            smiles,
+            include_indices=True,
+            include_groups=False,
+            scaffolds=(),
+            inspect_fn=fake_inspect,
+            scaffold_fn=spy_scaffolds,
+        )
+        self.assertEqual(scaffold_calls, [])
+        self.assertEqual(res["dedup_indices"], [1, 3])
+        self.assertEqual(res["ineligible_indices"], [0])
+        self.assertEqual(res["generic_scaffolds"], 0)
+        self.assertEqual(res["murcko_scaffolds"], 0)
+        self.assertFalse(res["cv_feasible"])
+        for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
+            self.assertNotIn(omitted, res)
+
+    def test_include_indices_with_generic_scaffold_only(self):
+        smiles = ["BAD", "A.Cl", "A.Na", "B", "C", "D"]
+        scaffold_calls: list[str] = []
+
+        def fake_inspect(smi: str):
+            if smi == "BAD":
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append(kind)
+            mapping = {"A": "S1", "B": "S1", "C": "S2", "D": "S3"}
+            return [mapping[p] for p in parents]
+
+        res = audit_dataset(
+            smiles,
+            include_indices=True,
+            include_groups=False,
+            scaffolds=("generic",),
+            inspect_fn=fake_inspect,
+            scaffold_fn=spy_scaffolds,
+        )
+        self.assertEqual(scaffold_calls, ["generic"])
+        self.assertEqual(res["generic_scaffolds"], 3)
+        self.assertEqual(res["murcko_scaffolds"], 0)
+        self.assertEqual(res["max_scaffold_count"], 2)
+        self.assertEqual(res["max_scaffold_pct"], 50.0)
+        self.assertTrue(res["dominant_scaffold_warning"])
+        self.assertEqual(res["recommended_cv"], 3)
+        self.assertTrue(res["cv_feasible"])
+        self.assertEqual(res["dedup_indices"], [1, 3, 4, 5])
+        self.assertEqual(res["ineligible_indices"], [0])
+        for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
+            self.assertNotIn(omitted, res)
+
+    def test_include_groups_default_backward_compatibility(self):
+        smiles = ["BAD", "A.Cl", "B"]
+        scaffold_calls: list[str] = []
+
+        def fake_inspect(smi: str):
+            if smi == "BAD":
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append(kind)
+            return [f"{kind}_{p}" for p in parents]
+
+        res = audit_dataset(
+            smiles,
+            include_groups=True,
+            inspect_fn=fake_inspect,
+            scaffold_fn=spy_scaffolds,
+        )
+        self.assertEqual(scaffold_calls, ["generic", "murcko"])
+        self.assertEqual(res["generic_scaffolds"], 2)
+        self.assertEqual(res["murcko_scaffolds"], 2)
+        self.assertEqual(res["dedup_indices"], [1, 2])
+        self.assertEqual(res["ineligible_indices"], [0])
+        self.assertEqual(res["dedup_parents"], ["A", "B"])
+        self.assertEqual(res["gen_groups"], ["generic_A", "generic_B"])
+        self.assertEqual(res["mur_groups"], ["murcko_A", "murcko_B"])
+
+
+class InspectSmilesEligibilityTests(unittest.TestCase):
+    def _make_fake_deps(self):
+        mol_from_smiles_calls: list[str] = []
+        mol_wt_calls: list[str] = []
+
+        class _FakeMol:
+            def __init__(self, tag: str, atoms: int, mw: float, mmff: bool = True) -> None:
+                self.tag = tag
+                self.atoms = atoms
+                self.mw = mw
+                self.mmff = mmff
+
+            def GetNumAtoms(self) -> int:
+                return self.atoms
+
+        catalog = {
+            "CANON_OK": _FakeMol("CANON_OK", atoms=25, mw=220.0, mmff=True),
+            "SALT.Cl": _FakeMol("SALT.Cl", atoms=30, mw=260.0, mmff=True),
+            "SALT": _FakeMol("SALT", atoms=25, mw=220.0, mmff=True),
+            "STD_FAIL_LOW_MW": _FakeMol("STD_FAIL_LOW_MW", atoms=8, mw=46.0, mmff=True),
+            "STD_FAIL_MID_MW": _FakeMol("STD_FAIL_MID_MW", atoms=25, mw=250.0, mmff=True),
+            "STD_UNPARSEABLE_RAW": _FakeMol("STD_UNPARSEABLE_RAW", atoms=25, mw=250.0, mmff=True),
+            "TOO_HEAVY": _FakeMol("TOO_HEAVY", atoms=80, mw=1200.0, mmff=True),
+            "TOO_MANY_ATOMS": _FakeMol("TOO_MANY_ATOMS", atoms=101, mw=500.0, mmff=True),
+            "NO_MMFF": _FakeMol("NO_MMFF", atoms=25, mw=250.0, mmff=False),
+        }
+        std_map = {
+            "CANON_OK": "CANON_OK",
+            "SALT.Cl": "SALT",
+            "STD_FAIL_LOW_MW": None,
+            "STD_FAIL_MID_MW": None,
+            "STD_UNPARSEABLE_RAW": "BROKEN_STD",
+            "TOO_HEAVY": "TOO_HEAVY",
+            "TOO_MANY_ATOMS": "TOO_MANY_ATOMS",
+            "NO_MMFF": "NO_MMFF",
+        }
+
+        class _FakeChem:
+            @staticmethod
+            def MolFromSmiles(smi: str):
+                mol_from_smiles_calls.append(smi)
+                return catalog.get(smi)
+
+            @staticmethod
+            def AddHs(mol: _FakeMol) -> _FakeMol:
+                return _FakeMol(f"{mol.tag}+H", atoms=mol.atoms, mw=mol.mw, mmff=mol.mmff)
+
+        class _FakeDescriptors:
+            @staticmethod
+            def MolWt(mol: _FakeMol) -> float:
+                mol_wt_calls.append(mol.tag)
+                return mol.mw
+
+        class _FakeAllChem:
+            @staticmethod
+            def MMFFGetMoleculeProperties(mol: _FakeMol):
+                return object() if mol.mmff else None
+
+        def _fake_standardize(smi: str):
+            return std_map.get(smi)
+
+        return (
+            (_FakeChem, _FakeAllChem, _FakeDescriptors, _fake_standardize),
+            mol_from_smiles_calls,
+            mol_wt_calls,
+        )
+
+    def test_all_seven_reason_codes_and_skips_redundant_parses(self):
+        deps, parse_calls, wt_calls = self._make_fake_deps()
+        with mock.patch("app.advisor._get_eligibility_deps", return_value=deps):
+            self.assertEqual(inspect_smiles_eligibility(""), (False, "empty_smiles", None))
+            self.assertEqual(inspect_smiles_eligibility("NOT_A_MOL"), (False, "invalid_smiles", None))
+            self.assertEqual(inspect_smiles_eligibility("STD_FAIL_LOW_MW"), (False, "mw_out_of_range", None))
+            self.assertEqual(inspect_smiles_eligibility("STD_FAIL_MID_MW"), (False, "standardize_failed", None))
+            self.assertEqual(inspect_smiles_eligibility("STD_UNPARSEABLE_RAW"), (False, "standardize_failed", None))
+            self.assertEqual(inspect_smiles_eligibility("TOO_HEAVY"), (False, "mw_out_of_range", "TOO_HEAVY"))
+            self.assertEqual(inspect_smiles_eligibility("TOO_MANY_ATOMS"), (False, "atoms_gt_100", "TOO_MANY_ATOMS"))
+            self.assertEqual(inspect_smiles_eligibility("NO_MMFF"), (False, "missing_mmff94", "NO_MMFF"))
+
+            # Already-canonical SMILES skips second MolFromSmiles and skips raw MolWt
+            parse_calls.clear()
+            wt_calls.clear()
+            self.assertEqual(inspect_smiles_eligibility("CANON_OK"), (True, "ok", "CANON_OK"))
+            self.assertEqual(parse_calls, ["CANON_OK"])
+            self.assertEqual(wt_calls, ["CANON_OK+H"])
+
+            # Non-canonical SMILES parses std once, still skips raw MolWt
+            parse_calls.clear()
+            wt_calls.clear()
+            self.assertEqual(inspect_smiles_eligibility("SALT.Cl"), (True, "ok", "SALT"))
+            self.assertEqual(parse_calls, ["SALT.Cl", "SALT"])
+            self.assertEqual(wt_calls, ["SALT+H"])
+
+            # Failed standardization computes raw MolWt once
+            parse_calls.clear()
+            wt_calls.clear()
+            self.assertEqual(inspect_smiles_eligibility("STD_FAIL_LOW_MW"), (False, "mw_out_of_range", None))
+            self.assertEqual(parse_calls, ["STD_FAIL_LOW_MW"])
+            self.assertEqual(wt_calls, ["STD_FAIL_LOW_MW"])
+
+
+class PredictApplicabilityTests(unittest.TestCase):
+    def test_detects_ineligible_and_novel_scaffolds(self):
+        preflight = {
+            "evaluated_rows": 20,
+            "eligible_count": 18,
+            "failure_breakdown": {"mw_out_of_range": 2},
+            "gen_groups": ["S1", "S2", "S_NOVEL"],
+        }
+        model_meta = {
+            "mw_min": 118.0,
+            "mw_max": 412.0,
+            "generic_scaffold_count": 2,
+            "training_scaffolds": ["S1", "S2"],
+        }
+        res = assess_predict_applicability(preflight, model_meta)
+        self.assertEqual(res["evaluated_rows"], 20)
+        self.assertEqual(res["eligible_count"], 18)
+        self.assertEqual(res["ineligible_count"], 2)
+        self.assertFalse(res["all_ineligible"])
+        self.assertTrue(res["can_exclude_ineligible"])
+        self.assertTrue(res["has_domain_meta"])
+        self.assertEqual(res["novel_scaffold_molecules"], 1)
+        self.assertEqual(res["novel_scaffold_unique"], 1)
+        self.assertIn("ineligible_molecules", res["warnings"])
+        self.assertIn("novel_scaffolds", res["warnings"])
+
+    def test_legacy_model_meta_without_domain_fields_degrades_gracefully(self):
+        preflight = {
+            "evaluated_rows": 5,
+            "eligible_count": 5,
+            "failure_breakdown": {},
+            "gen_groups": ["S1", "S2"],
+        }
+        res = assess_predict_applicability(preflight, {"n_samples": 24, "cv_scores": {"kernel": 0.85}})
+        self.assertEqual(res["ineligible_count"], 0)
+        self.assertFalse(res["can_exclude_ineligible"])
+        self.assertFalse(res["has_domain_meta"])
+        self.assertEqual(res["novel_scaffold_molecules"], 0)
+        self.assertEqual(res["warnings"], [])
+
+    def test_all_ineligible_blocks_exclusion_and_flags_all_ineligible(self):
+        preflight = {
+            "evaluated_rows": 3,
+            "eligible_count": 0,
+            "failure_breakdown": {"invalid_smiles": 3},
+        }
+        res = assess_predict_applicability(preflight, None)
+        self.assertTrue(res["all_ineligible"])
+        self.assertFalse(res["can_exclude_ineligible"])
+        self.assertEqual(res["ineligible_count"], 3)
+
+
+class ScaffoldRecommendationTests(unittest.TestCase):
+    def test_kfold_and_shuffle_recommendations_prevent_http_400(self):
+        rec_kfold = recommend_scaffold_params(3, 5, scaffold_type="generic", split_mode="kfold")
+        self.assertTrue(rec_kfold["feasible"])
+        self.assertEqual(rec_kfold["unique_scaffolds"], 3)
+        self.assertEqual(rec_kfold["recommended_n_splits"], 3)
+        self.assertEqual(rec_kfold["max_n_splits"], 3)
+
+        rec_murcko = recommend_scaffold_params(3, 7, scaffold_type="murcko", split_mode="kfold")
+        self.assertEqual(rec_murcko["unique_scaffolds"], 7)
+        self.assertEqual(rec_murcko["recommended_n_splits"], 5)
+        self.assertEqual(rec_murcko["max_n_splits"], 7)
+
+        rec_shuffle = recommend_scaffold_params(2, 2, scaffold_type="generic", split_mode="shuffle")
+        self.assertTrue(rec_shuffle["feasible"])
+        self.assertEqual(rec_shuffle["recommended_test_size"], 0.5)
+        self.assertEqual(rec_shuffle["max_test_size"], 0.5)
+
+    def test_single_scaffold_is_infeasible(self):
+        rec = recommend_scaffold_params(1, 1, scaffold_type="generic", split_mode="kfold")
+        self.assertFalse(rec["feasible"])
+        self.assertEqual(rec["recommended_n_splits"], 0)
+        self.assertEqual(rec["warning"], "insufficient_scaffolds")
+
+
+class SearchRecommendationTests(unittest.TestCase):
+    def test_library_size_scales_topk_and_min_score(self):
+        small = recommend_search_params(8)
+        self.assertEqual(small["top_k"], 8)
+        self.assertLess(small["min_score"], 0)
+
+        medium = recommend_search_params(250)
+        self.assertEqual(medium["top_k"], 12)
+        self.assertAlmostEqual(medium["min_score"], 0.5)
+
+        large = recommend_search_params(1200)
+        self.assertEqual(large["top_k"], 20)
+        self.assertAlmostEqual(large["min_score"], 0.65)
+
+        xlarge = recommend_search_params(5000)
+        self.assertEqual(xlarge["top_k"], 30)
+        self.assertAlmostEqual(xlarge["min_score"], 0.75)
+
+
+class EgmofRecommendationTests(unittest.TestCase):
+    def test_sampler_steps_match_ddim_and_ddpm(self):
+        ddim = recommend_egmof_sampler_steps("ddim")
+        self.assertEqual(ddim["recommended_steps"], 50)
+        ddpm = recommend_egmof_sampler_steps("ddpm")
+        self.assertEqual(ddpm["recommended_steps"], 1000)
+
+    def test_capping_mode_flags_low_and_unknown_confidence(self):
+        high_only = [{"cap_confidence": "high"}, {"cap_confidence": "high"}]
+        res_ok = recommend_egmof_capping_mode(high_only, current_mode="auto")
+        self.assertFalse(res_ok["needs_review"])
+        self.assertIsNone(res_ok["recommended_mode"])
+
+        mixed = [
+            {"cap_confidence": "high"},
+            {"cap_confidence": "low"},
+            {"cap_confidence": "unknown"},
+        ]
+        res_warn = recommend_egmof_capping_mode(mixed, current_mode="auto")
+        self.assertTrue(res_warn["needs_review"])
+        self.assertEqual(res_warn["low_confidence_count"], 1)
+        self.assertEqual(res_warn["unknown_confidence_count"], 1)
+        self.assertEqual(res_warn["recommended_mode"], "h")
+
+        res_from_h = recommend_egmof_capping_mode(mixed, current_mode="h")
+        self.assertEqual(res_from_h["recommended_mode"], "ch3")
+
 
 class StaticWiringTests(unittest.TestCase):
     def test_server_and_cli_use_shared_advisor(self):
         server_src = SERVER_PY.read_text(encoding="utf-8")
         cli_src = PREFLIGHT_CLI.read_text(encoding="utf-8")
         self.assertIn("from .advisor import", server_src)
+        self.assertIn("assess_predict_applicability", server_src)
         self.assertIn('@app.post("/api/preflight")', server_src)
+        self.assertIn("model_name: str | None = None", server_src)
         self.assertIn("include_groups: bool = False", server_src)
+        self.assertIn("include_indices: bool = False", server_src)
+        self.assertIn('scaffolds: list[Literal["generic", "murcko"]] | None = None', server_src)
         self.assertIn("full_audit: bool = False", server_src)
         self.assertIn('"hardware_profile": build_hardware_profile', server_src)
         self.assertIn('"target_profiles": target_profiles', server_src)
+        self.assertIn("_compute_training_domain_meta", server_src)
+        self.assertIn('"generic_scaffold_count"', server_src)
+        self.assertIn('"training_scaffolds"', server_src)
         self.assertIn("from app.advisor import audit_dataset, inspect_smiles_eligibility", cli_src)
 
     def test_frontend_has_scoring_dropdown_and_inline_rec_cards(self):
@@ -394,13 +749,31 @@ class StaticWiringTests(unittest.TestCase):
         self.assertIn('id="tr-scoring"', html)
         for opt in ALLOWED_SCORING_VALUES:
             self.assertIn(f'value="{opt}"', html)
-        for card_id in ("encode-rec-card", "train-rec-card", "cluster-rec-card"):
+        for card_id in (
+            "encode-rec-card",
+            "train-rec-card",
+            "predict-rec-card",
+            "scaffold-rec-card",
+            "egmof-rec-card",
+            "search-rec-card",
+            "cluster-rec-card",
+        ):
             self.assertIn(f'id="{card_id}"', html)
+        self.assertIn('id="pred-model-summary"', html)
+        self.assertIn('id="train-hw-auto-badge"', html)
         for btn_id in (
             "btn-apply-encode-rec",
             "btn-dismiss-encode-rec",
             "btn-apply-train-rec",
             "btn-dismiss-train-rec",
+            "btn-exclude-pred-ineligible",
+            "btn-dismiss-predict-rec",
+            "btn-apply-scaffold-rec",
+            "btn-dismiss-scaffold-rec",
+            "btn-apply-egmof-rec",
+            "btn-dismiss-egmof-rec",
+            "btn-apply-search-rec",
+            "btn-dismiss-search-rec",
             "btn-apply-cluster-rec",
             "btn-dismiss-cluster-rec",
             "btn-clean-train-dataset",
@@ -409,7 +782,14 @@ class StaticWiringTests(unittest.TestCase):
         ):
             self.assertIn(f'id="{btn_id}"', html)
         self.assertIn('"/api/preflight"', js)
+        self.assertIn("include_indices: true", js)
+        self.assertIn("include_groups: false", js)
+        self.assertIn("scaffolds: []", js)
+        self.assertIn('scaffolds: ["generic"]', js)
+        self.assertNotIn("include_groups: true", js)
         self.assertIn("dirtyFields", js)
+        self.assertIn("autoApplyHardwareDefaultsIfFresh", js)
+        self.assertIn("state.hardwareProfile?.chunk_size", js)
 
 
 if __name__ == "__main__":

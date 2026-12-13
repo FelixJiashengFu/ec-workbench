@@ -1,0 +1,551 @@
+"""Standalone chemistry worker for Molecular Studio.
+
+Runs in an isolated subprocess with only Python stdlib and lazy RDKit imports
+(no FastAPI or Pydantic) so warm worker processes start quickly and retain the
+compiled PAINS FilterCatalog across requests.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+import io
+import json
+import math
+import re
+import struct
+import sys
+from typing import Any
+
+MAX_ROWS = 200
+MAX_ATOMS = 128
+MAX_SMILES = 2048
+MAX_UPLOAD = 5 * 1024 * 1024
+FORMATS = {".mol", ".sd", ".sdf", ".inchi", ".selfies"}
+SEED = 0x5A0
+
+_REQ_HEADER = struct.Struct(">HI")
+_RESP_HEADER = struct.Struct(">BI")
+_STATUS_OK = 0
+_STATUS_INPUT_ERROR = 2
+_MAX_FRAME_PAYLOAD = max(MAX_UPLOAD, 8 * 1024 * 1024)
+
+
+class InputError(ValueError):
+    """Safe validation messages that may be returned to the client."""
+
+
+@dataclass(frozen=True)
+class _MoleculeData:
+    name: str = ""
+    smiles: str = ""
+
+
+@dataclass(frozen=True)
+class _BatchData:
+    molecules: list[_MoleculeData]
+
+
+@dataclass(frozen=True)
+class _AnalysisData(_BatchData):
+    query: str | None = None
+    smarts: str | None = None
+    draw: bool = True
+    fingerprints: bool = False
+
+
+@dataclass(frozen=True)
+class _DrawData:
+    smiles: str
+    smarts: str | None
+
+
+@dataclass
+class _ConformerData:
+    smiles: str
+    count: int = 4
+
+
+def _read_exact(stream: Any, size: int) -> bytes | None:
+    if size == 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            if not buf:
+                return None
+            raise EOFError("Unexpected EOF while reading frame.")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def write_request(stream: Any, operation: str, payload: bytes) -> None:
+    op_bytes = operation.encode("utf-8")
+    if len(op_bytes) > 0xFFFF:
+        raise ValueError("Operation name too long.")
+    if len(payload) > _MAX_FRAME_PAYLOAD:
+        raise ValueError("Request payload exceeds frame limit.")
+    stream.write(_REQ_HEADER.pack(len(op_bytes), len(payload)))
+    stream.write(op_bytes)
+    if payload:
+        stream.write(payload)
+    stream.flush()
+
+
+def read_request(stream: Any) -> tuple[str, bytes] | None:
+    header = _read_exact(stream, _REQ_HEADER.size)
+    if header is None:
+        return None
+    op_len, payload_len = _REQ_HEADER.unpack(header)
+    if payload_len > _MAX_FRAME_PAYLOAD:
+        raise ValueError("Request payload exceeds frame limit.")
+    op_bytes = _read_exact(stream, op_len)
+    if op_bytes is None:
+        raise EOFError("Unexpected EOF while reading operation name.")
+    payload = _read_exact(stream, payload_len)
+    if payload is None:
+        raise EOFError("Unexpected EOF while reading request payload.")
+    return op_bytes.decode("utf-8"), payload
+
+
+def write_response(stream: Any, status: int, payload: bytes) -> None:
+    stream.write(_RESP_HEADER.pack(status, len(payload)))
+    if payload:
+        stream.write(payload)
+    stream.flush()
+
+
+def read_response(stream: Any) -> tuple[int, bytes] | None:
+    header = _read_exact(stream, _RESP_HEADER.size)
+    if header is None:
+        return None
+    status, payload_len = _RESP_HEADER.unpack(header)
+    payload = _read_exact(stream, payload_len)
+    if payload is None:
+        raise EOFError("Unexpected EOF while reading response payload.")
+    return status, payload
+
+
+def _load_json_object(data: bytes) -> dict[str, Any]:
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InputError("Invalid JSON request.") from exc
+    if not isinstance(parsed, dict):
+        raise InputError("Expected a JSON object.")
+    return parsed
+
+
+def _parse_molecules(raw: Any) -> list[_MoleculeData]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_ROWS:
+        raise InputError(f"Expected between 1 and {MAX_ROWS} molecules.")
+    molecules: list[_MoleculeData] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise InputError("Each molecule must be an object.")
+        name = item.get("name", "")
+        smiles = item.get("smiles")
+        if not isinstance(name, str) or len(name) > 256:
+            raise InputError("Invalid molecule name.")
+        if not isinstance(smiles, str) or len(smiles) > MAX_SMILES:
+            raise InputError("Invalid molecule SMILES.")
+        molecules.append(_MoleculeData(name=name, smiles=smiles))
+    return molecules
+
+
+def _parse_batch(data: bytes) -> _BatchData:
+    obj = _load_json_object(data)
+    return _BatchData(molecules=_parse_molecules(obj.get("molecules")))
+
+
+def _parse_analysis(data: bytes) -> _AnalysisData:
+    obj = _load_json_object(data)
+    molecules = _parse_molecules(obj.get("molecules"))
+    query = obj.get("query")
+    if query is not None and (not isinstance(query, str) or len(query) > MAX_SMILES):
+        raise InputError("Invalid similarity reference SMILES.")
+    smarts = obj.get("smarts")
+    if smarts is not None and (not isinstance(smarts, str) or len(smarts) > 256):
+        raise InputError("Invalid SMARTS query.")
+    draw = obj.get("draw", True)
+    fingerprints = obj.get("fingerprints", False)
+    if not isinstance(draw, bool) or not isinstance(fingerprints, bool):
+        raise InputError("Invalid analysis flags.")
+    return _AnalysisData(
+        molecules=molecules,
+        query=query,
+        smarts=smarts,
+        draw=draw,
+        fingerprints=fingerprints,
+    )
+
+
+def _parse_conformers(data: bytes) -> _ConformerData:
+    obj = _load_json_object(data)
+    smiles = obj.get("smiles")
+    if not isinstance(smiles, str) or not 1 <= len(smiles) <= MAX_SMILES:
+        raise InputError("Invalid SMILES for conformer generation.")
+    count = obj.get("count", 4)
+    if type(count) is not int or not 1 <= count <= 8:
+        raise InputError("Conformer count must be an integer between 1 and 8.")
+    return _ConformerData(smiles=smiles, count=count)
+
+
+def _check_mol(mol: Any) -> Any:
+    if mol is None or not mol.GetNumAtoms():
+        raise InputError("Could not parse the structure.")
+    if mol.GetNumAtoms() > MAX_ATOMS:
+        raise InputError(f"Structure exceeds {MAX_ATOMS} atoms.")
+    if any(atom.GetAtomicNum() == 0 or atom.HasQuery() for atom in mol.GetAtoms()) or any(
+        bond.HasQuery() for bond in mol.GetBonds()
+    ):
+        raise InputError("Use a concrete molecule without dummy atoms or queries.")
+    return mol
+
+
+def _parse(smiles: str) -> Any:
+    from rdkit import Chem
+
+    if not smiles or not smiles.isascii() or not smiles.isprintable() or " " in smiles:
+        raise InputError("Expected one SMILES without a name or whitespace.")
+    params = Chem.SmilesParserParams()
+    params.parseName = params.allowCXSMILES = False
+    return _check_mol(Chem.MolFromSmiles(smiles, params))
+
+
+def _unspecified(mol: Any) -> int:
+    from rdkit import Chem
+
+    centers = Chem.FindMolChiralCenters(mol, includeUnassigned=True, includeCIP=False, useLegacyImplementation=False)
+    return sum(label == "?" for _, label in centers)
+
+
+@lru_cache(maxsize=1)
+def _pains():
+    from rdkit.Chem.rdfiltercatalog import FilterCatalog, FilterCatalogParams
+
+    return FilterCatalog(FilterCatalogParams.FilterCatalogs.PAINS)
+
+
+def _properties(mol: Any) -> dict:
+    from rdkit import Chem
+    from rdkit.Chem import Crippen, Descriptors, QED, inchi, rdMolDescriptors as rdmd
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+
+    # Do not strip salts or standardize tautomers. All descriptors refer to
+    # exactly the submitted molecule, including any counterions and isotopes.
+    mw = Descriptors.MolWt(mol)
+    logp = Crippen.MolLogP(mol)
+    hba, hbd = rdmd.CalcNumHBA(mol), rdmd.CalcNumHBD(mol)
+    try:
+        identifier = inchi.MolToInchi(mol) if inchi.INCHI_AVAILABLE else ""
+        key = inchi.InchiToInchiKey(identifier) if identifier else ""
+    except inchi.InchiReadWriteError:
+        identifier = key = ""
+    return {
+        "canonical": Chem.MolToSmiles(mol, isomericSmiles=True),
+        "formula": rdmd.CalcMolFormula(mol),
+        "inchi": identifier,
+        "inchikey": key or "",
+        "mw": mw, "exact_mass": rdmd.CalcExactMolWt(mol), "logp": logp, "tpsa": rdmd.CalcTPSA(mol),
+        "hbd": hbd, "hba": hba, "rotors": rdmd.CalcNumRotatableBonds(mol, rdmd.NumRotatableBondsOptions.Strict),
+        "qed": QED.qed(mol), "fsp3": rdmd.CalcFractionCSP3(mol), "charge": Chem.GetFormalCharge(mol),
+        "scaffold": MurckoScaffold.MurckoScaffoldSmiles(mol=mol, includeChirality=True),
+        "heavy_atoms": mol.GetNumHeavyAtoms(), "unspecified_stereo": _unspecified(mol),
+        "alerts": [entry.GetDescription() for entry in _pains().GetMatches(mol)],
+        "lipinski_violations": sum((mw > 500, logp > 5, hbd > 5, hba > 10)),
+    }
+
+
+def _drawing(mol: Any, pattern: Any, atoms: tuple) -> str:
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    bonds = []
+    if atoms:
+        for bond in pattern.GetBonds():
+            start = atoms[bond.GetBeginAtomIdx()]
+            end = atoms[bond.GetEndAtomIdx()]
+            bonds.append(mol.GetBondBetweenAtoms(start, end).GetIdx())
+    drawer = rdMolDraw2D.MolDraw2DSVG(320, 190)
+    rdMolDraw2D.PrepareAndDrawMolecule(drawer, mol, highlightAtoms=list(atoms), highlightBonds=bonds)
+    drawer.FinishDrawing()
+    return drawer.GetDrawingText()
+
+
+def _parse_smarts(smarts: str | None) -> Any:
+    from rdkit import Chem
+
+    if not smarts:
+        return None
+    if not smarts.isascii() or not smarts.isprintable() or " " in smarts:
+        raise InputError("Expected a single SMARTS query.")
+    params = Chem.SmartsParserParams()
+    params.parseName = params.allowCXSMILES = False
+    pattern = Chem.MolFromSmarts(smarts, params)
+    if pattern is None or not 1 <= pattern.GetNumAtoms() <= 64:
+        raise InputError("Invalid SMARTS or more than 64 query atoms.")
+    return pattern
+
+
+def _draw(request: Any) -> dict:
+    mol = _parse(request.smiles)
+    pattern = _parse_smarts(request.smarts)
+    atoms = mol.GetSubstructMatch(pattern, useChirality=True) if pattern is not None else ()
+    return {
+        "svg": _drawing(mol, pattern, atoms),
+        "match": bool(atoms) if pattern is not None else None,
+        "matched_atoms": list(atoms),
+    }
+
+
+def _match(request: Any) -> dict:
+    pattern = _parse_smarts(request.smarts)
+    if pattern is None:
+        raise InputError("Expected a SMARTS query.")
+    rows = []
+    for index, item in enumerate(request.molecules):
+        match_value = None
+        matched_atoms: list[int] = []
+        try:
+            mol = _parse(item.smiles)
+            atoms = mol.GetSubstructMatch(pattern, useChirality=True)
+            match_value = bool(atoms)
+            matched_atoms = list(atoms)
+        except (InputError, ValueError, RuntimeError, OverflowError):
+            pass
+        rows.append({"index": index, "match": match_value, "matched_atoms": matched_atoms})
+    return {"rows": rows}
+
+
+def _analyze(request: Any) -> dict:
+    from rdkit import DataStructs
+    from rdkit.Chem import rdFingerprintGenerator
+
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)
+    reference = None
+    if request.query:
+        try:
+            reference = generator.GetFingerprint(_parse(request.query))
+        except (ValueError, RuntimeError, OverflowError) as exc:
+            raise InputError("Invalid similarity reference SMILES.") from exc
+    pattern = _parse_smarts(request.smarts)
+
+    rows = []
+    first: dict[str, int] = {}
+    for index, item in enumerate(request.molecules):
+        row = dict(index=index, name=item.name, smiles=item.smiles, valid=False)
+        try:
+            mol = _parse(item.smiles)
+            props = _properties(mol)
+            atoms = mol.GetSubstructMatch(pattern, useChirality=True) if pattern is not None else ()
+            similarity = None
+            if reference is not None or request.fingerprints:
+                fp = generator.GetFingerprint(mol)
+                if request.fingerprints:
+                    props["bits"] = list(fp.GetOnBits())
+                if reference is not None:
+                    similarity = DataStructs.TanimotoSimilarity(reference, fp)
+            canonical = props["canonical"]
+            row.update(
+                props, valid=True, similarity=similarity,
+                match=bool(atoms) if pattern is not None else None, matched_atoms=list(atoms),
+                svg=_drawing(mol, pattern, atoms) if request.draw else "",
+                duplicate_of=first.get(canonical),
+            )
+            first.setdefault(canonical, index)
+        except InputError as exc:
+            row["error"] = str(exc)
+        except (ValueError, RuntimeError, OverflowError):
+            row["error"] = "RDKit could not process this molecule."
+        rows.append(row)
+    return {"rows": rows}
+
+
+def _conformers(request: Any) -> dict:
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    source = _parse(request.smiles)
+    if len(Chem.GetMolFrags(source)) != 1:
+        raise InputError("Choose one connected component for 3D generation.")
+    mol = Chem.AddHs(source)
+    if mol.GetNumAtoms() > 120:
+        raise InputError("3D generation supports up to 120 atoms including hydrogen.")
+    params = AllChem.ETKDGv3()
+    params.randomSeed = SEED
+    params.numThreads = 1
+    params.maxIterations = 100
+    params.pruneRmsThresh = 0.25
+    params.onlyHeavyAtomsForRMS = True
+    ids = AllChem.EmbedMultipleConfs(mol, numConfs=request.count, params=params)
+    if not ids:
+        raise InputError("ETKDGv3 could not embed this structure.")
+    if AllChem.MMFFHasAllMoleculeParams(mol):
+        method = "MMFF94s"
+        fitted = AllChem.MMFFOptimizeMoleculeConfs(mol, numThreads=1, maxIters=500, mmffVariant=method)
+    elif AllChem.UFFHasAllMoleculeParams(mol):
+        method = "UFF"
+        fitted = AllChem.UFFOptimizeMoleculeConfs(mol, numThreads=1, maxIters=500)
+    else:
+        raise InputError("Neither MMFF94s nor UFF covers all atoms in this structure.")
+    results = [
+        {"molblock": Chem.MolToMolBlock(mol, confId=cid), "energy": energy, "converged": flag == 0}
+        for cid, (flag, energy) in zip(ids, fitted, strict=True) if flag >= 0 and math.isfinite(energy)
+    ]
+    if not results:
+        raise InputError("No finite conformer energies were obtained.")
+    results.sort(key=lambda row: row["energy"])
+    for result in results:
+        result["relative_energy"] = result["energy"] - results[0]["energy"]
+    return {
+        "method": method, "energy_unit": "kcal/mol", "seed": SEED, "canonical": Chem.MolToSmiles(source),
+        "unspecified_stereo": _unspecified(source), "conformers": results,
+    }
+
+
+def _export(request: Any) -> str:
+    from rdkit import Chem
+    from rdkit.Chem import rdDepictor
+
+    records = []
+    for n, item in enumerate(request.molecules, 1):
+        title = item.name.strip() or f"Mol_{n}"
+        if not title.isprintable() or "$$$$" in title:
+            raise InputError(f"Record {n} has an invalid SDF title.")
+        try:
+            mol = _parse(item.smiles)
+            rdDepictor.Compute2DCoords(mol)
+            mol.SetProp("_Name", title)
+            props = _properties(mol)
+            for key, value in props.items():
+                tag = "SMILES" if key == "canonical" else key.upper()
+                if key == "alerts":
+                    value = "; ".join(value)
+                if value != "":
+                    mol.SetProp(tag, str(value))
+            records.append(Chem.SDWriter.GetText(mol))
+        except (ValueError, RuntimeError, OverflowError) as exc:
+            raise InputError(f"Cannot export record {n}. Check its SMILES.") from exc
+    return "".join(records)
+
+
+def _import(data: bytes, suffix: str) -> dict:
+    from rdkit import Chem
+    from rdkit.Chem import inchi
+
+    try:
+        text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as exc:
+        raise InputError("Use a UTF-8 structure file.") from exc
+    if "\0" in text:
+        raise InputError("The structure file contains binary data.")
+    lines = suffix in {".selfies", ".inchi"}
+    if lines:
+        records = []
+        for line in io.StringIO(text):
+            if line.strip() and not line.lstrip().startswith("#"):
+                records.append(line.strip())
+                if len(records) > MAX_ROWS:
+                    break
+    else:
+        # Keep the title line even when empty. Splitting records before RDKit
+        # parsing lets the next valid record survive a malformed mol block.
+        records = re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text, maxsplit=MAX_ROWS + 1)
+        if records and not records[-1].strip():
+            records.pop()
+        if suffix == ".mol" and len(records) > 1:
+            raise InputError("A MOL file must contain only one record. Use SDF for multiple records.")
+    if len(records) > MAX_ROWS:
+        raise InputError(f"Import up to {MAX_ROWS} records at a time.")
+    if suffix == ".inchi" and not inchi.INCHI_AVAILABLE:
+        raise InputError("This RDKit build lacks InChI support.")
+    if suffix == ".selfies":
+        try:
+            import selfies
+        except ImportError as exc:
+            raise InputError("Install the selfies package to read this file.") from exc
+
+    molecules, warnings = [], []
+    for n, record in enumerate(records, 1):
+        try:
+            if lines:
+                code, *rest = record.split(maxsplit=1)
+                title = rest[0] if rest else ""
+                if len(code) > 8192:
+                    raise InputError("Structure too long.")
+                if suffix == ".inchi":
+                    mol = inchi.MolFromInchi(code) if code.startswith("InChI=") else None
+                else:
+                    if "".join(selfies.split_selfies(code)) != code:
+                        raise InputError("Invalid SELFIES.")
+                    try:
+                        mol = _parse(selfies.decoder(code))
+                    except selfies.DecoderError as exc:
+                        raise InputError("Invalid SELFIES.") from exc
+            else:
+                mol = Chem.MolFromMolBlock(record, strictParsing=True)
+                title = record.partition("\n")[0].strip()
+            canonical = Chem.MolToSmiles(_check_mol(mol), isomericSmiles=True)
+            if len(canonical) > MAX_SMILES:
+                raise InputError("SMILES too long.")
+            if not title.isprintable() or len(title) > 256 or "$$$$" in title:
+                warnings.append(f"Record {n} has an invalid name. A default name was used.")
+                title = ""
+            molecules.append({"name": title or f"Mol_{n}", "smiles": canonical})
+        except (ValueError, RuntimeError, OverflowError, IndexError, KeyError, inchi.InchiReadWriteError):
+            warnings.append(f"Record {n} could not be read as a small molecule.")
+    if not molecules:
+        raise InputError("No valid molecules were found in the file.")
+    return {"molecules": molecules, "warnings": warnings}
+
+
+def _worker(operation: str, data: bytes) -> bytes:
+    if operation == "analyze":
+        result = _analyze(_parse_analysis(data))
+    elif operation == "draw":
+        obj = _load_json_object(data)
+        smiles, smarts = obj.get("smiles"), obj.get("smarts")
+        if not isinstance(smiles, str) or not 1 <= len(smiles) <= MAX_SMILES:
+            raise InputError("Invalid molecule SMILES.")
+        if smarts is not None and (not isinstance(smarts, str) or len(smarts) > 256):
+            raise InputError("Invalid SMARTS query.")
+        result = _draw(_DrawData(smiles, smarts))
+    elif operation == "match":
+        result = _match(_parse_analysis(data))
+    elif operation == "conformers":
+        result = _conformers(_parse_conformers(data))
+    elif operation == "export":
+        return _export(_parse_batch(data)).encode("utf-8")
+    elif operation in FORMATS:
+        result = _import(data, operation)
+    else:
+        raise InputError("Unknown structure operation.")
+    return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
+def _serve(stdin: Any = None, stdout: Any = None) -> int:
+    in_stream = stdin or sys.stdin.buffer
+    out_stream = stdout or sys.stdout.buffer
+    while True:
+        try:
+            frame = read_request(in_stream)
+        except EOFError:
+            return 1
+        if frame is None:
+            return 0
+        operation, data = frame
+        try:
+            payload = _worker(operation, data)
+            status = _STATUS_OK
+        except InputError as exc:
+            payload = str(exc).encode("utf-8")
+            status = _STATUS_INPUT_ERROR
+        except (ValueError, RuntimeError, OverflowError):
+            payload = b"Could not process this structure. Check your input."
+            status = _STATUS_INPUT_ERROR
+        write_response(out_stream, status, payload)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_serve())

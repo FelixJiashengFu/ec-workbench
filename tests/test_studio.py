@@ -4,13 +4,50 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import math
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
 HAS_STUDIO = all(importlib.util.find_spec(p) is not None for p in ("fastapi", "multipart", "rdkit"))
 ASPIRIN = "CC(=O)Oc1ccccc1C(=O)O"
+
+
+class StudioWorkerModuleTests(unittest.TestCase):
+    def test_worker_module_has_no_web_framework_imports(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import app.studio_worker, sys; assert 'fastapi' not in sys.modules and 'pydantic' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_binary_framing_round_trip_and_eof_handling(self):
+        from app import studio_worker
+
+        binary_payload = b"\x00\x01\r\n$$$$\n\xff" + (b"A" * 1024)
+        req_buf = io.BytesIO()
+        studio_worker.write_request(req_buf, ".sdf", binary_payload)
+        req_buf.seek(0)
+        self.assertEqual(studio_worker.read_request(req_buf), (".sdf", binary_payload))
+        self.assertIsNone(studio_worker.read_request(req_buf))
+
+        resp_buf = io.BytesIO()
+        studio_worker.write_response(resp_buf, 0, binary_payload)
+        resp_buf.seek(0)
+        self.assertEqual(studio_worker.read_response(resp_buf), (0, binary_payload))
+        self.assertIsNone(studio_worker.read_response(resp_buf))
+
+        truncated = io.BytesIO(b"\x00\x04")
+        with self.assertRaises(EOFError):
+            studio_worker.read_request(truncated)
 
 
 @unittest.skipUnless(HAS_STUDIO, "needs FastAPI, python-multipart and RDKit")
@@ -21,6 +58,10 @@ class StudioChemistryTests(unittest.TestCase):
         from rdkit import Chem
 
         cls.studio, cls.chem = studio, Chem
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.studio._POOL.shutdown()
 
     def analyze(self, *smiles, **params):
         req = self.studio.Analysis(molecules=[{"smiles": s} for s in smiles], **params)
@@ -78,6 +119,63 @@ class StudioChemistryTests(unittest.TestCase):
         for params in ({"query": "C1"}, {"smarts": "["}, {"smarts": "C" * 65}, {"smarts": "C X"}):
             with self.subTest(params=params), self.assertRaises(self.studio.InputError):
                 self.analyze("CO", **params)
+
+    def test_draw_matches_analyze_svg_with_optional_smarts_highlight(self):
+        plain = self.studio._draw(self.studio.DrawRequest(smiles=ASPIRIN))
+        analyzed_plain = self.analyze(ASPIRIN, draw=True)[0]
+        self.assertEqual(plain["svg"], analyzed_plain["svg"])
+        self.assertIsNone(plain["match"])
+        self.assertEqual(plain["matched_atoms"], [])
+        self.assertIn("width='320px' height='190px'", plain["svg"])
+
+        highlighted = self.studio._draw(self.studio.DrawRequest(smiles=ASPIRIN, smarts="C(=O)O"))
+        analyzed_highlighted = self.analyze(ASPIRIN, smarts="C(=O)O", draw=True)[0]
+        self.assertEqual(highlighted["svg"], analyzed_highlighted["svg"])
+        self.assertTrue(highlighted["match"])
+        self.assertEqual(len(highlighted["matched_atoms"]), 3)
+        self.assertIn("<ellipse", highlighted["svg"])
+
+        no_match = self.studio._draw(self.studio.DrawRequest(smiles=ASPIRIN, smarts="[#7]"))
+        self.assertFalse(no_match["match"])
+        self.assertEqual(no_match["matched_atoms"], [])
+        self.assertNotIn("<ellipse", no_match["svg"])
+
+        for bad in ({"smiles": "C1"}, {"smiles": ASPIRIN, "smarts": "["}, {"smiles": ASPIRIN, "smarts": "C X"}):
+            with self.subTest(bad=bad), self.assertRaises(self.studio.InputError):
+                self.studio._draw(self.studio.DrawRequest(**bad))
+
+    def test_match_skips_properties_fingerprints_and_drawing(self):
+        req = self.studio.MatchRequest(
+            molecules=[{"smiles": ASPIRIN}, {"smiles": "CCO"}, {"smiles": "C1"}],
+            smarts="C(=O)O",
+        )
+        with (
+            mock.patch("app.studio_worker._properties", side_effect=AssertionError("should not compute properties")),
+            mock.patch("app.studio_worker._drawing", side_effect=AssertionError("should not draw")),
+        ):
+            rows = self.studio._match(req)["rows"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["index"], 0)
+        self.assertTrue(rows[0]["match"])
+        self.assertEqual(len(rows[0]["matched_atoms"]), 3)
+        self.assertEqual(rows[1], {"index": 1, "match": False, "matched_atoms": []})
+        self.assertEqual(rows[2], {"index": 2, "match": None, "matched_atoms": []})
+
+        for bad in ("[", "C" * 65, "C X"):
+            with self.subTest(bad=bad), self.assertRaises(self.studio.InputError):
+                self.studio._match(self.studio.MatchRequest(molecules=[{"smiles": "CCO"}], smarts=bad))
+
+    def test_draw_false_reduces_200_molecule_payload_by_over_90_percent(self):
+        molecules = [{"name": f"Mol_{i}", "smiles": ASPIRIN} for i in range(200)]
+        full = json.dumps(
+            self.studio._analyze(self.studio.Analysis(molecules=molecules, draw=True, fingerprints=True)),
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode()
+        compact = json.dumps(
+            self.studio._analyze(self.studio.Analysis(molecules=molecules, draw=False, fingerprints=True)),
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode()
+        self.assertLess(len(compact), len(full) * 0.1)
 
     def test_etkdg_conformers_reproducible_and_sorted_by_energy(self):
         req = self.studio.ConformerRequest(smiles="CCCCCC", count=6)
@@ -150,17 +248,109 @@ class StudioChemistryTests(unittest.TestCase):
         from fastapi import HTTPException
 
         req = self.studio.Analysis(molecules=[{"smiles": ASPIRIN}], smarts="C")
-        with mock.patch.object(self.studio, "_SLOTS", self.studio.threading.BoundedSemaphore(1)):
-            with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("worker", 25)) as run:
+        pool = self.studio._WorkerPool(max_workers=2)
+        self.addCleanup(pool.shutdown)
+
+        spawned_argv: list[list[str]] = []
+        spawned_procs: list[subprocess.Popen[bytes]] = []
+        real_popen = subprocess.Popen
+
+        def slow_popen(args, **kwargs):
+            spawned_argv.append(list(args))
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                **kwargs,
+            )
+            spawned_procs.append(proc)
+            return proc
+
+        with (
+            mock.patch.object(self.studio, "_POOL", pool),
+            mock.patch.object(self.studio, "_SLOTS", self.studio.threading.BoundedSemaphore(1)),
+        ):
+            with (
+                mock.patch.object(self.studio, "_TIMEOUT", 0.25),
+                mock.patch.object(subprocess, "Popen", side_effect=slow_popen),
+            ):
                 with self.assertRaises(HTTPException) as caught:
                     self.studio.analyze(req)
-                self.assertEqual(caught.exception.status_code, 408)
-                self.assertNotIn(ASPIRIN, str(run.call_args.args[0]))
-                self.assertIn(ASPIRIN.encode(), run.call_args.kwargs["input"])
-                self.assertTrue(self.studio._SLOTS.acquire(blocking=False))
+            self.assertEqual(caught.exception.status_code, 408)
+            self.assertEqual(
+                caught.exception.detail,
+                "Calculation timed out. Simplify the query or reduce the batch size.",
+            )
+            self.assertEqual(len(spawned_argv), 1)
+            self.assertNotIn(ASPIRIN, str(spawned_argv[0]))
+            self.assertIn("app.studio_worker", spawned_argv[0])
+            self.assertIsNotNone(spawned_procs[0].poll())
+            self.assertEqual(len(pool._idle), 0)
+
+            self.assertTrue(self.studio._SLOTS.acquire(blocking=False))
+            try:
                 with self.assertRaises(HTTPException) as busy:
                     self.studio.analyze(req)
                 self.assertEqual(busy.exception.status_code, 429)
+            finally:
+                self.studio._SLOTS.release()
+
+            recovered = self.studio.analyze(req)
+            self.assertEqual(recovered.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            self.assertNotEqual(pool._idle[0].pid, spawned_procs[0].pid)
+
+    def test_worker_pool_reuses_worker_respawns_after_crash_and_shuts_down_cleanly(self):
+        from fastapi import HTTPException
+
+        req = self.studio.Analysis(molecules=[{"smiles": ASPIRIN}], draw=False)
+        pool = self.studio._WorkerPool(max_workers=2)
+        self.addCleanup(pool.shutdown)
+        real_popen = subprocess.Popen
+
+        with mock.patch.object(self.studio, "_POOL", pool):
+            first = self.studio.analyze(req)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            first_pid = pool._idle[0].pid
+
+            second = self.studio.analyze(req)
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            self.assertEqual(pool._idle[0].pid, first_pid)
+
+            # Kill the idle worker and verify automatic respawn with a new PID.
+            pool._idle[0].proc.kill()
+            pool._idle[0].proc.wait(timeout=2)
+            third = self.studio.analyze(req)
+            self.assertEqual(third.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            third_pid = pool._idle[0].pid
+            self.assertNotEqual(third_pid, first_pid)
+
+            # Force a crash during a request and verify HTTP 500 + clean recovery.
+            pool.shutdown()
+
+            def crashing_popen(args, **kwargs):
+                return real_popen([sys.executable, "-c", "import sys; sys.exit(1)"], **kwargs)
+
+            with mock.patch.object(subprocess, "Popen", side_effect=crashing_popen):
+                with self.assertRaises(HTTPException) as crashed:
+                    self.studio.analyze(req)
+            self.assertEqual(crashed.exception.status_code, 500)
+            self.assertEqual(
+                crashed.exception.detail,
+                "Chemistry worker stopped. Check the input and RDKit installation.",
+            )
+            self.assertEqual(len(pool._idle), 0)
+
+            fourth = self.studio.analyze(req)
+            self.assertEqual(fourth.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            worker = pool._idle[0]
+            self.assertTrue(worker.is_alive())
+
+            pool.shutdown()
+            self.assertEqual(len(pool._idle), 0)
+            self.assertIsNotNone(worker.proc.poll())
 
     @unittest.skipUnless(importlib.util.find_spec("httpx"), "needs HTTP test client")
     def test_live_routes_use_real_processes_with_bounded_inputs(self):
@@ -183,6 +373,21 @@ class StudioChemistryTests(unittest.TestCase):
             self.assertTrue(result.json()["rows"][0]["match"])
             self.assertEqual(result.headers["cache-control"], "no-store")
             self.assertEqual(client.post("analyze", json={**batch, "smarts": "["}).status_code, 422)
+            drawn = client.post("draw", json={"smiles": ASPIRIN, "smarts": "c1ccccc1"})
+            self.assertEqual(drawn.status_code, 200)
+            self.assertEqual(drawn.headers["cache-control"], "no-store")
+            self.assertTrue(drawn.json()["match"])
+            self.assertIn("<svg", drawn.json()["svg"])
+            self.assertIn("<ellipse", drawn.json()["svg"])
+            for invalid in ({"smiles": ""}, {"smiles": "C1"}, {"smiles": ASPIRIN, "smarts": "["}):
+                self.assertEqual(client.post("draw", json=invalid).status_code, 422)
+            matched = client.post("match", json={**batch, "smarts": "c1ccccc1"})
+            self.assertEqual(matched.status_code, 200)
+            self.assertEqual(matched.headers["cache-control"], "no-store")
+            self.assertEqual(matched.json()["rows"][0]["match"], True)
+            self.assertEqual(len(matched.json()["rows"][0]["matched_atoms"]), 6)
+            for invalid in ({"molecules": [], "smarts": "C"}, {**batch, "smarts": ""}, {**batch, "smarts": "["}):
+                self.assertEqual(client.post("match", json=invalid).status_code, 422)
             generated = client.post("conformers", json={"smiles": "CCO", "count": 1})
             self.assertEqual(generated.json()["conformers"][0]["relative_energy"], 0.0)
             exported = client.post("export", json=batch)
