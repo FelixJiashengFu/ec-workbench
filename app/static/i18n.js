@@ -596,6 +596,8 @@
       "egmof.toast_sent_encode": "已将 {n} 个配体送入「分子编码与分析」",
       "egmof.toast_sent_predict": "已将 {n} 个配体送入「性质预测建模」，请选择模型后点击开始预测",
       "egmof.toast_sent_scaffold": "已将 {n} 个配体送入「骨架划分工具」",
+      "egmof.preview_cap_note": "仅展示前 {shown} / {total} 个配体的 2D 结构预览；全部 {total} 个配体均可在下方分页表格中浏览和勾选。",
+      "egmof.page_info": "第 {page} / {pages} 页 · 共 {total} 条",
 
       "history.eyebrow": "Queue · History",
       "history.title": "任务队列与历史记录",
@@ -1420,6 +1422,8 @@
       "egmof.toast_sent_encode": "Sent {n} linkers to Encode & Analyze",
       "egmof.toast_sent_predict": "Sent {n} linkers to Train & Predict — pick a model and click Run Prediction",
       "egmof.toast_sent_scaffold": "Sent {n} linkers to Scaffold Split",
+      "egmof.preview_cap_note": "Showing 2D previews for the first {shown} of {total} linkers. All {total} linkers are selectable and browsable in the paginated table below.",
+      "egmof.page_info": "Page {page} / {pages} · {total} total",
 
       "history.eyebrow": "Queue · History",
       "history.title": "Task Queue & Run History",

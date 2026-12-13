@@ -1025,20 +1025,17 @@ def _source_rank_key(src: dict[str, Any]) -> tuple[int, float, str]:
     return (1 if wmse is None else 0, float(wmse) if wmse is not None else 0.0, src.get("filename", ""))
 
 
-def _inspect_fn_accepts_render_svg(fn: Callable[..., Any]) -> bool:
+def _svg_keyword(fn: Callable[..., Any]) -> str | None:
     try:
-        sig = inspect.signature(fn)
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == "render_svg" and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
+        return None
+    for name in ("render_svg", "include_svg"):
+        if name in params and params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
         ):
-            return True
-    return False
+            return name
+    return "render_svg" if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else None
 
 
 def extract_organic_linkers(
@@ -1180,9 +1177,11 @@ def extract_organic_linkers(
     novel_count = 0
     zao_eligible_count = 0
     low_confidence_count = 0
-    inspect_cache: dict[tuple[str, bool], dict[str, Any]] = {}
-    inspect_supports_render_svg = (
-        _inspect_fn_accepts_render_svg(inspect_fn) if inspect_fn is not None else False
+    svg_preview_limit = max_svg_render
+    svg_preview_count = 0
+    inspect_cache: dict[str, dict[str, Any]] = {}
+    svg_keyword = (
+        _svg_keyword(inspect_fn) if inspect_fn else None
     )
 
     for idx, key in enumerate(ordered_keys):
@@ -1205,26 +1204,25 @@ def extract_organic_linkers(
         grp["mean_pred_value"] = round(sum(preds) / len(preds), 4) if preds else None
 
         if inspect_fn is not None:
-            should_render_svg = max_svg_render is None or idx < max_svg_render
-            cache_key = (grp["capped_smiles"], should_render_svg)
-            cached_inspection = inspect_cache.get(cache_key)
+            want_svg = svg_preview_limit is None or idx < svg_preview_limit
+            capped_smi = grp["capped_smiles"]
+            cached_inspection = inspect_cache.get(capped_smi)
             if cached_inspection is None:
-                if inspect_supports_render_svg:
-                    raw_inspection = inspect_fn(
-                        grp["capped_smiles"], grp["linker_id"], render_svg=should_render_svg
-                    )
+                if svg_keyword:
+                    cached_inspection = inspect_fn(capped_smi, grp["linker_id"], **{svg_keyword: want_svg})
                 else:
-                    raw_inspection = inspect_fn(grp["capped_smiles"], grp["linker_id"])
-                cached_inspection = dict(raw_inspection)
-                if not should_render_svg and "svg" in cached_inspection:
-                    cached_inspection["svg"] = None
-                inspect_cache[cache_key] = cached_inspection
+                    cached_inspection = inspect_fn(capped_smi, grp["linker_id"])
+                inspect_cache[capped_smi] = cached_inspection
             inspection = dict(cached_inspection)
             if "name" in inspection:
                 inspection["name"] = grp["linker_id"]
+            if not want_svg and "svg" in inspection:
+                inspection["svg"] = None
             grp["inspection"] = inspection
             if inspection.get("eligible"):
                 zao_eligible_count += 1
+            if inspection.get("svg"):
+                svg_preview_count += 1
         else:
             grp["inspection"] = None
 
@@ -1234,18 +1232,23 @@ def extract_organic_linkers(
             known_count += 1
         linkers.append(grp)
 
+    summary: dict[str, Any] = {
+        "total_mofs": len(normalized_rows),
+        "unique_linkers": len(linkers),
+        "known_linkers": known_count,
+        "novel_linkers": novel_count,
+        "zao_eligible_count": zao_eligible_count,
+        "low_confidence_count": low_confidence_count,
+        "error_count": len(errors),
+    }
+    if svg_preview_limit is not None:
+        summary["svg_preview_limit"] = svg_preview_limit
+        summary["svg_preview_count"] = svg_preview_count
+
     return {
         "capping_mode": capping_mode,
         "deduplicate": deduplicate,
-        "summary": {
-            "total_mofs": len(normalized_rows),
-            "unique_linkers": len(linkers),
-            "known_linkers": known_count,
-            "novel_linkers": novel_count,
-            "zao_eligible_count": zao_eligible_count,
-            "low_confidence_count": low_confidence_count,
-            "error_count": len(errors),
-        },
+        "summary": summary,
         "mofs": mof_records,
         "linkers": linkers,
         "errors": errors,

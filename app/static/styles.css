@@ -2295,10 +2295,38 @@ math {
   margin-bottom: 10px;
 }
 
+.pagination-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
 .pagination-info {
   font-family: var(--font-mono);
   font-size: 12px;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.egmof-preview-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.egmof-preview-note-icon {
+  flex-shrink: 0;
+  color: var(--accent);
 }
 
 @media (forced-colors: active) {

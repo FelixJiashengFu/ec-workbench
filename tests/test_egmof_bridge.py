@@ -319,7 +319,7 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(sum(1 for _, flag in calls if flag), eb.DEFAULT_MAX_SVG_RENDER)
         self.assertEqual(sum(1 for _, flag in calls if not flag), 50 - eb.DEFAULT_MAX_SVG_RENDER)
 
-        # Memoization by (capped_smiles, render_svg) when deduplicate=False
+        # Memoization by capped_smiles when deduplicate=False
         calls.clear()
         repeated_mofs = ["pcu+N101+E1"] * 10
         res_dup = eb.extract_organic_linkers(
@@ -331,9 +331,9 @@ class ExtractionTests(unittest.TestCase):
             max_svg_render=3,
         )
         self.assertEqual(len(res_dup["linkers"]), 10)
-        # Only 2 inspect calls: once for (capped_smiles, True) and once for (capped_smiles, False)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual([flag for _, flag in calls], [True, False])
+        # Reuse the inspection across the cap, stripping SVG on later copies.
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([flag for _, flag in calls], [True])
         self.assertTrue(all(l["inspection"]["svg"] is not None for l in res_dup["linkers"][:3]))
         self.assertTrue(all(l["inspection"]["svg"] is None for l in res_dup["linkers"][3:]))
         # Memoized dicts must not be aliased
@@ -355,9 +355,107 @@ class ExtractionTests(unittest.TestCase):
             inspect_fn=legacy_inspect,
             max_svg_render=2,
         )
-        self.assertEqual(legacy_calls, 2)
+        self.assertEqual(legacy_calls, 1)
         self.assertTrue(all(l["inspection"]["svg"] is not None for l in res_legacy["linkers"][:2]))
         self.assertTrue(all(l["inspection"]["svg"] is None for l in res_legacy["linkers"][2:]))
+
+    def test_memoizes_inspect_fn_by_capped_smiles_and_caps_svg_previews(self):
+        # 50 MOFs using 2 distinct known linkers -> with deduplicate=False, 50 linker records
+        rows = [
+            f"pcu+N101+{'E1' if i % 2 == 0 else 'E2'}"
+            for i in range(50)
+        ]
+        inspect_calls: list[tuple[str, str, bool]] = []
+
+        def counting_inspect(smi: str, name: str, *, include_svg: bool = True) -> dict:
+            inspect_calls.append((smi, name, include_svg))
+            return {
+                "name": name,
+                "smiles": smi,
+                "eligible": True,
+                "mw": 166.13,
+                "svg": f"<svg>{name}</svg>" if include_svg else None,
+            }
+
+        res = eb.extract_organic_linkers(
+            rows,
+            deduplicate=False,
+            cap_fn=stub_cap,
+            decode_fn=stub_decode,
+            inspect_fn=counting_inspect,
+            max_svg_render=36,
+        )
+        # Only 2 unique capped_smiles -> inspect_fn runs only twice despite 50 output linkers.
+        self.assertEqual(len(inspect_calls), 2)
+        self.assertEqual(res["summary"]["unique_linkers"], 50)
+        self.assertEqual(res["summary"]["zao_eligible_count"], 50)
+        self.assertEqual(res["summary"]["svg_preview_limit"], 36)
+        self.assertEqual(res["summary"]["svg_preview_count"], 36)
+
+        with_svg = [l for l in res["linkers"] if l["inspection"]["svg"] is not None]
+        without_svg = [l for l in res["linkers"] if l["inspection"]["svg"] is None]
+        self.assertEqual(len(with_svg), 36)
+        self.assertEqual(len(without_svg), 14)
+        self.assertEqual([l["index"] for l in with_svg], list(range(36)))
+        # Ensure per-linker inspection dicts are not aliased
+        self.assertIsNot(res["linkers"][0]["inspection"], res["linkers"][2]["inspection"])
+
+    def test_svg_preview_limit_skips_svg_for_novel_linkers_past_cap(self):
+        # 45 unique linkers via stub_cap returning unique SMILES per row
+        rows = [f"pcu+N101+[Lr]{'[C]' * (i + 1)}[Lr]" for i in range(45)]
+        svg_true_calls = 0
+        svg_false_calls = 0
+
+        def unique_decode(selfies_str: str) -> str:
+            return f"[Lr]{'C' * selfies_str.count('[C]')}[Lr]"
+
+        def counting_inspect(smi: str, name: str, *, include_svg: bool = True) -> dict:
+            nonlocal svg_true_calls, svg_false_calls
+            if include_svg:
+                svg_true_calls += 1
+            else:
+                svg_false_calls += 1
+            return {
+                "name": name,
+                "smiles": smi,
+                "eligible": True,
+                "mw": 150.0,
+                "svg": "<svg/>" if include_svg else None,
+            }
+
+        res = eb.extract_organic_linkers(
+            rows,
+            deduplicate=True,
+            cap_fn=stub_cap,
+            decode_fn=unique_decode,
+            inspect_fn=counting_inspect,
+            max_svg_render=36,
+        )
+        self.assertEqual(svg_true_calls, 36)
+        self.assertEqual(svg_false_calls, 9)
+        self.assertEqual(res["summary"]["zao_eligible_count"], 45)
+        self.assertEqual(res["summary"]["svg_preview_limit"], 36)
+        self.assertEqual(res["summary"]["svg_preview_count"], 36)
+        self.assertIsNotNone(res["linkers"][35]["inspection"]["svg"])
+        self.assertIsNone(res["linkers"][36]["inspection"]["svg"])
+
+    def test_legacy_two_arg_inspect_fn_still_respects_svg_preview_limit(self):
+        rows = [f"pcu+N101+[Lr]{'[C]' * (i + 1)}[Lr]" for i in range(5)]
+
+        def unique_decode(selfies_str: str) -> str:
+            return f"[Lr]{'C' * selfies_str.count('[C]')}[Lr]"
+
+        res = eb.extract_organic_linkers(
+            rows,
+            cap_fn=stub_cap,
+            decode_fn=unique_decode,
+            inspect_fn=lambda smi, name: {"eligible": True, "svg": f"<svg>{name}</svg>"},
+            max_svg_render=2,
+        )
+        self.assertEqual(res["summary"]["svg_preview_limit"], 2)
+        self.assertEqual(res["summary"]["svg_preview_count"], 2)
+        self.assertIsNotNone(res["linkers"][1]["inspection"]["svg"])
+        self.assertIsNone(res["linkers"][2]["inspection"]["svg"])
 
     def test_lazy_module_loaders_cache_find_spec_and_preserve_errors(self):
         eb._load_selfies.cache_clear()

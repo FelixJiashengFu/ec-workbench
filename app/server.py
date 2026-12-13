@@ -53,6 +53,7 @@ from .advisor import (
 from .csv_safety import sanitize_csv_row, unsanitize_csv_cell
 from .decimer import router as decimer_router
 from .egmof_bridge import (
+    DEFAULT_MAX_SVG_RENDER,
     CAPPING_MODES,
     DEFAULT_SUBPROCESS_TIMEOUT_SEC,
     DEMO_EGMOF_MOFS,
@@ -1357,7 +1358,7 @@ class EgmofConfigRequest(BaseModel):
 MAX_EGMOF_MOFS = 5000
 MAX_EGMOF_CIF_MOFS = 500
 MAX_EGMOF_NAME_LEN = 4096
-MAX_EGMOF_SVG_RENDER = 36
+MAX_EGMOF_SVG_RENDER = DEFAULT_MAX_SVG_RENDER
 
 
 class EgmofGenerateRequest(BaseModel):
@@ -1748,6 +1749,24 @@ def _write_egmof_linkers_csv(linkers: list[dict[str, Any]], csv_path: Path) -> N
                     ]
                 )
             )
+
+
+def _trim_egmof_payload(
+    extracted: dict[str, Any], *, svg_preview_limit: int = MAX_EGMOF_SVG_RENDER
+) -> dict[str, Any]:
+    """Trim EGMOF JSON payload after full CSV export: keep top source_mofs[:1] and SVG cap metadata."""
+    svg_count = 0
+    for item in extracted.get("linkers", []):
+        sources = item.get("source_mofs")
+        if isinstance(sources, list) and len(sources) > 1:
+            item["source_mofs"] = sources[:1]
+        insp = item.get("inspection")
+        if isinstance(insp, dict) and insp.get("svg"):
+            svg_count += 1
+    summary = extracted.setdefault("summary", {})
+    summary["svg_preview_limit"] = svg_preview_limit
+    summary["svg_preview_count"] = svg_count
+    return extracted
 
 
 # ---------------------------------------------------------------------------
@@ -3382,6 +3401,8 @@ def egmof_extract_linkers(req: EgmofExtractRequest):
         _write_egmof_linkers_csv(extracted["linkers"], out_csv)
         csv_name = out_csv.name
 
+    _trim_egmof_payload(extracted, svg_preview_limit=MAX_EGMOF_SVG_RENDER)
+
     return {
         "ok": True,
         "output_linkers_csv_name": csv_name,
@@ -3496,6 +3517,8 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     _write_egmof_linkers_csv(extracted["linkers"], linkers_csv)
                     linkers_csv_name = linkers_csv.name
 
+                _trim_egmof_payload(extracted, svg_preview_limit=MAX_EGMOF_SVG_RENDER)
+
                 _set_job_progress(job_id, "done", req.num_samples, req.num_samples, 100.0)
                 append_job_log(
                     job_id,
@@ -3510,7 +3533,6 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                         "mofs_count": len(mofs),
                         "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
                         "output_linkers_csv_name": linkers_csv_name,
-                        "raw_mofs": mofs,
                         **extracted,
                     },
                 )

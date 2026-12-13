@@ -23,7 +23,10 @@
     manualSystemRefreshPending: false,
     egmofStatus: null,
     egmofMofs: [],
+    egmofMofSelected: new Set(),
+    egmofMofPage: 1,
     egmofExtracted: null,
+    egmofLinkerPage: 1,
     egmofMofCsvName: null,
     lastSystem: null,
     lastSystemOk: null,
@@ -5136,13 +5139,76 @@
     )
   );
 
-  function renderEgmofMofs(mofs, metrics = null, mofCsvName = null) {
-    state.egmofMofs = mofs || [];
+  const EGMOF_PAGE_SIZE = 50;
+  const EGMOF_SVG_PREVIEW_LIMIT = 36;
+
+  function updateEgmofMofSelectAllUi() {
+    const headerCb = $("egmof-select-all-mofs");
+    if (!headerCb) return;
+    const total = state.egmofMofs.length;
+    const selCount = state.egmofMofs.filter((m, i) => state.egmofMofSelected.has(m.index ?? i)).length;
+    headerCb.checked = total > 0 && selCount === total;
+    headerCb.indeterminate = selCount > 0 && selCount < total;
+  }
+
+  function renderEgmofMofTablePage() {
+    const mofs = state.egmofMofs || [];
+    const total = mofs.length;
+    const totalPages = Math.max(1, Math.ceil(total / EGMOF_PAGE_SIZE));
+    state.egmofMofPage = Math.max(1, Math.min(state.egmofMofPage, totalPages));
+    const start = (state.egmofMofPage - 1) * EGMOF_PAGE_SIZE;
+    const slice = mofs.slice(start, start + EGMOF_PAGE_SIZE);
+
+    $("egmof-mof-tbody").innerHTML = slice
+      .map((m, offset) => {
+        const mofIdx = m.index ?? (start + offset);
+        const metals = [...(m.metal_sbus || []), ...(m.direct_edges || [])].join(", ") || "-";
+        const organics = (m.organic_labels || []).join(", ") || "-";
+        const wmseTxt = m.wmse === null || m.wmse === undefined ? "-" : Number(m.wmse).toFixed(4);
+        const predTxt = m.pred_value === null || m.pred_value === undefined ? "-" : Number(m.pred_value).toFixed(2);
+        const checked = state.egmofMofSelected.has(mofIdx) ? " checked" : "";
+        return `<tr>
+          <td><input type="checkbox" class="egmof-mof-check" data-mof-idx="${mofIdx}" data-filename="${escapeHtml(m.filename)}" aria-label="${escapeHtml(t("egmof.select_mof_aria", { name: m.filename }))}"${checked} /></td>
+          <td>${mofIdx + 1}</td>
+          <td class="mono-cell" title="${escapeHtml(m.filename)}">${escapeHtml(m.filename)}</td>
+          <td><code>${escapeHtml(m.topology || "-")}</code></td>
+          <td class="mono-cell">${escapeHtml(metals)}</td>
+          <td class="mono-cell">${escapeHtml(organics)}</td>
+          <td class="mono-cell">${wmseTxt}</td>
+          <td class="mono-cell">${predTxt}</td>
+        </tr>`;
+      })
+      .join("");
+
+    const bar = $("egmof-mof-pagination");
+    if (bar) {
+      bar.classList.toggle("hidden", total <= EGMOF_PAGE_SIZE);
+      $("egmof-mof-page-info").textContent = t("egmof.page_info", {
+        page: state.egmofMofPage,
+        pages: totalPages,
+        total,
+      });
+      $("btn-egmof-mof-prev").disabled = state.egmofMofPage <= 1;
+      $("btn-egmof-mof-next").disabled = state.egmofMofPage >= totalPages;
+    }
+    updateEgmofMofSelectAllUi();
+  }
+
+  function renderEgmofMofs(mofs, metrics = null, mofCsvName = null, { preserveSelection = false, resetPage = true } = {}) {
+    state.egmofMofs = (mofs || []).map((m, i) => (m.index === undefined ? { ...m, index: i } : m));
     state.lastEgmofMetrics = metrics;
     state.egmofMofCsvName = mofCsvName;
     if (!state.egmofMofs.length) {
+      state.egmofMofSelected.clear();
+      state.egmofMofPage = 1;
       $("egmof-mof-results").classList.add("hidden");
       return;
+    }
+    if (!preserveSelection) {
+      state.egmofMofSelected = new Set(state.egmofMofs.map((m, i) => m.index ?? i));
+    }
+    if (resetPage) {
+      state.egmofMofPage = 1;
     }
     $("egmof-mof-results").classList.remove("hidden");
 
@@ -5167,25 +5233,18 @@
       $("dl-egmof-mof-csv").classList.add("hidden");
     }
 
-    $("egmof-select-all-mofs").checked = true;
-    $("egmof-mof-tbody").innerHTML = state.egmofMofs
-      .map((m) => {
-        const metals = [...(m.metal_sbus || []), ...(m.direct_edges || [])].join(", ") || "-";
-        const organics = (m.organic_labels || []).join(", ") || "-";
-        const wmseTxt = m.wmse === null || m.wmse === undefined ? "-" : Number(m.wmse).toFixed(4);
-        const predTxt = m.pred_value === null || m.pred_value === undefined ? "-" : Number(m.pred_value).toFixed(2);
-        return `<tr>
-          <td><input type="checkbox" class="egmof-mof-check" data-filename="${escapeHtml(m.filename)}" aria-label="${escapeHtml(t("egmof.select_mof_aria", { name: m.filename }))}" checked /></td>
-          <td>${m.index + 1}</td>
-          <td class="mono-cell" title="${escapeHtml(m.filename)}">${escapeHtml(m.filename)}</td>
-          <td><code>${escapeHtml(m.topology || "-")}</code></td>
-          <td class="mono-cell">${escapeHtml(metals)}</td>
-          <td class="mono-cell">${escapeHtml(organics)}</td>
-          <td class="mono-cell">${wmseTxt}</td>
-          <td class="mono-cell">${predTxt}</td>
-        </tr>`;
-      })
-      .join("");
+    renderEgmofMofTablePage();
+  }
+
+  function egmofCapConfidenceBadge(item) {
+    if (item.cap_confidence === "high") {
+      return `<span class="badge badge-ok" title="${escapeHtml(t("egmof.cap_high_title"))}">${escapeHtml(t("egmof.cap_high"))}</span>`;
+    }
+    if (item.cap_confidence === "low" || item.cap_confidence === "unknown") {
+      const label = item.cap_confidence === "low" ? t("egmof.cap_low") : t("egmof.cap_unknown");
+      return `<span class="badge badge-warn" title="${escapeHtml(tx(item.cap_note || ""))}">${escapeHtml(label)}</span>`;
+    }
+    return "";
   }
 
   function getActiveEgmofLinkerPool() {
@@ -5234,80 +5293,15 @@
     updateEgmofLinkerSelectionUi({ announce });
   }
 
-  function renderEgmofExtraction(data, metrics = null, mofCsvName = null, { preserveSelection = false } = {}) {
-    state.egmofExtracted = data;
-    renderEgmofMofs(data.mofs || [], metrics, mofCsvName);
+  function renderEgmofLinkerTablePage() {
+    const linkers = state.egmofExtracted?.linkers || [];
+    const total = linkers.length;
+    const totalPages = Math.max(1, Math.ceil(total / EGMOF_PAGE_SIZE));
+    state.egmofLinkerPage = Math.max(1, Math.min(state.egmofLinkerPage, totalPages));
+    const start = (state.egmofLinkerPage - 1) * EGMOF_PAGE_SIZE;
+    const slice = linkers.slice(start, start + EGMOF_PAGE_SIZE);
 
-    const linkers = data.linkers || [];
-    if (!preserveSelection) {
-      state.egmofLinkerSelected = new Set(getActiveEgmofLinkerPool().map((item) => item.index));
-    }
-    const sum = data.summary || {};
-    $("egmof-linker-empty").classList.toggle("hidden", linkers.length > 0);
-    $("egmof-linker-results").classList.toggle("hidden", linkers.length === 0);
-
-    if (!linkers.length) {
-      if ((data.errors || []).length) {
-        showToast(t("egmof.toast_extract_err", { n: data.errors.length, err: tx(data.errors[0].error) }), "error");
-      }
-      return;
-    }
-
-    $("egmof-stat-mofs").textContent = String(sum.total_mofs ?? 0);
-    $("egmof-stat-linkers").textContent = String(sum.unique_linkers ?? 0);
-    $("egmof-stat-novel").textContent = `${sum.known_linkers ?? 0} / ${sum.novel_linkers ?? 0}`;
-    $("egmof-stat-eligible").textContent = `${sum.zao_eligible_count ?? 0} / ${sum.unique_linkers ?? 0}`;
-
-    if (data.output_linkers_csv_name) {
-      $("dl-egmof-linkers-csv").href = `/api/download/outputs/${encodeURIComponent(data.output_linkers_csv_name)}`;
-      $("dl-egmof-linkers-csv").classList.remove("hidden");
-    } else {
-      $("dl-egmof-linkers-csv").classList.add("hidden");
-    }
-
-    // Carboxylate caps are only exact for carboxylate metal nodes (see egmof_bridge.assess_cap_confidence).
-    const capConfidenceBadge = (item) => {
-      if (item.cap_confidence === "high") {
-        return `<span class="badge badge-ok" title="${escapeHtml(t("egmof.cap_high_title"))}">${escapeHtml(t("egmof.cap_high"))}</span>`;
-      }
-      if (item.cap_confidence === "low" || item.cap_confidence === "unknown") {
-        const label = item.cap_confidence === "low" ? t("egmof.cap_low") : t("egmof.cap_unknown");
-        return `<span class="badge badge-warn" title="${escapeHtml(tx(item.cap_note || ""))}">${escapeHtml(label)}</span>`;
-      }
-      return "";
-    };
-
-    $("egmof-linker-grid").innerHTML = linkers
-      .map((item) => {
-        const insp = item.inspection || {};
-        const svgHtml = renderMoleculeSvg(
-          insp.svg,
-          t("a11y.mol_structure", { name: item.linker_id }),
-          t("common.cannot_draw")
-        );
-        const srcBadge = item.is_novel
-          ? `<span class="badge badge-info">${escapeHtml(t("egmof.badge_novel"))}</span>`
-          : `<span class="badge badge-running">${escapeHtml(t("egmof.badge_known"))}</span>`;
-        const zaoBadge = insp.eligible
-          ? `<span class="badge badge-ok">${escapeHtml(t("egmof.badge_zao_ok"))}</span>`
-          : `<span class="badge badge-warn">${escapeHtml(tx(insp.reason || "") || t("egmof.badge_unverified"))}</span>`;
-        const metaParts = [`CN=${item.cn}`, `${item.caps_applied || ""}`];
-        if (insp.mw !== null && insp.mw !== undefined) metaParts.push(`MW ${insp.mw}`);
-        const wmseTxt = item.best_wmse !== null && item.best_wmse !== undefined ? `WMSE ${item.best_wmse.toFixed(3)}` : "";
-        const checked = state.egmofLinkerSelected.has(item.index) ? " checked" : "";
-        return `
-          <div class="mol-card has-select">
-            <label class="card-select-wrap"><input type="checkbox" class="egmof-linker-card-check" data-linker-idx="${item.index}" aria-label="${escapeHtml(t("egmof.select_linker_aria", { name: item.linker_id }))}"${checked} /></label>
-            <div class="mol-svg-box">${svgHtml}</div>
-            <div class="mol-title" title="${escapeHtml(item.linker_id)}">${escapeHtml(item.linker_id)} (${item.mof_count} MOF)</div>
-            <div class="mol-meta">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</div>
-            <div class="mol-meta">${escapeHtml(wmseTxt || item.capped_smiles)}</div>
-            <div style="display:flex;gap:4px;flex-wrap:wrap;">${srcBadge}${zaoBadge}${capConfidenceBadge(item)}</div>
-          </div>`;
-      })
-      .join("");
-
-    $("egmof-linker-tbody").innerHTML = linkers
+    $("egmof-linker-tbody").innerHTML = slice
       .map((item) => {
         const insp = item.inspection || {};
         const srcLabel = item.is_novel
@@ -5332,14 +5326,109 @@
           <td><strong>${escapeHtml(item.linker_id)}</strong></td>
           <td>${srcLabel}</td>
           <td>${item.cn}</td>
-          <td class="mono-cell">${escapeHtml(item.caps_applied || "-")} ${capConfidenceBadge(item)}</td>
+          <td class="mono-cell">${escapeHtml(item.caps_applied || "-")} ${egmofCapConfidenceBadge(item)}</td>
           ${renderSmilesCell(item.capped_smiles)}
           <td class="mono-cell" title="${escapeHtml(provTxt)}">${escapeHtml(provTxt)}</td>
           <td>${zaoLabel}</td>
         </tr>`;
       })
       .join("");
+
+    const bar = $("egmof-linker-pagination");
+    if (bar) {
+      bar.classList.toggle("hidden", total <= EGMOF_PAGE_SIZE);
+      $("egmof-linker-page-info").textContent = t("egmof.page_info", {
+        page: state.egmofLinkerPage,
+        pages: totalPages,
+        total,
+      });
+      $("btn-egmof-linker-prev").disabled = state.egmofLinkerPage <= 1;
+      $("btn-egmof-linker-next").disabled = state.egmofLinkerPage >= totalPages;
+    }
     syncEgmofLinkerCheckboxes({ announce: false });
+  }
+
+  function renderEgmofExtraction(data, metrics = null, mofCsvName = null, { preserveSelection = false, resetPage = true } = {}) {
+    state.egmofExtracted = data;
+    renderEgmofMofs(data.mofs || [], metrics, mofCsvName, { preserveSelection, resetPage });
+
+    const linkers = data.linkers || [];
+    if (!preserveSelection) {
+      state.egmofLinkerSelected = new Set(getActiveEgmofLinkerPool().map((item) => item.index));
+    }
+    if (resetPage) {
+      state.egmofLinkerPage = 1;
+    }
+    const sum = data.summary || {};
+    $("egmof-linker-empty").classList.toggle("hidden", linkers.length > 0);
+    $("egmof-linker-results").classList.toggle("hidden", linkers.length === 0);
+
+    if (!linkers.length) {
+      $("egmof-linker-preview-note")?.classList.add("hidden");
+      if ((data.errors || []).length) {
+        showToast(t("egmof.toast_extract_err", { n: data.errors.length, err: tx(data.errors[0].error) }), "error");
+      }
+      return;
+    }
+
+    $("egmof-stat-mofs").textContent = String(sum.total_mofs ?? 0);
+    $("egmof-stat-linkers").textContent = String(sum.unique_linkers ?? 0);
+    $("egmof-stat-novel").textContent = `${sum.known_linkers ?? 0} / ${sum.novel_linkers ?? 0}`;
+    $("egmof-stat-eligible").textContent = `${sum.zao_eligible_count ?? 0} / ${sum.unique_linkers ?? 0}`;
+
+    if (data.output_linkers_csv_name) {
+      $("dl-egmof-linkers-csv").href = `/api/download/outputs/${encodeURIComponent(data.output_linkers_csv_name)}`;
+      $("dl-egmof-linkers-csv").classList.remove("hidden");
+    } else {
+      $("dl-egmof-linkers-csv").classList.add("hidden");
+    }
+
+    const previewLimit = Math.max(1, Number(sum.svg_preview_limit) || EGMOF_SVG_PREVIEW_LIMIT);
+    const previewLinkers = linkers.slice(0, previewLimit);
+    const previewNoteEl = $("egmof-linker-preview-note");
+    const previewNoteTextEl = $("egmof-linker-preview-note-text");
+    if (previewNoteEl && previewNoteTextEl) {
+      const isCapped = linkers.length > previewLinkers.length;
+      previewNoteEl.classList.toggle("hidden", !isCapped);
+      if (isCapped) {
+        previewNoteTextEl.textContent = t("egmof.preview_cap_note", {
+          shown: previewLinkers.length,
+          total: linkers.length,
+        });
+      }
+    }
+
+    $("egmof-linker-grid").innerHTML = previewLinkers
+      .map((item) => {
+        const insp = item.inspection || {};
+        const svgHtml = renderMoleculeSvg(
+          insp.svg,
+          t("a11y.mol_structure", { name: item.linker_id }),
+          t("common.cannot_draw")
+        );
+        const srcBadge = item.is_novel
+          ? `<span class="badge badge-info">${escapeHtml(t("egmof.badge_novel"))}</span>`
+          : `<span class="badge badge-running">${escapeHtml(t("egmof.badge_known"))}</span>`;
+        const zaoBadge = insp.eligible
+          ? `<span class="badge badge-ok">${escapeHtml(t("egmof.badge_zao_ok"))}</span>`
+          : `<span class="badge badge-warn">${escapeHtml(tx(insp.reason || "") || t("egmof.badge_unverified"))}</span>`;
+        const metaParts = [`CN=${item.cn}`, `${item.caps_applied || ""}`];
+        if (insp.mw !== null && insp.mw !== undefined) metaParts.push(`MW ${insp.mw}`);
+        const wmseTxt = item.best_wmse !== null && item.best_wmse !== undefined ? `WMSE ${item.best_wmse.toFixed(3)}` : "";
+        const checked = state.egmofLinkerSelected.has(item.index) ? " checked" : "";
+        return `
+          <div class="mol-card has-select">
+            <label class="card-select-wrap"><input type="checkbox" class="egmof-linker-card-check" data-linker-idx="${item.index}" aria-label="${escapeHtml(t("egmof.select_linker_aria", { name: item.linker_id }))}"${checked} /></label>
+            <div class="mol-svg-box">${svgHtml}</div>
+            <div class="mol-title" title="${escapeHtml(item.linker_id)}">${escapeHtml(item.linker_id)} (${item.mof_count} MOF)</div>
+            <div class="mol-meta">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</div>
+            <div class="mol-meta">${escapeHtml(wmseTxt || item.capped_smiles)}</div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">${srcBadge}${zaoBadge}${egmofCapConfidenceBadge(item)}</div>
+          </div>`;
+      })
+      .join("");
+
+    renderEgmofLinkerTablePage();
   }
 
   async function runExtractLinkers(metrics = null, mofCsvName = null) {
@@ -5455,11 +5544,57 @@
     }
   });
 
+  $("egmof-mof-tbody").addEventListener("change", (e) => {
+    const cb = e.target.closest(".egmof-mof-check");
+    if (!cb) return;
+    const idx = Number(cb.dataset.mofIdx);
+    if (cb.checked) state.egmofMofSelected.add(idx);
+    else state.egmofMofSelected.delete(idx);
+    updateEgmofMofSelectAllUi();
+  });
+
   $("egmof-select-all-mofs").addEventListener("change", (e) => {
     const checked = e.target.checked;
+    if (checked) {
+      state.egmofMofSelected = new Set(state.egmofMofs.map((m, i) => m.index ?? i));
+    } else {
+      state.egmofMofSelected.clear();
+    }
     document.querySelectorAll(".egmof-mof-check").forEach((cb) => {
       cb.checked = checked;
     });
+    updateEgmofMofSelectAllUi();
+  });
+
+  $("btn-egmof-mof-prev")?.addEventListener("click", () => {
+    if (state.egmofMofPage > 1) {
+      state.egmofMofPage -= 1;
+      renderEgmofMofTablePage();
+    }
+  });
+
+  $("btn-egmof-mof-next")?.addEventListener("click", () => {
+    const totalPages = Math.max(1, Math.ceil(state.egmofMofs.length / EGMOF_PAGE_SIZE));
+    if (state.egmofMofPage < totalPages) {
+      state.egmofMofPage += 1;
+      renderEgmofMofTablePage();
+    }
+  });
+
+  $("btn-egmof-linker-prev")?.addEventListener("click", () => {
+    if (state.egmofLinkerPage > 1) {
+      state.egmofLinkerPage -= 1;
+      renderEgmofLinkerTablePage();
+    }
+  });
+
+  $("btn-egmof-linker-next")?.addEventListener("click", () => {
+    const total = state.egmofExtracted?.linkers?.length || 0;
+    const totalPages = Math.max(1, Math.ceil(total / EGMOF_PAGE_SIZE));
+    if (state.egmofLinkerPage < totalPages) {
+      state.egmofLinkerPage += 1;
+      renderEgmofLinkerTablePage();
+    }
   });
 
   // Cancellable EGMOF subprocess jobs: POST /api/jobs/{id}/cancel kills the whole process tree.
@@ -5490,7 +5625,7 @@
       onDone: (res) => {
         setControlBusy(btn, false);
         state.lastEgmofGenStatus = "done";
-        $("egmof-mof-input").value = formatMofTextarea(res.raw_mofs || []);
+        $("egmof-mof-input").value = formatMofTextarea(res.raw_mofs || res.mofs || []);
         renderEgmofExtraction(res, res.metrics || null, res.mof_csv_name || null);
         showToast(
           t("egmof.toast_gen_done", {
@@ -5579,9 +5714,10 @@
   });
 
   $("btn-egmof-build-cif").addEventListener("click", async () => {
-    const selected = Array.from(document.querySelectorAll(".egmof-mof-check:checked")).map(
-      (cb) => cb.getAttribute("data-filename")
-    ).filter(Boolean);
+    const selected = state.egmofMofs
+      .filter((m, i) => state.egmofMofSelected.has(m.index ?? i))
+      .map((m) => m.filename)
+      .filter(Boolean);
     if (!selected.length) {
       showToast(t("egmof.toast_need_cif_sel"), "error");
       return;
@@ -5868,9 +6004,18 @@
     const cb = e.target.closest(".egmof-linker-card-check, .egmof-linker-check");
     if (!cb || cb.disabled) return;
     const idx = Number(cb.dataset.linkerIdx);
-    if (cb.checked) state.egmofLinkerSelected.add(idx);
+    const checked = cb.checked;
+    if (checked) state.egmofLinkerSelected.add(idx);
     else state.egmofLinkerSelected.delete(idx);
-    syncEgmofLinkerCheckboxes();
+    const idxStr = String(idx);
+    document
+      .querySelectorAll(
+        `.egmof-linker-card-check[data-linker-idx="${idxStr}"], .egmof-linker-check[data-linker-idx="${idxStr}"]`
+      )
+      .forEach((el) => {
+        if (el !== cb) el.checked = checked;
+      });
+    updateEgmofLinkerSelectionUi();
   }
 
   $("egmof-linker-grid").addEventListener("change", handleEgmofLinkerCheckChange);
@@ -7717,12 +7862,9 @@
       if (replay.opt_engine) $("egmof-cif-opt").value = String(replay.opt_engine);
       if (replay.timeout_sec !== undefined) $("egmof-timeout").value = String(replay.timeout_sec);
       if (Array.isArray(replay.mof_names) && replay.mof_names.length) {
-        const mofs = replay.mof_names.map((filename) => ({ filename, wmse: null, pred_value: null }));
+        const mofs = replay.mof_names.map((filename, index) => ({ index, filename, wmse: null, pred_value: null }));
         $("egmof-mof-input").value = formatMofTextarea(mofs);
         renderEgmofMofs(mofs, null, null);
-        document.querySelectorAll(".egmof-mof-check").forEach((cb) => {
-          cb.checked = true;
-        });
       }
       showToast(t(autoRun ? "history.toast_rerun" : "history.toast_loaded", { panel: panelName }));
       if (autoRun && Array.isArray(replay.mof_names) && replay.mof_names.length) {
@@ -7943,9 +8085,15 @@
     } else if (panelId === "panel-egmof") {
       if (state.egmofStatus) renderEgmofStatus(state.egmofStatus);
       if (state.egmofExtracted) {
-        renderEgmofExtraction(state.egmofExtracted, state.lastEgmofMetrics, state.egmofMofCsvName, { preserveSelection: true });
+        renderEgmofExtraction(state.egmofExtracted, state.lastEgmofMetrics, state.egmofMofCsvName, {
+          preserveSelection: true,
+          resetPage: false,
+        });
       } else if (state.egmofMofs.length) {
-        renderEgmofMofs(state.egmofMofs, state.lastEgmofMetrics, state.egmofMofCsvName);
+        renderEgmofMofs(state.egmofMofs, state.lastEgmofMetrics, state.egmofMofCsvName, {
+          preserveSelection: true,
+          resetPage: false,
+        });
       }
     } else if (panelId === "panel-search") {
       if (state.libraries) renderLibraryDropdowns();
