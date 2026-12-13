@@ -361,6 +361,170 @@ class NumericTests(unittest.TestCase):
         spread = sim.pick_spread(self.U, picks)
         self.assertGreater(spread["min_distance"], 0.5)
 
+    def test_top_k_indices_parity_ties_exclude_and_nans(self):
+        np = self.np
+
+        def ref_top_k(scores, k: int, exclude: set[int] | None = None) -> list[int]:
+            exc = exclude or set()
+            k = max(int(k), 0)
+            if k == 0:
+                return []
+            order = np.argsort(-np.asarray(scores, dtype=np.float32), kind="stable")
+            out: list[int] = []
+            for idx in order:
+                i = int(idx)
+                if i in exc:
+                    continue
+                out.append(i)
+                if len(out) >= k:
+                    break
+            return out
+
+        # Ties straddling the threshold, with and without out-of-range exclude indices
+        tied = np.array([0.5, 0.9, 0.5, 0.9, 0.5, 0.5, 0.1, -0.0, 0.0], dtype=np.float32)
+        for k in range(-1, len(tied) + 3):
+            for exc in (None, set(), {1}, {0, 2, 3}, {-5, 2, 999}):
+                self.assertEqual(
+                    sim.top_k_indices(tied, k, exclude=exc),
+                    ref_top_k(tied, k, exclude=exc),
+                    f"mismatch for k={k}, exclude={exc}",
+                )
+
+        # NaN scores (below threshold, at threshold, and all-NaN) and +/-inf
+        nan_cases = [
+            np.array([0.8, np.nan, 0.5, 0.5, np.nan, 0.2], dtype=np.float32),
+            np.array([np.nan, np.nan, 0.3, np.nan], dtype=np.float32),
+            np.array([np.nan, np.nan, np.nan], dtype=np.float32),
+            np.array([np.inf, 1.0, np.inf, -np.inf, np.nan, -np.inf], dtype=np.float32),
+            np.array([], dtype=np.float32),
+        ]
+        for arr in nan_cases:
+            for k in (0, 1, 2, 4, 10):
+                for exc in (None, {0}, {0, 2, 99}):
+                    self.assertEqual(
+                        sim.top_k_indices(arr, k, exclude=exc),
+                        ref_top_k(arr, k, exclude=exc),
+                    )
+
+        # Randomized quantized scores (heavy ties) with random exclude sets
+        rng = np.random.default_rng(2026)
+        quant = rng.integers(-5, 6, size=250).astype(np.float32) / np.float32(5.0)
+        exc_rand = set(rng.integers(-10, 260, size=30).tolist())
+        for k in (1, 5, 20, 50, 220, 300):
+            self.assertEqual(
+                sim.top_k_indices(quant, k, exclude=exc_rand),
+                ref_top_k(quant, k, exclude=exc_rand),
+            )
+
+    def test_kmeans_plus_plus_duplicate_rows_and_optional_sq_norms(self):
+        np = self.np
+        # Duplicate rows force ||x||^2 - 2 x.c + ||c||^2 cancellation near 0.0
+        base = sim.normalize_rows(np.array([[1.0, 2.0, 3.0, 4.0], [-1.0, 0.5, -2.0, 1.0]], dtype=np.float32))
+        dups = np.vstack([np.repeat(base[:1], 10, axis=0), np.repeat(base[1:], 10, axis=0)])
+        c1 = sim._kmeans_plus_plus(dups, 4, np.random.default_rng(11))
+        sq = np.einsum("ij,ij->i", dups, dups)
+        c2 = sim._kmeans_plus_plus(dups, 4, np.random.default_rng(11), sq_norms=sq)
+        self.assertEqual(c1.dtype, np.float32)
+        self.assertTrue(np.array_equal(c1, c2))
+        self.assertTrue(np.isfinite(c1).all())
+
+    def test_lloyd_empty_cluster_and_reference_parity(self):
+        import warnings
+
+        np = self.np
+        # Place cluster 2 far from all points so it stays empty
+        far_center = np.full((1, self.U.shape[1]), 100.0, dtype=np.float32)
+        init_centers = np.vstack([self.U[0:1], self.U[20:21], far_center]).astype(np.float32)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            labels, centers, inertia = sim._lloyd(self.U, init_centers.copy(), max_iter=20)
+        self.assertEqual(caught, [])
+        self.assertEqual(centers.dtype, np.float32)
+        self.assertTrue(np.array_equal(centers[2], far_center[0]))
+        self.assertNotIn(2, labels.tolist())
+        self.assertTrue(np.isfinite(inertia))
+        self.assertGreaterEqual(inertia, 0.0)
+
+        # Reference Lloyd parity (including max_iter=0 and max_iter=1 non-converged)
+        for max_iter in (0, 1, 20):
+            c_ref = init_centers.copy()
+            lbl_ref = np.zeros(self.U.shape[0], dtype=np.int32)
+            sq_ref = np.sum(self.U ** 2, axis=1, keepdims=True)
+            for _ in range(max_iter):
+                dist_ref = sq_ref - 2.0 * (self.U @ c_ref.T) + np.sum(c_ref ** 2, axis=1)[None, :]
+                new_lbl = np.argmin(dist_ref, axis=1).astype(np.int32)
+                if np.array_equal(new_lbl, lbl_ref):
+                    lbl_ref = new_lbl
+                    break
+                lbl_ref = new_lbl
+                for j in range(c_ref.shape[0]):
+                    members = self.U[lbl_ref == j]
+                    if members.shape[0]:
+                        c_ref[j] = members.mean(axis=0)
+            dist_ref = sq_ref - 2.0 * (self.U @ c_ref.T) + np.sum(c_ref ** 2, axis=1)[None, :]
+            inertia_ref = float(np.maximum(np.min(dist_ref, axis=1), 0.0).sum())
+
+            lbl_got, c_got, inertia_got = sim._lloyd(self.U, init_centers.copy(), max_iter=max_iter)
+            self.assertTrue(np.array_equal(lbl_got, lbl_ref))
+            self.assertTrue(np.allclose(c_got, c_ref, atol=1e-5))
+            self.assertAlmostEqual(inertia_got, inertia_ref, places=4)
+
+    def test_cluster_representatives_parity_and_empty_cluster(self):
+        np = self.np
+        rng = np.random.default_rng(77)
+        mat = sim.normalize_rows(rng.standard_normal((120, 64), dtype=np.float32))
+        labels = rng.integers(0, 4, size=120, dtype=np.int32)
+        # Leave cluster 4 empty in labels
+        centers = sim.normalize_rows(rng.standard_normal((5, 64), dtype=np.float32))
+
+        expected: dict[int, int] = {}
+        for j in range(centers.shape[0]):
+            members = np.flatnonzero(labels == j)
+            if members.size == 0:
+                continue
+            d = np.sum((mat[members] - centers[j]) ** 2, axis=1)
+            expected[j] = int(members[int(np.argmin(d))])
+
+        actual = sim.cluster_representatives(mat, labels, centers)
+        self.assertEqual(actual, expected)
+        self.assertNotIn(4, actual)
+
+    def test_maxmin_pick_parity_and_determinism(self):
+        np = self.np
+        rng = np.random.default_rng(314)
+        mat = sim.normalize_rows(rng.standard_normal((80, 48), dtype=np.float32))
+
+        def ref_maxmin(m, n_pick: int, seed_index: int | None = None) -> list[int]:
+            n = int(m.shape[0])
+            n_pick = max(1, min(int(n_pick), n))
+            if seed_index is None:
+                centroid = m.mean(axis=0)
+                first = int(np.argmax(np.sum((m - centroid) ** 2, axis=1)))
+            else:
+                first = int(seed_index) % n
+            picked = [first]
+            nearest = np.clip(1.0 - (m @ m[first]), 0.0, 2.0)
+            nearest[first] = -1.0
+            while len(picked) < n_pick:
+                nxt = int(np.argmax(nearest))
+                if nearest[nxt] < 0:
+                    break
+                picked.append(nxt)
+                nearest = np.minimum(nearest, np.clip(1.0 - (m @ m[nxt]), 0.0, 2.0))
+                nearest[nxt] = -1.0
+            return picked
+
+        for seed_idx in (None, 0, 17):
+            for n_pick in (1, 10, 80, 120):
+                got = sim.maxmin_pick(mat, n_pick, seed_index=seed_idx)
+                exp = ref_maxmin(mat, n_pick, seed_index=seed_idx)
+                self.assertEqual(got, exp, f"mismatch for seed_index={seed_idx}, n_pick={n_pick}")
+                self.assertEqual(got, sim.maxmin_pick(mat, n_pick, seed_index=seed_idx))
+
+        with self.assertRaises(sim.LibraryError):
+            sim.maxmin_pick(np.zeros((0, 4), dtype=np.float32), 1)
+
     def test_pca_shapes(self):
         coords, ratio = sim.pca_2d(self.U)
         self.assertEqual(len(coords), 60)
