@@ -256,6 +256,29 @@ class TargetInferenceTests(unittest.TestCase):
         self.assertEqual(with_nans["non_empty_count"], 15)
         self.assertEqual(with_nans["unique_count"], 3)
 
+    def test_csv_target_profiles_respects_max_rows_cap(self):
+        # 6,000 rows: first 5,000 are numeric, trailing rows have non-numeric text
+        rows = [{"smiles": "CCO", "y": f"{i * 0.1:.2f}"} for i in range(5200)]
+        rows.extend({"smiles": "CCO", "y": "text_after_cap"} for _ in range(800))
+
+        # Default cap (5000) scans at most 5000 rows
+        default_prof = infer_csv_target_profiles(rows, ["y"])["y"]
+        self.assertEqual(default_prof["non_empty_count"], 5000)
+        self.assertEqual(default_prof["inferred_task"], "regression")
+
+        # Explicit smaller cap
+        small_prof = infer_csv_target_profiles(rows, ["y"], max_rows=25)["y"]
+        self.assertEqual(small_prof["non_empty_count"], 25)
+
+        # max_rows=None scans all rows
+        full_prof = infer_csv_target_profiles(rows, ["y"], max_rows=None)["y"]
+        self.assertEqual(full_prof["non_empty_count"], 6000)
+        self.assertEqual(full_prof["inferred_task"], "classification")
+
+        # max_rows=0 yields empty profile
+        zero_prof = infer_csv_target_profiles(rows, ["y"], max_rows=0)["y"]
+        self.assertEqual(zero_prof["non_empty_count"], 0)
+
 
 class ClusterRecommendationTests(unittest.TestCase):
     def test_small_library_scales_down(self):

@@ -131,6 +131,22 @@ class CliAndParsingTests(unittest.TestCase):
         rows = eb.parse_egmof_csv("pcu+N101+E1\n# comment\nfcu+N107+E104\n")
         self.assertEqual([r["filename"] for r in rows], ["pcu+N101+E1", "fcu+N107+E104"])
 
+    def test_parse_egmof_csv_respects_max_rows(self):
+        header_csv = "filename,wmse,pred_value\n" + "\n".join(
+            f"pcu+N101+E{i},0.1,{20 + i}" for i in range(10)
+        )
+        self.assertEqual(len(eb.parse_egmof_csv(header_csv, max_rows=3)), 3)
+        self.assertEqual(eb.parse_egmof_csv(header_csv, max_rows=0), [])
+
+        plain_lines = "\n".join(f"pcu+N101+E{i}" for i in range(10))
+        self.assertEqual(len(eb.parse_egmof_csv(plain_lines, max_rows=4)), 4)
+
+        with tempfile.TemporaryDirectory(prefix="zao-egmof-csv-") as td:
+            p = Path(td) / "mofs.csv"
+            p.write_text(header_csv, encoding="utf-8")
+            capped = eb.parse_egmof_csv(p, max_rows=2)
+            self.assertEqual([r["filename"] for r in capped], ["pcu+N101+E0", "pcu+N101+E1"])
+
     def test_parse_stdout_metrics(self):
         out = (
             "[TIME] Model loading              : 0.512 s\n"
@@ -268,6 +284,80 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual([l["capped_smiles"] for l in second["linkers"]], ["BBB", "BBB"])
         # Ensure records for repeated MOFs are distinct dicts and not aliased to each other
         self.assertIsNot(first["linkers"][0], first["linkers"][1])
+
+    def test_memoizes_inspect_fn_and_caps_svg_rendering(self):
+        # 50 distinct known edges from catalog to exceed default max_svg_render=36
+        cat = eb.load_bb_catalog()
+        edge_ids = sorted(k for k in cat["organic_bbs"] if k.startswith("E"))[:50]
+        self.assertEqual(len(edge_ids), 50)
+        distinct_mofs = [f"pcu+N101+{eid}" for eid in edge_ids]
+
+        calls: list[tuple[str, bool]] = []
+
+        def tracking_inspect(smi: str, name: str, render_svg: bool = True) -> dict:
+            calls.append((smi, render_svg))
+            return {
+                "name": name,
+                "smiles": smi,
+                "eligible": True,
+                "svg": f"<svg>{name}</svg>" if render_svg else None,
+            }
+
+        # Default cap is 36
+        res = eb.extract_organic_linkers(
+            distinct_mofs,
+            cap_fn=lambda s, m: {"capped_smiles": s, "cn": 2, "caps_applied": "2× -COOH"},
+            decode_fn=stub_decode,
+            inspect_fn=tracking_inspect,
+        )
+        self.assertEqual(len(res["linkers"]), 50)
+        svg_rendered = [l for l in res["linkers"] if l["inspection"]["svg"] is not None]
+        svg_skipped = [l for l in res["linkers"] if l["inspection"]["svg"] is None]
+        self.assertEqual(len(svg_rendered), eb.DEFAULT_MAX_SVG_RENDER)
+        self.assertEqual(len(svg_skipped), 50 - eb.DEFAULT_MAX_SVG_RENDER)
+        self.assertEqual(res["summary"]["zao_eligible_count"], 50)
+        self.assertEqual(sum(1 for _, flag in calls if flag), eb.DEFAULT_MAX_SVG_RENDER)
+        self.assertEqual(sum(1 for _, flag in calls if not flag), 50 - eb.DEFAULT_MAX_SVG_RENDER)
+
+        # Memoization by (capped_smiles, render_svg) when deduplicate=False
+        calls.clear()
+        repeated_mofs = ["pcu+N101+E1"] * 10
+        res_dup = eb.extract_organic_linkers(
+            repeated_mofs,
+            deduplicate=False,
+            cap_fn=stub_cap,
+            decode_fn=stub_decode,
+            inspect_fn=tracking_inspect,
+            max_svg_render=3,
+        )
+        self.assertEqual(len(res_dup["linkers"]), 10)
+        # Only 2 inspect calls: once for (capped_smiles, True) and once for (capped_smiles, False)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([flag for _, flag in calls], [True, False])
+        self.assertTrue(all(l["inspection"]["svg"] is not None for l in res_dup["linkers"][:3]))
+        self.assertTrue(all(l["inspection"]["svg"] is None for l in res_dup["linkers"][3:]))
+        # Memoized dicts must not be aliased
+        self.assertIsNot(res_dup["linkers"][0]["inspection"], res_dup["linkers"][1]["inspection"])
+
+        # Backward compatibility with legacy 2-argument inspect_fn(smi, name)
+        legacy_calls = 0
+
+        def legacy_inspect(smi: str, name: str) -> dict:
+            nonlocal legacy_calls
+            legacy_calls += 1
+            return {"eligible": True, "svg": f"<svg>{name}</svg>"}
+
+        res_legacy = eb.extract_organic_linkers(
+            repeated_mofs,
+            deduplicate=False,
+            cap_fn=stub_cap,
+            decode_fn=stub_decode,
+            inspect_fn=legacy_inspect,
+            max_svg_render=2,
+        )
+        self.assertEqual(legacy_calls, 2)
+        self.assertTrue(all(l["inspection"]["svg"] is not None for l in res_legacy["linkers"][:2]))
+        self.assertTrue(all(l["inspection"]["svg"] is None for l in res_legacy["linkers"][2:]))
 
     def test_lazy_module_loaders_cache_find_spec_and_preserve_errors(self):
         eb._load_selfies.cache_clear()
