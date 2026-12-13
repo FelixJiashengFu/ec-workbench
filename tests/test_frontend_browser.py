@@ -16,6 +16,7 @@ except ImportError:
 
 
 STATIC = Path(__file__).resolve().parents[1] / "app" / "static"
+ARCH_2D_HTML = Path(__file__).resolve().parents[1] / "docs" / "architecture" / "zao_architecture_2d.html"
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
@@ -694,6 +695,137 @@ class FrontendBrowserTests(unittest.TestCase):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
+
+    def test_reduced_motion_disables_workbench_infinite_animations(self):
+        self.queue = {
+            "running": {
+                "job_id": "fifo",
+                "kind": "encode",
+                "label": "FIFO task",
+                "job_status": "running",
+                "progress": {},
+                "running_sec": 3,
+            },
+            "queued": [],
+            "background": [],
+            "total": 1,
+            "active_total": 1,
+        }
+
+        def measure_animations(page):
+            page.locator("#tab-btn-history").click()
+            expect(page.locator("#queue-now-fill")).to_have_class(re.compile(r"\bindeterminate\b"))
+            return page.evaluate("""() => {
+                const loading = document.getElementById('history-loading');
+                loading.classList.remove('hidden');
+                const spinner = loading.querySelector('.btn-spinner');
+                const fill = document.getElementById('queue-now-fill');
+                const dot = document.querySelector('.queue-now .qn-dot');
+                const sStyle = getComputedStyle(spinner);
+                const fStyle = getComputedStyle(fill);
+                const dStyle = getComputedStyle(dot);
+                return {
+                    spinnerAnim: sStyle.animationName,
+                    spinnerBorderWidth: sStyle.borderTopWidth,
+                    fillAnim: fStyle.animationName,
+                    fillWidthPx: fill.getBoundingClientRect().width,
+                    dotAnim: dStyle.animationName,
+                    dotWidth: dStyle.width,
+                };
+            }""")
+
+        # Default motion preference preserves existing animations.
+        default_metrics = measure_animations(self.page)
+        self.assertEqual(default_metrics["spinnerAnim"], "zao-spin")
+        self.assertEqual(default_metrics["fillAnim"], "job-progress-slide")
+        self.assertEqual(default_metrics["dotAnim"], "pulse")
+
+        # Reduced motion disables all three workbench infinite animations while keeping static indicators visible.
+        rm_context = self.browser.new_context(reduced_motion="reduce")
+        self.addCleanup(rm_context.close)
+        rm_context.add_init_script("localStorage.setItem('zao-lang', 'en')")
+        rm_page = rm_context.new_page()
+        rm_page.set_default_timeout(5000)
+        rm_errors = []
+        rm_page.on("pageerror", lambda error: rm_errors.append(str(error)))
+        rm_page.route("http://workbench.test/**", self.route)
+        rm_page.goto("http://workbench.test/")
+        expect(rm_page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        reduced_metrics = measure_animations(rm_page)
+        self.assertEqual(rm_errors, [])
+        self.assertEqual(reduced_metrics["spinnerAnim"], "none")
+        self.assertEqual(reduced_metrics["spinnerBorderWidth"], "2px")
+        self.assertEqual(reduced_metrics["fillAnim"], "none")
+        self.assertGreater(reduced_metrics["fillWidthPx"], 0)
+        self.assertEqual(reduced_metrics["dotAnim"], "none")
+        self.assertEqual(reduced_metrics["dotWidth"], "8px")
+
+    def test_reduced_motion_pauses_2d_architecture_flow_and_allows_manual_resume(self):
+        # Under prefers-reduced-motion: reduce, diagram starts paused and toggle reports aria-pressed="true".
+        rm_context = self.browser.new_context(reduced_motion="reduce")
+        self.addCleanup(rm_context.close)
+        rm_page = rm_context.new_page()
+        rm_page.set_default_timeout(5000)
+        rm_errors = []
+        rm_page.on("pageerror", lambda error: rm_errors.append(str(error)))
+        rm_page.goto(f"{ARCH_2D_HTML.as_uri()}?lang=en")
+
+        toggle = rm_page.locator("#toggle-flow")
+        svg = rm_page.locator("#arch-svg")
+        expect(toggle).to_have_attribute("aria-pressed", "true")
+        expect(svg).to_have_class(re.compile(r"\bflow-paused\b"))
+
+        initial = rm_page.evaluate("""() => ({
+            edgePlayState: getComputedStyle(document.querySelector('.flow-edge')).animationPlayState,
+            zoomTransition: getComputedStyle(document.querySelector('.zoom-wrap')).transitionProperty,
+            nodeTransition: getComputedStyle(document.querySelector('.node-group')).transitionProperty,
+        })""")
+        self.assertEqual(initial["edgePlayState"], "paused")
+        self.assertEqual(initial["zoomTransition"], "none")
+        self.assertEqual(initial["nodeTransition"], "none")
+
+        # Explicit user click resumes edge flow even under reduced motion.
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        expect(svg).to_have_class(re.compile(r"\bflow-force-run\b"))
+        resumed_state = rm_page.evaluate(
+            "() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"
+        )
+        self.assertEqual(resumed_state, "running")
+
+        # Clicking again pauses it back.
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-pressed", "true")
+        expect(svg).to_have_class(re.compile(r"\bflow-paused\b"))
+        repaused_state = rm_page.evaluate(
+            "() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"
+        )
+        self.assertEqual(repaused_state, "paused")
+        self.assertEqual(rm_errors, [])
+
+        # Under no-preference, flow runs by default and auto-pauses if reduced motion turns on.
+        normal_context = self.browser.new_context(reduced_motion="no-preference")
+        self.addCleanup(normal_context.close)
+        normal_page = normal_context.new_page()
+        normal_page.set_default_timeout(5000)
+        normal_page.goto(f"{ARCH_2D_HTML.as_uri()}?lang=en")
+
+        normal_toggle = normal_page.locator("#toggle-flow")
+        normal_svg = normal_page.locator("#arch-svg")
+        expect(normal_toggle).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(
+            normal_page.evaluate("() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"),
+            "running",
+        )
+
+        normal_page.emulate_media(reduced_motion="reduce")
+        expect(normal_toggle).to_have_attribute("aria-pressed", "true")
+        expect(normal_svg).to_have_class(re.compile(r"\bflow-paused\b"))
+        self.assertEqual(
+            normal_page.evaluate("() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"),
+            "paused",
+        )
 
 
 if __name__ == "__main__":

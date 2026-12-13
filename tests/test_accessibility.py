@@ -27,6 +27,7 @@ STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
 THEORY_JS = STATIC / "theory.js"
 THEORY_EN_JS = STATIC / "theory_en.js"
+ARCH_2D_HTML = ROOT / "docs" / "architecture" / "zao_architecture_2d.html"
 
 
 def _load_annotate_svg_label():
@@ -311,6 +312,64 @@ class ContrastTokenRegressionTests(unittest.TestCase):
             self.assertIsNotNone(m, f"Missing {token} hex value in :root")
             ratio = _contrast_ratio(_parse_rgb_or_hex(m.group(1))[:3], surface)
             self.assertGreaterEqual(ratio, 4.5, f"light {token} on --bridge-accent-bg: {ratio:.2f}")
+
+
+def _extract_media_block(css: str, query: str) -> str:
+    """Extract the full body of a @media (...) { ... } block, handling nested braces."""
+    marker = f"@media ({query})"
+    start = css.find(marker)
+    if start == -1:
+        raise AssertionError(f"Missing {marker} block")
+    brace_open = css.find("{", start)
+    depth = 0
+    for idx in range(brace_open, len(css)):
+        ch = css[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return css[brace_open + 1 : idx]
+    raise AssertionError(f"Unclosed {marker} block")
+
+
+class ReducedMotionRegressionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.styles_css = STYLES_CSS.read_text(encoding="utf-8")
+        cls.glass_css = GLASS_CSS.read_text(encoding="utf-8")
+        cls.arch_2d_html = ARCH_2D_HTML.read_text(encoding="utf-8")
+
+    def test_styles_css_disables_btn_spinner_under_reduced_motion(self):
+        block = _extract_media_block(self.styles_css, "prefers-reduced-motion: reduce")
+        self.assertRegex(
+            block,
+            r"\.btn-spinner[^{]*\{[^}]*animation:\s*none\s*;",
+            "styles.css reduced-motion block must disable .btn-spinner animation",
+        )
+
+    def test_glass_css_disables_progress_and_queue_dot_under_reduced_motion(self):
+        block = _extract_media_block(self.glass_css, "prefers-reduced-motion: reduce")
+        for selector in (
+            r"\.queue-progress\.active::after",
+            r"\.queue-pill\.busy\s+\.q-dot",
+            r"\.job-progress-fill\.indeterminate",
+            r"\.queue-now\s+\.qn-dot",
+        ):
+            self.assertRegex(
+                block,
+                rf"{selector}[^{{]*\{{[^}}]*animation:\s*none\s*;",
+                f"glass.css reduced-motion block must disable {selector}",
+            )
+
+    def test_arch_2d_html_pauses_flow_edges_and_syncs_toggle_under_reduced_motion(self):
+        block = _extract_media_block(self.arch_2d_html, "prefers-reduced-motion: reduce")
+        self.assertRegex(block, r"\.flow-edge\s*\{[^}]*animation-play-state:\s*paused\s*;")
+        self.assertRegex(block, r"\.flow-force-run\s+\.flow-edge\s*\{[^}]*animation-play-state:\s*running\s*;")
+        self.assertRegex(block, r"\.zoom-wrap[^{]*\{[^}]*transition:\s*none\s*;")
+        self.assertRegex(block, r"\.node-group[^{]*\{[^}]*transition:\s*none\s*;")
+        self.assertIn('window.matchMedia("(prefers-reduced-motion: reduce)")', self.arch_2d_html)
+        self.assertIn('addEventListener("change"', self.arch_2d_html)
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run computed-style contrast regressions")
