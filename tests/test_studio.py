@@ -6,11 +6,47 @@ import importlib.util
 import io
 import math
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
 HAS_STUDIO = all(importlib.util.find_spec(p) is not None for p in ("fastapi", "multipart", "rdkit"))
 ASPIRIN = "CC(=O)Oc1ccccc1C(=O)O"
+
+
+class StudioWorkerModuleTests(unittest.TestCase):
+    def test_worker_module_has_no_web_framework_imports(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import app.studio_worker, sys; assert 'fastapi' not in sys.modules and 'pydantic' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_binary_framing_round_trip_and_eof_handling(self):
+        from app import studio_worker
+
+        binary_payload = b"\x00\x01\r\n$$$$\n\xff" + (b"A" * 1024)
+        req_buf = io.BytesIO()
+        studio_worker.write_request(req_buf, ".sdf", binary_payload)
+        req_buf.seek(0)
+        self.assertEqual(studio_worker.read_request(req_buf), (".sdf", binary_payload))
+        self.assertIsNone(studio_worker.read_request(req_buf))
+
+        resp_buf = io.BytesIO()
+        studio_worker.write_response(resp_buf, 0, binary_payload)
+        resp_buf.seek(0)
+        self.assertEqual(studio_worker.read_response(resp_buf), (0, binary_payload))
+        self.assertIsNone(studio_worker.read_response(resp_buf))
+
+        truncated = io.BytesIO(b"\x00\x04")
+        with self.assertRaises(EOFError):
+            studio_worker.read_request(truncated)
 
 
 @unittest.skipUnless(HAS_STUDIO, "needs FastAPI, python-multipart and RDKit")
@@ -21,6 +57,10 @@ class StudioChemistryTests(unittest.TestCase):
         from rdkit import Chem
 
         cls.studio, cls.chem = studio, Chem
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.studio._POOL.shutdown()
 
     def analyze(self, *smiles, **params):
         req = self.studio.Analysis(molecules=[{"smiles": s} for s in smiles], **params)
@@ -150,17 +190,109 @@ class StudioChemistryTests(unittest.TestCase):
         from fastapi import HTTPException
 
         req = self.studio.Analysis(molecules=[{"smiles": ASPIRIN}], smarts="C")
-        with mock.patch.object(self.studio, "_SLOTS", self.studio.threading.BoundedSemaphore(1)):
-            with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("worker", 25)) as run:
+        pool = self.studio._WorkerPool(max_workers=2)
+        self.addCleanup(pool.shutdown)
+
+        spawned_argv: list[list[str]] = []
+        spawned_procs: list[subprocess.Popen[bytes]] = []
+        real_popen = subprocess.Popen
+
+        def slow_popen(args, **kwargs):
+            spawned_argv.append(list(args))
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                **kwargs,
+            )
+            spawned_procs.append(proc)
+            return proc
+
+        with (
+            mock.patch.object(self.studio, "_POOL", pool),
+            mock.patch.object(self.studio, "_SLOTS", self.studio.threading.BoundedSemaphore(1)),
+        ):
+            with (
+                mock.patch.object(self.studio, "_TIMEOUT", 0.25),
+                mock.patch.object(subprocess, "Popen", side_effect=slow_popen),
+            ):
                 with self.assertRaises(HTTPException) as caught:
                     self.studio.analyze(req)
-                self.assertEqual(caught.exception.status_code, 408)
-                self.assertNotIn(ASPIRIN, str(run.call_args.args[0]))
-                self.assertIn(ASPIRIN.encode(), run.call_args.kwargs["input"])
-                self.assertTrue(self.studio._SLOTS.acquire(blocking=False))
+            self.assertEqual(caught.exception.status_code, 408)
+            self.assertEqual(
+                caught.exception.detail,
+                "Calculation timed out. Simplify the query or reduce the batch size.",
+            )
+            self.assertEqual(len(spawned_argv), 1)
+            self.assertNotIn(ASPIRIN, str(spawned_argv[0]))
+            self.assertIn("app.studio_worker", spawned_argv[0])
+            self.assertIsNotNone(spawned_procs[0].poll())
+            self.assertEqual(len(pool._idle), 0)
+
+            self.assertTrue(self.studio._SLOTS.acquire(blocking=False))
+            try:
                 with self.assertRaises(HTTPException) as busy:
                     self.studio.analyze(req)
                 self.assertEqual(busy.exception.status_code, 429)
+            finally:
+                self.studio._SLOTS.release()
+
+            recovered = self.studio.analyze(req)
+            self.assertEqual(recovered.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            self.assertNotEqual(pool._idle[0].pid, spawned_procs[0].pid)
+
+    def test_worker_pool_reuses_worker_respawns_after_crash_and_shuts_down_cleanly(self):
+        from fastapi import HTTPException
+
+        req = self.studio.Analysis(molecules=[{"smiles": ASPIRIN}], draw=False)
+        pool = self.studio._WorkerPool(max_workers=2)
+        self.addCleanup(pool.shutdown)
+        real_popen = subprocess.Popen
+
+        with mock.patch.object(self.studio, "_POOL", pool):
+            first = self.studio.analyze(req)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            first_pid = pool._idle[0].pid
+
+            second = self.studio.analyze(req)
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            self.assertEqual(pool._idle[0].pid, first_pid)
+
+            # Kill the idle worker and verify automatic respawn with a new PID.
+            pool._idle[0].proc.kill()
+            pool._idle[0].proc.wait(timeout=2)
+            third = self.studio.analyze(req)
+            self.assertEqual(third.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            third_pid = pool._idle[0].pid
+            self.assertNotEqual(third_pid, first_pid)
+
+            # Force a crash during a request and verify HTTP 500 + clean recovery.
+            pool.shutdown()
+
+            def crashing_popen(args, **kwargs):
+                return real_popen([sys.executable, "-c", "import sys; sys.exit(1)"], **kwargs)
+
+            with mock.patch.object(subprocess, "Popen", side_effect=crashing_popen):
+                with self.assertRaises(HTTPException) as crashed:
+                    self.studio.analyze(req)
+            self.assertEqual(crashed.exception.status_code, 500)
+            self.assertEqual(
+                crashed.exception.detail,
+                "Chemistry worker stopped. Check the input and RDKit installation.",
+            )
+            self.assertEqual(len(pool._idle), 0)
+
+            fourth = self.studio.analyze(req)
+            self.assertEqual(fourth.status_code, 200)
+            self.assertEqual(len(pool._idle), 1)
+            worker = pool._idle[0]
+            self.assertTrue(worker.is_alive())
+
+            pool.shutdown()
+            self.assertEqual(len(pool._idle), 0)
+            self.assertIsNotNone(worker.proc.poll())
 
     @unittest.skipUnless(importlib.util.find_spec("httpx"), "needs HTTP test client")
     def test_live_routes_use_real_processes_with_bounded_inputs(self):
