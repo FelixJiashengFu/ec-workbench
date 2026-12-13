@@ -1940,14 +1940,7 @@ def start_encode(req: EncodeRequest):
                     _check_cancelled(cancel_event)
                     _set_job_progress(job_id, "saving", total, total, 98.0)
                     np.save(npy_path, X)
-                    with csv_path.open("w", newline="", encoding="utf-8") as f:
-                        writer = csv.writer(f)
-                        writer.writerow(["name", "smiles"] + [f"zao{i}" for i in range(X.shape[1])])
-                        for nm, smi, row in zip(names, req.smiles, X, strict=True):
-                            writer.writerow(
-                                sanitize_csv_row([nm, smi])
-                                + ["" if np.isnan(v) else f"{float(v):.9g}" for v in row]
-                            )
+                    sim.write_embeddings_csv(csv_path, names, req.smiles, X)
 
                     valid_mask = ~np.isnan(X[:, 0])
                     valid_indices = [int(i) for i in np.flatnonzero(valid_mask)]

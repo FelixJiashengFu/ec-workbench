@@ -307,6 +307,50 @@ class CsvExportApiTests(unittest.TestCase):
         self.assertEqual(pred_rows[2][0], "Ethanol")
         self.assertEqual(pred_rows[2][2], "-1.75")
 
+    def test_encode_local_and_wsl_worker_produce_identical_csv_with_nan_rows(self):
+        from app import wsl_worker
+
+        names = ["=1+1", "comma,mol", "InvalidMol", "Ethanol"]
+        smiles = ["c1ccccc1", "Cc1ccccc1", "NOT_A_VALID_SMILES", "CCO"]
+
+        with mock.patch.object(
+            self.server,
+            "get_windows_transformer",
+            return_value=_NegativeEmbeddingTransformer(),
+        ):
+            enc_job = self.wait(
+                self.client.post(
+                    "/api/encode",
+                    json={"smiles": smiles, "names": names, "save_prefix": "parity"},
+                ).json()["job_id"]
+            )
+        self.assertEqual(enc_job["status"], "done", enc_job.get("error"))
+        local_csv = self.server.OUTPUTS_DIR / enc_job["result"]["output_csv_name"]
+
+        wsl_npy = self.tmp / "wsl_parity.npy"
+        wsl_csv = self.tmp / "wsl_parity.csv"
+        log_file = self.tmp / "wsl_parity.log"
+        with mock.patch.object(wsl_worker, "ZAOTransformer", _NegativeEmbeddingTransformer):
+            wsl_res = wsl_worker.run_encode(
+                {
+                    "smiles": smiles,
+                    "names": names,
+                    "output_npy": str(wsl_npy),
+                    "output_csv": str(wsl_csv),
+                },
+                log_file,
+            )
+        self.assertEqual(wsl_res["failed_indices"], [2])
+        self.assertEqual(local_csv.read_bytes(), wsl_csv.read_bytes())
+
+        rows = list(csv.reader(io.StringIO(local_csv.read_text(encoding="utf-8"))))
+        self.assertEqual(rows[0], ["name", "smiles"] + [f"zao{i}" for i in range(16)])
+        self.assertEqual(rows[1][0], "'=1+1")
+        self.assertEqual(rows[2][0], "comma,mol")
+        # Invalid SMILES row has all-empty embedding columns.
+        self.assertEqual(rows[3], ["InvalidMol", "NOT_A_VALID_SMILES"] + [""] * 16)
+        self.assertEqual(rows[4][0], "Ethanol")
+
 
 if __name__ == "__main__":
     unittest.main()

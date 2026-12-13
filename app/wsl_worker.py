@@ -20,9 +20,9 @@ except ImportError:
     from csv_safety import sanitize_csv_row
 
 try:
-    from .similarity import pca_2d as _pca_2d
+    from .similarity import pca_2d as _pca_2d, write_embeddings_csv
 except ImportError:
-    from similarity import pca_2d as _pca_2d
+    from similarity import pca_2d as _pca_2d, write_embeddings_csv
 
 try:
     from app.model_io import load_verified_model, save_signed_model
@@ -123,14 +123,7 @@ def run_encode(req: dict, log_file: Path) -> dict:
     emit_progress(log_file, "saving", total, total, 90.0)
     output_npy.parent.mkdir(parents=True, exist_ok=True)
     np.save(output_npy, X)
-    with output_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["name", "smiles"] + [f"zao{i}" for i in range(X.shape[1])])
-        for nm, smi, row in zip(names, smiles, X, strict=True):
-            writer.writerow(
-                sanitize_csv_row([nm, smi])
-                + ["" if np.isnan(v) else f"{float(v):.9g}" for v in row]
-            )
+    write_embeddings_csv(output_csv, names, smiles, X)
 
     valid_mask = ~np.isnan(X[:, 0])
     valid_indices = [int(i) for i in np.flatnonzero(valid_mask)]
