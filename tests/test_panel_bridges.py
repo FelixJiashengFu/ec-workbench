@@ -74,10 +74,10 @@ class PanelBridgeStaticTests(unittest.TestCase):
             "egmof-mof-pagination",
             "btn-egmof-mof-prev",
             "btn-egmof-mof-next",
-            "egmof-linker-preview-note",
-            "egmof-linker-pagination",
-            "btn-egmof-linker-prev",
-            "btn-egmof-linker-next",
+            "egmof-linker-table-preview-note",
+            "egmof-linker-table-pagination",
+            "btn-egmof-linker-table-prev",
+            "btn-egmof-linker-table-next",
             "btn-search-select-all",
             "btn-search-clear",
             "btn-cluster-select-all",
@@ -1202,7 +1202,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.locator("#btn-cluster-copy-smiles").click()
         self.assertEqual(self.page.evaluate("() => window.__copiedTexts")[-1], "CCO")
     def test_egmof_pagination_preview_cap_and_cross_page_selection(self):
-        total = 120
+        total = 220
         mofs = [
             {
                 "index": i,
@@ -1262,7 +1262,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
                 "id": "cif1",
                 "status": "done",
                 "logs": ["Done"],
-                "result": {"zip_filename": "cifs.zip", "success_count": 118, "requested_count": 118},
+                "result": {"zip_filename": "cifs.zip", "success_count": 218, "requested_count": 218},
             })
 
         self.page.route("**/api/egmof/status", lambda route: route.fulfill(json={
@@ -1283,58 +1283,58 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.locator("#btn-extract-linkers").click()
         expect(self.page.locator("#egmof-linker-results")).to_be_visible()
 
-        # Preview cards capped at 36 with visible info banner
-        expect(self.page.locator("#egmof-linker-grid .mol-card")).to_have_count(36)
-        expect(self.page.locator("#egmof-linker-preview-note")).to_be_visible()
-        expect(self.page.locator("#egmof-linker-preview-note-text")).to_contain_text("36 of 120")
+        # 24 cards per page and 36 SVG previews with visible info banner
+        expect(self.page.locator("#egmof-linker-grid .mol-card")).to_have_count(24)
+        expect(self.page.locator("#egmof-linker-table-preview-note")).to_be_visible()
+        expect(self.page.locator("#egmof-linker-table-preview-note-text")).to_contain_text("36 of 220")
 
-        # MOF table paginated to 50 rows/page
-        expect(self.page.locator("#egmof-mof-tbody tr")).to_have_count(50)
+        # MOF table paginated to 100 rows/page
+        expect(self.page.locator("#egmof-mof-tbody tr")).to_have_count(100)
         expect(self.page.locator("#egmof-mof-pagination")).to_be_visible()
-        expect(self.page.locator("#egmof-mof-page-info")).to_have_text("Page 1 / 3 · 120 total")
+        expect(self.page.locator("#egmof-mof-page-info")).to_have_text("Page 1 / 3 · 220 rows")
 
         # Uncheck 1 MOF on page 1, navigate to page 2, uncheck 1 MOF on page 2
         self.page.locator("#egmof-mof-tbody .egmof-mof-check").nth(0).uncheck()
         self.page.locator("#btn-egmof-mof-next").click()
-        expect(self.page.locator("#egmof-mof-page-info")).to_have_text("Page 2 / 3 · 120 total")
+        expect(self.page.locator("#egmof-mof-page-info")).to_have_text("Page 2 / 3 · 220 rows")
         self.page.locator("#egmof-mof-tbody .egmof-mof-check").nth(0).uncheck()
         self.page.locator("#btn-egmof-mof-prev").click()
         expect(self.page.locator("#egmof-mof-tbody .egmof-mof-check").nth(0)).not_to_be_checked()
 
-        # Build CIF sends all 118 selected MOFs across all 3 pages
+        # Build CIF sends all 218 selected MOFs across all 3 pages
         self.page.locator("#btn-egmof-build-cif").click()
         expect(self.page.locator("#dl-egmof-cif-zip")).to_be_visible()
         self.assertEqual(len(cif_payloads), 1)
-        self.assertEqual(len(cif_payloads[0]["mof_names"]), 118)
+        self.assertEqual(len(cif_payloads[0]["mof_names"]), 218)
         self.assertNotIn("pcu+N101+E1", cif_payloads[0]["mof_names"])
-        self.assertNotIn("pcu+N101+E51", cif_payloads[0]["mof_names"])
+        self.assertNotIn("pcu+N101+E101", cif_payloads[0]["mof_names"])
 
-        # Linker table paginated to 50 rows/page, cross-page selection persists
-        expect(self.page.locator("#egmof-linker-tbody tr")).to_have_count(50)
-        expect(self.page.locator("#egmof-linker-pagination")).to_be_visible()
-        expect(self.page.locator("#egmof-linker-page-info")).to_have_text("Page 1 / 3 · 120 total")
+        # Linker table paginated to 100 rows/page, cross-page selection persists
+        expect(self.page.locator("#egmof-linker-tbody tr")).to_have_count(100)
+        expect(self.page.locator("#egmof-linker-table-pagination")).to_be_visible()
+        expect(self.page.locator("#egmof-linker-table-page-info")).to_have_text("Page 1 / 3 · 220 rows")
 
         # Uncheck card 0 -> syncs table row 0
         self.page.locator("#egmof-linker-grid .egmof-linker-card-check").nth(0).uncheck()
         expect(self.page.locator("#egmof-linker-tbody .egmof-linker-check").nth(0)).not_to_be_checked()
-        expect(self.page.locator("#egmof-linker-bridge-meta")).to_have_text("119 of 120 linker(s) selected")
+        expect(self.page.locator("#egmof-linker-bridge-meta")).to_have_text("219 of 220 linker(s) selected")
 
-        # Go to page 2, uncheck row 0 (linker index 50), go to page 3 -> still 118 selected
-        self.page.locator("#btn-egmof-linker-next").click()
-        expect(self.page.locator("#egmof-linker-page-info")).to_have_text("Page 2 / 3 · 120 total")
+        # Go to page 2, uncheck row 0 (linker index 100), go to page 3 -> still 218 selected
+        self.page.locator("#btn-egmof-linker-table-next").click()
+        expect(self.page.locator("#egmof-linker-table-page-info")).to_have_text("Page 2 / 3 · 220 rows")
         self.page.locator("#egmof-linker-tbody .egmof-linker-check").nth(0).uncheck()
-        expect(self.page.locator("#egmof-linker-bridge-meta")).to_have_text("118 of 120 linker(s) selected")
-        self.page.locator("#btn-egmof-linker-next").click()
-        expect(self.page.locator("#egmof-linker-page-info")).to_have_text("Page 3 / 3 · 120 total")
+        expect(self.page.locator("#egmof-linker-bridge-meta")).to_have_text("218 of 220 linker(s) selected")
+        self.page.locator("#btn-egmof-linker-table-next").click()
+        expect(self.page.locator("#egmof-linker-table-page-info")).to_have_text("Page 3 / 3 · 220 rows")
         expect(self.page.locator("#egmof-linker-tbody tr")).to_have_count(20)
 
-        # Send to Encode receives all 118 selected linkers across all pages
+        # Send to Encode receives all 218 selected linkers across all pages
         self.page.locator("#btn-send-zao-encode").click()
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
         sent_lines = [ln for ln in self.page.locator("#encode-smiles-input").input_value().splitlines() if ln.strip()]
-        self.assertEqual(len(sent_lines), 118)
+        self.assertEqual(len(sent_lines), 218)
         self.assertFalse(any(ln.startswith("L1,") for ln in sent_lines))
-        self.assertFalse(any(ln.startswith("L51,") for ln in sent_lines))
+        self.assertFalse(any(ln.startswith("L101,") for ln in sent_lines))
 
 
 if __name__ == "__main__":

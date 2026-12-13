@@ -288,6 +288,8 @@
       "encode.selection_meta": "已选 {sel} / {total} 个分子",
       "encode.select_row_aria": "选择分子 {name}",
       "encode.empty_filtered": "当前筛选条件下无匹配分子",
+      "chart.canvas_pts": "Canvas · {n} 点",
+      "chart.canvas_grid": "Canvas · {n}×{n}",
 
       "search.eyebrow": "Search · Virtual Screening",
       "search.title": "相似性检索与虚拟筛选",
@@ -1176,6 +1178,8 @@
       "encode.selection_meta": "{sel} of {total} molecule(s) selected",
       "encode.select_row_aria": "Select molecule {name}",
       "encode.empty_filtered": "No molecules match the current filter",
+      "chart.canvas_pts": "Canvas · {n} pts",
+      "chart.canvas_grid": "Canvas · {n}×{n}",
 
       "search.eyebrow": "Search · Virtual Screening",
       "search.title": "Similarity Search & Virtual Screening",

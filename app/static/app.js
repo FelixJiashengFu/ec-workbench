@@ -23,10 +23,7 @@
     manualSystemRefreshPending: false,
     egmofStatus: null,
     egmofMofs: [],
-    egmofMofSelected: new Set(),
-    egmofMofPage: 1,
     egmofExtracted: null,
-    egmofLinkerPage: 1,
     egmofMofCsvName: null,
     lastSystem: null,
     lastSystemOk: null,
@@ -38,16 +35,16 @@
     lastPredictResult: null,
     encodeSelected: new Set(),
     predictSelected: new Set(),
-    predictPage: 1,
     predictFilterTimer: null,
     lastScaffoldResult: null,
     scaffoldSelected: new Set(),
-    scaffoldPage: 1,
     searchSelected: new Set(),
     workflowChain: null,
     clusterPickedSelected: new Set(),
     clusterRepsSelected: new Set(),
+    egmofMofSelected: new Set(),
     egmofLinkerSelected: new Set(),
+    clusterFocusedLegend: null,
     lastEgmofMetrics: null,
     lastEgmofGenStatus: null,
     lastLibraryMolecules: null,
@@ -65,7 +62,6 @@
     lastQueue: null,
     lastQueueNowKey: "idle",
     lastHistory: null,
-    encodePage: 1,
     hardwareProfile: null,
     hasSavedSession: false,
     hwDefaultsAutoApplied: false,
@@ -136,6 +132,10 @@
     regression: new Set(["auto", "r2", "neg_root_mean_squared_error"]),
     classification: new Set(["auto", "roc_auc", "average_precision", "f1_macro"]),
   };
+  const TABLE_PAGE_SIZE = 100;
+  const LINKER_CARD_PAGE_SIZE = 24;
+  const CANVAS_MARK_THRESHOLD = 400;
+  const CANVAS_HEATMAP_DIM_THRESHOLD = 20;
   const PERSISTED_VALUE_IDS = [
     "encode-preset-select",
     "enc-conformers",
@@ -899,6 +899,373 @@
     return `rgb(${mix[0]},${mix[1]},${mix[2]})`;
   }
 
+  function createPaginationController({
+    barId,
+    prevId,
+    nextId,
+    infoId,
+    pageSize = TABLE_PAGE_SIZE,
+    infoKey = "encode.page_info",
+    getItems,
+    onPageChange,
+  }) {
+    let page = 1;
+
+    function getSlice() {
+      const items = (typeof getItems === "function" ? getItems() : []) || [];
+      const total = items.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.max(1, Math.min(page, totalPages));
+      const start = (page - 1) * pageSize;
+      const slice = items.slice(start, start + pageSize);
+      return { items, slice, page, totalPages, total, start };
+    }
+
+    function updateUi(meta) {
+      const bar = $(barId);
+      if (!bar) return;
+      bar.classList.toggle("hidden", meta.total <= pageSize);
+      const infoEl = $(infoId);
+      if (infoEl) {
+        infoEl.textContent = t(infoKey, {
+          page: meta.page,
+          pages: meta.totalPages,
+          total: meta.total,
+        });
+      }
+      const prevBtn = $(prevId);
+      if (prevBtn) prevBtn.disabled = meta.page <= 1;
+      const nextBtn = $(nextId);
+      if (nextBtn) nextBtn.disabled = meta.page >= meta.totalPages;
+    }
+
+    function render(options) {
+      const meta = getSlice();
+      if (typeof onPageChange === "function") {
+        onPageChange(meta, options);
+      }
+      updateUi(meta);
+      return meta;
+    }
+
+    $(prevId)?.addEventListener("click", () => {
+      if (page > 1) {
+        page -= 1;
+        render();
+      }
+    });
+
+    $(nextId)?.addEventListener("click", () => {
+      const items = (typeof getItems === "function" ? getItems() : []) || [];
+      const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+      if (page < totalPages) {
+        page += 1;
+        render();
+      }
+    });
+
+    return {
+      render,
+      getSlice,
+      reset() {
+        page = 1;
+      },
+      getPage() {
+        return page;
+      },
+      setPage(nextPage) {
+        page = Math.max(1, Number(nextPage) || 1);
+      },
+    };
+  }
+
+  function getCanvasChartPalette() {
+    const css = getComputedStyle(document.documentElement);
+    const val = (name, fallback) => {
+      const v = css.getPropertyValue(name);
+      return v && v.trim() ? v.trim() : fallback;
+    };
+    const cats = [];
+    for (let i = 0; i < 8; i++) {
+      cats.push(val(`--cat-${i}`, "#257de0"));
+    }
+    return {
+      frame: val("--chart-frame", "#ffffff"),
+      frameStroke: val("--chart-frame-stroke", "#cbd5e1"),
+      label: val("--chart-label", "#475569"),
+      labelStrong: val("--chart-label-strong", "#1e293b"),
+      guide: val("--chart-guide", "#94a3b8"),
+      dotRing: val("--chart-dot-ring", "#ffffff"),
+      accent: val("--accent", "#0f766e"),
+      accentSoft: val("--accent", "#0f766e"),
+      cats,
+      catOther: val("--cat-other", "#94a3b8"),
+    };
+  }
+
+  function setupHiDpiCanvas(canvas, w, h) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.max(1, Math.round(h * dpr));
+    canvas.style.width = `${w}px`;
+    canvas.style.height = "auto";
+    canvas.style.aspectRatio = `${w} / ${h}`;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    return { ctx, dpr };
+  }
+
+  function drawRoundedRect(ctx, x, y, width, height, radius) {
+    const r = Math.min(radius, width / 2, height / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + width, y, x + width, y + height, r);
+    ctx.arcTo(x + width, y + height, x, y + height, r);
+    ctx.arcTo(x, y + height, x, y, r);
+    ctx.arcTo(x, y, x + width, y, r);
+    ctx.closePath();
+  }
+
+  function buildPointSpatialIndex(coords, width, height, gridCols = 24, gridRows = 24) {
+    const buckets = new Array(gridCols * gridRows);
+    const invW = width > 0 ? gridCols / width : 1;
+    const invH = height > 0 ? gridRows / height : 1;
+    for (let i = 0; i < coords.length; i++) {
+      const pt = coords[i];
+      const gx = Math.max(0, Math.min(gridCols - 1, Math.floor(pt.x * invW)));
+      const gy = Math.max(0, Math.min(gridRows - 1, Math.floor(pt.y * invH)));
+      const key = gy * gridCols + gx;
+      if (!buckets[key]) buckets[key] = [i];
+      else buckets[key].push(i);
+    }
+    return { coords, buckets, gridCols, gridRows, invW, invH };
+  }
+
+  function queryPointSpatialIndex(index, lx, ly, maxDist = 10, priorityFn = null) {
+    const { coords, buckets, gridCols, gridRows, invW, invH } = index;
+    const gx = Math.max(0, Math.min(gridCols - 1, Math.floor(lx * invW)));
+    const gy = Math.max(0, Math.min(gridRows - 1, Math.floor(ly * invH)));
+    const maxDistSq = maxDist * maxDist;
+    let bestIdx = -1;
+    let bestDistSq = maxDistSq;
+    let bestPriority = -1;
+
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = gy + dy;
+      if (ny < 0 || ny >= gridRows) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = gx + dx;
+        if (nx < 0 || nx >= gridCols) continue;
+        const list = buckets[ny * gridCols + nx];
+        if (!list) continue;
+        for (let k = 0; k < list.length; k++) {
+          const idx = list[k];
+          const pt = coords[idx];
+          const ddx = pt.x - lx;
+          const ddy = pt.y - ly;
+          const dSq = ddx * ddx + ddy * ddy;
+          if (dSq > maxDistSq) continue;
+          const prio = priorityFn ? (priorityFn(idx) ? 1 : 0) : 0;
+          if (prio > bestPriority || (prio === bestPriority && dSq < bestDistSq)) {
+            bestPriority = prio;
+            bestDistSq = dSq;
+            bestIdx = idx;
+          }
+        }
+      }
+    }
+    return bestIdx;
+  }
+
+  function bindAccessibleCanvasChart(wrap, config) {
+    const {
+      width,
+      height,
+      ariaLabel,
+      badgeText,
+      count,
+      cols = 0,
+      ringMode = "dot",
+      getPointBox,
+      hitTest,
+      getLabel,
+      onActivate,
+      onDeactivate,
+      onEscape,
+    } = config;
+
+    wrap.innerHTML = `
+      <div class="canvas-chart-stage" data-chart-mode="canvas">
+        ${badgeText ? `<span class="canvas-mode-badge">${escapeHtml(badgeText)}</span>` : ""}
+        <canvas class="chart-canvas" tabindex="0" role="img" aria-label="${escapeHtml(ariaLabel || "")}"></canvas>
+        <div class="canvas-focus-ring hidden ${ringMode === "cell" ? "is-cell" : "is-dot"}" aria-hidden="true"></div>
+        <span class="sr-only canvas-a11y-status" aria-live="polite" aria-atomic="true"></span>
+      </div>`;
+
+    const stage = wrap.querySelector(".canvas-chart-stage");
+    const canvas = stage.querySelector("canvas");
+    const ring = stage.querySelector(".canvas-focus-ring");
+    const statusEl = stage.querySelector(".canvas-a11y-status");
+    const { ctx } = setupHiDpiCanvas(canvas, width, height);
+
+    let activeIndex = 0;
+    let hoveredIndex = -1;
+    let isFocused = false;
+    let rafId = 0;
+    let pendingEvent = null;
+
+    function positionRing(idx) {
+      if (idx < 0 || idx >= count || typeof getPointBox !== "function") {
+        ring.classList.add("hidden");
+        return null;
+      }
+      const box = getPointBox(idx);
+      if (!box) {
+        ring.classList.add("hidden");
+        return null;
+      }
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) {
+        ring.classList.add("hidden");
+        return null;
+      }
+      const sx = rect.width / width;
+      const sy = rect.height / height;
+      if (ringMode === "cell") {
+        ring.style.left = `${box.x * sx}px`;
+        ring.style.top = `${box.y * sy}px`;
+        ring.style.width = `${Math.max(4, box.w * sx)}px`;
+        ring.style.height = `${Math.max(4, box.h * sy)}px`;
+      } else {
+        const size = Math.max(10, (box.r || 5) * 2 + 6);
+        ring.style.left = `${box.x * sx}px`;
+        ring.style.top = `${box.y * sy}px`;
+        ring.style.width = `${size}px`;
+        ring.style.height = `${size}px`;
+      }
+      ring.classList.remove("hidden");
+      return {
+        clientX: rect.left + (ringMode === "cell" ? (box.x + box.w / 2) * sx : box.x * sx),
+        clientY: rect.top + (ringMode === "cell" ? (box.y + box.h / 2) * sy : box.y * sy),
+      };
+    }
+
+    function activateIndex(idx, evtOrAnchor, announce = false) {
+      if (idx < 0 || idx >= count) return;
+      activeIndex = idx;
+      const anchor = positionRing(idx);
+      const label = typeof getLabel === "function" ? getLabel(idx) : "";
+      if (announce && statusEl && label) {
+        statusEl.textContent = label;
+      }
+      if (typeof onActivate === "function") {
+        onActivate(idx, evtOrAnchor || anchor, label);
+      }
+    }
+
+    canvas.addEventListener("focus", (evt) => {
+      if (!count) return;
+      isFocused = true;
+      activateIndex(Math.max(0, Math.min(count - 1, activeIndex)), null, true);
+    });
+
+    canvas.addEventListener("blur", (evt) => {
+      isFocused = false;
+      if (hoveredIndex < 0) {
+        ring.classList.add("hidden");
+        if (typeof onDeactivate === "function") onDeactivate(activeIndex, evt);
+      }
+    });
+
+    canvas.addEventListener("keydown", (evt) => {
+      if (!count) return;
+      let next = null;
+      if (evt.key === "ArrowRight") {
+        next = activeIndex + 1 < count ? activeIndex + 1 : activeIndex;
+      } else if (evt.key === "ArrowLeft") {
+        next = activeIndex - 1 >= 0 ? activeIndex - 1 : activeIndex;
+      } else if (evt.key === "ArrowDown") {
+        next = cols
+          ? (activeIndex + cols < count ? activeIndex + cols : activeIndex)
+          : (activeIndex + 1 < count ? activeIndex + 1 : activeIndex);
+      } else if (evt.key === "ArrowUp") {
+        next = cols
+          ? (activeIndex - cols >= 0 ? activeIndex - cols : activeIndex)
+          : (activeIndex - 1 >= 0 ? activeIndex - 1 : activeIndex);
+      } else if (evt.key === "Home") {
+        next = 0;
+      } else if (evt.key === "End") {
+        next = count - 1;
+      } else if (evt.key === "Escape") {
+        evt.preventDefault();
+        ring.classList.add("hidden");
+        if (typeof onEscape === "function") onEscape(activeIndex, evt);
+        return;
+      }
+      if (next !== null) {
+        evt.preventDefault();
+        activateIndex(next, null, true);
+      }
+    });
+
+    function handlePointerMove(clientX, clientY) {
+      if (!count || typeof hitTest !== "function") return;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const lx = ((clientX - rect.left) / rect.width) * width;
+      const ly = ((clientY - rect.top) / rect.height) * height;
+      const hit = hitTest(lx, ly);
+      if (hit >= 0 && hit < count) {
+        hoveredIndex = hit;
+        activateIndex(hit, { clientX, clientY }, false);
+      } else if (hoveredIndex >= 0) {
+        const prev = hoveredIndex;
+        hoveredIndex = -1;
+        if (!isFocused) {
+          ring.classList.add("hidden");
+          if (typeof onDeactivate === "function") onDeactivate(prev, null);
+        } else {
+          positionRing(activeIndex);
+        }
+      }
+    }
+
+    canvas.addEventListener("mousemove", (evt) => {
+      pendingEvent = { clientX: evt.clientX, clientY: evt.clientY };
+      if (!rafId) {
+        rafId = scheduleFrame(() => {
+          rafId = 0;
+          if (!pendingEvent) return;
+          const { clientX, clientY } = pendingEvent;
+          pendingEvent = null;
+          handlePointerMove(clientX, clientY);
+        });
+      }
+    });
+
+    canvas.addEventListener("mouseleave", (evt) => {
+      pendingEvent = null;
+      if (rafId) {
+        cancelFrame(rafId);
+        rafId = 0;
+      }
+      if (hoveredIndex >= 0) {
+        const prev = hoveredIndex;
+        hoveredIndex = -1;
+        if (!isFocused) {
+          ring.classList.add("hidden");
+          if (typeof onDeactivate === "function") onDeactivate(prev, evt);
+        } else {
+          positionRing(activeIndex);
+        }
+      }
+    });
+
+    return { stage, canvas, ctx, ring };
+  }
+
   function parseSmilesLines(text) {
     const smiles = [];
     const names = [];
@@ -1279,9 +1646,12 @@
     }
   }
 
+  let cachedTextEncoder = null;
+
   function utf8ByteLength(str) {
     if (typeof TextEncoder !== "undefined") {
-      return new TextEncoder().encode(str).length;
+      if (!cachedTextEncoder) cachedTextEncoder = new TextEncoder();
+      return cachedTextEncoder.encode(str).length;
     }
     return str.length * 2;
   }
@@ -1613,8 +1983,13 @@
       const el = $(id);
       if (!el) return;
       const val = el.value || "";
+      const remainingBytes = MAX_TEXTAREA_BYTES - textareaBytes;
+      if (val.length > remainingBytes) {
+        draftInputsOmitted = true;
+        return;
+      }
       const bytes = utf8ByteLength(val);
-      if (textareaBytes + bytes <= MAX_TEXTAREA_BYTES) {
+      if (bytes <= remainingBytes) {
         textareas[id] = val;
         textareaBytes += bytes;
       } else {
@@ -1856,6 +2231,17 @@
       dirtyTabs.theme.delete(panelId);
       if (panelId === "panel-encode" && state.lastEncodeResult) {
         renderCosineHeatmap(state.lastEncodeResult.cosine);
+        if ((state.lastEncodeResult.pca?.points?.length || 0) > CANVAS_MARK_THRESHOLD) {
+          renderPcaPlot(state.lastEncodeResult.pca);
+        }
+      } else if (panelId === "panel-train" && state.lastTrainResult) {
+        if ((state.lastTrainResult.parity?.length || 0) > CANVAS_MARK_THRESHOLD) {
+          renderParityPlot(state.lastTrainResult.parity);
+        }
+      } else if (panelId === "panel-cluster" && state.lastClusterResult) {
+        if ((state.lastClusterResult.pca?.points?.length || 0) > CANVAS_MARK_THRESHOLD) {
+          renderClusterScatter(state.lastClusterResult, { preserveLegend: true });
+        }
       }
     }
 
@@ -4416,8 +4802,6 @@
     }
   });
 
-  const ENCODE_PAGE_SIZE = 100;
-
   function getVisibleEncodeRows() {
     const rows = state.lastEncodeResult?.rows || [];
     const statusFilter = $("encode-status-filter")?.value || "all";
@@ -4448,14 +4832,20 @@
     }
   }
 
-  function renderEncodeTablePage() {
-    const rows = getVisibleEncodeRows();
-    const total = rows.length;
-    const totalPages = Math.max(1, Math.ceil(total / ENCODE_PAGE_SIZE));
-    state.encodePage = Math.max(1, Math.min(state.encodePage, totalPages));
-    const start = (state.encodePage - 1) * ENCODE_PAGE_SIZE;
-    const slice = rows.slice(start, start + ENCODE_PAGE_SIZE);
+  const encodePager = createPaginationController({
+    barId: "encode-pagination",
+    prevId: "btn-encode-prev",
+    nextId: "btn-encode-next",
+    infoId: "encode-page-info",
+    getItems: getVisibleEncodeRows,
+    onPageChange: drawEncodeTablePage,
+  });
 
+  function renderEncodeTablePage(options) {
+    encodePager.render(options);
+  }
+
+  function drawEncodeTablePage({ slice, items: rows }) {
     if (!slice.length) {
       $("encode-result-tbody").innerHTML = `<tr><td colspan="7" class="muted-text" style="text-align:center;padding:16px;">${escapeHtml(t("encode.empty_filtered"))}</td></tr>`;
     } else {
@@ -4477,27 +4867,16 @@
         .join("");
     }
 
-    const bar = $("encode-pagination");
-    if (bar) {
-      bar.classList.toggle("hidden", total <= ENCODE_PAGE_SIZE);
-      $("encode-page-info").textContent = t("encode.page_info", {
-        page: state.encodePage,
-        pages: totalPages,
-        total,
-      });
-      $("btn-encode-prev").disabled = state.encodePage <= 1;
-      $("btn-encode-next").disabled = state.encodePage >= totalPages;
-    }
     updateEncodeSelectionUi(rows);
   }
 
   $("encode-status-filter")?.addEventListener("change", () => {
-    state.encodePage = 1;
+    encodePager.reset();
     if (state.lastEncodeResult) renderEncodeTablePage();
   });
 
   $("encode-search-input")?.addEventListener("input", () => {
-    state.encodePage = 1;
+    encodePager.reset();
     if (state.lastEncodeResult) renderEncodeTablePage();
   });
 
@@ -4569,22 +4948,6 @@
   $("btn-encode-to-predict")?.addEventListener("click", () => sendEncodeSelectedTo("predict"));
   $("btn-encode-to-scaffold")?.addEventListener("click", () => sendEncodeSelectedTo("scaffold"));
 
-  $("btn-encode-prev")?.addEventListener("click", () => {
-    if (state.encodePage > 1) {
-      state.encodePage -= 1;
-      renderEncodeTablePage();
-    }
-  });
-
-  $("btn-encode-next")?.addEventListener("click", () => {
-    const total = getVisibleEncodeRows().length;
-    const totalPages = Math.max(1, Math.ceil(total / ENCODE_PAGE_SIZE));
-    if (state.encodePage < totalPages) {
-      state.encodePage += 1;
-      renderEncodeTablePage();
-    }
-  });
-
   function renderEncodeResults(res, { resetPage = true, refreshLibraries = true, preserveSelection = false, persist = true } = {}) {
     $("encode-results").classList.remove("hidden");
     $("res-enc-valid").textContent = `${res.valid_count} / ${res.total_count}`;
@@ -4604,7 +4967,7 @@
       if (searchEl) searchEl.value = "";
     }
     if (persist) saveSnapshot("encodeResult", res);
-    if (resetPage) state.encodePage = 1;
+    if (resetPage) encodePager.reset();
     const stem = (res.output_npy_name || "").replace(/\.npy$/i, "");
     const bridgeBar = $("encode-bridge-bar");
     if (bridgeBar) {
@@ -4638,6 +5001,65 @@
     const w = padLeft + n * cell + 20;
     const h = padTop + n * cell + 76;
     const [lo, hi] = getHeatEndpoints();
+
+    if (n > CANVAS_HEATMAP_DIM_THRESHOLD) {
+      const palette = getCanvasChartPalette();
+      const labelStep = Math.max(1, Math.ceil(n / 15));
+      const { ctx } = bindAccessibleCanvasChart(wrap, {
+        width: w,
+        height: h,
+        ariaLabel: t("encode.heatmap_aria"),
+        badgeText: t("chart.canvas_grid", { n }),
+        count: n * n,
+        cols: n,
+        ringMode: "cell",
+        getPointBox: (idx) => {
+          const i = Math.floor(idx / n);
+          const j = idx % n;
+          return { x: padLeft + j * cell, y: padTop + i * cell, w: Math.max(2, cell - 1), h: Math.max(2, cell - 1) };
+        },
+        hitTest: (lx, ly) => {
+          const j = Math.floor((lx - padLeft) / cell);
+          const i = Math.floor((ly - padTop) / cell);
+          if (i >= 0 && i < n && j >= 0 && j < n) return i * n + j;
+          return -1;
+        },
+        getLabel: (idx) => {
+          const i = Math.floor(idx / n);
+          const j = idx % n;
+          return `${names[i]} vs ${names[j]} : cos = ${Number(mat[i][j]).toFixed(4)}`;
+        },
+        onActivate: (_idx, _anchor, label) => {
+          $("cos-hover-info").textContent = label;
+        },
+      });
+      if (!ctx) return;
+      ctx.clearRect(0, 0, w, h);
+      const cellSize = Math.max(1, cell - 1);
+      for (let i = 0; i < n; i++) {
+        const y = padTop + i * cell;
+        for (let j = 0; j < n; j++) {
+          const val = mat[i][j];
+          const tVal = Math.max(0, Math.min(1, (val + 0.1) / 1.1));
+          ctx.fillStyle = heatColor(tVal, lo, hi);
+          ctx.fillRect(padLeft + j * cell, y, cellSize, cellSize);
+        }
+      }
+      ctx.fillStyle = palette.label;
+      ctx.font = "10.5px sans-serif";
+      for (let i = 0; i < n; i += labelStep) {
+        const shortName = names[i].length > 10 ? names[i].slice(0, 9) + "…" : names[i];
+        ctx.textAlign = "right";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(shortName, padLeft - 6, padTop + i * cell + cell * 0.68);
+        ctx.save();
+        ctx.translate(padLeft + i * cell + cell / 2, padTop + n * cell + 12);
+        ctx.rotate((-40 * Math.PI) / 180);
+        ctx.fillText(shortName, 0, 0);
+        ctx.restore();
+      }
+      return;
+    }
 
     let rects = "";
     let labels = "";
@@ -4698,6 +5120,63 @@
 
     const r0 = ((pca.explained_ratio?.[0] || 0) * 100).toFixed(1);
     const r1 = ((pca.explained_ratio?.[1] || 0) * 100).toFixed(1);
+
+    if (pts.length > CANVAS_MARK_THRESHOLD) {
+      const palette = getCanvasChartPalette();
+      const dotR = pts.length > 1500 ? 3 : 4;
+      const coords = pts.map((p) => ({ x: mapX(p.x), y: mapY(p.y) }));
+      const spatialIndex = buildPointSpatialIndex(coords, w, h);
+      const { ctx } = bindAccessibleCanvasChart(wrap, {
+        width: w,
+        height: h,
+        ariaLabel: t("encode.pca_aria"),
+        badgeText: t("chart.canvas_pts", { n: pts.length.toLocaleString() }),
+        count: pts.length,
+        ringMode: "dot",
+        getPointBox: (idx) => ({ x: coords[idx].x, y: coords[idx].y, r: dotR }),
+        hitTest: (lx, ly) => queryPointSpatialIndex(spatialIndex, lx, ly, Math.max(9, dotR + 5)),
+        getLabel: (idx) => {
+          const p = pts[idx];
+          return `${p.name} (L2=${p.norm?.toFixed(2) ?? "-"})`;
+        },
+        onActivate: (_idx, _anchor, label) => {
+          $("pca-hover-info").textContent = label;
+        },
+      });
+      if (!ctx) return;
+      ctx.clearRect(0, 0, w, h);
+      drawRoundedRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 10);
+      ctx.fillStyle = palette.frame;
+      ctx.fill();
+      ctx.strokeStyle = palette.frameStroke;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = palette.label;
+      ctx.font = "11.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "alphabetic";
+      ctx.fillText(`PC1 (${r0}%)`, w / 2, h - 10);
+      ctx.save();
+      ctx.translate(14, h / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(`PC2 (${r1}%)`, 0, 0);
+      ctx.restore();
+
+      ctx.fillStyle = palette.accent;
+      ctx.strokeStyle = palette.dotRing;
+      ctx.lineWidth = 1;
+      ctx.globalAlpha = 0.85;
+      for (let i = 0; i < coords.length; i++) {
+        const pt = coords[i];
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, dotR, 0, Math.PI * 2);
+        ctx.fill();
+        if (pts.length <= 1500) ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      return;
+    }
 
     let circles = "";
     pts.forEach((p) => {
@@ -5073,34 +5552,11 @@
     }
   });
 
-  function renderTrainResults(res, { persist = true } = {}) {
-    state.lastTrainResult = res;
-    if (persist) saveSnapshot("trainResult", res);
-    $("train-results").classList.remove("hidden");
-    const trainBridgeMeta = $("train-bridge-meta");
-    if (trainBridgeMeta) {
-      trainBridgeMeta.textContent = t("train.bridge_meta", { name: res.model_name || "-" });
-    }
-    const metricItems = [
-      `<div class="metric-box"><span class="metric-label">${escapeHtml(t("train.metric_elapsed"))}</span><strong>${res.elapsed_sec}s</strong></div>`,
-      `<div class="metric-box"><span class="metric-label">CV (SVM / LGB)</span><strong>${res.cv_scores?.kernel ?? "-"} / ${res.cv_scores?.trees ?? "-"}</strong></div>`,
-    ];
-    Object.entries(res.metrics || {}).forEach(([k, v]) => {
-      metricItems.push(`<div class="metric-box"><span class="metric-label">${escapeHtml(k.toUpperCase())}</span><strong>${v}</strong></div>`);
-    });
-    $("train-metrics-strip").innerHTML = metricItems.join("");
-
-    const blockLines = Object.entries(res.blocks || {}).map(([learner, list]) =>
-      t("train.blocks_selected", {
-        learner: escapeHtml(learner),
-        blocks: list.map((b) => `<code>${escapeHtml(b)}</code>`).join(" "),
-      })
-    );
-    $("train-blocks-wrap").innerHTML = blockLines.join("<br>");
-
+  function renderParityPlot(parity) {
     const wrap = $("parity-svg-wrap");
-    if (res.parity && res.parity.length) {
-      const pts = res.parity;
+    const parityInfo = $("parity-hover-info");
+    if (parity && parity.length) {
+      const pts = parity;
       const w = 380;
       const h = 250;
       const pad = 38;
@@ -5111,10 +5567,73 @@
       const mx = (v) => pad + ((v - lo) / span) * (w - pad * 2);
       const my = (v) => h - pad - ((v - lo) / span) * (h - pad * 2);
 
-      const parityInfo = $("parity-hover-info");
       if (parityInfo) {
         parityInfo.classList.remove("hidden");
         parityInfo.textContent = t("train.parity_hover");
+      }
+
+      if (pts.length > CANVAS_MARK_THRESHOLD) {
+        const palette = getCanvasChartPalette();
+        const dotR = pts.length > 1500 ? 2.8 : 3.5;
+        const coords = pts.map((p) => ({ x: mx(p.actual), y: my(p.predicted) }));
+        const spatialIndex = buildPointSpatialIndex(coords, w, h);
+        const { ctx } = bindAccessibleCanvasChart(wrap, {
+          width: w,
+          height: h,
+          ariaLabel: t("train.parity_aria"),
+          badgeText: t("chart.canvas_pts", { n: pts.length.toLocaleString() }),
+          count: pts.length,
+          ringMode: "dot",
+          getPointBox: (idx) => ({ x: coords[idx].x, y: coords[idx].y, r: dotR }),
+          hitTest: (lx, ly) => queryPointSpatialIndex(spatialIndex, lx, ly, Math.max(9, dotR + 5)),
+          getLabel: (idx) => {
+            const p = pts[idx];
+            return t("train.parity_tip", { actual: p.actual.toFixed(2), pred: p.predicted.toFixed(2) });
+          },
+          onActivate: (_idx, _anchor, label) => {
+            if (parityInfo) parityInfo.textContent = label;
+          },
+        });
+        if (!ctx) return;
+        ctx.clearRect(0, 0, w, h);
+        drawRoundedRect(ctx, pad, pad, w - pad * 2, h - pad * 2, 10);
+        ctx.fillStyle = palette.frame;
+        ctx.fill();
+        ctx.strokeStyle = palette.frameStroke;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = palette.guide;
+        ctx.lineWidth = 1.2;
+        ctx.moveTo(pad, h - pad);
+        ctx.lineTo(w - pad, pad);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = palette.label;
+        ctx.font = "11px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(t("train.parity_x"), w / 2, h - 10);
+        ctx.save();
+        ctx.translate(14, h / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillText(t("train.parity_y"), 0, 0);
+        ctx.restore();
+
+        ctx.fillStyle = palette.accent;
+        ctx.globalAlpha = 0.68;
+        for (let i = 0; i < coords.length; i++) {
+          const pt = coords[i];
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, dotR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+        return;
       }
 
       const dots = pts
@@ -5142,13 +5661,39 @@
         },
       });
     } else {
-      const parityInfo = $("parity-hover-info");
       if (parityInfo) parityInfo.classList.add("hidden");
       wrap.innerHTML = `<div class="muted-text">${escapeHtml(t("train.clf_done"))}</div>`;
     }
   }
 
-  const PREDICT_PAGE_SIZE = 100;
+  function renderTrainResults(res, { persist = true } = {}) {
+    state.lastTrainResult = res;
+    if (persist) saveSnapshot("trainResult", res);
+    $("train-results").classList.remove("hidden");
+    const trainBridgeMeta = $("train-bridge-meta");
+    if (trainBridgeMeta) {
+      trainBridgeMeta.textContent = t("train.bridge_meta", { name: res.model_name || "-" });
+    }
+    const metricItems = [
+      `<div class="metric-box"><span class="metric-label">${escapeHtml(t("train.metric_elapsed"))}</span><strong>${res.elapsed_sec}s</strong></div>`,
+      `<div class="metric-box"><span class="metric-label">CV (SVM / LGB)</span><strong>${res.cv_scores?.kernel ?? "-"} / ${res.cv_scores?.trees ?? "-"}</strong></div>`,
+    ];
+    Object.entries(res.metrics || {}).forEach(([k, v]) => {
+      metricItems.push(`<div class="metric-box"><span class="metric-label">${escapeHtml(k.toUpperCase())}</span><strong>${v}</strong></div>`);
+    });
+    $("train-metrics-strip").innerHTML = metricItems.join("");
+
+    const blockLines = Object.entries(res.blocks || {}).map(([learner, list]) =>
+      t("train.blocks_selected", {
+        learner: escapeHtml(learner),
+        blocks: list.map((b) => `<code>${escapeHtml(b)}</code>`).join(" "),
+      })
+    );
+    $("train-blocks-wrap").innerHTML = blockLines.join("<br>");
+
+    renderParityPlot(res.parity);
+  }
+
   const PREDICT_FILTER_DEBOUNCE_MS = 150;
   let predictVisibleCache = null;
 
@@ -5312,18 +5857,25 @@
     }
   }
 
-  function renderPredictTable({ announce = true, announceSort = false } = {}) {
-    const visibleRows = getVisiblePredictRows();
+  const predPager = createPaginationController({
+    barId: "pred-pagination",
+    prevId: "btn-pred-prev",
+    nextId: "btn-pred-next",
+    infoId: "pred-page-info",
+    getItems: getVisiblePredictRows,
+    onPageChange: drawPredictTable,
+  });
+
+  function renderPredictTable(options) {
+    predPager.render(options);
+  }
+
+  function drawPredictTable({ slice, items: visibleRows }, { announce = true, announceSort = false } = {}) {
     const sortMode = $("pred-sort-select")?.value || "raw";
     const sortDir = sortMode === "pred_desc" ? "descending" : sortMode === "pred_asc" ? "ascending" : "none";
     const predTable = $("pred-results")?.querySelector("table");
     const predTh = $("pred-col-prediction") || predTable?.querySelector("thead th:last-child");
     syncTableAriaSort(predTable, predTh, sortDir);
-    const total = visibleRows.length;
-    const totalPages = Math.max(1, Math.ceil(total / PREDICT_PAGE_SIZE));
-    state.predictPage = Math.max(1, Math.min(state.predictPage, totalPages));
-    const start = (state.predictPage - 1) * PREDICT_PAGE_SIZE;
-    const slice = visibleRows.slice(start, start + PREDICT_PAGE_SIZE);
 
     const res = state.lastPredictResult;
     const hasHoldout = Boolean(res?.target_col || (res?.rows || []).some((r) => r.actual !== undefined));
@@ -5375,36 +5927,9 @@
         .join("");
     }
 
-    const bar = $("pred-pagination");
-    if (bar) {
-      bar.classList.toggle("hidden", total <= PREDICT_PAGE_SIZE);
-      $("pred-page-info").textContent = t("encode.page_info", {
-        page: state.predictPage,
-        pages: totalPages,
-        total,
-      });
-      $("btn-pred-prev").disabled = state.predictPage <= 1;
-      $("btn-pred-next").disabled = state.predictPage >= totalPages;
-    }
 
     updatePredictSelectionUi(visibleRows, { announce, announceSort });
   }
-
-  $("btn-pred-prev")?.addEventListener("click", () => {
-    if (state.predictPage > 1) {
-      state.predictPage -= 1;
-      renderPredictTable();
-    }
-  });
-
-  $("btn-pred-next")?.addEventListener("click", () => {
-    const total = getVisiblePredictRows().length;
-    const totalPages = Math.max(1, Math.ceil(total / PREDICT_PAGE_SIZE));
-    if (state.predictPage < totalPages) {
-      state.predictPage += 1;
-      renderPredictTable();
-    }
-  });
 
   function renderPredictResults(res, { preserveSelection = false, resetPage = true, persist = true } = {}) {
     if (state.predictFilterTimer) {
@@ -5417,12 +5942,12 @@
     if (isNewResult) {
       predictVisibleCache = null;
     }
-    if (resetPage) {
-      state.predictPage = 1;
-    }
     if (persist) saveSnapshot("predictResult", res);
     if (!preserveSelection) {
       state.predictSelected = new Set((res.rows || []).map((r) => r.index));
+    }
+    if (resetPage) {
+      predPager.reset();
     }
     $("pred-results").classList.remove("hidden");
     $("dl-pred-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
@@ -5494,7 +6019,7 @@
       state.predictFilterTimer = null;
     }
     if (!state.lastPredictResult) return;
-    state.predictPage = 1;
+    predPager.reset();
     renderPredictTable({ announce: true, announceSort: event?.target.id === "pred-sort-select" });
   }
 
@@ -5510,14 +6035,14 @@
         state.predictFilterTimer = null;
       }
       const totalRows = state.lastPredictResult.rows?.length || 0;
-      if (totalRows <= PREDICT_PAGE_SIZE) {
-        state.predictPage = 1;
+      if (totalRows <= TABLE_PAGE_SIZE) {
+        predPager.reset();
         renderPredictTable({ announce: true });
       } else {
         state.predictFilterTimer = setTimeout(() => {
           state.predictFilterTimer = null;
           if (!state.lastPredictResult) return;
-          state.predictPage = 1;
+          predPager.reset();
           renderPredictTable({ announce: true });
         }, PREDICT_FILTER_DEBOUNCE_MS);
       }
@@ -5837,7 +6362,6 @@
     showToast(t("scaffold.preset_toast"));
   });
 
-  const SCAFFOLD_PAGE_SIZE = 100;
   let scaffoldVisibleCache = null;
 
   function getVisibleScaffoldRows() {
@@ -5901,7 +6425,20 @@
     }
   }
 
-  function renderScaffoldTable({ announce = true } = {}) {
+  const scaffoldPager = createPaginationController({
+    barId: "scaffold-pagination",
+    prevId: "btn-scaffold-prev",
+    nextId: "btn-scaffold-next",
+    infoId: "scaffold-page-info",
+    getItems: getVisibleScaffoldRows,
+    onPageChange: drawScaffoldTable,
+  });
+
+  function renderScaffoldTable(options) {
+    scaffoldPager.render(options);
+  }
+
+  function drawScaffoldTable({ slice, items: visibleRows }, { announce = true } = {}) {
     const res = state.lastScaffoldResult;
     if (!res) return;
     const hasTargetCol = Boolean(res.target_col);
@@ -5910,12 +6447,6 @@
       targetTh.classList.toggle("hidden", !hasTargetCol);
       targetTh.textContent = hasTargetCol ? res.target_col : t("scaffold.col_target");
     }
-    const visibleRows = getVisibleScaffoldRows();
-    const total = visibleRows.length;
-    const totalPages = Math.max(1, Math.ceil(total / SCAFFOLD_PAGE_SIZE));
-    state.scaffoldPage = Math.max(1, Math.min(state.scaffoldPage, totalPages));
-    const start = (state.scaffoldPage - 1) * SCAFFOLD_PAGE_SIZE;
-    const slice = visibleRows.slice(start, start + SCAFFOLD_PAGE_SIZE);
 
     $("scaffold-result-tbody").innerHTML = slice
       .map((r) => {
@@ -5935,36 +6466,9 @@
       })
       .join("");
 
-    const bar = $("scaffold-pagination");
-    if (bar) {
-      bar.classList.toggle("hidden", total <= SCAFFOLD_PAGE_SIZE);
-      $("scaffold-page-info").textContent = t("encode.page_info", {
-        page: state.scaffoldPage,
-        pages: totalPages,
-        total,
-      });
-      $("btn-scaffold-prev").disabled = state.scaffoldPage <= 1;
-      $("btn-scaffold-next").disabled = state.scaffoldPage >= totalPages;
-    }
 
     updateScaffoldSelectionUi(visibleRows, { announce });
   }
-
-  $("btn-scaffold-prev")?.addEventListener("click", () => {
-    if (state.scaffoldPage > 1) {
-      state.scaffoldPage -= 1;
-      renderScaffoldTable();
-    }
-  });
-
-  $("btn-scaffold-next")?.addEventListener("click", () => {
-    const total = getVisibleScaffoldRows().length;
-    const totalPages = Math.max(1, Math.ceil(total / SCAFFOLD_PAGE_SIZE));
-    if (state.scaffoldPage < totalPages) {
-      state.scaffoldPage += 1;
-      renderScaffoldTable();
-    }
-  });
 
   function renderScaffoldResults(res, { preserveSelection = false, resetPage = true, persist = true } = {}) {
     const isNewResult = res !== state.lastScaffoldResult;
@@ -5972,13 +6476,13 @@
     if (isNewResult) {
       scaffoldVisibleCache = null;
     }
-    if (resetPage) {
-      state.scaffoldPage = 1;
-    }
     if (persist) saveSnapshot("scaffoldResult", res);
     const rows = res.rows || [];
     if (!preserveSelection) {
       state.scaffoldSelected = new Set(rows.map((r) => r.index));
+    }
+    if (resetPage) {
+      scaffoldPager.reset();
     }
     $("scaffold-results").classList.remove("hidden");
     $("scaf-stat-total").textContent = String(res.total_molecules);
@@ -6059,7 +6563,7 @@
 
   $("scaffold-split-filter").addEventListener("change", () => {
     if (!state.lastScaffoldResult) return;
-    state.scaffoldPage = 1;
+    scaffoldPager.reset();
     renderScaffoldTable();
   });
 
@@ -6396,7 +6900,6 @@
     )
   );
 
-  const EGMOF_PAGE_SIZE = 50;
   const EGMOF_SVG_PREVIEW_LIMIT = 36;
 
   function updateEgmofMofSelectAllUi() {
@@ -6408,14 +6911,20 @@
     headerCb.indeterminate = selCount > 0 && selCount < total;
   }
 
-  function renderEgmofMofTablePage() {
-    const mofs = state.egmofMofs || [];
-    const total = mofs.length;
-    const totalPages = Math.max(1, Math.ceil(total / EGMOF_PAGE_SIZE));
-    state.egmofMofPage = Math.max(1, Math.min(state.egmofMofPage, totalPages));
-    const start = (state.egmofMofPage - 1) * EGMOF_PAGE_SIZE;
-    const slice = mofs.slice(start, start + EGMOF_PAGE_SIZE);
+  const egmofMofPager = createPaginationController({
+    barId: "egmof-mof-pagination",
+    prevId: "btn-egmof-mof-prev",
+    nextId: "btn-egmof-mof-next",
+    infoId: "egmof-mof-page-info",
+    getItems: () => state.egmofMofs || [],
+    onPageChange: drawEgmofMofTablePage,
+  });
 
+  function renderEgmofMofTablePage(options) {
+    egmofMofPager.render(options);
+  }
+
+  function drawEgmofMofTablePage({ slice, start }) {
     $("egmof-mof-tbody").innerHTML = slice
       .map((m, offset) => {
         const mofIdx = m.index ?? (start + offset);
@@ -6437,17 +6946,6 @@
       })
       .join("");
 
-    const bar = $("egmof-mof-pagination");
-    if (bar) {
-      bar.classList.toggle("hidden", total <= EGMOF_PAGE_SIZE);
-      $("egmof-mof-page-info").textContent = t("egmof.page_info", {
-        page: state.egmofMofPage,
-        pages: totalPages,
-        total,
-      });
-      $("btn-egmof-mof-prev").disabled = state.egmofMofPage <= 1;
-      $("btn-egmof-mof-next").disabled = state.egmofMofPage >= totalPages;
-    }
     updateEgmofMofSelectAllUi();
   }
 
@@ -6458,16 +6956,14 @@
     if (persist) saveEgmofSnapshot();
     if (!state.egmofMofs.length) {
       state.egmofMofSelected.clear();
-      state.egmofMofPage = 1;
+      egmofMofPager.reset();
       $("egmof-mof-results").classList.add("hidden");
       return;
     }
     if (!preserveSelection) {
       state.egmofMofSelected = new Set(state.egmofMofs.map((m, i) => m.index ?? i));
     }
-    if (resetPage) {
-      state.egmofMofPage = 1;
-    }
+    if (resetPage) egmofMofPager.reset();
     $("egmof-mof-results").classList.remove("hidden");
 
     const metricBoxes = [
@@ -6504,6 +7000,47 @@
     }
     return "";
   }
+
+  const egmofLinkerCardPager = createPaginationController({
+    barId: "egmof-linker-grid-pagination",
+    prevId: "btn-egmof-linker-grid-prev",
+    nextId: "btn-egmof-linker-grid-next",
+    infoId: "egmof-linker-grid-page-info",
+    pageSize: LINKER_CARD_PAGE_SIZE,
+    getItems: () => state.egmofExtracted?.linkers || [],
+    onPageChange: ({ slice }) => {
+      $("egmof-linker-grid").innerHTML = slice
+        .map((item) => {
+          const insp = item.inspection || {};
+          const svgHtml = renderMoleculeSvg(
+            insp.svg,
+            t("a11y.mol_structure", { name: item.linker_id }),
+            t("common.cannot_draw")
+          );
+          const srcBadge = item.is_novel
+            ? `<span class="badge badge-info">${escapeHtml(t("egmof.badge_novel"))}</span>`
+            : `<span class="badge badge-running">${escapeHtml(t("egmof.badge_known"))}</span>`;
+          const zaoBadge = insp.eligible
+            ? `<span class="badge badge-ok">${escapeHtml(t("egmof.badge_zao_ok"))}</span>`
+            : `<span class="badge badge-warn">${escapeHtml(tx(insp.reason || "") || t("egmof.badge_unverified"))}</span>`;
+          const metaParts = [`CN=${item.cn}`, `${item.caps_applied || ""}`];
+          if (insp.mw !== null && insp.mw !== undefined) metaParts.push(`MW ${insp.mw}`);
+          const wmseTxt = item.best_wmse !== null && item.best_wmse !== undefined ? `WMSE ${item.best_wmse.toFixed(3)}` : "";
+          const checked = state.egmofLinkerSelected.has(item.index) ? " checked" : "";
+          return `
+            <div class="mol-card has-select">
+              <label class="card-select-wrap"><input type="checkbox" class="egmof-linker-card-check" data-linker-idx="${item.index}" aria-label="${escapeHtml(t("egmof.select_linker_aria", { name: item.linker_id }))}"${checked} /></label>
+              <div class="mol-svg-box">${svgHtml}</div>
+              <div class="mol-title" title="${escapeHtml(item.linker_id)}">${escapeHtml(item.linker_id)} (${item.mof_count} MOF)</div>
+              <div class="mol-meta">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</div>
+              <div class="mol-meta">${escapeHtml(wmseTxt || item.capped_smiles)}</div>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;">${srcBadge}${zaoBadge}${egmofCapConfidenceBadge(item)}</div>
+            </div>`;
+        })
+        .join("");
+      syncEgmofLinkerCheckboxes({ announce: false });
+    },
+  });
 
   function getActiveEgmofLinkerPool() {
     const linkers = state.egmofExtracted?.linkers || [];
@@ -6551,14 +7088,20 @@
     updateEgmofLinkerSelectionUi({ announce });
   }
 
-  function renderEgmofLinkerTablePage() {
-    const linkers = state.egmofExtracted?.linkers || [];
-    const total = linkers.length;
-    const totalPages = Math.max(1, Math.ceil(total / EGMOF_PAGE_SIZE));
-    state.egmofLinkerPage = Math.max(1, Math.min(state.egmofLinkerPage, totalPages));
-    const start = (state.egmofLinkerPage - 1) * EGMOF_PAGE_SIZE;
-    const slice = linkers.slice(start, start + EGMOF_PAGE_SIZE);
+  const egmofLinkerTablePager = createPaginationController({
+    barId: "egmof-linker-table-pagination",
+    prevId: "btn-egmof-linker-table-prev",
+    nextId: "btn-egmof-linker-table-next",
+    infoId: "egmof-linker-table-page-info",
+    getItems: () => state.egmofExtracted?.linkers || [],
+    onPageChange: drawEgmofLinkerTablePage,
+  });
 
+  function renderEgmofLinkerTablePage(options) {
+    egmofLinkerTablePager.render(options);
+  }
+
+  function drawEgmofLinkerTablePage({ slice }) {
     $("egmof-linker-tbody").innerHTML = slice
       .map((item) => {
         const insp = item.inspection || {};
@@ -6592,17 +7135,6 @@
       })
       .join("");
 
-    const bar = $("egmof-linker-pagination");
-    if (bar) {
-      bar.classList.toggle("hidden", total <= EGMOF_PAGE_SIZE);
-      $("egmof-linker-page-info").textContent = t("egmof.page_info", {
-        page: state.egmofLinkerPage,
-        pages: totalPages,
-        total,
-      });
-      $("btn-egmof-linker-prev").disabled = state.egmofLinkerPage <= 1;
-      $("btn-egmof-linker-next").disabled = state.egmofLinkerPage >= totalPages;
-    }
     syncEgmofLinkerCheckboxes({ announce: false });
   }
 
@@ -6616,7 +7148,8 @@
       state.egmofLinkerSelected = new Set(getActiveEgmofLinkerPool().map((item) => item.index));
     }
     if (resetPage) {
-      state.egmofLinkerPage = 1;
+      egmofLinkerCardPager.reset();
+      egmofLinkerTablePager.reset();
     }
     const sum = data.summary || {};
     $("egmof-linker-empty").classList.toggle("hidden", linkers.length > 0);
@@ -6643,50 +7176,21 @@
     }
 
     const previewLimit = Math.max(1, Number(sum.svg_preview_limit) || EGMOF_SVG_PREVIEW_LIMIT);
-    const previewLinkers = linkers.slice(0, previewLimit);
+    const previewCount = Math.min(linkers.length, sum.svg_preview_count ?? previewLimit);
     const previewNoteEl = $("egmof-linker-preview-note");
     const previewNoteTextEl = $("egmof-linker-preview-note-text");
     if (previewNoteEl && previewNoteTextEl) {
-      const isCapped = linkers.length > previewLinkers.length;
+      const isCapped = linkers.length > previewCount;
       previewNoteEl.classList.toggle("hidden", !isCapped);
       if (isCapped) {
         previewNoteTextEl.textContent = t("egmof.preview_cap_note", {
-          shown: previewLinkers.length,
+          shown: previewCount,
           total: linkers.length,
         });
       }
     }
 
-    $("egmof-linker-grid").innerHTML = previewLinkers
-      .map((item) => {
-        const insp = item.inspection || {};
-        const svgHtml = renderMoleculeSvg(
-          insp.svg,
-          t("a11y.mol_structure", { name: item.linker_id }),
-          t("common.cannot_draw")
-        );
-        const srcBadge = item.is_novel
-          ? `<span class="badge badge-info">${escapeHtml(t("egmof.badge_novel"))}</span>`
-          : `<span class="badge badge-running">${escapeHtml(t("egmof.badge_known"))}</span>`;
-        const zaoBadge = insp.eligible
-          ? `<span class="badge badge-ok">${escapeHtml(t("egmof.badge_zao_ok"))}</span>`
-          : `<span class="badge badge-warn">${escapeHtml(tx(insp.reason || "") || t("egmof.badge_unverified"))}</span>`;
-        const metaParts = [`CN=${item.cn}`, `${item.caps_applied || ""}`];
-        if (insp.mw !== null && insp.mw !== undefined) metaParts.push(`MW ${insp.mw}`);
-        const wmseTxt = item.best_wmse !== null && item.best_wmse !== undefined ? `WMSE ${item.best_wmse.toFixed(3)}` : "";
-        const checked = state.egmofLinkerSelected.has(item.index) ? " checked" : "";
-        return `
-          <div class="mol-card has-select">
-            <label class="card-select-wrap"><input type="checkbox" class="egmof-linker-card-check" data-linker-idx="${item.index}" aria-label="${escapeHtml(t("egmof.select_linker_aria", { name: item.linker_id }))}"${checked} /></label>
-            <div class="mol-svg-box">${svgHtml}</div>
-            <div class="mol-title" title="${escapeHtml(item.linker_id)}">${escapeHtml(item.linker_id)} (${item.mof_count} MOF)</div>
-            <div class="mol-meta">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</div>
-            <div class="mol-meta">${escapeHtml(wmseTxt || item.capped_smiles)}</div>
-            <div style="display:flex;gap:4px;flex-wrap:wrap;">${srcBadge}${zaoBadge}${egmofCapConfidenceBadge(item)}</div>
-          </div>`;
-      })
-      .join("");
-
+    egmofLinkerCardPager.render();
     renderEgmofLinkerTablePage();
     state.egmofCapRec = computeEgmofCappingRecommendation(linkers, $("egmof-cap-mode")?.value || "auto");
     if (state.egmofCapRec.needs_review) {
@@ -6830,37 +7334,6 @@
       cb.checked = checked;
     });
     updateEgmofMofSelectAllUi();
-  });
-
-  $("btn-egmof-mof-prev")?.addEventListener("click", () => {
-    if (state.egmofMofPage > 1) {
-      state.egmofMofPage -= 1;
-      renderEgmofMofTablePage();
-    }
-  });
-
-  $("btn-egmof-mof-next")?.addEventListener("click", () => {
-    const totalPages = Math.max(1, Math.ceil(state.egmofMofs.length / EGMOF_PAGE_SIZE));
-    if (state.egmofMofPage < totalPages) {
-      state.egmofMofPage += 1;
-      renderEgmofMofTablePage();
-    }
-  });
-
-  $("btn-egmof-linker-prev")?.addEventListener("click", () => {
-    if (state.egmofLinkerPage > 1) {
-      state.egmofLinkerPage -= 1;
-      renderEgmofLinkerTablePage();
-    }
-  });
-
-  $("btn-egmof-linker-next")?.addEventListener("click", () => {
-    const total = state.egmofExtracted?.linkers?.length || 0;
-    const totalPages = Math.max(1, Math.ceil(total / EGMOF_PAGE_SIZE));
-    if (state.egmofLinkerPage < totalPages) {
-      state.egmofLinkerPage += 1;
-      renderEgmofLinkerTablePage();
-    }
   });
 
   // Cancellable EGMOF subprocess jobs: POST /api/jobs/{id}/cancel kills the whole process tree.
@@ -8219,9 +8692,6 @@
           return;
         }
       }
-      if (!smiles.length) {
-        return;
-      }
       if (smiles.length > 1) {
         payload.query_smiles_list = smiles;
         payload.query_names = names;
@@ -8362,7 +8832,109 @@
       : t("cluster.name_other", { num: id + 1 });
   }
 
-  function renderClusterScatter(res) {
+  function drawCatShapeCanvas(ctx, id, cx, cy, r, palette) {
+    const slot = id < CAT_SLOTS ? id : -1;
+    const fill = slot >= 0 ? palette.cats[slot] : palette.catOther;
+    ctx.beginPath();
+    switch (slot) {
+      case 0:
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        break;
+      case 1: {
+        const s = r * 1.7;
+        ctx.rect(cx - s / 2, cy - s / 2, s, s);
+        break;
+      }
+      case 2: {
+        const d = r * 1.25;
+        ctx.moveTo(cx, cy - d);
+        ctx.lineTo(cx + d, cy);
+        ctx.lineTo(cx, cy + d);
+        ctx.lineTo(cx - d, cy);
+        ctx.closePath();
+        break;
+      }
+      case 3: {
+        const h = r * 1.25;
+        const w = r * 1.15;
+        ctx.moveTo(cx, cy - h);
+        ctx.lineTo(cx + w, cy + h * 0.8);
+        ctx.lineTo(cx - w, cy + h * 0.8);
+        ctx.closePath();
+        break;
+      }
+      case 4: {
+        const h = r * 1.25;
+        const w = r * 1.15;
+        ctx.moveTo(cx - w, cy - h * 0.8);
+        ctx.lineTo(cx + w, cy - h * 0.8);
+        ctx.lineTo(cx, cy + h);
+        ctx.closePath();
+        break;
+      }
+      case 5: {
+        const a = r * 1.18;
+        const b = r * 0.42;
+        ctx.moveTo(cx - b, cy - a);
+        ctx.lineTo(cx + b, cy - a);
+        ctx.lineTo(cx + b, cy - b);
+        ctx.lineTo(cx + a, cy - b);
+        ctx.lineTo(cx + a, cy + b);
+        ctx.lineTo(cx + b, cy + b);
+        ctx.lineTo(cx + b, cy + a);
+        ctx.lineTo(cx - b, cy + a);
+        ctx.lineTo(cx - b, cy + b);
+        ctx.lineTo(cx - a, cy + b);
+        ctx.lineTo(cx - a, cy - b);
+        ctx.lineTo(cx - b, cy - b);
+        ctx.closePath();
+        break;
+      }
+      case 6: {
+        const o = r * 1.32;
+        const k = r * 0.48;
+        ctx.moveTo(cx, cy - o);
+        ctx.lineTo(cx + k, cy - k);
+        ctx.lineTo(cx + o, cy);
+        ctx.lineTo(cx + k, cy + k);
+        ctx.lineTo(cx, cy + o);
+        ctx.lineTo(cx - k, cy + k);
+        ctx.lineTo(cx - o, cy);
+        ctx.lineTo(cx - k, cy - k);
+        ctx.closePath();
+        break;
+      }
+      case 7: {
+        const a = r * 1.15;
+        const b = a * 0.866;
+        const c = a * 0.5;
+        ctx.moveTo(cx, cy - a);
+        ctx.lineTo(cx + b, cy - c);
+        ctx.lineTo(cx + b, cy + c);
+        ctx.lineTo(cx, cy + a);
+        ctx.lineTo(cx - b, cy + c);
+        ctx.lineTo(cx - b, cy - c);
+        ctx.closePath();
+        break;
+      }
+      default: {
+        ctx.arc(cx, cy, r * 0.92, 0, Math.PI * 2);
+        ctx.fillStyle = palette.dotRing;
+        ctx.fill();
+        ctx.strokeStyle = fill;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+        return;
+      }
+    }
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = palette.dotRing;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  function renderClusterScatter(res, { preserveLegend = false } = {}) {
     const wrap = $("cluster-svg-wrap");
     const pts = res.pca.points || [];
     const w = 460;
@@ -8383,64 +8955,173 @@
     // Draw "其他" first so the eight named slots sit on top.
     const isOther = (i) => (pts[i].c >= CAT_SLOTS ? 0 : 1);
     const order = pts.map((p, i) => i).sort((a, b) => isOther(a) - isOther(b));
-    const dots = order
-      .map((i) => {
-        const p = pts[i];
-        return catShapeSvg(p.c, mx(p.x), my(p.y), r, `class="scatter-mark" data-c="${p.c}" data-i="${i}"`);
-      })
-      .join("");
 
-    wrap.innerHTML = `
-      <svg class="scatter-svg" width="100%" viewBox="0 0 ${w} ${h}">
-        <rect x="${pad}" y="${pad / 2}" width="${w - pad * 2}" height="${h - pad * 1.5}" rx="10" class="chart-frame"></rect>
-        <text x="${w / 2}" y="${h - 8}" text-anchor="middle" font-size="11" class="chart-label">PC1 (${r0}%)</text>
-        <text x="12" y="${h / 2}" text-anchor="middle" transform="rotate(-90 12 ${h / 2})" font-size="11" class="chart-label">PC2 (${r1}%)</text>
-        ${dots}
-      </svg>`;
+    let focused = preserveLegend ? state.clusterFocusedLegend : null;
+    state.clusterFocusedLegend = focused;
+    const matchesLegend = (cid, key) => (key === "other" ? cid >= CAT_SLOTS : String(cid) === key);
 
+    let onLegendChange = null;
     hideTip(true);
-    const svg = wrap.querySelector("svg");
-    setChartSemantics(svg, t("cluster.scatter_aria"));
-    let pendingMove = null;
-    const activateClusterMark = (c, evt) => {
-      const idx = Number(c.dataset.i);
-      const p = pts[idx];
-      if (!p) return;
-      const label = clusterName(p.c);
-      const anchor = evt && typeof evt.clientX === "number" ? evt : c;
-      showTip(
-        anchor,
-        `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(label)}</small>`,
-        `${idx}:${label}`
-      );
-      $("cluster-hover-info").textContent = `${p.name} · ${label}`;
-    };
-    bindAccessibleChart(svg, svg.querySelectorAll(".scatter-mark"), {
-      getLabel: (c) => {
-        const p = pts[Number(c.dataset.i)];
-        return `${p.name} · ${clusterName(p.c)}`;
-      },
-      onActivate: (c, _idx, evt) => activateClusterMark(c, evt),
-      onMouseMove: (c, _idx, evt) => {
-        pendingMove = { c, clientX: evt.clientX, clientY: evt.clientY };
-        if (!tipRafId) {
-          tipRafId = scheduleFrame(() => {
-            tipRafId = 0;
-            if (!pendingMove) return;
-            const { c: mark, clientX, clientY } = pendingMove;
-            activateClusterMark(mark, { clientX, clientY });
-          });
+
+    if (pts.length > CANVAS_MARK_THRESHOLD) {
+      const palette = getCanvasChartPalette();
+      const coords = pts.map((p) => ({ x: mx(p.x), y: my(p.y) }));
+      const spatialIndex = buildPointSpatialIndex(coords, w, h);
+
+      const { ctx } = bindAccessibleCanvasChart(wrap, {
+        width: w,
+        height: h,
+        ariaLabel: t("cluster.scatter_aria"),
+        badgeText: t("chart.canvas_pts", { n: pts.length.toLocaleString() }),
+        count: pts.length,
+        ringMode: "dot",
+        getPointBox: (idx) => ({ x: coords[idx].x, y: coords[idx].y, r }),
+        hitTest: (lx, ly) =>
+          queryPointSpatialIndex(
+            spatialIndex,
+            lx,
+            ly,
+            Math.max(9, r + 5),
+            focused !== null ? (idx) => matchesLegend(pts[idx].c, focused) : null
+          ),
+        getLabel: (idx) => {
+          const p = pts[idx];
+          return `${p.name} · ${clusterName(p.c)}`;
+        },
+        onActivate: (idx, anchor, label) => {
+          const p = pts[idx];
+          if (!p) return;
+          const cLabel = clusterName(p.c);
+          showTip(
+            anchor,
+            `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(cLabel)}</small>`,
+            `${idx}:${cLabel}`
+          );
+          $("cluster-hover-info").textContent = label;
+        },
+        onDeactivate: () => {
+          hideTip(false);
+        },
+        onEscape: () => {
+          hideTip(true);
+        },
+      });
+
+      const drawClusterCanvas = () => {
+        if (!ctx) return;
+        ctx.clearRect(0, 0, w, h);
+        drawRoundedRect(ctx, pad, pad / 2, w - pad * 2, h - pad * 1.5, 10);
+        ctx.fillStyle = palette.frame;
+        ctx.fill();
+        ctx.strokeStyle = palette.frameStroke;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = palette.label;
+        ctx.font = "11px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(`PC1 (${r0}%)`, w / 2, h - 8);
+        ctx.save();
+        ctx.translate(12, h / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillText(`PC2 (${r1}%)`, 0, 0);
+        ctx.restore();
+
+        if (focused === null) {
+          ctx.globalAlpha = 0.92;
+          for (let k = 0; k < order.length; k++) {
+            const idx = order[k];
+            drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r, palette);
+          }
+        } else {
+          ctx.globalAlpha = 0.14;
+          for (let k = 0; k < order.length; k++) {
+            const idx = order[k];
+            if (!matchesLegend(pts[idx].c, focused)) {
+              drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r, palette);
+            }
+          }
+          ctx.globalAlpha = 1;
+          for (let k = 0; k < order.length; k++) {
+            const idx = order[k];
+            if (matchesLegend(pts[idx].c, focused)) {
+              drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r * 1.12, palette);
+            }
+          }
         }
-      },
-      onDeactivate: () => {
-        pendingMove = null;
-        hideTip(false);
-      },
-      onEscape: () => {
-        pendingMove = null;
-        hideTip(true);
-      },
-    });
+        ctx.globalAlpha = 1;
+      };
+
+      drawClusterCanvas();
+      onLegendChange = drawClusterCanvas;
+    } else {
+      const dots = order
+        .map((i) => {
+          const p = pts[i];
+          return catShapeSvg(p.c, mx(p.x), my(p.y), r, `class="scatter-mark" data-c="${p.c}" data-i="${i}"`);
+        })
+        .join("");
+
+      wrap.innerHTML = `
+        <svg class="scatter-svg" width="100%" viewBox="0 0 ${w} ${h}">
+          <rect x="${pad}" y="${pad / 2}" width="${w - pad * 2}" height="${h - pad * 1.5}" rx="10" class="chart-frame"></rect>
+          <text x="${w / 2}" y="${h - 8}" text-anchor="middle" font-size="11" class="chart-label">PC1 (${r0}%)</text>
+          <text x="12" y="${h / 2}" text-anchor="middle" transform="rotate(-90 12 ${h / 2})" font-size="11" class="chart-label">PC2 (${r1}%)</text>
+          ${dots}
+        </svg>`;
+
+      const svg = wrap.querySelector("svg");
+      setChartSemantics(svg, t("cluster.scatter_aria"));
+      let pendingMove = null;
+      const activateClusterMark = (c, evt) => {
+        const idx = Number(c.dataset.i);
+        const p = pts[idx];
+        if (!p) return;
+        const label = clusterName(p.c);
+        const anchor = evt && typeof evt.clientX === "number" ? evt : c;
+        showTip(
+          anchor,
+          `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(label)}</small>`,
+          `${idx}:${label}`
+        );
+        $("cluster-hover-info").textContent = `${p.name} · ${label}`;
+      };
+      bindAccessibleChart(svg, svg.querySelectorAll(".scatter-mark"), {
+        getLabel: (c) => {
+          const p = pts[Number(c.dataset.i)];
+          return `${p.name} · ${clusterName(p.c)}`;
+        },
+        onActivate: (c, _idx, evt) => activateClusterMark(c, evt),
+        onMouseMove: (c, _idx, evt) => {
+          pendingMove = { c, clientX: evt.clientX, clientY: evt.clientY };
+          if (!tipRafId) {
+            tipRafId = scheduleFrame(() => {
+              tipRafId = 0;
+              if (!pendingMove) return;
+              const { c: mark, clientX, clientY } = pendingMove;
+              activateClusterMark(mark, { clientX, clientY });
+            });
+          }
+        },
+        onDeactivate: () => {
+          pendingMove = null;
+          hideTip(false);
+        },
+        onEscape: () => {
+          pendingMove = null;
+          hideTip(true);
+        },
+      });
+      onLegendChange = () => {
+        svg.classList.toggle("focus", focused !== null);
+        svg.querySelectorAll(".scatter-mark").forEach((c) => {
+          const cid = Number(c.dataset.c);
+          c.classList.toggle("on", focused !== null && matchesLegend(cid, focused));
+        });
+      };
+      if (focused !== null) onLegendChange();
+    }
 
     // Legend: one entry per non-empty cluster, in cluster-id order (colour follows the entity).
     const ids = [...new Set(res.clusters.map((c) => c.id))].sort((a, b) => a - b);
@@ -8456,25 +9137,22 @@
     }
     const legendEl = $("cluster-legend");
     legendEl.innerHTML = legend;
-    let focused = null;
-    syncToggleGroupPressed(legendEl, "button", () => false);
+    const syncLegendUi = () => {
+      legendEl.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.c === focused));
+      syncToggleGroupPressed(legendEl, "button", (x) => x.dataset.c === focused);
+      document.querySelectorAll(".cluster-row").forEach((row) => {
+        const cid = Number(row.dataset.c);
+        row.classList.toggle("hl", focused !== null && matchesLegend(cid, focused));
+      });
+    };
+    syncLegendUi();
     legendEl.querySelectorAll("button").forEach((b) => {
       b.addEventListener("click", () => {
         const key = b.dataset.c;
         focused = focused === key ? null : key;
-        legendEl.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.c === focused));
-        syncToggleGroupPressed(legendEl, "button", (x) => x.dataset.c === focused);
-        svg.classList.toggle("focus", focused !== null);
-        svg.querySelectorAll(".scatter-mark").forEach((c) => {
-          const cid = Number(c.dataset.c);
-          const match = focused === "other" ? cid >= CAT_SLOTS : String(cid) === focused;
-          c.classList.toggle("on", focused !== null && match);
-        });
-        document.querySelectorAll(".cluster-row").forEach((row) => {
-          const cid = Number(row.dataset.c);
-          const match = focused === "other" ? cid >= CAT_SLOTS : String(cid) === focused;
-          row.classList.toggle("hl", focused !== null && match);
-        });
+        state.clusterFocusedLegend = focused;
+        syncLegendUi();
+        if (onLegendChange) onLegendChange();
       });
     });
   }
@@ -10118,11 +10796,33 @@
 
   // Re-paint theme-dependent chart colours when the theme toggle flips.
   new MutationObserver(() => {
-    if (activePanelId() === "panel-encode") {
-      dirtyTabs.theme.delete("panel-encode");
-      if (state.lastEncodeResult) renderCosineHeatmap(state.lastEncodeResult.cosine);
-    } else if (state.lastEncodeResult) {
-      dirtyTabs.theme.add("panel-encode");
+    const current = activePanelId();
+    if (state.lastEncodeResult) {
+      if (current === "panel-encode") {
+        dirtyTabs.theme.delete("panel-encode");
+        renderCosineHeatmap(state.lastEncodeResult.cosine);
+        if ((state.lastEncodeResult.pca?.points?.length || 0) > CANVAS_MARK_THRESHOLD) {
+          renderPcaPlot(state.lastEncodeResult.pca);
+        }
+      } else {
+        dirtyTabs.theme.add("panel-encode");
+      }
+    }
+    if (state.lastTrainResult && (state.lastTrainResult.parity?.length || 0) > CANVAS_MARK_THRESHOLD) {
+      if (current === "panel-train") {
+        dirtyTabs.theme.delete("panel-train");
+        renderParityPlot(state.lastTrainResult.parity);
+      } else {
+        dirtyTabs.theme.add("panel-train");
+      }
+    }
+    if (state.lastClusterResult && (state.lastClusterResult.pca?.points?.length || 0) > CANVAS_MARK_THRESHOLD) {
+      if (current === "panel-cluster") {
+        dirtyTabs.theme.delete("panel-cluster");
+        renderClusterScatter(state.lastClusterResult, { preserveLegend: true });
+      } else {
+        dirtyTabs.theme.add("panel-cluster");
+      }
     }
   }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 

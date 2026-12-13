@@ -2372,6 +2372,16 @@ math {
   margin-top: 10px;
 }
 
+.pagination-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+
+.pagination-row:has(> .pagination-bar.hidden) {
+  display: none;
+}
+
 .pagination-info {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -2395,6 +2405,64 @@ math {
 .egmof-preview-note-icon {
   flex-shrink: 0;
   color: var(--accent);
+}
+
+.canvas-chart-stage {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+}
+
+.chart-canvas {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  cursor: crosshair;
+}
+
+.viz-wrap .chart-canvas:focus-visible {
+  outline: 2px solid var(--focus-color);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--focus-halo);
+}
+
+.canvas-mode-badge {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 2;
+  pointer-events: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  opacity: 0.92;
+}
+
+.canvas-focus-ring {
+  position: absolute;
+  pointer-events: none;
+  z-index: 3;
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 0 2px var(--chart-dot-ring, #ffffff);
+  transform: translate(-50%, -50%);
+  box-sizing: border-box;
+}
+
+.canvas-focus-ring.is-dot {
+  border-radius: 999px;
+}
+
+.canvas-focus-ring.is-cell {
+  border-radius: 3px;
+  transform: none;
 }
 
 @media (forced-colors: active) {
