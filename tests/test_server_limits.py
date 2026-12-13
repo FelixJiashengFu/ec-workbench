@@ -600,6 +600,11 @@ class ServerLimitsTests(unittest.TestCase):
                 mock.patch.object(self.server, "get_library_index", return_value=fake_lib),
                 mock.patch.object(self.server, "get_library", side_effect=AssertionError("get_library called on 429")),
                 mock.patch.object(self.server, "detect_egmof_environment", return_value=fake_egmof_env),
+                mock.patch.object(
+                    self.server,
+                    "inspect_single_molecule",
+                    return_value={"eligible": True, "reason": "可编码", "canonical_smiles": "C", "svg": None},
+                ),
                 # AnyIO needs its own threads to dispatch synchronous request handlers.
                 mock.patch.object(self.server, "_start_job_worker", side_effect=AssertionError("Job started on 429")),
             ):

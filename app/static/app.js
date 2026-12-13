@@ -66,20 +66,45 @@
     lastHistory: null,
     encodePage: 1,
     hardwareProfile: null,
+    hasSavedSession: false,
+    hwDefaultsAutoApplied: false,
+    modelsByName: {},
     trainCsvFileName: null,
     trainTargetProfile: null,
     trainPreflight: null,
     trainPreflightLoading: false,
     trainPreflightError: null,
+    predictPreflight: null,
+    predictPreflightLoading: false,
+    predictPreflightError: null,
+    predictPreflightSeq: 0,
+    predictPreflightSig: null,
+    predictPreflightTimer: null,
+    scaffoldPreflight: null,
+    scaffoldPreflightLoading: false,
+    scaffoldPreflightError: null,
+    scaffoldPreflightSeq: 0,
+    scaffoldPreflightTimer: null,
+    searchRec: null,
+    searchQueryValidation: null,
+    egmofSamplerRec: null,
+    egmofCapRec: null,
     clusterRec: null,
     dirtyFields: {
       encode: new Set(),
       train: new Set(),
+      scaffold: new Set(),
+      search: new Set(),
+      egmof: new Set(),
       cluster: new Set(),
     },
     dismissedRecs: {
       encode: false,
       train: false,
+      predict: false,
+      scaffold: false,
+      search: false,
+      egmof: false,
       cluster: false,
     },
     storageAvailable: true,
@@ -94,6 +119,7 @@
     smilesImporters: [],
     cleanSnapshots: {
       train: null,
+      predict: null,
       encode: null,
       scaffold: null,
     },
@@ -1639,6 +1665,7 @@
       syncTrainScoringOptions({ notify: false, persist: false });
       return;
     }
+    state.hasSavedSession = true;
 
     if (saved.engine === "windows" || saved.engine === "wsl2") {
       setEngine(saved.engine, { persist: false });
@@ -1956,6 +1983,9 @@
 
   bindDirtyTracking("encode", ["enc-batch", "enc-chunk", "enc-jobs"]);
   bindDirtyTracking("train", ["tr-task-type", "tr-scoring", "tr-cv", "tr-jobs", "tr-batch"]);
+  bindDirtyTracking("scaffold", ["scaf-param"]);
+  bindDirtyTracking("search", ["search-topk", "search-min-score"]);
+  bindDirtyTracking("egmof", ["egmof-steps", "egmof-cap-mode"]);
   bindDirtyTracking("cluster", ["cluster-k", "cluster-pick", "cluster-max"]);
 
   function formatTierLabel(hw) {
@@ -1989,12 +2019,169 @@
     return { k, pick_count: pickCount, max_molecules: maxMolecules };
   }
 
+  function computeScaffoldRecommendation(genericScaffolds, murckoScaffolds, scaffoldType, splitMode) {
+    const genN = Math.max(0, Number(genericScaffolds) || 0);
+    const murN = Math.max(0, Number(murckoScaffolds) || 0);
+    const scafType = scaffoldType === "murcko" ? "murcko" : "generic";
+    const mode = splitMode === "shuffle" || splitMode === "train_test" ? "shuffle" : "kfold";
+    const uniqueN = scafType === "murcko" ? murN : genN;
+    const feasible = uniqueN >= 2;
+    if (!feasible) {
+      return {
+        scaffold_type: scafType,
+        split_mode: mode,
+        unique_scaffolds: uniqueN,
+        generic_scaffolds: genN,
+        murcko_scaffolds: murN,
+        feasible: false,
+        recommended_n_splits: 0,
+        max_n_splits: 0,
+        recommended_test_size: null,
+        max_test_size: null,
+      };
+    }
+    const maxNSplits = Math.min(20, uniqueN);
+    const recNSplits = Math.min(5, uniqueN);
+    const maxRatio = Math.min(0.8, (uniqueN - 1) / uniqueN);
+    const maxTestSize = Math.max(0.1, Math.floor(maxRatio * 20) / 20);
+    let recTestSize = 0.2;
+    if (uniqueN === 4) recTestSize = 0.25;
+    else if (uniqueN === 3) recTestSize = 0.35;
+    else if (uniqueN === 2) recTestSize = 0.5;
+    recTestSize = Math.round(Math.min(recTestSize, maxTestSize) * 100) / 100;
+    return {
+      scaffold_type: scafType,
+      split_mode: mode,
+      unique_scaffolds: uniqueN,
+      generic_scaffolds: genN,
+      murcko_scaffolds: murN,
+      feasible: true,
+      recommended_n_splits: recNSplits,
+      max_n_splits: maxNSplits,
+      recommended_test_size: recTestSize,
+      max_test_size: Math.round(maxTestSize * 100) / 100,
+    };
+  }
+
+  function computeSearchRecommendation(nMolecules) {
+    const n = Math.max(0, Number(nMolecules) || 0);
+    if (n <= 0) return null;
+    let topK = 12;
+    let minScore = -0.05;
+    if (n <= 20) {
+      topK = Math.max(1, Math.min(10, n));
+      minScore = -0.05;
+    } else if (n < 50) {
+      topK = 12;
+      minScore = -0.05;
+    } else if (n < 500) {
+      topK = 12;
+      minScore = 0.5;
+    } else if (n < 2000) {
+      topK = 20;
+      minScore = 0.65;
+    } else {
+      topK = 30;
+      minScore = 0.75;
+    }
+    return { top_k: Math.min(200, Math.max(1, topK)), min_score: minScore };
+  }
+
+  function computeEgmofSamplerRecommendation(sampler) {
+    const norm = String(sampler || "ddim").trim().toLowerCase();
+    if (norm === "ddpm") {
+      return { sampler: "ddpm", recommended_steps: 1000 };
+    }
+    return { sampler: "ddim", recommended_steps: 50 };
+  }
+
+  function computeEgmofCappingRecommendation(linkers, currentMode) {
+    const list = Array.isArray(linkers) ? linkers : [];
+    const mode = String(currentMode || "auto").trim().toLowerCase();
+    let lowCount = 0;
+    let unknownCount = 0;
+    list.forEach((item) => {
+      const conf = String(item?.cap_confidence || "").trim().toLowerCase();
+      if (conf === "low") lowCount += 1;
+      else if (conf === "unknown") unknownCount += 1;
+    });
+    const flagged = lowCount + unknownCount;
+    if (flagged === 0) {
+      return {
+        needs_review: false,
+        total_linkers: list.length,
+        low_confidence_count: 0,
+        unknown_confidence_count: 0,
+        current_mode: mode,
+        recommended_mode: null,
+      };
+    }
+    const recommendedMode = mode === "h" ? "ch3" : "h";
+    return {
+      needs_review: true,
+      total_linkers: list.length,
+      low_confidence_count: lowCount,
+      unknown_confidence_count: unknownCount,
+      current_mode: mode,
+      recommended_mode: recommendedMode,
+    };
+  }
+
+  function renderHwAutoAppliedBadge() {
+    const el = $("train-hw-auto-badge");
+    const hw = state.hardwareProfile;
+    if (!el || !hw || !state.hwDefaultsAutoApplied) {
+      if (el) el.classList.add("hidden");
+      return;
+    }
+    const txt = t("rec.hw_auto_applied", {
+      batch: hw.batch_size,
+      chunk: hw.chunk_size,
+      jobs: hw.n_jobs,
+    });
+    el.innerHTML = `<span class="hw-auto-badge-dot" aria-hidden="true"></span><span>${escapeHtml(txt)}</span>`;
+    el.classList.remove("hidden");
+  }
+
+  function autoApplyHardwareDefaultsIfFresh(hw) {
+    if (!hw || state.hwDefaultsAutoApplied || state.hasSavedSession) return;
+    const panelUpdates = {
+      encode: {
+        "enc-batch": hw.batch_size,
+        "enc-chunk": hw.chunk_size,
+        "enc-jobs": hw.n_jobs,
+      },
+      train: {
+        "tr-batch": hw.batch_size,
+        "tr-jobs": hw.n_jobs,
+      },
+    };
+    let appliedAny = false;
+    Object.entries(panelUpdates).forEach(([panel, fields]) => {
+      const dirtySet = state.dirtyFields[panel];
+      Object.entries(fields).forEach(([id, val]) => {
+        if (val === undefined || val === null || dirtySet.has(id)) return;
+        const el = $(id);
+        if (el) {
+          el.value = String(val);
+          appliedAny = true;
+        }
+      });
+    });
+    state.hwDefaultsAutoApplied = appliedAny;
+    renderHwAutoAppliedBadge();
+  }
+
   function setRecBullets(listId, items) {
     const ul = $(listId);
     if (!ul) return;
     ul.innerHTML = items
       .map((item) => {
-        const cls = item.warn ? "rec-bullet rec-bullet-warn" : "rec-bullet";
+        const cls = item.warn
+          ? "rec-bullet rec-bullet-warn"
+          : item.ok
+            ? "rec-bullet rec-bullet-ok"
+            : "rec-bullet";
         return `<li class="${cls}">${escapeHtml(item.text)}</li>`;
       })
       .join("");
@@ -2469,6 +2656,567 @@
     dismissRecommendationCard("cluster", "cluster-rec-card", "panel-cluster");
   });
 
+  function formatCvSummaryMetric(model) {
+    const cvScores = model?.cv_scores || {};
+    const vals = Object.values(cvScores)
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v));
+    if (!vals.length) return null;
+    const best = Math.max(...vals);
+    const scoring = String(model?.scoring || "").toLowerCase();
+    let label = model?.task_type === "classification" ? "Score" : "R²";
+    if (scoring === "roc_auc") label = "ROC-AUC";
+    else if (scoring === "average_precision") label = "PR-AUC";
+    else if (scoring === "f1_macro") label = "F1";
+    else if (scoring === "neg_root_mean_squared_error") label = "RMSE";
+    else if (scoring === "r2") label = "R²";
+    return { metric: label, score: best.toFixed(2) };
+  }
+
+  function renderPredictModelSummary() {
+    const strip = $("pred-model-summary");
+    if (!strip) return;
+    const modelName = $("pred-model-select")?.value;
+    const model = modelName ? state.modelsByName[modelName] : null;
+    if (!model) {
+      strip.classList.add("hidden");
+      strip.innerHTML = "";
+      return;
+    }
+    const parts = [];
+    if (model.n_samples !== null && model.n_samples !== undefined) {
+      parts.push(`<span>${escapeHtml(t("rec.predict_summary_samples", { n: model.n_samples }))}</span>`);
+    }
+    const cvInfo = formatCvSummaryMetric(model);
+    if (cvInfo) {
+      parts.push(`<span class="model-summary-score">${escapeHtml(t("rec.predict_summary_cv", cvInfo))}</span>`);
+    }
+    if (model.mw_min !== null && model.mw_min !== undefined && model.mw_max !== null && model.mw_max !== undefined) {
+      parts.push(
+        `<span>${escapeHtml(
+          t("rec.predict_summary_mw", {
+            min: Math.round(Number(model.mw_min)),
+            max: Math.round(Number(model.mw_max)),
+          })
+        )}</span>`
+      );
+    }
+    if (model.generic_scaffold_count !== null && model.generic_scaffold_count !== undefined && model.generic_scaffold_count > 0) {
+      parts.push(`<span>${escapeHtml(t("rec.predict_summary_scaffolds", { n: model.generic_scaffold_count }))}</span>`);
+    }
+    if (!parts.length) {
+      strip.classList.add("hidden");
+      strip.innerHTML = "";
+      return;
+    }
+    strip.innerHTML = `
+      <span class="model-summary-label">${escapeHtml(t("rec.predict_model_summary_label"))}</span>
+      <span class="model-summary-items">${parts.join('<span class="model-summary-sep" aria-hidden="true">·</span>')}</span>
+    `;
+    strip.classList.remove("hidden");
+  }
+
+  function renderPredictRecommendations() {
+    const card = $("predict-rec-card");
+    const excludeBtn = $("btn-exclude-pred-ineligible");
+    if (!card) return;
+    const pf = state.predictPreflight;
+    if (
+      state.dismissedRecs.predict ||
+      (!pf && !state.predictPreflightLoading && !state.predictPreflightError)
+    ) {
+      card.classList.add("hidden");
+      return;
+    }
+    const modelName = $("pred-model-select")?.value;
+    $("predict-rec-title").textContent = modelName
+      ? t("rec.title_ctx", { ctx: modelName })
+      : t("rec.title");
+
+    const bullets = [];
+    let showExclude = false;
+
+    if (state.predictPreflightLoading) {
+      bullets.push({ text: t("rec.preflight_loading") });
+    } else if (state.predictPreflightError) {
+      bullets.push({ text: t("rec.preflight_error", { msg: state.predictPreflightError }), warn: true });
+    } else if (pf) {
+      const appInfo = pf.applicability || {};
+      const evaluated = Number(pf.evaluated_rows || 0);
+      const eligible = Number(pf.eligible_count || 0);
+      const ineligible = Math.max(0, evaluated - eligible);
+      const fb = pf.failure_breakdown || {};
+
+      bullets.push({
+        text: t("rec.predict_pass_summary", { ok: eligible, total: evaluated }),
+        ok: ineligible === 0 && evaluated > 0,
+        warn: evaluated > 0 && eligible === 0,
+      });
+
+      if (ineligible > 0) {
+        const mwFail = Number(fb.mw_out_of_range || 0);
+        const invalidFail = Number(fb.invalid_smiles || 0) + Number(fb.empty_smiles || 0);
+        const otherFail = Math.max(0, ineligible - mwFail - invalidFail);
+        if (mwFail > 0) {
+          bullets.push({ text: t("rec.predict_mw_warn", { n: mwFail }), warn: true });
+        }
+        if (invalidFail > 0) {
+          bullets.push({ text: t("rec.predict_invalid_warn", { n: invalidFail }), warn: true });
+        }
+        if (otherFail > 0) {
+          bullets.push({ text: t("rec.predict_ineligible_warn", { n: otherFail }), warn: true });
+        }
+        showExclude = eligible > 0;
+      }
+
+      if (Number(appInfo.novel_scaffold_molecules || 0) > 0) {
+        bullets.push({
+          text: t("rec.predict_novel_scaffold", { n: appInfo.novel_scaffold_molecules }),
+        });
+      }
+
+      if (pf.sampled) {
+        bullets.push({
+          text: t("rec.preflight_sampled", { eval: pf.evaluated_rows, total: pf.total_rows }),
+        });
+      }
+    }
+
+    if (!bullets.length) {
+      card.classList.add("hidden");
+      return;
+    }
+    setRecBullets("predict-rec-bullets", bullets);
+    if (excludeBtn) {
+      excludeBtn.classList.toggle("hidden", !showExclude);
+    }
+    card.classList.remove("hidden");
+  }
+
+  async function runPredictPreflight() {
+    const rawText = $("pred-smiles-input")?.value || "";
+    const { smiles, names } = parseSmilesLines(rawText);
+    const modelName = $("pred-model-select")?.value || null;
+    const seq = ++state.predictPreflightSeq;
+    const sig = JSON.stringify({ modelName, smiles });
+
+    if (!smiles.length) {
+      state.predictPreflight = null;
+      state.predictPreflightLoading = false;
+      state.predictPreflightError = null;
+      state.predictPreflightSig = null;
+      renderPredictRecommendations();
+      return null;
+    }
+
+    state.predictPreflightLoading = true;
+    state.predictPreflightError = null;
+    state.dismissedRecs.predict = false;
+    renderPredictRecommendations();
+
+    try {
+      const res = await apiJson("/api/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          smiles,
+          names,
+          model_name: modelName || null,
+        }),
+      });
+      if (seq !== state.predictPreflightSeq) return null;
+      state.predictPreflight = res;
+      state.predictPreflightSig = sig;
+      return res;
+    } catch (err) {
+      if (seq !== state.predictPreflightSeq) return null;
+      state.predictPreflight = null;
+      state.predictPreflightSig = null;
+      state.predictPreflightError = err?.message || t("common.job_failed");
+      return null;
+    } finally {
+      if (seq === state.predictPreflightSeq) {
+        state.predictPreflightLoading = false;
+        renderPredictRecommendations();
+      }
+    }
+  }
+
+  function schedulePredictPreflight(delay = 450) {
+    clearTimeout(state.predictPreflightTimer);
+    state.predictPreflightTimer = setTimeout(() => {
+      runPredictPreflight();
+    }, delay);
+  }
+
+  function undoPredictClean() {
+    const snap = state.cleanSnapshots.predict;
+    if (!snap) return;
+    $("pred-smiles-input").value = snap.text;
+    state.cleanSnapshots.predict = null;
+    saveWorkbenchState();
+    schedulePredictPreflight(0);
+    showToast(t("clean.undo_done"), "info");
+  }
+
+  const btnExcludePredEl = $("btn-exclude-pred-ineligible");
+  if (btnExcludePredEl) {
+    btnExcludePredEl.addEventListener("click", () => {
+      const rawText = $("pred-smiles-input").value;
+      const { smiles, names } = parseSmilesLines(rawText);
+      if (!smiles.length) return;
+      return runPendingAction(
+        btnExcludePredEl,
+        async () => {
+          try {
+            const res = await apiJson("/api/preflight", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                smiles,
+                names,
+                model_name: $("pred-model-select")?.value || null,
+                include_groups: true,
+                full_audit: true,
+              }),
+            });
+            const ineligible = Array.isArray(res.ineligible_indices) ? res.ineligible_indices : [];
+            if (ineligible.length === 0) {
+              state.predictPreflight = res;
+              renderPredictRecommendations();
+              showToast(t("clean.toast_already_clean"), "info");
+              return;
+            }
+            if (ineligible.length >= smiles.length) {
+              showToast(t("clean.toast_none_eligible"), "info");
+              return;
+            }
+            state.cleanSnapshots.predict = { text: rawText };
+            $("pred-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
+            saveWorkbenchState();
+            schedulePredictPreflight(0);
+            showToast(
+              t("rec.predict_excluded_toast", {
+                removed: ineligible.length,
+                remain: smiles.length - ineligible.length,
+              }),
+              "success",
+              { actionLabel: t("clean.undo"), onAction: undoPredictClean }
+            );
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        },
+        { busyKey: "pending.cleaning" }
+      );
+    });
+  }
+
+  $("btn-dismiss-predict-rec")?.addEventListener("click", () => {
+    dismissRecommendationCard("predict", "predict-rec-card", "panel-train");
+  });
+
+  function renderScaffoldRecommendations() {
+    const card = $("scaffold-rec-card");
+    const applyBtn = $("btn-apply-scaffold-rec");
+    if (!card) return;
+    const pf = state.scaffoldPreflight;
+    if (
+      state.dismissedRecs.scaffold ||
+      (!pf && !state.scaffoldPreflightLoading && !state.scaffoldPreflightError)
+    ) {
+      card.classList.add("hidden");
+      return;
+    }
+
+    const scafType = $("scaf-type")?.value || "generic";
+    const splitMode = $("scaf-mode")?.value || "kfold";
+    const curParam = Number($("scaf-param")?.value);
+    $("scaffold-rec-title").textContent = t("rec.title_ctx", { ctx: scafType });
+
+    const bullets = [];
+    let canApply = false;
+
+    if (state.scaffoldPreflightLoading) {
+      bullets.push({ text: t("rec.preflight_loading") });
+    } else if (state.scaffoldPreflightError) {
+      bullets.push({ text: t("rec.preflight_error", { msg: state.scaffoldPreflightError }), warn: true });
+    } else if (pf) {
+      const rec = computeScaffoldRecommendation(
+        pf.generic_scaffolds,
+        pf.murcko_scaffolds,
+        scafType,
+        splitMode
+      );
+      bullets.push({
+        text: t("rec.scaffold_counts", { gen: rec.generic_scaffolds, mur: rec.murcko_scaffolds }),
+      });
+      if (!rec.feasible) {
+        bullets.push({
+          text: t("rec.scaffold_low_warn", { type: scafType, n: rec.unique_scaffolds }),
+          warn: true,
+        });
+      } else if (splitMode === "kfold") {
+        canApply = true;
+        if (Number.isFinite(curParam) && curParam > rec.unique_scaffolds) {
+          bullets.push({
+            text: t("rec.scaffold_kfold_exceed", {
+              cur: Math.round(curParam),
+              n: rec.unique_scaffolds,
+              rec: rec.recommended_n_splits,
+            }),
+            warn: true,
+          });
+        } else {
+          bullets.push({
+            text: t("rec.scaffold_kfold_ok", {
+              type: scafType,
+              n: rec.unique_scaffolds,
+              rec: rec.recommended_n_splits,
+              max: rec.max_n_splits,
+            }),
+          });
+        }
+      } else {
+        canApply = true;
+        if (Number.isFinite(curParam) && rec.max_test_size !== null && curParam > rec.max_test_size) {
+          bullets.push({
+            text: t("rec.scaffold_shuffle_exceed", {
+              cur: curParam,
+              n: rec.unique_scaffolds,
+              rec: rec.recommended_test_size,
+            }),
+            warn: true,
+          });
+        } else {
+          bullets.push({
+            text: t("rec.scaffold_shuffle_ok", {
+              type: scafType,
+              n: rec.unique_scaffolds,
+              rec: rec.recommended_test_size,
+              max: rec.max_test_size,
+            }),
+          });
+        }
+      }
+      if (pf.sampled) {
+        bullets.push({
+          text: t("rec.preflight_sampled", { eval: pf.evaluated_rows, total: pf.total_rows }),
+        });
+      }
+    }
+
+    if (!bullets.length) {
+      card.classList.add("hidden");
+      return;
+    }
+    setRecBullets("scaffold-rec-bullets", bullets);
+    if (applyBtn) applyBtn.classList.toggle("hidden", !canApply);
+    card.classList.remove("hidden");
+  }
+
+  async function runScaffoldPreflight() {
+    const rawText = $("scaffold-smiles-input")?.value || "";
+    const { smiles, names } = parseSmilesLines(rawText);
+    const seq = ++state.scaffoldPreflightSeq;
+    if (!smiles.length) {
+      state.scaffoldPreflight = null;
+      state.scaffoldPreflightLoading = false;
+      state.scaffoldPreflightError = null;
+      renderScaffoldRecommendations();
+      return;
+    }
+    state.scaffoldPreflightLoading = true;
+    state.scaffoldPreflightError = null;
+    state.dismissedRecs.scaffold = false;
+    renderScaffoldRecommendations();
+    try {
+      const res = await apiJson("/api/preflight", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ smiles, names }),
+      });
+      if (seq !== state.scaffoldPreflightSeq) return;
+      state.scaffoldPreflight = res;
+    } catch (err) {
+      if (seq !== state.scaffoldPreflightSeq) return;
+      state.scaffoldPreflight = null;
+      state.scaffoldPreflightError = err?.message || t("common.job_failed");
+    } finally {
+      if (seq === state.scaffoldPreflightSeq) {
+        state.scaffoldPreflightLoading = false;
+        renderScaffoldRecommendations();
+      }
+    }
+  }
+
+  function scheduleScaffoldPreflight(delay = 450) {
+    clearTimeout(state.scaffoldPreflightTimer);
+    state.scaffoldPreflightTimer = setTimeout(() => {
+      runScaffoldPreflight();
+    }, delay);
+  }
+
+  $("btn-apply-scaffold-rec")?.addEventListener("click", () => {
+    const pf = state.scaffoldPreflight;
+    if (!pf) return;
+    const scafType = $("scaf-type")?.value || "generic";
+    const splitMode = $("scaf-mode")?.value || "kfold";
+    const rec = computeScaffoldRecommendation(
+      pf.generic_scaffolds,
+      pf.murcko_scaffolds,
+      scafType,
+      splitMode
+    );
+    if (!rec.feasible) return;
+    const nextVal = splitMode === "kfold" ? rec.recommended_n_splits : rec.recommended_test_size;
+    if (nextVal === null || nextVal === undefined) return;
+    applyPanelRecommendations("scaffold", { "scaf-param": nextVal }, "btn-apply-scaffold-rec");
+    renderScaffoldRecommendations();
+  });
+
+  $("btn-dismiss-scaffold-rec")?.addEventListener("click", () => {
+    dismissRecommendationCard("scaffold", "scaffold-rec-card", "panel-scaffold");
+  });
+
+  function renderSearchRecommendations() {
+    const card = $("search-rec-card");
+    const applyBtn = $("btn-apply-search-rec");
+    if (!card) return;
+    const rec = state.searchRec;
+    const qVal = state.searchQueryValidation;
+    if (state.dismissedRecs.search || (!rec && !qVal)) {
+      card.classList.add("hidden");
+      return;
+    }
+    $("search-rec-title").textContent = rec?.stem
+      ? t("rec.title_ctx", { ctx: rec.stem })
+      : t("rec.title");
+
+    const bullets = [];
+    if (rec) {
+      const minScoreLabel = rec.min_score < 0 ? t("search.min_score_any") : `≥ ${rec.min_score.toFixed(2)}`;
+      bullets.push({
+        text: t("rec.search_lib_bullet", {
+          stem: rec.stem,
+          n: rec.n_molecules,
+          topk: rec.top_k,
+          min_score: minScoreLabel,
+        }),
+      });
+    }
+    if (qVal) {
+      if (qVal.valid) {
+        bullets.push({ text: t("rec.search_query_valid"), ok: true });
+      } else {
+        bullets.push({
+          text: t("rec.search_query_invalid", { reason: tx(qVal.reason || "") }),
+          warn: true,
+        });
+      }
+    }
+    if (!bullets.length) {
+      card.classList.add("hidden");
+      return;
+    }
+    setRecBullets("search-rec-bullets", bullets);
+    if (applyBtn) applyBtn.classList.toggle("hidden", !rec);
+    card.classList.remove("hidden");
+  }
+
+  $("btn-apply-search-rec")?.addEventListener("click", () => {
+    const rec = state.searchRec;
+    if (!rec) return;
+    applyPanelRecommendations(
+      "search",
+      {
+        "search-topk": rec.top_k,
+        "search-min-score": rec.min_score,
+      },
+      "btn-apply-search-rec"
+    );
+    updateSearchMinScoreVal();
+  });
+
+  $("btn-dismiss-search-rec")?.addEventListener("click", () => {
+    dismissRecommendationCard("search", "search-rec-card", "panel-search");
+  });
+
+  function formatEgmofCapModeLabel(mode) {
+    const key = `rec.egmof_cap_mode_${mode}`;
+    const translated = t(key);
+    return translated === key ? mode : translated;
+  }
+
+  function renderEgmofRecommendations() {
+    const card = $("egmof-rec-card");
+    if (!card) return;
+    const samplerRec = state.egmofSamplerRec;
+    const capRec = state.egmofCapRec?.needs_review ? state.egmofCapRec : null;
+    if (state.dismissedRecs.egmof || (!samplerRec && !capRec)) {
+      card.classList.add("hidden");
+      return;
+    }
+    const ctx = samplerRec ? samplerRec.sampler.toUpperCase() : "EGMOF";
+    $("egmof-rec-title").textContent = t("rec.title_ctx", { ctx });
+
+    const bullets = [];
+    if (samplerRec) {
+      bullets.push({
+        text: t("rec.egmof_sampler_steps", {
+          sampler: samplerRec.sampler.toUpperCase(),
+          steps: samplerRec.recommended_steps,
+        }),
+      });
+    }
+    if (capRec && capRec.recommended_mode) {
+      const flagged = (capRec.low_confidence_count || 0) + (capRec.unknown_confidence_count || 0);
+      bullets.push({
+        text: t("rec.egmof_cap_warn", {
+          flagged,
+          total: capRec.total_linkers,
+          mode: formatEgmofCapModeLabel(capRec.recommended_mode),
+        }),
+        warn: true,
+      });
+    }
+    if (!bullets.length) {
+      card.classList.add("hidden");
+      return;
+    }
+    setRecBullets("egmof-rec-bullets", bullets);
+    card.classList.remove("hidden");
+  }
+
+  $("egmof-sampler")?.addEventListener("change", () => {
+    state.egmofSamplerRec = computeEgmofSamplerRecommendation($("egmof-sampler").value);
+    state.dismissedRecs.egmof = false;
+    renderEgmofRecommendations();
+  });
+
+  $("btn-apply-egmof-rec")?.addEventListener("click", () => {
+    const updates = {};
+    if (state.egmofSamplerRec) {
+      updates["egmof-steps"] = state.egmofSamplerRec.recommended_steps;
+    }
+    const prevCapMode = $("egmof-cap-mode")?.value;
+    if (state.egmofCapRec?.needs_review && state.egmofCapRec.recommended_mode) {
+      updates["egmof-cap-mode"] = state.egmofCapRec.recommended_mode;
+    }
+    applyPanelRecommendations("egmof", updates, "btn-apply-egmof-rec");
+    if (
+      updates["egmof-cap-mode"] &&
+      $("egmof-cap-mode")?.value !== prevCapMode &&
+      parseMofTextarea($("egmof-mof-input")?.value || "").length > 0
+    ) {
+      runExtractLinkers();
+    }
+  });
+
+  $("btn-dismiss-egmof-rec")?.addEventListener("click", () => {
+    dismissRecommendationCard("egmof", "egmof-rec-card", "panel-egmof");
+  });
+
   async function refreshTelemetry() {
     if (state.isShutdown || document.hidden || systemRunner.isPending()) return;
     if (!state.lastSystem) {
@@ -2516,6 +3264,7 @@
       state.lastSystem = data;
       state.lastSystemOk = true;
       state.hardwareProfile = data.hardware_profile || null;
+      autoApplyHardwareDefaultsIfFresh(state.hardwareProfile);
       renderSystemTelemetry(data);
 
       const wslOk = Boolean(data.wsl2 && data.wsl2.available);
@@ -2674,14 +3423,25 @@
 
   function renderModelsDropdown(models, preferredName = null, force = false) {
     const sel = $("pred-model-select");
+    state.modelsByName = Object.fromEntries((models || []).map((m) => [m.name, m]));
     const sig = JSON.stringify({
       lang: currentLang(),
-      models: models.map((m) => [m.name, m.task_type, m.engine]),
+      models: models.map((m) => [
+        m.name,
+        m.task_type,
+        m.engine,
+        m.n_samples ?? null,
+        m.mw_min ?? null,
+        m.mw_max ?? null,
+        m.generic_scaffold_count ?? null,
+        m.cv_scores || null,
+      ]),
     });
     if (!force && sig === state.domSigs.modelsDropdown) {
       if (preferredName && models.some((m) => m.name === preferredName)) {
         sel.value = preferredName;
       }
+      renderPredictModelSummary();
       return;
     }
 
@@ -2689,6 +3449,7 @@
     if (!models.length) {
       sel.innerHTML = `<option value="">${escapeHtml(t("predict.no_models"))}</option>`;
       state.domSigs.modelsDropdown = sig;
+      renderPredictModelSummary();
       return;
     }
     sel.innerHTML = models
@@ -2707,6 +3468,7 @@
     if (sel.value) clearFieldError(sel);
     state.domSigs.modelsDropdown = sig;
     state.savedPredModel = null;
+    renderPredictModelSummary();
   }
 
   $("btn-unload-vram").addEventListener("click", () =>
@@ -4284,7 +5046,7 @@
           use_zao: $("tr-use-zao").checked,
           use_mordred: $("tr-use-mordred").checked,
           batch_size: Number($("tr-batch").value) || 16,
-          chunk_size: state.engine === "wsl2" ? 200 : 500,
+          chunk_size: Number(state.hardwareProfile?.chunk_size) || (state.engine === "wsl2" ? 200 : 500),
           n_jobs: Number($("tr-jobs").value) || 4,
         }),
       });
@@ -4780,6 +5542,17 @@
 
   $("btn-cancel-predict").addEventListener("click", () => cancelJob(activeJobIds.predict, $("btn-cancel-predict")));
 
+  $("pred-model-select").addEventListener("change", () => {
+    renderPredictModelSummary();
+    if (parseSmilesLines($("pred-smiles-input").value).smiles.length > 0) {
+      schedulePredictPreflight(0);
+    }
+  });
+
+  $("pred-smiles-input").addEventListener("input", () => {
+    schedulePredictPreflight(450);
+  });
+
   $("btn-run-predict").addEventListener("click", async () => {
     const modelName = $("pred-model-select").value;
     if (!modelName) {
@@ -4797,6 +5570,17 @@
       return;
     }
     clearFieldError($("pred-smiles-input"));
+    const sig = JSON.stringify({ modelName, smiles });
+    let pf = state.predictPreflightSig === sig ? state.predictPreflight : null;
+    if (!pf) {
+      pf = await runPredictPreflight();
+    }
+    if (pf && Number(pf.evaluated_rows || 0) > 0 && Number(pf.eligible_count || 0) === 0) {
+      state.dismissedRecs.predict = false;
+      renderPredictRecommendations();
+      showToast(t("rec.predict_all_ineligible"), "error");
+      return;
+    }
     const btn = $("btn-run-predict");
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastPredictStatus = "queued";
@@ -4832,6 +5616,7 @@
     textareaId: "pred-smiles-input",
     infoKey: "predict.file_loaded",
     alwaysShowMapper: false,
+    onApplied: () => schedulePredictPreflight(100),
   });
 
   // ---------------------------------------------------------------------------
@@ -4848,6 +5633,7 @@
     textareaId: "scaffold-smiles-input",
     infoKey: "scaffold.file_loaded",
     alwaysShowMapper: false,
+    onApplied: () => scheduleScaffoldPreflight(100),
   });
 
   // Reviewed imports preserve manual edits and existing per-row scaffold targets.
@@ -4926,6 +5712,19 @@
     syncScaffoldParamBounds();
     $("scaf-param").value = isKfold ? "4" : "0.25";
     saveWorkbenchState();
+    renderScaffoldRecommendations();
+  });
+
+  $("scaf-type").addEventListener("change", () => {
+    renderScaffoldRecommendations();
+  });
+
+  $("scaf-param").addEventListener("input", () => {
+    renderScaffoldRecommendations();
+  });
+
+  $("scaffold-smiles-input").addEventListener("input", () => {
+    scheduleScaffoldPreflight(450);
   });
 
   $("btn-load-scaffold-preset").addEventListener("click", () => {
@@ -4934,6 +5733,7 @@
     clearFieldError($("scaffold-smiles-input"));
     scaffoldImporter.reset();
     saveWorkbenchState();
+    scheduleScaffoldPreflight(0);
     showToast(t("scaffold.preset_toast"));
   });
 
@@ -5267,6 +6067,7 @@
         state.cleanSnapshots.scaffold = { text: rawText };
         $("scaffold-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
         saveWorkbenchState();
+        scheduleScaffoldPreflight(0);
         showToast(
           t("clean.scaffold_done", {
             removed: ineligible.length,
@@ -5775,6 +6576,11 @@
       .join("");
 
     renderEgmofLinkerTablePage();
+    state.egmofCapRec = computeEgmofCappingRecommendation(linkers, $("egmof-cap-mode")?.value || "auto");
+    if (state.egmofCapRec.needs_review) {
+      state.dismissedRecs.egmof = false;
+    }
+    renderEgmofRecommendations();
   }
 
   async function runExtractLinkers(metrics = null, mofCsvName = null) {
@@ -6143,6 +6949,7 @@
       if (lines.trim()) {
         $("pred-smiles-input").value = lines;
         predictImporter.reset();
+        schedulePredictPreflight(100);
       } else if (!payload.modelName) {
         showToast(t("handoff.toast_empty"), "error");
         return false;
@@ -6189,6 +6996,7 @@
       if (payload.targetCol && Array.isArray(payload.targets) && payload.targets.length === molecules.length) {
         scaffoldImporter.restoreTargets(payload.targetCol, payload.targets);
       }
+      scheduleScaffoldPreflight(100);
       activateTab("tab-btn-scaffold", { focusTarget: "panel" });
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_scaffold", { n: count }));
@@ -6603,6 +7411,15 @@
     $(`${prefix}-library-meta`).textContent = lib
       ? t("search.lib_meta", { n: lib.n_molecules, dim: lib.dim, size: lib.size_kb, mtime: lib.mtime })
       : "";
+    if (prefix === "search") {
+      if (lib && lib.usable && lib.n_molecules > 0) {
+        const rec = computeSearchRecommendation(lib.n_molecules);
+        state.searchRec = rec ? { stem: lib.stem, n_molecules: lib.n_molecules, ...rec } : null;
+      } else {
+        state.searchRec = null;
+      }
+      renderSearchRecommendations();
+    }
     if (prefix === "cluster") {
       if (lib && lib.usable && lib.n_molecules > 0) {
         const rec = computeClusterRecommendation(lib.n_molecules);
@@ -6786,9 +7603,16 @@
   $("search-library").addEventListener("change", () => {
     state.savedSearchLibrary = null;
     state.savedSearchQueryIndex = null;
+    state.dismissedRecs.search = false;
     updateLibraryMeta("search");
     resetLibraryMoleculeSelection();
     loadLibraryMolecules();
+  });
+  $("search-query-smiles").addEventListener("input", () => {
+    if (state.searchQueryValidation) {
+      state.searchQueryValidation = null;
+      renderSearchRecommendations();
+    }
   });
   $("search-query-index").addEventListener("change", () => {
     const raw = $("search-query-index").value;
@@ -7062,6 +7886,27 @@
         return;
       }
       clearFieldError($("search-query-smiles"));
+      try {
+        const insp = await apiJson("/api/inspect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles: [smi], names: ["Query"] }),
+        });
+        const item = insp?.items?.[0];
+        if (!item || !item.eligible) {
+          const reason = item?.reason || "invalid_smiles";
+          state.searchQueryValidation = { valid: false, reason };
+          state.dismissedRecs.search = false;
+          renderSearchRecommendations();
+          showToast(t("rec.search_query_invalid", { reason: tx(reason) }), "error");
+          return;
+        }
+        state.searchQueryValidation = { valid: true, reason: null };
+        renderSearchRecommendations();
+      } catch (err) {
+        showToast(err.message, "error");
+        return;
+      }
       payload.query_smiles = smi;
     } else {
       const queryIndexEl = $("search-query-index");
@@ -8445,10 +9290,14 @@
         renderEncodeResults(state.lastEncodeResult, { resetPage: false, refreshLibraries: false, preserveSelection: true, persist: false });
       }
     } else if (panelId === "panel-train") {
+      renderHwAutoAppliedBadge();
       renderTrainRecommendations();
       if (state.lastSystem && state.lastSystemOk) {
         renderModelsDropdown(state.lastSystem.models || [], null, true);
+      } else {
+        renderPredictModelSummary();
       }
+      renderPredictRecommendations();
       if (state.lastTrainDatasetInfo) {
         renderTrainDatasetStatus();
       }
@@ -8456,8 +9305,10 @@
       if (state.lastPredictResult) renderPredictResults(state.lastPredictResult, { preserveSelection: true, resetPage: false, persist: false });
     } else if (panelId === "panel-scaffold") {
       updateScaffoldParamLabel();
+      renderScaffoldRecommendations();
       if (state.lastScaffoldResult) renderScaffoldResults(state.lastScaffoldResult, { preserveSelection: true, resetPage: false, persist: false });
     } else if (panelId === "panel-egmof") {
+      renderEgmofRecommendations();
       if (state.egmofStatus) renderEgmofStatus(state.egmofStatus);
       if (state.egmofExtracted) {
         renderEgmofExtraction(state.egmofExtracted, state.lastEgmofMetrics, state.egmofMofCsvName, {
@@ -8473,6 +9324,7 @@
         });
       }
     } else if (panelId === "panel-search") {
+      renderSearchRecommendations();
       if (state.libraries) renderLibraryDropdowns();
       if (state.lastLibraryMolecules) renderLibraryMolecules(state.lastLibraryMolecules);
       else if (state.molPending) updateMoleculePager(null);
