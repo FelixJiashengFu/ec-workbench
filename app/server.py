@@ -1260,6 +1260,8 @@ class PreflightRequest(BaseModel):
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     max_rows: int = Field(default=500, ge=20, le=2000)
     include_groups: bool = False
+    include_indices: bool = False
+    scaffolds: list[Literal["generic", "murcko"]] | None = None
     full_audit: bool = False
 
 
@@ -1837,6 +1839,8 @@ def preflight_audit(req: PreflightRequest):
         max_rows=None if req.full_audit else req.max_rows,
         max_seconds=None if req.full_audit else 4.0,
         include_groups=req.include_groups,
+        include_indices=req.include_indices,
+        scaffolds=("generic", "murcko") if req.scaffolds is None else req.scaffolds,
     )
     if req.y is not None:
         result["target_profile"] = infer_target_profile(req.y)

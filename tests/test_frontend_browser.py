@@ -526,6 +526,11 @@ class FrontendBrowserTests(unittest.TestCase):
                 dedup_parents.append(parent)
         coll_groups = {p: idxs for p, idxs in collisions.items() if len(idxs) > 1}
         eligible = len(smiles) - len(ineligible)
+        scaffolds = payload.get("scaffolds")
+        if scaffolds is None:
+            scaffolds = ["generic", "murcko"]
+        gen_scaf = min(5, len(dedup)) if "generic" in scaffolds else 0
+        mur_scaf = min(5, len(dedup)) if "murcko" in scaffolds else 0
         res = {
             "total_rows": len(smiles),
             "evaluated_rows": len(smiles),
@@ -539,21 +544,22 @@ class FrontendBrowserTests(unittest.TestCase):
             "salt_collision_rows": sum(len(v) for v in coll_groups.values()),
             "salt_collision_examples": [],
             "target_conflicts": 1 if coll_groups else 0,
-            "generic_scaffolds": min(5, len(dedup)),
-            "murcko_scaffolds": min(5, len(dedup)),
-            "max_scaffold_count": 1 if dedup else 0,
-            "max_scaffold_pct": round(100.0 / len(dedup), 1) if dedup else 0.0,
+            "generic_scaffolds": gen_scaf,
+            "murcko_scaffolds": mur_scaf,
+            "max_scaffold_count": (1 if dedup else 0) if "generic" in scaffolds else 0,
+            "max_scaffold_pct": (round(100.0 / len(dedup), 1) if dedup else 0.0) if "generic" in scaffolds else 0.0,
             "dominant_scaffold_warning": False,
-            "recommended_cv": min(5, len(dedup)),
-            "cv_feasible": len(dedup) >= 2,
+            "recommended_cv": gen_scaf,
+            "cv_feasible": gen_scaf >= 2,
             "elapsed_ms": 1.0,
         }
-        if payload.get("include_groups"):
+        if payload.get("include_indices") or payload.get("include_groups"):
             res["dedup_indices"] = dedup
-            res["dedup_parents"] = dedup_parents
             res["ineligible_indices"] = ineligible
-            res["gen_groups"] = [f"G{i}" for i in range(len(dedup))]
-            res["mur_groups"] = [f"M{i}" for i in range(len(dedup))]
+        if payload.get("include_groups"):
+            res["dedup_parents"] = dedup_parents
+            res["gen_groups"] = [f"G{i}" for i in range(len(dedup))] if "generic" in scaffolds else []
+            res["mur_groups"] = [f"M{i}" for i in range(len(dedup))] if "murcko" in scaffolds else []
         return res
 
     def test_train_clean_deduplicate_and_undo(self):
@@ -588,14 +594,23 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(self.page.locator("#train-clean-summary")).to_contain_text("1 ineligible")
         expect(self.page.locator("#train-dataset-status")).to_contain_text("5 valid")
 
+        self.assertEqual(len(self.preflight_inputs), 1)
+        self.assertEqual(self.preflight_inputs[0].get("scaffolds"), ["generic"])
+
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             clean_btn.click()
 
-        full_calls = [p for p in self.preflight_inputs if p.get("full_audit") and p.get("include_groups")]
-        self.assertTrue(full_calls, "Expected full_audit + include_groups preflight call")
+        # Train Clean reuses full-audit generic scaffold stats without firing a second /api/preflight.
+        self.assertEqual(len(self.preflight_inputs), 2)
+        clean_call = self.preflight_inputs[-1]
+        self.assertTrue(clean_call.get("full_audit"))
+        self.assertTrue(clean_call.get("include_indices"))
+        self.assertFalse(clean_call.get("include_groups"))
+        self.assertEqual(clean_call.get("scaffolds"), ["generic"])
         expect(self.page.locator("#train-dataset-status")).to_contain_text("3 valid")
         expect(clean_bar).to_be_hidden()
         expect(clean_btn).to_be_disabled()
+        expect(self.page.locator("#train-rec-bullets")).to_contain_text("3")
 
         toast = self.page.locator("#global-toast")
         expect(toast).to_contain_text("1 invalid")
@@ -637,7 +652,9 @@ class FrontendBrowserTests(unittest.TestCase):
             clean_btn.click()
 
         self.assertTrue(self.preflight_inputs[-1].get("full_audit"))
-        self.assertTrue(self.preflight_inputs[-1].get("include_groups"))
+        self.assertTrue(self.preflight_inputs[-1].get("include_indices"))
+        self.assertFalse(self.preflight_inputs[-1].get("include_groups"))
+        self.assertEqual(self.preflight_inputs[-1].get("scaffolds"), [])
         cleaned_lines = textarea.input_value().splitlines()
         self.assertEqual(len(cleaned_lines), 38)
         self.assertNotIn("Mol_2,BAD_SMI", cleaned_lines)
@@ -678,6 +695,10 @@ class FrontendBrowserTests(unittest.TestCase):
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             recovery_btn.click()
 
+        self.assertTrue(self.preflight_inputs[-1].get("full_audit"))
+        self.assertTrue(self.preflight_inputs[-1].get("include_indices"))
+        self.assertFalse(self.preflight_inputs[-1].get("include_groups"))
+        self.assertEqual(self.preflight_inputs[-1].get("scaffolds"), [])
         expect(textarea).to_have_value("Good1,CCO\nGood2,CCC")
 
         # Now split succeeds

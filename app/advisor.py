@@ -15,6 +15,7 @@ import math
 import os
 import time
 from collections import Counter, defaultdict
+from functools import lru_cache
 from typing import Any, Callable, Sequence
 
 HIGH_VRAM_MIB_THRESHOLD = 20 * 1024  # 20 GiB -> 24 GB+ GPU tier (RTX 3090/4090/A100/H100)
@@ -262,26 +263,34 @@ def recommend_cluster_params(n_molecules: int) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
-def inspect_smiles_eligibility(smi: str) -> tuple[bool, str, str | None]:
-    """Return ``(eligible, reason_code, canonical_parent_smiles)`` for one SMILES."""
+@lru_cache(maxsize=1)
+def _get_eligibility_deps():
     from rdkit import Chem
     from rdkit.Chem import AllChem, Descriptors
     from zao.preprocess.standardize import standardize_smiles
 
+    return Chem, AllChem, Descriptors, standardize_smiles
+
+
+def inspect_smiles_eligibility(smi: str) -> tuple[bool, str, str | None]:
+    """Return ``(eligible, reason_code, canonical_parent_smiles)`` for one SMILES."""
     if not smi:
         return False, "empty_smiles", None
+
+    Chem, AllChem, Descriptors, standardize_smiles = _get_eligibility_deps()
+
     raw_mol = Chem.MolFromSmiles(smi)
     if raw_mol is None:
         return False, "invalid_smiles", None
 
-    mw_raw = Descriptors.MolWt(raw_mol)
     std = standardize_smiles(smi)
     if std is None:
+        mw_raw = Descriptors.MolWt(raw_mol)
         if not (100.0 < mw_raw < 1000.0):
             return False, "mw_out_of_range", None
         return False, "standardize_failed", None
 
-    std_mol_no_h = Chem.MolFromSmiles(std)
+    std_mol_no_h = raw_mol if std == smi else Chem.MolFromSmiles(std)
     if std_mol_no_h is None:
         return False, "standardize_failed", None
     std_mol = Chem.AddHs(std_mol_no_h)
@@ -318,6 +327,8 @@ def audit_dataset(
     max_rows: int | None = None,
     max_seconds: float | None = None,
     include_groups: bool = False,
+    include_indices: bool = False,
+    scaffolds: Sequence[str] = ("generic", "murcko"),
     inspect_fn: Callable[[str], tuple[bool, str, str | None]] | None = None,
     scaffold_fn: Callable[[Sequence[str], str], Sequence[Any]] | None = None,
 ) -> dict[str, Any]:
@@ -337,8 +348,14 @@ def audit_dataset(
     max_seconds:
         Optional wall-clock budget in seconds for the per-row inspection loop.
     include_groups:
-        When ``True``, also return ``dedup_indices``, ``dedup_parents``, ``ineligible_indices``,
-        ``gen_groups``, and ``mur_groups`` for CLI clean export and UI cleaning.
+        When ``True``, return ``dedup_indices``, ``ineligible_indices``, ``dedup_parents``,
+        ``gen_groups``, and ``mur_groups`` for CLI clean export.
+    include_indices:
+        When ``True``, return ``dedup_indices`` and ``ineligible_indices`` without
+        serializing SMILES group arrays (unless ``include_groups`` is also ``True``).
+    scaffolds:
+        Scaffold types to compute (subset of ``("generic", "murcko")``). Pass ``()``
+        to skip scaffold extraction entirely.
     inspect_fn / scaffold_fn:
         Optional injectable callbacks for dependency-free unit testing.
     """
@@ -422,16 +439,19 @@ def audit_dataset(
     max_cluster_pct = 0.0
     rec_cv = 0
 
+    requested_scaffolds = set(scaffolds)
     if dedup_parents:
-        gen_groups = list(scaf_runner(dedup_parents, "generic"))
-        mur_groups = list(scaf_runner(dedup_parents, "murcko"))
-        gen_counts = Counter(gen_groups)
-        mur_counts = Counter(mur_groups)
-        gen_unique = len(gen_counts)
-        mur_unique = len(mur_counts)
-        max_cluster_cnt = max(gen_counts.values()) if gen_counts else 0
-        max_cluster_pct = round(100.0 * max_cluster_cnt / len(dedup_parents), 1)
-        rec_cv = min(5, gen_unique)
+        if "generic" in requested_scaffolds:
+            gen_groups = list(scaf_runner(dedup_parents, "generic"))
+            gen_counts = Counter(gen_groups)
+            gen_unique = len(gen_counts)
+            max_cluster_cnt = max(gen_counts.values()) if gen_counts else 0
+            max_cluster_pct = round(100.0 * max_cluster_cnt / len(dedup_parents), 1)
+            rec_cv = min(5, gen_unique)
+        if "murcko" in requested_scaffolds:
+            mur_groups = list(scaf_runner(dedup_parents, "murcko"))
+            mur_counts = Counter(mur_groups)
+            mur_unique = len(mur_counts)
 
     result: dict[str, Any] = {
         "total_rows": total,
@@ -455,10 +475,11 @@ def audit_dataset(
         "cv_feasible": bool(rec_cv >= 2),
         "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
     }
-    if include_groups:
+    if include_indices or include_groups:
         result["dedup_indices"] = dedup_indices
-        result["dedup_parents"] = dedup_parents
         result["ineligible_indices"] = ineligible_indices
+    if include_groups:
+        result["dedup_parents"] = dedup_parents
         result["gen_groups"] = gen_groups
         result["mur_groups"] = mur_groups
     return result

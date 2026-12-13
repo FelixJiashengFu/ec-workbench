@@ -747,6 +747,82 @@ class ServerLimitsTests(unittest.TestCase):
             # Active cancellable job still has its cancel event; finished ones do not
             self.assertEqual(set(self.server._cancel_events.keys()), {running_id})
 
+    def test_preflight_decoupled_indices_and_scaffolds(self):
+        from app import advisor
+
+        smiles = ["BAD", "A.Cl", "A.Na", "B", "C"]
+        scaffold_calls: list[str] = []
+
+        def fake_inspect(smi: str):
+            if smi == "BAD":
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append(kind)
+            return [f"{kind}_{p}" for p in parents]
+
+        with (
+            mock.patch.object(advisor, "inspect_smiles_eligibility", side_effect=fake_inspect),
+            mock.patch.object(advisor, "_default_scaffold_groups", side_effect=spy_scaffolds),
+        ):
+            # 1. Encode / Scaffold Clean: indices only, no scaffolds, no group arrays
+            resp_clean = self.client.post(
+                "/api/preflight",
+                json={
+                    "smiles": smiles,
+                    "include_indices": True,
+                    "include_groups": False,
+                    "scaffolds": [],
+                    "full_audit": True,
+                },
+            )
+            self.assertEqual(resp_clean.status_code, 200)
+            body_clean = resp_clean.json()
+            self.assertEqual(scaffold_calls, [])
+            self.assertEqual(body_clean["ineligible_indices"], [0])
+            self.assertEqual(body_clean["dedup_indices"], [1, 3, 4])
+            for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
+                self.assertNotIn(omitted, body_clean)
+
+            # 2. Train Clean: indices + generic scaffolds only, no Murcko, no group arrays
+            resp_train = self.client.post(
+                "/api/preflight",
+                json={
+                    "smiles": smiles,
+                    "include_indices": True,
+                    "include_groups": False,
+                    "scaffolds": ["generic"],
+                    "full_audit": True,
+                },
+            )
+            self.assertEqual(resp_train.status_code, 200)
+            body_train = resp_train.json()
+            self.assertEqual(scaffold_calls, ["generic"])
+            self.assertEqual(body_train["generic_scaffolds"], 3)
+            self.assertEqual(body_train["murcko_scaffolds"], 0)
+            for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
+                self.assertNotIn(omitted, body_train)
+
+            # 3. Default include_groups=True preserves full backward-compatible schema
+            scaffold_calls.clear()
+            resp_default = self.client.post(
+                "/api/preflight",
+                json={"smiles": smiles, "include_groups": True, "full_audit": True},
+            )
+            self.assertEqual(resp_default.status_code, 200)
+            body_default = resp_default.json()
+            self.assertEqual(scaffold_calls, ["generic", "murcko"])
+            for present in ("dedup_indices", "ineligible_indices", "dedup_parents", "gen_groups", "mur_groups"):
+                self.assertIn(present, body_default)
+
+            # 4. Invalid scaffold kind is rejected by request schema
+            resp_bad = self.client.post(
+                "/api/preflight",
+                json={"smiles": smiles, "scaffolds": ["unknown"]},
+            )
+            self.assertEqual(resp_bad.status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main()
