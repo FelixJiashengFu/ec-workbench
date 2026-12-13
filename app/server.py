@@ -1277,6 +1277,77 @@ class EncodeRequest(BaseModel):
     save_prefix: str = "zao_embeddings"
 
 
+VALID_SCORING_BY_TASK_TYPE: dict[str, frozenset[str]] = {
+    "regression": frozenset(
+        {
+            "r2",
+            "neg_root_mean_squared_error",
+            "neg_mean_squared_error",
+            "neg_mean_absolute_error",
+            "neg_mean_absolute_percentage_error",
+            "neg_median_absolute_error",
+            "explained_variance",
+            "max_error",
+            "neg_mean_squared_log_error",
+            "neg_root_mean_squared_log_error",
+        }
+    ),
+    "classification": frozenset(
+        {
+            "roc_auc",
+            "roc_auc_ovr",
+            "roc_auc_ovo",
+            "roc_auc_ovr_weighted",
+            "roc_auc_ovo_weighted",
+            "average_precision",
+            "f1",
+            "f1_macro",
+            "f1_micro",
+            "f1_weighted",
+            "f1_samples",
+            "accuracy",
+            "balanced_accuracy",
+            "precision",
+            "precision_macro",
+            "precision_micro",
+            "precision_weighted",
+            "recall",
+            "recall_macro",
+            "recall_micro",
+            "recall_weighted",
+            "neg_log_loss",
+            "neg_brier_score",
+            "matthews_corrcoef",
+            "jaccard",
+            "jaccard_macro",
+            "jaccard_weighted",
+        }
+    ),
+}
+
+
+def validate_train_scoring(task_type: str, scoring: str | None) -> str | None:
+    """Validate and normalize a training scoring metric against task_type.
+
+    Returns None for default/auto scoring, or the normalized metric name.
+    Raises HTTPException(400) if task_type or scoring is incompatible.
+    """
+    allowed = VALID_SCORING_BY_TASK_TYPE.get(task_type)
+    if allowed is None:
+        raise HTTPException(status_code=400, detail="task_type 必须为 regression 或 classification")
+    if scoring is None:
+        return None
+    normalized = scoring.strip()
+    if not normalized or normalized == "auto":
+        return None
+    if normalized not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"评估指标 scoring='{normalized}' 与任务类型 task_type='{task_type}' 不兼容，请选择兼容指标或使用 auto",
+        )
+    return normalized
+
+
 class TrainRequest(BaseModel):
     engine: str = "windows"
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
@@ -1293,6 +1364,9 @@ class TrainRequest(BaseModel):
     batch_size: int = Field(default=16, ge=1, le=128)
     chunk_size: int = Field(default=200, ge=10, le=5000)
     n_jobs: int = Field(default=4, ge=1, le=16)
+
+    def validated_scoring(self) -> str | None:
+        return validate_train_scoring(self.task_type, self.scoring)
 
 
 class PredictRequest(BaseModel):
@@ -2128,6 +2202,7 @@ def start_train(req: TrainRequest):
         raise HTTPException(status_code=400, detail="SMILES 与标签数量不匹配，或样本数少于交叉验证折数")
     if req.task_type not in ("regression", "classification"):
         raise HTTPException(status_code=400, detail="task_type 必须为 regression 或 classification")
+    scoring_arg = req.validated_scoring()
     if req.engine == "wsl2" and not IS_WINDOWS:
         raise HTTPException(status_code=400, detail="WSL2 引擎仅支持 Windows 系统，请使用本机引擎")
 
@@ -2162,7 +2237,7 @@ def start_train(req: TrainRequest):
         "model_name": model_stem,
         "n_trials": req.n_trials,
         "cv": req.cv,
-        "scoring": req.scoring,
+        "scoring": scoring_arg,
         "search_blocks": req.search_blocks,
         "use_zao": req.use_zao,
         "use_mordred": req.use_mordred,
@@ -2189,7 +2264,6 @@ def start_train(req: TrainRequest):
             if not _begin_running_job(job_id, cancel_event, ticket):
                 return
             started = time.time()
-            scoring_arg = None if (not req.scoring or req.scoring == "auto") else req.scoring
             try:
                 if req.engine == "wsl2":
                     _set_job_progress(job_id, "running_wsl", 0, 4, 10.0)

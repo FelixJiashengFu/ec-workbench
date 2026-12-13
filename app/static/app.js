@@ -84,7 +84,12 @@
     },
     storageAvailable: true,
     draftInputsOmitted: false,
+    snapshotStorageAvailable: true,
+    snapshotOmittedKeys: new Set(),
     savedPredModel: null,
+    savedSearchLibrary: null,
+    savedClusterLibrary: null,
+    savedSearchQueryIndex: null,
     saveTimer: null,
     smilesImporters: [],
     cleanSnapshots: {
@@ -96,6 +101,14 @@
 
   const STATE_STORAGE_KEY = "zao-workbench-state";
   const MAX_TEXTAREA_BYTES = 200 * 1024;
+  const SNAPSHOT_DB_NAME = "zao-workbench-snapshots";
+  const SNAPSHOT_DB_VERSION = 1;
+  const SNAPSHOT_STORE_NAME = "snapshots";
+  const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024;
+  const TRAIN_SCORING_OPTIONS_BY_TASK = {
+    regression: new Set(["auto", "r2", "neg_root_mean_squared_error"]),
+    classification: new Set(["auto", "roc_auc", "average_precision", "f1_macro"]),
+  };
   const PERSISTED_VALUE_IDS = [
     "encode-preset-select",
     "enc-conformers",
@@ -111,11 +124,30 @@
     "tr-jobs",
     "tr-batch",
     "pred-model-select",
+    "pred-sort-select",
+    "pred-filter-min",
+    "pred-filter-max",
+    "pred-filter-top-n",
     "scaf-type",
     "scaf-mode",
     "scaf-param",
+    "egmof-target",
+    "egmof-num-samples",
+    "egmof-sampler",
+    "egmof-steps",
+    "egmof-topk",
+    "egmof-wmse-target",
+    "egmof-device",
+    "egmof-seed",
+    "egmof-timeout",
+    "egmof-cif-opt",
+    "egmof-cap-mode",
+    "search-library",
+    "search-query-index",
+    "search-query-smiles",
     "search-topk",
     "search-min-score",
+    "cluster-library",
     "cluster-k",
     "cluster-pick",
     "cluster-seed",
@@ -125,12 +157,16 @@
     "tr-use-zao",
     "tr-search-blocks",
     "tr-use-mordred",
+    "pred-filter-exclude-nan",
+    "egmof-dedup",
+    "egmof-only-eligible",
     "search-exclude-self",
   ];
   const PERSISTED_TEXTAREA_IDS = [
     "encode-smiles-input",
     "pred-smiles-input",
     "scaffold-smiles-input",
+    "egmof-mof-input",
   ];
 
   const $ = (id) => document.getElementById(id);
@@ -1227,12 +1263,269 @@
     const wrap = $("session-save-status");
     const textEl = $("session-save-text");
     if (!wrap || !textEl) return;
-    const key = !state.storageAvailable ? "session.unavailable" :
-      state.draftInputsOmitted ? "session.partial" : "session.saved";
+    let key = "session.saved";
+    if (!state.storageAvailable) {
+      key = "session.unavailable";
+    } else if (!state.snapshotStorageAvailable) {
+      key = "session.snapshot_unavailable";
+    } else if (state.draftInputsOmitted) {
+      key = "session.partial";
+    } else if (state.snapshotOmittedKeys.size > 0) {
+      key = "session.snapshot_partial";
+    }
     wrap.classList.toggle("unavailable", key !== "session.saved");
     textEl.dataset.i18n = key;
     const text = t(key);
     if (textEl.textContent !== text) textEl.textContent = text;
+  }
+
+  let snapshotDbPromise = null;
+
+  function sanitizeSnapshotValue(value, depth = 0) {
+    if (value === null || value === undefined || depth > 12) return value;
+    if (typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeSnapshotValue(item, depth + 1));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if ((k === "path" || k.endsWith("_path")) && typeof v === "string") continue;
+      out[k] = sanitizeSnapshotValue(v, depth + 1);
+    }
+    return out;
+  }
+
+  function openSnapshotDb() {
+    let idb = null;
+    try {
+      idb = typeof indexedDB !== "undefined" ? indexedDB : null;
+    } catch (_) {
+      idb = null;
+    }
+    if (!idb) {
+      state.snapshotStorageAvailable = false;
+      updateSessionStatusIndicator();
+      return Promise.resolve(null);
+    }
+    if (snapshotDbPromise) return snapshotDbPromise;
+    snapshotDbPromise = new Promise((resolve) => {
+      try {
+        const req = idb.open(SNAPSHOT_DB_NAME, SNAPSHOT_DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(SNAPSHOT_STORE_NAME)) {
+            db.createObjectStore(SNAPSHOT_STORE_NAME);
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => {
+            snapshotDbPromise = null;
+          };
+          db.onversionchange = () => {
+            db.close();
+            snapshotDbPromise = null;
+          };
+          state.snapshotStorageAvailable = true;
+          updateSessionStatusIndicator();
+          resolve(db);
+        };
+        req.onerror = () => {
+          snapshotDbPromise = null;
+          state.snapshotStorageAvailable = false;
+          updateSessionStatusIndicator();
+          resolve(null);
+        };
+        req.onblocked = () => {
+          snapshotDbPromise = null;
+          state.snapshotStorageAvailable = false;
+          updateSessionStatusIndicator();
+          resolve(null);
+        };
+      } catch (_) {
+        snapshotDbPromise = null;
+        state.snapshotStorageAvailable = false;
+        updateSessionStatusIndicator();
+        resolve(null);
+      }
+    });
+    return snapshotDbPromise;
+  }
+
+  async function deleteSnapshot(key) {
+    const db = await openSnapshotDb();
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
+        tx.objectStore(SNAPSHOT_STORE_NAME).delete(key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  async function saveSnapshot(key, value) {
+    if (value === null || value === undefined) {
+      state.snapshotOmittedKeys.delete(key);
+      await deleteSnapshot(key);
+      updateSessionStatusIndicator();
+      return true;
+    }
+    let sanitized;
+    let byteLen = 0;
+    try {
+      sanitized = sanitizeSnapshotValue(value);
+      const serialized = JSON.stringify(sanitized);
+      if (typeof serialized !== "string") {
+        state.snapshotOmittedKeys.delete(key);
+        await deleteSnapshot(key);
+        updateSessionStatusIndicator();
+        return true;
+      }
+      byteLen = utf8ByteLength(serialized);
+    } catch (_) {
+      state.snapshotOmittedKeys.add(key);
+      updateSessionStatusIndicator();
+      return false;
+    }
+
+    if (byteLen > MAX_SNAPSHOT_BYTES) {
+      state.snapshotOmittedKeys.add(key);
+      await deleteSnapshot(key);
+      updateSessionStatusIndicator();
+      return false;
+    }
+
+    const db = await openSnapshotDb();
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
+        tx.objectStore(SNAPSHOT_STORE_NAME).put({ updatedAt: Date.now(), data: sanitized }, key);
+        tx.oncomplete = () => {
+          state.snapshotStorageAvailable = true;
+          state.snapshotOmittedKeys.delete(key);
+          updateSessionStatusIndicator();
+          resolve(true);
+        };
+        const onFail = () => {
+          const errName = tx.error?.name || "";
+          if (errName === "QuotaExceededError") {
+            state.snapshotOmittedKeys.add(key);
+          } else {
+            state.snapshotStorageAvailable = false;
+          }
+          updateSessionStatusIndicator();
+          resolve(false);
+        };
+        tx.onerror = onFail;
+        tx.onabort = onFail;
+      } catch (err) {
+        if (err && err.name === "QuotaExceededError") {
+          state.snapshotOmittedKeys.add(key);
+        } else {
+          state.snapshotStorageAvailable = false;
+        }
+        updateSessionStatusIndicator();
+        resolve(false);
+      }
+    });
+  }
+
+  async function loadAllSnapshots() {
+    const db = await openSnapshotDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SNAPSHOT_STORE_NAME, "readonly");
+        const store = tx.objectStore(SNAPSHOT_STORE_NAME);
+        const result = {};
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (cursor) {
+            result[cursor.key] = cursor.value && typeof cursor.value === "object" && "data" in cursor.value
+              ? cursor.value.data
+              : cursor.value;
+            cursor.continue();
+          }
+        };
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => {
+          state.snapshotStorageAvailable = false;
+          updateSessionStatusIndicator();
+          resolve(null);
+        };
+        tx.onabort = () => {
+          state.snapshotStorageAvailable = false;
+          updateSessionStatusIndicator();
+          resolve(null);
+        };
+      } catch (_) {
+        state.snapshotStorageAvailable = false;
+        updateSessionStatusIndicator();
+        resolve(null);
+      }
+    });
+  }
+
+  function saveTrainDatasetSnapshot() {
+    if (!state.trainDataset && !state.trainCsvData) {
+      saveSnapshot("trainDataset", null);
+      return;
+    }
+    saveSnapshot("trainDataset", {
+      trainCsvData: state.trainCsvData,
+      trainDataset: state.trainDataset,
+      trainCsvFileName: state.trainCsvFileName,
+      lastTrainDatasetInfo: state.lastTrainDatasetInfo,
+      trainTargetProfile: state.trainTargetProfile,
+      smilesCol: $("train-smiles-col")?.value || null,
+      targetCol: $("train-target-col")?.value || null,
+    });
+  }
+
+  function saveEgmofSnapshot() {
+    if (!state.egmofExtracted && (!state.egmofMofs || !state.egmofMofs.length)) {
+      saveSnapshot("egmofResult", null);
+      return;
+    }
+    saveSnapshot("egmofResult", {
+      egmofMofs: state.egmofMofs || [],
+      lastEgmofMetrics: state.lastEgmofMetrics || null,
+      egmofMofCsvName: state.egmofMofCsvName || null,
+      egmofExtracted: state.egmofExtracted || null,
+    });
+  }
+
+  function syncTrainScoringOptions({ notify = false, persist = false } = {}) {
+    const taskEl = $("tr-task-type");
+    const scoringEl = $("tr-scoring");
+    if (!taskEl || !scoringEl) return false;
+    const taskType = taskEl.value === "classification" ? "classification" : "regression";
+    const allowed = TRAIN_SCORING_OPTIONS_BY_TASK[taskType] || TRAIN_SCORING_OPTIONS_BY_TASK.regression;
+    Array.from(scoringEl.options).forEach((opt) => {
+      const ok = allowed.has(opt.value);
+      opt.disabled = !ok;
+      opt.hidden = !ok;
+    });
+    const prev = scoringEl.value || "auto";
+    let reset = false;
+    if (!allowed.has(prev)) {
+      scoringEl.value = "auto";
+      reset = true;
+      if (notify) {
+        showToast(t("train.toast_scoring_reset", { prev }), "info");
+      }
+      if (persist) {
+        saveWorkbenchState();
+      }
+    }
+    return reset;
   }
 
   function readWorkbenchState() {
@@ -1260,7 +1553,26 @@
     const fields = {};
     PERSISTED_VALUE_IDS.forEach((id) => {
       const el = $(id);
-      if (el) fields[id] = id === "pred-model-select" && state.savedPredModel ? state.savedPredModel : el.value;
+      if (!el) return;
+      if (id === "pred-model-select" && state.savedPredModel) {
+        fields[id] = state.savedPredModel;
+      } else if (id === "search-library" && state.savedSearchLibrary) {
+        fields[id] = state.savedSearchLibrary;
+      } else if (id === "cluster-library" && state.savedClusterLibrary) {
+        fields[id] = state.savedClusterLibrary;
+      } else if (id === "search-query-index") {
+        if (state.savedSearchQueryIndex !== null) {
+          fields[id] = state.savedSearchQueryIndex;
+        } else if (el.value !== "") {
+          fields[id] = el.value;
+        } else if (state.selectedQueryIndex !== null) {
+          fields[id] = String(state.selectedQueryIndex);
+        } else {
+          fields[id] = "";
+        }
+      } else {
+        fields[id] = el.value;
+      }
     });
     const checks = {};
     PERSISTED_CHECK_IDS.forEach((id) => {
@@ -1285,6 +1597,7 @@
     const payload = {
       activeTab: activeBtn ? activeBtn.id : "tab-btn-encode",
       engine: state.engine,
+      searchMode: state.searchMode,
       fields,
       checks,
       textareas,
@@ -1322,10 +1635,16 @@
     const saved = readWorkbenchState();
     state.draftInputsOmitted = saved?.draftInputsOmitted === true;
     updateSessionStatusIndicator();
-    if (!saved) return;
+    if (!saved) {
+      syncTrainScoringOptions({ notify: false, persist: false });
+      return;
+    }
 
     if (saved.engine === "windows" || saved.engine === "wsl2") {
       setEngine(saved.engine, { persist: false });
+    }
+    if (saved.searchMode === "library" || saved.searchMode === "new") {
+      setSearchMode(saved.searchMode, { persist: false });
     }
     if (saved.fields && typeof saved.fields === "object") {
       PERSISTED_VALUE_IDS.forEach((id) => {
@@ -1335,6 +1654,18 @@
         if (typeof val !== "string") return;
         if (id === "pred-model-select") {
           state.savedPredModel = val;
+          return;
+        }
+        if (id === "search-library") {
+          state.savedSearchLibrary = val || null;
+          return;
+        }
+        if (id === "cluster-library") {
+          state.savedClusterLibrary = val || null;
+          return;
+        }
+        if (id === "search-query-index") {
+          state.savedSearchQueryIndex = val !== "" ? val : null;
           return;
         }
         if (el.tagName === "SELECT") {
@@ -1347,6 +1678,7 @@
       });
       syncScaffoldParamBounds();
     }
+    syncTrainScoringOptions({ notify: false, persist: false });
     if (saved.checks && typeof saved.checks === "object") {
       PERSISTED_CHECK_IDS.forEach((id) => {
         const el = $(id);
@@ -1967,6 +2299,7 @@
       updates["tr-jobs"] = hw.n_jobs;
     }
     applyPanelRecommendations("train", updates, "btn-apply-train-rec");
+    syncTrainScoringOptions({ notify: false, persist: false });
     const autodetectEl = $("tr-task-autodetect");
     if (autodetectEl && updates["tr-task-type"]) {
       autodetectEl.classList.add("hidden");
@@ -1998,6 +2331,7 @@
     renderTrainDatasetStatus();
     renderTrainRecommendations();
     saveWorkbenchState();
+    saveTrainDatasetSnapshot();
     showToast(t("clean.undo_done"), "info");
   }
 
@@ -2092,6 +2426,7 @@
             shouldRerenderRecs = true;
             renderTrainDatasetStatus();
             saveWorkbenchState();
+            saveTrainDatasetSnapshot();
             showToast(
               t("clean.train_done", {
                 invalid: ineligibleCount,
@@ -3477,7 +3812,7 @@
     }
   });
 
-  function renderEncodeResults(res, { resetPage = true, refreshLibraries = true, preserveSelection = false } = {}) {
+  function renderEncodeResults(res, { resetPage = true, refreshLibraries = true, preserveSelection = false, persist = true } = {}) {
     $("encode-results").classList.remove("hidden");
     $("res-enc-valid").textContent = `${res.valid_count} / ${res.total_count}`;
     $("res-enc-dim").textContent = String(res.dim);
@@ -3495,6 +3830,7 @@
       const searchEl = $("encode-search-input");
       if (searchEl) searchEl.value = "";
     }
+    if (persist) saveSnapshot("encodeResult", res);
     if (resetPage) state.encodePage = 1;
     const stem = (res.output_npy_name || "").replace(/\.npy$/i, "");
     const bridgeBar = $("encode-bridge-bar");
@@ -3732,6 +4068,7 @@
         autodetectEl.classList.add("hidden");
       }
     }
+    syncTrainScoringOptions({ notify: autoSwitched, persist: false });
 
     const smiles = [];
     const y = [];
@@ -3761,6 +4098,7 @@
     state.lastTrainDatasetInfo = { mode: "ready", count: smiles.length, skipped, sCol, tCol };
     renderTrainDatasetStatus();
     saveWorkbenchState();
+    saveTrainDatasetSnapshot();
     if (notify && !autoSwitched) {
       showToast(t("train.data_ready_toast", { n: smiles.length }));
     }
@@ -3801,6 +4139,7 @@
     };
     $("tr-task-type").value = "regression";
     $("tr-scoring").value = "auto";
+    syncTrainScoringOptions({ notify: false, persist: false });
     $("tr-model-name").value = "esol_solubility_model";
     $("tr-cv").value = "5";
     $("train-csv-mapper").classList.add("hidden");
@@ -3810,6 +4149,7 @@
     clearFieldError($("train-file-input"));
     renderTrainDatasetStatus();
     saveWorkbenchState();
+    saveTrainDatasetSnapshot();
     showToast(t("train.esol_toast"));
     runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
   });
@@ -3862,6 +4202,7 @@
   $("tr-task-type").addEventListener("change", () => {
     const autodetectEl = $("tr-task-autodetect");
     if (autodetectEl) autodetectEl.classList.add("hidden");
+    syncTrainScoringOptions({ notify: true, persist: false });
     rebuildTrainDataset({ autoDetectTask: false, notify: false });
     saveWorkbenchState();
   });
@@ -3959,8 +4300,9 @@
     }
   });
 
-  function renderTrainResults(res) {
+  function renderTrainResults(res, { persist = true } = {}) {
     state.lastTrainResult = res;
+    if (persist) saveSnapshot("trainResult", res);
     $("train-results").classList.remove("hidden");
     const trainBridgeMeta = $("train-bridge-meta");
     if (trainBridgeMeta) {
@@ -4246,7 +4588,7 @@
     }
   });
 
-  function renderPredictResults(res, { preserveSelection = false, resetPage = true } = {}) {
+  function renderPredictResults(res, { preserveSelection = false, resetPage = true, persist = true } = {}) {
     if (state.predictFilterTimer) {
       clearTimeout(state.predictFilterTimer);
       state.predictFilterTimer = null;
@@ -4260,6 +4602,7 @@
     if (resetPage) {
       state.predictPage = 1;
     }
+    if (persist) saveSnapshot("predictResult", res);
     if (!preserveSelection) {
       state.predictSelected = new Set((res.rows || []).map((r) => r.index));
     }
@@ -4723,7 +5066,7 @@
     }
   });
 
-  function renderScaffoldResults(res, { preserveSelection = false, resetPage = true } = {}) {
+  function renderScaffoldResults(res, { preserveSelection = false, resetPage = true, persist = true } = {}) {
     const isNewResult = res !== state.lastScaffoldResult;
     state.lastScaffoldResult = res;
     if (isNewResult) {
@@ -4732,6 +5075,7 @@
     if (resetPage) {
       state.scaffoldPage = 1;
     }
+    if (persist) saveSnapshot("scaffoldResult", res);
     const rows = res.rows || [];
     if (!preserveSelection) {
       state.scaffoldSelected = new Set(rows.map((r) => r.index));
@@ -5194,10 +5538,11 @@
     updateEgmofMofSelectAllUi();
   }
 
-  function renderEgmofMofs(mofs, metrics = null, mofCsvName = null, { preserveSelection = false, resetPage = true } = {}) {
+  function renderEgmofMofs(mofs, metrics = null, mofCsvName = null, { preserveSelection = false, resetPage = true, persist = true } = {}) {
     state.egmofMofs = (mofs || []).map((m, i) => (m.index === undefined ? { ...m, index: i } : m));
     state.lastEgmofMetrics = metrics;
     state.egmofMofCsvName = mofCsvName;
+    if (persist) saveEgmofSnapshot();
     if (!state.egmofMofs.length) {
       state.egmofMofSelected.clear();
       state.egmofMofPage = 1;
@@ -5348,9 +5693,10 @@
     syncEgmofLinkerCheckboxes({ announce: false });
   }
 
-  function renderEgmofExtraction(data, metrics = null, mofCsvName = null, { preserveSelection = false, resetPage = true } = {}) {
+  function renderEgmofExtraction(data, metrics = null, mofCsvName = null, { preserveSelection = false, resetPage = true, persist = true } = {}) {
     state.egmofExtracted = data;
-    renderEgmofMofs(data.mofs || [], metrics, mofCsvName, { preserveSelection, resetPage });
+    renderEgmofMofs(data.mofs || [], metrics, mofCsvName, { preserveSelection, resetPage, persist: false });
+    if (persist) saveEgmofSnapshot();
 
     const linkers = data.linkers || [];
     if (!preserveSelection) {
@@ -5485,6 +5831,7 @@
           const data = await apiJson("/api/egmof/demo");
           $("egmof-mof-input").value = formatMofTextarea(data.mofs || []);
           if ((data.mofs || []).length) clearFieldError($("egmof-mof-input"));
+          saveWorkbenchState();
           await runExtractLinkers();
         } catch (err) {
           if (!isAbortError(err)) showToast(err.message, "error");
@@ -5508,6 +5855,7 @@
           const data = await apiJson("/api/egmof/parse-mof-csv", { method: "POST", body: fd });
           $("egmof-mof-input").value = formatMofTextarea(data.mofs || []);
           if ((data.mofs || []).length) clearFieldError($("egmof-mof-input"));
+          saveWorkbenchState();
           await runExtractLinkers();
         } catch (err) {
           if (!isAbortError(err)) showToast(err.message, "error");
@@ -5626,6 +5974,7 @@
         setControlBusy(btn, false);
         state.lastEgmofGenStatus = "done";
         $("egmof-mof-input").value = formatMofTextarea(res.raw_mofs || res.mofs || []);
+        saveWorkbenchState();
         renderEgmofExtraction(res, res.metrics || null, res.mof_csv_name || null);
         showToast(
           t("egmof.toast_gen_done", {
@@ -5870,6 +6219,7 @@
         $("tr-task-type").value = "regression";
         if (autodetectEl) autodetectEl.classList.add("hidden");
       }
+      syncTrainScoringOptions({ notify: true, persist: false });
       const isReg = $("tr-task-type").value === "regression";
       const smiles = labeled.map((m) => m.smiles);
       const names = labeled.map((m, i) => m.name || `Mol_${i + 1}`);
@@ -5886,6 +6236,7 @@
       state.lastTrainDatasetInfo = { mode: "handoff", count: smiles.length, tCol, source };
       renderTrainDatasetStatus();
       saveWorkbenchState();
+      saveTrainDatasetSnapshot();
       activateTab("tab-btn-train", { focusTarget: "panel" });
       runTrainPreflight(smiles, y, names);
       if (!payload.silent) {
@@ -6183,7 +6534,8 @@
     const previousSearchLibrary = $("search-library").value;
     for (const selId of ["search-library", "cluster-library"]) {
       const sel = $(selId);
-      const keep = selectedStem || sel.value;
+      const savedStem = selId === "search-library" ? state.savedSearchLibrary : state.savedClusterLibrary;
+      const keep = selectedStem || sel.value || savedStem;
       if (!state.libraries || !state.libraries.length) {
         sel.innerHTML = `<option value="">${escapeHtml(t("search.lib_empty"))}</option>`;
         continue;
@@ -6197,6 +6549,10 @@
         sel.value = target.stem;
         clearFieldError(sel);
       }
+    }
+    if (state.librariesLoaded) {
+      state.savedSearchLibrary = null;
+      state.savedClusterLibrary = null;
     }
     if ($("search-library").value !== previousSearchLibrary) resetLibraryMoleculeSelection();
     updateLibraryMeta("search");
@@ -6296,11 +6652,14 @@
   function renderLibraryMolecules(data) {
     state.lastLibraryMolecules = data;
     const sel = $("search-query-index");
-    const prev = state.selectedQueryIndex !== null ? String(state.selectedQueryIndex) : "";
+    const prev = state.selectedQueryIndex !== null
+      ? String(state.selectedQueryIndex)
+      : (state.savedSearchQueryIndex !== null ? String(state.savedSearchQueryIndex) : "");
     if (!data.molecules.length) {
       sel.innerHTML = `<option value="" disabled selected>${escapeHtml(t("search.mol_no_match"))}</option>`;
       sel.value = "";
       state.selectedQueryIndex = null;
+      state.savedSearchQueryIndex = null;
       sel.disabled = true;
       updateMoleculePager(data);
       return;
@@ -6324,6 +6683,7 @@
         state.selectedQueryIndex = null;
       }
     }
+    state.savedSearchQueryIndex = null;
     sel.disabled = state.molPending || sel.value === "";
     updateMoleculePager(data);
   }
@@ -6356,6 +6716,12 @@
     if (!stem) {
       resetLibraryMoleculeSelection();
       return;
+    }
+    if (state.savedSearchQueryIndex !== null && offset === 0 && !state.molQuery) {
+      const savedIdx = Number(state.savedSearchQueryIndex);
+      if (Number.isInteger(savedIdx) && savedIdx >= state.molLimit) {
+        offset = Math.floor(savedIdx / state.molLimit) * state.molLimit;
+      }
     }
     setLibraryMoleculesPending(true);
     const params = new URLSearchParams({
@@ -6394,7 +6760,7 @@
 
   state.searchMode = "library";
 
-  function setSearchMode(mode) {
+  function setSearchMode(mode, { persist = true } = {}) {
     state.searchMode = mode;
     $("search-mode-lib").classList.toggle("active", mode === "library");
     $("search-mode-new").classList.toggle("active", mode === "new");
@@ -6404,6 +6770,7 @@
     $("search-exclude-self").closest(".switch-row").classList.toggle("hidden", mode !== "library");
     clearFieldError($("search-query-index"));
     clearFieldError($("search-query-smiles"));
+    if (persist) saveWorkbenchState();
   }
 
   function updateSearchMinScoreVal() {
@@ -6417,12 +6784,15 @@
   $("search-mode-lib").addEventListener("click", () => setSearchMode("library"));
   $("search-mode-new").addEventListener("click", () => setSearchMode("new"));
   $("search-library").addEventListener("change", () => {
+    state.savedSearchLibrary = null;
+    state.savedSearchQueryIndex = null;
     updateLibraryMeta("search");
     resetLibraryMoleculeSelection();
     loadLibraryMolecules();
   });
   $("search-query-index").addEventListener("change", () => {
     const raw = $("search-query-index").value;
+    state.savedSearchQueryIndex = null;
     state.selectedQueryIndex = raw === "" ? null : Number(raw);
   });
   $("search-query-filter").addEventListener("input", (e) => {
@@ -6445,6 +6815,7 @@
     loadLibraryMolecules({ offset: state.molOffset + state.molLimit });
   });
   $("cluster-library").addEventListener("change", () => {
+    state.savedClusterLibrary = null;
     state.dismissedRecs.cluster = false;
     updateLibraryMeta("cluster");
   });
@@ -6530,8 +6901,9 @@
     }
   }
 
-  function renderSearchResults(res, { preserveSelection = false } = {}) {
+  function renderSearchResults(res, { preserveSelection = false, persist = true } = {}) {
     state.lastSearchResult = res;
+    if (persist) saveSnapshot("searchResult", res);
     const hits = res.hits || [];
     if (!preserveSelection) {
       state.searchSelected = new Set(hits.map((h, i) => (h.smiles ? i : -1)).filter((i) => i >= 0));
@@ -7097,8 +7469,9 @@
   $("btn-cluster-to-encode").addEventListener("click", () => sendClusterMoleculesTo("encode"));
   $("btn-cluster-to-scaffold").addEventListener("click", () => sendClusterMoleculesTo("scaffold"));
 
-  function renderClusterResults(res, { preserveSelection = false } = {}) {
+  function renderClusterResults(res, { preserveSelection = false, persist = true } = {}) {
     state.lastClusterResult = res;
+    if (persist) saveSnapshot("clusterResult", res);
     if (!preserveSelection) {
       state.clusterPickedSelected = new Set(
         (res.picked || []).map((p, idx) => (p?.smiles ? idx : -1)).filter((i) => i >= 0)
@@ -7719,6 +8092,7 @@
         }
         scoring.value = saved;
       }
+      syncTrainScoringOptions({ notify: false, persist: false });
       if (replay.n_trials !== undefined) $("tr-trials").value = String(replay.n_trials);
       if (replay.cv !== undefined) $("tr-cv").value = String(replay.cv);
       if (replay.n_jobs !== undefined) $("tr-jobs").value = String(replay.n_jobs);
@@ -7742,6 +8116,7 @@
         };
         state.lastTrainDatasetInfo = { mode: "replay", count: replay.smiles.length };
         renderTrainDatasetStatus();
+        saveTrainDatasetSnapshot();
         runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
         showToast(t(autoRun ? "history.toast_rerun" : "history.toast_loaded", { panel: panelName }));
         if (autoRun) $("btn-run-train").click();
@@ -8067,7 +8442,7 @@
         $("inspect-grid").innerHTML = `<div class="empty-state">${escapeHtml(t("encode.inspect_empty"))}</div>`;
       }
       if (state.lastEncodeResult) {
-        renderEncodeResults(state.lastEncodeResult, { resetPage: false, refreshLibraries: false, preserveSelection: true });
+        renderEncodeResults(state.lastEncodeResult, { resetPage: false, refreshLibraries: false, preserveSelection: true, persist: false });
       }
     } else if (panelId === "panel-train") {
       renderTrainRecommendations();
@@ -8077,22 +8452,24 @@
       if (state.lastTrainDatasetInfo) {
         renderTrainDatasetStatus();
       }
-      if (state.lastTrainResult) renderTrainResults(state.lastTrainResult);
-      if (state.lastPredictResult) renderPredictResults(state.lastPredictResult, { preserveSelection: true, resetPage: false });
+      if (state.lastTrainResult) renderTrainResults(state.lastTrainResult, { persist: false });
+      if (state.lastPredictResult) renderPredictResults(state.lastPredictResult, { preserveSelection: true, resetPage: false, persist: false });
     } else if (panelId === "panel-scaffold") {
       updateScaffoldParamLabel();
-      if (state.lastScaffoldResult) renderScaffoldResults(state.lastScaffoldResult, { preserveSelection: true, resetPage: false });
+      if (state.lastScaffoldResult) renderScaffoldResults(state.lastScaffoldResult, { preserveSelection: true, resetPage: false, persist: false });
     } else if (panelId === "panel-egmof") {
       if (state.egmofStatus) renderEgmofStatus(state.egmofStatus);
       if (state.egmofExtracted) {
         renderEgmofExtraction(state.egmofExtracted, state.lastEgmofMetrics, state.egmofMofCsvName, {
           preserveSelection: true,
           resetPage: false,
+          persist: false,
         });
       } else if (state.egmofMofs.length) {
         renderEgmofMofs(state.egmofMofs, state.lastEgmofMetrics, state.egmofMofCsvName, {
           preserveSelection: true,
           resetPage: false,
+          persist: false,
         });
       }
     } else if (panelId === "panel-search") {
@@ -8100,11 +8477,11 @@
       if (state.lastLibraryMolecules) renderLibraryMolecules(state.lastLibraryMolecules);
       else if (state.molPending) updateMoleculePager(null);
       updateSearchMinScoreVal();
-      if (state.lastSearchResult) renderSearchResults(state.lastSearchResult, { preserveSelection: true });
+      if (state.lastSearchResult) renderSearchResults(state.lastSearchResult, { preserveSelection: true, persist: false });
     } else if (panelId === "panel-cluster") {
       renderClusterRecommendations();
       if (state.libraries) renderLibraryDropdowns();
-      if (state.lastClusterResult) renderClusterResults(state.lastClusterResult, { preserveSelection: true });
+      if (state.lastClusterResult) renderClusterResults(state.lastClusterResult, { preserveSelection: true, persist: false });
     } else if (panelId === "panel-history") {
       if (state.lastQueue) renderQueue(state.lastQueue, { forceStatusUpdate: true });
       if (state.lastHistory) renderHistoryData(state.lastHistory);
@@ -8588,6 +8965,74 @@
     );
   }
 
+  async function hydrateSnapshots() {
+    const snapshots = await loadAllSnapshots();
+    if (!snapshots || typeof snapshots !== "object") return;
+
+    const td = snapshots.trainDataset;
+    if (td && typeof td === "object" && !state.trainDataset && !state.trainCsvData) {
+      if (td.trainCsvData && Array.isArray(td.trainCsvData.columns)) {
+        state.trainCsvData = td.trainCsvData;
+        const smilesSel = $("train-smiles-col");
+        const targetSel = $("train-target-col");
+        if (smilesSel && targetSel) {
+          const optsHtml = td.trainCsvData.columns
+            .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
+            .join("");
+          smilesSel.innerHTML = optsHtml;
+          targetSel.innerHTML = optsHtml;
+          if (td.smilesCol && td.trainCsvData.columns.includes(td.smilesCol)) {
+            smilesSel.value = td.smilesCol;
+          } else if (td.trainCsvData.smiles_col) {
+            smilesSel.value = td.trainCsvData.smiles_col;
+          }
+          if (td.targetCol && td.trainCsvData.columns.includes(td.targetCol)) {
+            targetSel.value = td.targetCol;
+          } else if (Array.isArray(td.trainCsvData.target_candidates) && td.trainCsvData.target_candidates.length) {
+            targetSel.value = td.trainCsvData.target_candidates[0];
+          }
+        }
+        $("train-csv-mapper")?.classList.remove("hidden");
+      }
+      if (td.trainDataset && Array.isArray(td.trainDataset.smiles)) {
+        state.trainDataset = td.trainDataset;
+      }
+      if (td.trainCsvFileName) state.trainCsvFileName = td.trainCsvFileName;
+      if (td.trainTargetProfile) state.trainTargetProfile = td.trainTargetProfile;
+      if (td.lastTrainDatasetInfo) {
+        state.lastTrainDatasetInfo = td.lastTrainDatasetInfo;
+        renderTrainDatasetStatus();
+      }
+    }
+
+    if (snapshots.encodeResult && !activeJobIds.encode && !state.lastEncodeResult) {
+      renderEncodeResults(snapshots.encodeResult, { resetPage: true, refreshLibraries: false, persist: false });
+    }
+    if (snapshots.trainResult && !activeJobIds.train && !state.lastTrainResult) {
+      renderTrainResults(snapshots.trainResult, { persist: false });
+    }
+    if (snapshots.predictResult && !activeJobIds.predict && !state.lastPredictResult) {
+      renderPredictResults(snapshots.predictResult, { persist: false });
+    }
+    if (snapshots.scaffoldResult && !activeJobIds.scaffold && !state.lastScaffoldResult) {
+      renderScaffoldResults(snapshots.scaffoldResult, { persist: false });
+    }
+    if (snapshots.searchResult && !activeJobIds.search && !state.lastSearchResult) {
+      renderSearchResults(snapshots.searchResult, { persist: false });
+    }
+    if (snapshots.clusterResult && !activeJobIds.cluster && !state.lastClusterResult) {
+      renderClusterResults(snapshots.clusterResult, { persist: false });
+    }
+    const eg = snapshots.egmofResult;
+    if (eg && typeof eg === "object" && !activeJobIds.egmof_generate && !state.egmofExtracted && !state.egmofMofs.length) {
+      if (eg.egmofExtracted) {
+        renderEgmofExtraction(eg.egmofExtracted, eg.lastEgmofMetrics || null, eg.egmofMofCsvName || null, { persist: false });
+      } else if (Array.isArray(eg.egmofMofs) && eg.egmofMofs.length) {
+        renderEgmofMofs(eg.egmofMofs, eg.lastEgmofMetrics || null, eg.egmofMofCsvName || null, { persist: false });
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Init
   // ---------------------------------------------------------------------------
@@ -8637,6 +9082,7 @@
     }
     await Promise.allSettled(bootTasks);
     await reattachActiveJobs(state.lastQueue);
+    await hydrateSnapshots();
   }
 
   init();

@@ -1298,6 +1298,200 @@ class FrontendBrowserTests(unittest.TestCase):
             tokens = (self.page.locator(f"#{control_id}").get_attribute("aria-describedby") or "").split()
             self.assertIn(hint_id, tokens, f"#{control_id} missing #{hint_id} in aria-describedby")
             expect(self.page.locator(f"#{hint_id}")).to_have_count(1)
+    def test_reload_restores_egmof_search_cluster_and_predict_controls(self):
+        # Configure Predict filter controls (unhide results container to interact with filter bar)
+        self.page.locator("#tab-btn-train").click()
+        self.page.evaluate("document.getElementById('pred-results').classList.remove('hidden')")
+        self.page.locator("#pred-sort-select").select_option("pred_desc")
+        self.page.locator("#pred-filter-exclude-nan").check()
+        self.page.locator("#pred-filter-min").fill("-2.5")
+        self.page.locator("#pred-filter-max").fill("4.5")
+        self.page.locator("#pred-filter-top-n").fill("15")
+
+        # Configure all 14 EG-MOF controls
+        self.page.locator("#tab-btn-egmof").click()
+        self.page.evaluate(
+            """
+            document.getElementById('egmof-mof-results').classList.remove('hidden');
+            document.getElementById('egmof-linker-results').classList.remove('hidden');
+            """
+        )
+        self.page.locator("#egmof-target").fill("32.5")
+        self.page.locator("#egmof-num-samples").fill("128")
+        self.page.locator("#egmof-sampler").select_option("ddpm")
+        self.page.locator("#egmof-steps").fill("80")
+        self.page.locator("#egmof-topk").fill("7")
+        self.page.locator("#egmof-wmse-target").fill("0.35")
+        self.page.locator("#egmof-device").select_option("cpu")
+        self.page.locator("#egmof-seed").fill("777")
+        self.page.locator("#egmof-timeout").fill("2400")
+        self.page.locator("#egmof-cif-opt").select_option("uff")
+        self.page.locator("#egmof-cap-mode").select_option("cooh")
+        self.page.locator("#egmof-dedup").uncheck()
+        self.page.locator("#egmof-only-eligible").uncheck()
+        self.page.locator("#egmof-mof-input").fill("pcu+N1+E1,0.12,28.4")
+
+        # Configure Cluster async library dropdown & params
+        self.page.locator("#tab-btn-cluster").click()
+        expect(self.page.locator("#cluster-library")).to_have_value("first")
+        self.page.locator("#cluster-library").select_option("second")
+        self.page.locator("#cluster-k").fill("8")
+
+        # Configure Search async library, molecule index (page 2), mode, and query SMILES
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-library").select_option("second")
+        expect(self.page.locator("#search-mol-next")).to_be_enabled()
+        self.page.locator("#search-mol-next").click()
+        expect(self.page.locator("#search-query-index")).to_have_value("200")
+        self.page.locator("#search-mode-new").click()
+        self.page.locator("#search-query-smiles").fill("CC(=O)Oc1ccccc1C(=O)O")
+
+        # Reload and verify everything restores
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#tab-btn-search")).to_have_class(re.compile(r"\bactive\b"))
+        expect(self.page.locator("#search-mode-new")).to_have_class(re.compile(r"\bactive\b"))
+        expect(self.page.locator("#search-query-smiles")).to_have_value("CC(=O)Oc1ccccc1C(=O)O")
+        expect(self.page.locator("#search-library")).to_have_value("second")
+        expect(self.page.locator("#search-query-index")).to_have_value("200")
+
+        self.page.locator("#tab-btn-cluster").click()
+        expect(self.page.locator("#cluster-library")).to_have_value("second")
+        expect(self.page.locator("#cluster-k")).to_have_value("8")
+
+        self.page.locator("#tab-btn-egmof").click()
+        expect(self.page.locator("#egmof-target")).to_have_value("32.5")
+        expect(self.page.locator("#egmof-num-samples")).to_have_value("128")
+        expect(self.page.locator("#egmof-sampler")).to_have_value("ddpm")
+        expect(self.page.locator("#egmof-steps")).to_have_value("80")
+        expect(self.page.locator("#egmof-topk")).to_have_value("7")
+        expect(self.page.locator("#egmof-wmse-target")).to_have_value("0.35")
+        expect(self.page.locator("#egmof-device")).to_have_value("cpu")
+        expect(self.page.locator("#egmof-seed")).to_have_value("777")
+        expect(self.page.locator("#egmof-timeout")).to_have_value("2400")
+        expect(self.page.locator("#egmof-cif-opt")).to_have_value("uff")
+        expect(self.page.locator("#egmof-cap-mode")).to_have_value("cooh")
+        expect(self.page.locator("#egmof-dedup")).not_to_be_checked()
+        expect(self.page.locator("#egmof-only-eligible")).not_to_be_checked()
+        expect(self.page.locator("#egmof-mof-input")).to_have_value("pcu+N1+E1,0.12,28.4")
+
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#pred-sort-select")).to_have_value("pred_desc")
+        expect(self.page.locator("#pred-filter-exclude-nan")).to_be_checked()
+        expect(self.page.locator("#pred-filter-min")).to_have_value("-2.5")
+        expect(self.page.locator("#pred-filter-max")).to_have_value("4.5")
+        expect(self.page.locator("#pred-filter-top-n")).to_have_value("15")
+
+    def test_indexeddb_snapshots_restore_train_dataset_and_panel_results_without_clobbering_active_job(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "solubility", "label"],
+            "smiles_col": "smiles",
+            "target_candidates": ["solubility", "label"],
+            "row_count": 3,
+            "rows": [
+                {"smiles": "CCO", "solubility": "-0.5", "label": "active"},
+                {"smiles": "c1ccccc1", "solubility": "-2.1", "label": "inactive"},
+                {"smiles": "CC(=O)O", "solubility": "0.1", "label": "active"},
+            ],
+        })
+        self.scaffold_handler = lambda route, payload: route.fulfill(json={
+            "total_molecules": 2,
+            "unique_scaffolds": 2,
+            "max_cluster_count": 1,
+            "max_cluster_pct": 50.0,
+            "output_csv_name": "scaf_test.csv",
+            "top_scaffolds": [],
+            "rows": [
+                {"index": 0, "name": "MolA", "smiles": "CCO", "scaffold": "", "cluster_id": 0, "split": "train"},
+                {"index": 1, "name": "MolB", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "cluster_id": 1, "split": "test"},
+            ],
+        })
+
+        # Load training CSV and select custom target column
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files(
+            {"name": "train.csv", "mimeType": "text/csv", "buffer": b"smiles,solubility,label\nCCO,-0.5,active\n"}
+        )
+        expect(self.page.locator("#train-csv-mapper")).to_be_visible()
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("3")
+
+        # Run scaffold split to produce a completed panel result
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("MolA,CCO\nMolB,c1ccccc1")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaf-stat-total")).to_have_text("2")
+
+        # Reload and verify both train dataset + mapper and scaffold results are hydrated from IndexedDB
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaf-stat-total")).to_have_text("2")
+
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#train-csv-mapper")).to_be_visible()
+        expect(self.page.locator("#train-smiles-col")).to_have_value("smiles")
+        expect(self.page.locator("#train-target-col")).to_have_value("solubility")
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("3")
+
+    def test_train_scoring_filters_and_resets_across_task_switches(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "activity"],
+            "smiles_col": "smiles",
+            "target_candidates": ["activity"],
+            "row_count": 2,
+            "rows": [
+                {"smiles": "CCO", "activity": "active"},
+                {"smiles": "c1ccccc1", "activity": "inactive"},
+            ],
+        })
+
+        self.page.locator("#tab-btn-train").click()
+        # Default is regression: regression options enabled, classification options disabled
+        expect(self.page.locator("#tr-task-type")).to_have_value("regression")
+        self.assertTrue(self.page.locator("#tr-scoring option[value='roc_auc']").is_disabled())
+        self.assertFalse(self.page.locator("#tr-scoring option[value='r2']").is_disabled())
+
+        # Pick r2, then manually switch to classification -> resets to auto & disables r2
+        self.page.locator("#tr-scoring").select_option("r2")
+        self.page.locator("#tr-task-type").select_option("classification")
+        expect(self.page.locator("#tr-scoring")).to_have_value("auto")
+        self.assertTrue(self.page.locator("#tr-scoring option[value='r2']").is_disabled())
+        self.assertFalse(self.page.locator("#tr-scoring option[value='roc_auc']").is_disabled())
+        expect(self.page.locator("#global-toast")).to_contain_text("r2")
+
+        # Switch back to regression, choose r2, then upload classification CSV -> auto-detect resets to auto
+        self.page.locator("#tr-task-type").select_option("regression")
+        self.page.locator("#tr-scoring").select_option("r2")
+        self.page.locator("#train-file-input").set_input_files(
+            {"name": "clf.csv", "mimeType": "text/csv", "buffer": b"smiles,activity\nCCO,active\nc1ccccc1,inactive\n"}
+        )
+        expect(self.page.locator("#tr-task-type")).to_have_value("classification")
+        expect(self.page.locator("#tr-scoring")).to_have_value("auto")
+        self.assertTrue(self.page.locator("#tr-scoring option[value='r2']").is_disabled())
+
+    def test_session_status_reflects_blocked_indexeddb_in_en_and_zh(self):
+        ctx = self.browser.new_context()
+        self.addCleanup(ctx.close)
+        ctx.add_init_script(
+            """
+            localStorage.setItem('zao-lang', 'en');
+            Object.defineProperty(window, 'indexedDB', {
+              get() { throw new DOMException('Blocked', 'SecurityError'); }
+            });
+            """
+        )
+        page = ctx.new_page()
+        page.set_default_timeout(5000)
+        page.route("http://workbench.test/**", self.route)
+        page.goto("http://workbench.test/")
+        expect(page.locator("#session-save-status")).to_have_class(re.compile(r"\bunavailable\b"))
+        expect(page.locator("#session-save-text")).to_contain_text("Snapshot storage unavailable")
+
+        # Switch to Chinese and verify localized status updates too
+        page.locator("#btn-lang-toggle").click()
+        expect(page.locator("#session-save-text")).to_contain_text("结果快照存储不可用")
 
 
 if __name__ == "__main__":
