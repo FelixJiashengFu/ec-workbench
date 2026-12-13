@@ -1561,6 +1561,86 @@
     state.domSigs.queuePanel = null;
   }
 
+  const allJobPollers = new Set();
+
+  const TAB_BADGE_IDS = {
+    "tab-btn-encode": "tab-badge-encode",
+    "tab-btn-search": "tab-badge-search",
+    "tab-btn-cluster": "tab-badge-cluster",
+    "tab-btn-train": "tab-badge-train",
+    "tab-btn-scaffold": "tab-badge-scaffold",
+    "tab-btn-egmof": "tab-badge-egmof",
+  };
+  const tabBadgeState = new Map();
+  Object.keys(TAB_BADGE_IDS).forEach((tabId) => {
+    tabBadgeState.set(tabId, { running: new Set(), unread: null });
+  });
+
+  function renderTabBadges() {
+    tabBadgeState.forEach((info, tabId) => {
+      const badgeEl = $(TAB_BADGE_IDS[tabId]);
+      if (!badgeEl) return;
+      badgeEl.classList.remove("is-running", "is-done", "is-error", "hidden");
+      if (info.running.size > 0) {
+        badgeEl.classList.add("is-running");
+        badgeEl.textContent = "";
+      } else if (info.unread === "error") {
+        badgeEl.classList.add("is-error");
+        badgeEl.textContent = "!";
+      } else if (info.unread === "done") {
+        badgeEl.classList.add("is-done");
+        badgeEl.textContent = "✓";
+      } else {
+        badgeEl.classList.add("hidden");
+        badgeEl.textContent = "";
+      }
+    });
+  }
+
+  function updateDocumentTitle() {
+    let runningCount = 0;
+    let doneCount = 0;
+    let errorCount = 0;
+    tabBadgeState.forEach((info) => {
+      runningCount += info.running.size;
+      if (info.unread === "done") doneCount += 1;
+      else if (info.unread === "error") errorCount += 1;
+    });
+    const parts = [];
+    if (runningCount > 0) parts.push(t("title.running", { n: runningCount }));
+    if (errorCount > 0) parts.push(t("title.error", { n: errorCount }));
+    if (doneCount > 0) parts.push(t("title.done", { n: doneCount }));
+    const base = t("app.title");
+    document.title = parts.length ? `(${parts.join(", ")}) ${base}` : base;
+  }
+
+  function setTabRunning(tabBtnId, slotKey, isRunning) {
+    const info = tabBadgeState.get(tabBtnId);
+    if (!info) return;
+    if (isRunning) info.running.add(slotKey);
+    else info.running.delete(slotKey);
+    renderTabBadges();
+    updateDocumentTitle();
+  }
+
+  function markTabUnread(tabBtnId, status) {
+    const info = tabBadgeState.get(tabBtnId);
+    if (!info) return;
+    if (status === "error" || info.unread !== "error") {
+      info.unread = status === "error" ? "error" : "done";
+    }
+    renderTabBadges();
+    updateDocumentTitle();
+  }
+
+  function clearTabUnread(tabBtnId) {
+    const info = tabBadgeState.get(tabBtnId);
+    if (!info || !info.unread) return;
+    info.unread = null;
+    renderTabBadges();
+    updateDocumentTitle();
+  }
+
   function stopPolling() {
     queueRunner.abort();
     queueLogRunner.abort();
@@ -1572,12 +1652,9 @@
       clearTimeout(state.queueTimer);
       state.queueTimer = null;
     }
-    Object.values(activePollers).forEach((poller) => {
-      if (state.isShutdown) {
-        poller.stop();
-      } else {
-        poller.pause();
-      }
+    allJobPollers.forEach((poller) => {
+      if (state.isShutdown) poller.stop();
+      else poller.pause();
     });
   }
 
@@ -1615,7 +1692,7 @@
       startPolling();
       refreshTelemetry();
       refreshQueue();
-      Object.values(activePollers).forEach((poller) => poller.resume());
+      allJobPollers.forEach((poller) => poller.resume());
     }
   }
 
@@ -2246,6 +2323,7 @@
     }
 
     state.activeTab = tabBtnId;
+    clearTabUnread(tabBtnId);
 
     if (panelId === "panel-system") {
       if (state.lastSystem && state.lastSystemOk) {
@@ -3072,7 +3150,7 @@
     }
     const parts = [];
     if (model.n_samples !== null && model.n_samples !== undefined) {
-      parts.push(`<span>${escapeHtml(t("rec.predict_summary_samples", { n: model.n_samples }))}</span>`);
+      parts.push(`<span>${escapeHtml(t("predict.model_samples", { n: model.n_samples }))}</span>`);
     }
     const cvInfo = formatCvSummaryMetric(model);
     if (cvInfo) {
@@ -3090,6 +3168,11 @@
     }
     if (model.generic_scaffold_count !== null && model.generic_scaffold_count !== undefined && model.generic_scaffold_count > 0) {
       parts.push(`<span>${escapeHtml(t("rec.predict_summary_scaffolds", { n: model.generic_scaffold_count }))}</span>`);
+    }
+    const blockEntries = Object.entries(model.blocks || {}).filter(([, list]) => Array.isArray(list) && list.length);
+    if (blockEntries.length) {
+      const blockText = blockEntries.map(([learner, list]) => `${learner}:${list.join("+")}`).join(" · ");
+      parts.push(`<span class="model-summary-pill">${escapeHtml(t("predict.model_blocks"))} <strong>${escapeHtml(blockText)}</strong></span>`);
     }
     if (!parts.length) {
       strip.classList.add("hidden");
@@ -3808,12 +3891,28 @@
     }
   });
 
+  function formatModelPrimaryScore(m) {
+    const metrics = m?.metrics || {};
+    const metricEntries = Object.entries(metrics).filter(([, v]) => v !== null && v !== undefined);
+    if (metricEntries.length) {
+      const [k, v] = metricEntries[0];
+      return `${k.toUpperCase()} ${typeof v === "number" ? v.toFixed(3).replace(/\.?0+$/, "") : v}`;
+    }
+    const cvEntries = Object.entries(m?.cv_scores || {}).filter(([, v]) => v !== null && v !== undefined);
+    if (cvEntries.length) {
+      const [k, v] = cvEntries[0];
+      return `CV ${k} ${typeof v === "number" ? v.toFixed(3).replace(/\.?0+$/, "") : v}`;
+    }
+    return "";
+  }
+
   function renderModelsDropdown(models, preferredName = null, force = false) {
+    state.savedModels = Array.isArray(models) ? models : [];
     const sel = $("pred-model-select");
     state.modelsByName = Object.fromEntries((models || []).map((m) => [m.name, m]));
     const sig = JSON.stringify({
       lang: currentLang(),
-      models: models.map((m) => [
+      models: state.savedModels.map((m) => [
         m.name,
         m.task_type,
         m.engine,
@@ -3822,10 +3921,12 @@
         m.mw_max ?? null,
         m.generic_scaffold_count ?? null,
         m.cv_scores || null,
+        m.metrics,
+        m.blocks,
       ]),
     });
     if (!force && sig === state.domSigs.modelsDropdown) {
-      if (preferredName && models.some((m) => m.name === preferredName)) {
+      if (preferredName && state.savedModels.some((m) => m.name === preferredName)) {
         sel.value = preferredName;
       }
       renderPredictModelSummary();
@@ -3833,23 +3934,26 @@
     }
 
     const prev = sel.value;
-    if (!models.length) {
+    if (!state.savedModels.length) {
       sel.innerHTML = `<option value="">${escapeHtml(t("predict.no_models"))}</option>`;
       state.domSigs.modelsDropdown = sig;
       renderPredictModelSummary();
       return;
     }
-    sel.innerHTML = models
-      .map(
-        (m) =>
-          `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} (${escapeHtml(m.task_type)} · ${escapeHtml(engineLabel(m.engine))})</option>`
-      )
+    sel.innerHTML = state.savedModels
+      .map((m) => {
+        const metaParts = [m.task_type, engineLabel(m.engine)];
+        if (m.n_samples !== null && m.n_samples !== undefined) metaParts.push(`N=${m.n_samples}`);
+        const score = formatModelPrimaryScore(m);
+        if (score) metaParts.push(score);
+        return `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} (${escapeHtml(metaParts.join(" · "))})</option>`;
+      })
       .join("");
     const targetModel =
-      preferredName && models.some((m) => m.name === preferredName)
+      preferredName && state.savedModels.some((m) => m.name === preferredName)
         ? preferredName
         : prev || state.savedPredModel;
-    if (targetModel && models.some((m) => m.name === targetModel)) {
+    if (targetModel && state.savedModels.some((m) => m.name === targetModel)) {
       sel.value = targetModel;
     }
     if (sel.value) clearFieldError(sel);
@@ -3857,6 +3961,7 @@
     state.savedPredModel = null;
     renderPredictModelSummary();
   }
+
 
   $("btn-unload-vram").addEventListener("click", () =>
     runPendingAction(
@@ -4013,6 +4118,7 @@
       encode: "tab-btn-encode",
       train: "tab-btn-train",
       predict: "tab-btn-train",
+      scaffold: "tab-btn-scaffold",
       search: "tab-btn-search",
       cluster: "tab-btn-cluster",
       egmof_generate: "tab-btn-egmof",
@@ -4117,6 +4223,8 @@
 
   function pollJob(jobId, opts) {
     const slot = opts.slot || null;
+    const tabBtnId = slot ? jobKindToTabBtnId(slot) : null;
+    const trackerKey = `${slot || "job"}:${jobId}`;
     if (slot && activePollers[slot]) {
       activePollers[slot].stop();
     }
@@ -4125,6 +4233,7 @@
     }
 
     let stopped = false;
+    let paused = false;
     let inFlight = false;
     let retryCount = 0;
     let timerId = null;
@@ -4133,36 +4242,50 @@
     const handle = {
       jobId,
       pause() {
+        if (stopped) return;
+        paused = true;
         if (timerId !== null) {
           clearTimeout(timerId);
           timerId = null;
         }
       },
       resume() {
-        if (stopped || document.hidden || state.isShutdown) return;
+        if (stopped || state.isShutdown || document.hidden || !paused) return;
+        paused = false;
+        if (!inFlight && timerId === null) {
+          tick();
+        }
+      },
+      stop() {
+        stopped = true;
+        paused = false;
         if (timerId !== null) {
           clearTimeout(timerId);
           timerId = null;
         }
-        tick();
-      },
-      stop() {
-        stopped = true;
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
+        allJobPollers.delete(handle);
+        if (tabBtnId) {
+          setTabRunning(tabBtnId, trackerKey, false);
         }
         if (slot && activePollers[slot] === handle) {
           delete activePollers[slot];
         }
       },
     };
+    allJobPollers.add(handle);
     if (slot) {
       activePollers[slot] = handle;
     }
+    if (tabBtnId) {
+      setTabRunning(tabBtnId, trackerKey, true);
+    }
 
     const schedule = (delayMs) => {
-      if (stopped || document.hidden || state.isShutdown) return;
+      if (stopped || state.isShutdown) return;
+      if (document.hidden) {
+        paused = true;
+        return;
+      }
       if (timerId !== null) {
         clearTimeout(timerId);
       }
@@ -4170,6 +4293,13 @@
         timerId = null;
         tick();
       }, delayMs);
+    };
+
+    const notifyTabCompletion = (status) => {
+      if (!tabBtnId) return;
+      if (state.activeTab !== tabBtnId || document.hidden) {
+        markTabUnread(tabBtnId, status);
+      }
     };
 
     const applySnapshot = (job) => {
@@ -4192,6 +4322,7 @@
         state.librariesStale = true;
         handle.stop();
         if (slot) clearActiveJob(slot);
+        notifyTabCompletion("done");
         if (!opts.skipDoneSystemRefresh) {
           refreshSystem();
         }
@@ -4202,6 +4333,7 @@
       if (job.status === "error") {
         handle.stop();
         if (slot) clearActiveJob(slot);
+        notifyTabCompletion("error");
         refreshSystem();
         refreshQueue();
         if (opts.onError) opts.onError(job.error || t("common.job_failed"), { cancelled: false, job });
@@ -4219,7 +4351,11 @@
     };
 
     const tick = async () => {
-      if (stopped || inFlight || document.hidden || state.isShutdown) return;
+      if (stopped || state.isShutdown || inFlight) return;
+      if (document.hidden) {
+        paused = true;
+        return;
+      }
       inFlight = true;
       try {
         const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
@@ -4244,6 +4380,7 @@
         } else {
           handle.stop();
           if (slot) clearActiveJob(slot);
+          notifyTabCompletion("error");
           applyJobBadge(opts.badgeEl, "error", 0, opts);
           const errMsg = isNotFound
             ? t("common.poll_lost")
@@ -4280,6 +4417,8 @@
       if (!finished) {
         schedule(POLL_BASE_MS);
       }
+    } else if (document.hidden) {
+      paused = true;
     } else {
       tick();
     }
@@ -9506,24 +9645,56 @@
     if (slot === "egmof_cif") return attachEgmofCifJob(jobId, initialJob);
   }
 
+  function jobKindToLogElements(kind) {
+    const slot = normalizeJobSlot(kind);
+    const map = {
+      encode: { wrapEl: $("encode-progress-card"), logEl: $("encode-log-box") },
+      train: { wrapEl: $("train-progress-wrap"), logEl: $("train-log-box") },
+      predict: { wrapEl: $("pred-progress-wrap"), logEl: $("pred-log-box") },
+      search: { wrapEl: $("search-progress-card"), logEl: $("search-log-box") },
+      cluster: { wrapEl: $("cluster-progress-card"), logEl: $("cluster-log-box") },
+      egmof_generate: { wrapEl: $("egmof-gen-progress-wrap"), logEl: $("egmof-gen-log-box") },
+      egmof_cif: { wrapEl: $("egmof-cif-progress-wrap"), logEl: $("egmof-cif-log-box") },
+    };
+    return map[slot] || { wrapEl: null, logEl: null };
+  }
+
   async function inspectQueueJobLog(jobId, kind) {
     const tabBtnId = jobKindToTabBtnId(kind);
     activateTab(tabBtnId, { focusTarget: "panel" });
     const slot = normalizeJobSlot(kind);
     if (!activePollers[slot] || activePollers[slot].jobId !== jobId) {
+      const { wrapEl, logEl } = jobKindToLogElements(kind);
+      if (wrapEl) wrapEl.classList.remove("hidden");
+      if (logEl) {
+        logEl.textContent = t("common.loading");
+        logEl.setAttribute("aria-busy", "true");
+      }
       try {
         const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
         attachJobByKind(job.kind || kind, jobId, job);
       } catch (err) {
         if (!isAbortError(err)) {
-          showToast(t("queue.log_fetch_failed", { msg: err?.message || t("common.job_failed") }), "error");
+          const msg = t("queue.log_fetch_failed", { msg: err?.message || t("common.job_failed") });
+          if (logEl) logEl.textContent = msg;
+          showToast(msg, "error");
         }
+      } finally {
+        if (logEl) logEl.setAttribute("aria-busy", "false");
       }
     }
   }
 
-  async function loadQueueRunningLog(jobId) {
+  async function loadQueueRunningLog(jobId, { showLoading = false } = {}) {
     if (queueLogRunner.isPending()) return;
+    const initialBox = $("queue-running-log-box");
+    if (initialBox) {
+      const curText = initialBox.textContent.trim();
+      if (showLoading || !curText || curText === t("common.log_empty")) {
+        initialBox.textContent = t("common.loading");
+      }
+      initialBox.setAttribute("aria-busy", "true");
+    }
     try {
       const outcome = await queueLogRunner.run(({ signal }) =>
         apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { signal })
@@ -9547,6 +9718,11 @@
         box.textContent = errMsg;
       }
       ZAO_ANNOUNCE.alert(errMsg);
+    } finally {
+      const box = $("queue-running-log-box");
+      if (box && !queueLogRunner.isPending()) {
+        box.setAttribute("aria-busy", "false");
+      }
     }
   }
 
@@ -9688,7 +9864,7 @@
             toggleBtn.firstElementChild.textContent = open ? "▴" : "▾";
             toggleBtn.lastElementChild.textContent = t(open ? "common.hide_log" : "common.inspect_log");
             $("queue-running-log-box").classList.toggle("hidden", !open);
-            if (open) loadQueueRunningLog(r.job_id);
+            if (open) loadQueueRunningLog(r.job_id, { showLoading: true });
             else queueLogRunner.abort();
           });
         }
@@ -9797,6 +9973,13 @@
     scheduleQueuePoll(active > 0);
   }
 
+  state.historyOffset = 0;
+  state.historyLimit = 50;
+  state.historyQuery = "";
+  state.historyTotal = 0;
+  state.historySelected = new Map();
+  let historyCompareReturnFocus = null;
+
   function historyItem(rec) {
     const [cls, label] = statusBadge(rec.status);
     const summary = Object.entries(rec.summary || {})
@@ -9809,13 +9992,19 @@
       .map((o) => `<a class="btn btn-secondary btn-sm" href="/api/download/${encodeURIComponent(o.folder)}/${encodeURIComponent(o.name)}" download>${escapeHtml(o.name)}</a>`)
       .join("");
     const hasReplay = Boolean(rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length);
+    const canViewResult = rec.status === "done";
+    const viewResultBtn = canViewResult
+      ? `<button type="button" class="btn btn-secondary btn-sm" data-view-result="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.view_results"))}</button>`
+      : "";
     const replayBtns = hasReplay
       ? `<button type="button" class="btn btn-secondary btn-sm" data-replay-load="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.replay_load"))}</button>
          <button type="button" class="btn btn-primary btn-sm" data-replay-run="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.replay_run"))}</button>`
       : "";
+    const checked = state.historySelected.has(rec.job_id) ? " checked" : "";
     return `
       <details class="history-item" data-id="${escapeHtml(rec.job_id)}">
         <summary>
+          <input type="checkbox" class="history-select-cb" data-select-id="${escapeHtml(rec.job_id)}" data-select-kind="${escapeHtml(rec.kind || "")}" aria-label="${escapeHtml(t("history.select_run_aria", { id: rec.job_id }))}"${checked} />
           <span class="h-time">${escapeHtml(rec.finished_text || "")}</span>
           <span class="h-kind">${escapeHtml(kindLabel(rec.kind || rec.kind_label))}</span>
           <span><span class="badge ${cls}">${escapeHtml(label)}</span></span>
@@ -9831,6 +10020,7 @@
             <div class="eyebrow" style="margin-top:12px;">${escapeHtml(t("history.outputs_hdr"))}</div>
             <div class="file-links">${files || `<span class="muted-text">${escapeHtml(t("history.no_outputs"))}</span>`}</div>
             <div class="history-actions">
+              ${viewResultBtn}
               ${replayBtns}
               <button type="button" class="btn btn-danger-outline btn-sm" data-del="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.delete_one"))}</button>
             </div>
@@ -9838,6 +10028,221 @@
           ${rec.error ? `<div class="history-err">${escapeHtml(rec.error)}</div>` : ""}
         </div>
       </details>`;
+  }
+
+  async function reopenHistoryResult(rec) {
+    if (!rec || !rec.job_id) return;
+    let payload;
+    try {
+      payload = await apiJson(`/api/history/${encodeURIComponent(rec.job_id)}/result`);
+    } catch (err) {
+      if (!isAbortError(err)) {
+        showToast(t("history.toast_reopen_failed", { msg: err?.message || t("common.job_failed") }), "error");
+      }
+      return;
+    }
+    const kind = payload.kind || rec.kind;
+    const res = payload.result;
+    if (!res || typeof res !== "object") {
+      showToast(t("history.toast_reopen_failed", { msg: t("common.job_failed") }), "error");
+      return;
+    }
+    const tabBtnId = jobKindToTabBtnId(kind);
+    activateTab(tabBtnId, { focusTarget: "panel" });
+    if (kind === "encode") {
+      renderEncodeResults(res, { resetPage: true, refreshLibraries: false });
+    } else if (kind === "train") {
+      renderTrainResults(res);
+    } else if (kind === "predict") {
+      renderPredictResults(res);
+    } else if (kind === "scaffold") {
+      renderScaffoldResults(res);
+    } else if (kind === "search") {
+      renderSearchResults(res);
+    } else if (kind === "cluster") {
+      renderClusterResults(res);
+    } else if (kind === "egmof_generate") {
+      if (Array.isArray(res.raw_mofs)) {
+        $("egmof-mof-input").value = formatMofTextarea(res.raw_mofs);
+      }
+      renderEgmofExtraction(res, res.metrics || null, res.mof_csv_name || null);
+    } else if (kind === "egmof_cif") {
+      if (res.zip_filename) {
+        $("dl-egmof-cif-zip").href = `/api/download/outputs/${encodeURIComponent(res.zip_filename)}`;
+        $("dl-egmof-cif-zip").classList.remove("hidden");
+      }
+    }
+    showToast(t("history.toast_reopened", { panel: kindLabel(kind) }));
+  }
+
+  function updateHistoryCompareBar() {
+    const bar = $("history-compare-bar");
+    if (!bar) return;
+    const selected = Array.from(state.historySelected.values());
+    if (!selected.length) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    const kinds = new Set(selected.map((r) => r.kind));
+    const sameKind = kinds.size === 1;
+    const canCompare = selected.length >= 2 && sameKind;
+    $("history-compare-count").textContent = t("history.compare_selected", { n: selected.length });
+    const hintEl = $("history-compare-hint");
+    if (!sameKind) {
+      hintEl.textContent = t("history.compare_mixed_kind");
+    } else if (selected.length < 2) {
+      hintEl.textContent = t("history.compare_need_two");
+    } else {
+      hintEl.textContent = kindLabel(selected[0].kind);
+    }
+    const btn = $("btn-history-compare");
+    btn.textContent = t("history.compare_btn", { n: selected.length });
+    btn.disabled = !canCompare;
+  }
+
+  function parseNumericValue(v) {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string") {
+      const m = v.trim().match(/^(-?\d+(?:\.\d+)?)/);
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+    }
+    return null;
+  }
+
+  function formatCompareValue(v) {
+    if (v === null || v === undefined || v === "") return "—";
+    if (typeof v === "object") return JSON.stringify(v);
+    return String(tx(v));
+  }
+
+  function formatCompareDelta(baseVal, curVal) {
+    const a = parseNumericValue(baseVal);
+    const b = parseNumericValue(curVal);
+    if (a === null || b === null) return "";
+    const diff = b - a;
+    if (Math.abs(diff) < 1e-9) return "";
+    const sign = diff > 0 ? "+" : "";
+    const cls = diff > 0 ? "pos" : "neg";
+    const text = `${sign}${Number(diff.toFixed(4))}`;
+    return `<span class="compare-delta ${cls}">${escapeHtml(text)}</span>`;
+  }
+
+  function renderHistoryCompareDrawer() {
+    const drawer = $("history-compare-drawer");
+    const body = $("history-compare-body");
+    const titleEl = $("history-compare-title");
+    if (!drawer || !body || !titleEl) return;
+    const runs = Array.from(state.historySelected.values());
+    const kinds = new Set(runs.map((r) => r.kind));
+    if (runs.length < 2 || kinds.size !== 1) {
+      closeHistoryCompareDrawer();
+      return;
+    }
+    const diffOnly = Boolean($("history-compare-diff-only")?.checked);
+    titleEl.textContent = t("history.compare_title", { kind: kindLabel(runs[0].kind) });
+
+    const colHeaders = runs
+      .map(
+        (r) => `
+          <th>
+            <div class="compare-col-head">
+              <div class="compare-col-head-top">
+                <code>${escapeHtml(r.job_id)}</code>
+                <button type="button" class="compare-remove-btn" data-compare-remove="${escapeHtml(r.job_id)}">${escapeHtml(t("history.compare_remove"))}</button>
+              </div>
+              <span class="muted-text" style="font-weight:400;font-size:11px;">${escapeHtml(r.finished_text || "")}</span>
+            </div>
+          </th>`
+      )
+      .join("");
+
+    const buildRows = (sectionTitle, keys, getVal, showDelta = false) => {
+      const renderedRows = [];
+      for (const key of keys) {
+        const rawVals = runs.map((r) => getVal(r, key));
+        const strVals = rawVals.map((v) => formatCompareValue(v));
+        const hasDiff = new Set(strVals).size > 1;
+        if (diffOnly && !hasDiff) continue;
+        const cells = rawVals
+          .map((val, idx) => {
+            const deltaHtml = showDelta && idx > 0 ? formatCompareDelta(rawVals[0], val) : "";
+            return `<td>${escapeHtml(strVals[idx])}${deltaHtml}</td>`;
+          })
+          .join("");
+        renderedRows.push(
+          `<tr class="${hasDiff ? "compare-row-diff" : ""}"><th>${escapeHtml(tx(key))}</th>${cells}</tr>`
+        );
+      }
+      const sectionHdr = `<tr class="compare-section-row"><th colspan="${runs.length + 1}">${escapeHtml(sectionTitle)}</th></tr>`;
+      if (!renderedRows.length) {
+        return `${sectionHdr}<tr><td colspan="${runs.length + 1}" class="muted-text">${escapeHtml(t("history.compare_no_diff"))}</td></tr>`;
+      }
+      return sectionHdr + renderedRows.join("");
+    };
+
+    const metaKeys = ["status", "engine", "duration_sec"];
+    const metaGetters = (r, k) => {
+      if (k === "status") return statusBadge(r.status)[1];
+      if (k === "engine") return engineLabel(r.engine || "-");
+      if (k === "duration_sec") return r.duration_sec !== null && r.duration_sec !== undefined ? `${r.duration_sec} s` : "—";
+      return r[k];
+    };
+    const metricKeySet = new Set();
+    runs.forEach((r) => Object.keys(r.summary || {}).forEach((k) => metricKeySet.add(k)));
+    const paramKeySet = new Set();
+    runs.forEach((r) => Object.keys(r.params || {}).forEach((k) => paramKeySet.add(k)));
+
+    body.innerHTML = `
+      <table class="compare-table">
+        <thead>
+          <tr>
+            <th>${escapeHtml(t("history.compare_field"))}</th>
+            ${colHeaders}
+          </tr>
+        </thead>
+        <tbody>
+          ${buildRows(t("history.compare_sec_meta"), metaKeys, metaGetters, true)}
+          ${buildRows(t("history.compare_sec_metrics"), Array.from(metricKeySet), (r, k) => r.summary?.[k], true)}
+          ${buildRows(t("history.compare_sec_params"), Array.from(paramKeySet), (r, k) => r.params?.[k], false)}
+        </tbody>
+      </table>`;
+
+    body.querySelectorAll("[data-compare-remove]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.compareRemove;
+        state.historySelected.delete(id);
+        const cb = $("history-list")?.querySelector(`.history-select-cb[data-select-id="${CSS.escape(id)}"]`);
+        if (cb) cb.checked = false;
+        updateHistoryCompareBar();
+        renderHistoryCompareDrawer();
+      })
+    );
+  }
+
+  function openHistoryCompareDrawer() {
+    const drawer = $("history-compare-drawer");
+    if (!drawer) return;
+    const runs = Array.from(state.historySelected.values());
+    const kinds = new Set(runs.map((r) => r.kind));
+    if (runs.length < 2 || kinds.size !== 1) return;
+    historyCompareReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    drawer.classList.remove("hidden");
+    renderHistoryCompareDrawer();
+    $("btn-history-compare-close")?.focus();
+  }
+
+  function closeHistoryCompareDrawer() {
+    const drawer = $("history-compare-drawer");
+    if (!drawer || drawer.classList.contains("hidden")) return;
+    drawer.classList.add("hidden");
+    if (historyCompareReturnFocus && document.contains(historyCompareReturnFocus)) {
+      historyCompareReturnFocus.focus();
+    }
+    historyCompareReturnFocus = null;
   }
 
   function parseCsvNameSmiles(csvText) {
@@ -9952,7 +10357,19 @@
       if (replay.use_zao !== undefined) $("tr-use-zao").checked = Boolean(replay.use_zao);
       if (replay.search_blocks !== undefined) $("tr-search-blocks").checked = Boolean(replay.search_blocks);
       if (replay.use_mordred !== undefined) $("tr-use-mordred").checked = Boolean(replay.use_mordred);
-      const hasData = Array.isArray(replay.smiles) && Array.isArray(replay.y) && replay.smiles.length === replay.y.length && replay.smiles.length > 0;
+      let hasData = Array.isArray(replay.smiles) && Array.isArray(replay.y) && replay.smiles.length === replay.y.length && replay.smiles.length > 0;
+      if (!hasData && replay.truncated && replay.source_csv) {
+        try {
+          const detail = await apiJson(`/api/history/${encodeURIComponent(rec.job_id)}?restore_inputs=true`);
+          if (detail?.replay) {
+            replay = detail.replay;
+            hasData = Array.isArray(replay.smiles) && Array.isArray(replay.y) && replay.smiles.length === replay.y.length && replay.smiles.length > 0;
+          }
+        } catch (err) {
+          showToast(t("history.toast_csv_fallback_err", { file: replay.source_csv, msg: err.message }), "error");
+          return;
+        }
+      }
       state.trainCsvData = null;
       state.trainCsvFileName = null;
       state.trainTargetProfile = null;
@@ -9961,10 +10378,13 @@
       $("tr-task-autodetect").classList.add("hidden");
       activateTab("tab-btn-train", { focusTarget: "panel" });
       if (hasData) {
+        const names = Array.isArray(replay.names) && replay.names.length === replay.smiles.length
+          ? replay.names
+          : replay.smiles.map((_, i) => `Mol_${i + 1}`);
         state.trainDataset = {
           smiles: replay.smiles,
           y: replay.y,
-          names: replay.smiles.map((_, i) => `Mol_${i + 1}`),
+          names,
         };
         state.lastTrainDatasetInfo = { mode: "replay", count: replay.smiles.length };
         renderTrainDatasetStatus();
@@ -10132,15 +10552,51 @@
     chipsEl.querySelectorAll(".chip").forEach((b) =>
       b.addEventListener("click", () => {
         state.historyKind = b.dataset.kind;
+        state.historyOffset = 0;
         chipsEl.querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x.dataset.kind === state.historyKind));
         syncToggleGroupPressed(chipsEl, ".chip", (x) => x.dataset.kind === state.historyKind);
         loadHistory();
       })
     );
 
+    const total = Number.isFinite(data.total) ? data.total : data.records.length;
+    const offset = Number.isFinite(data.offset) ? data.offset : state.historyOffset;
+    const limit = Number.isFinite(data.limit) ? data.limit : state.historyLimit;
+    state.historyTotal = total;
+    state.historyOffset = offset;
+
     $("history-list").innerHTML = data.records.length
       ? data.records.map(historyItem).join("")
       : `<div class="empty-state">${escapeHtml(t("history.empty_list"))}</div>`;
+
+    $("history-list").querySelectorAll(".history-select-cb").forEach((cb) => {
+      cb.addEventListener("click", (e) => e.stopPropagation());
+      cb.addEventListener("change", () => {
+        const id = cb.dataset.selectId;
+        const rec = (state.lastHistory?.records || []).find((r) => r.job_id === id);
+        if (cb.checked && rec) {
+          state.historySelected.set(id, rec);
+        } else {
+          state.historySelected.delete(id);
+        }
+        updateHistoryCompareBar();
+      });
+    });
+
+    $("history-list").querySelectorAll("[data-view-result]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const rec = (state.lastHistory?.records || []).find((r) => r.job_id === b.dataset.viewResult);
+        if (!rec) return;
+        return runPendingAction(
+          b,
+          () => reopenHistoryResult(rec),
+          { busyKey: "pending.loading", idleKey: "history.view_results" }
+        );
+      })
+    );
+
     $("history-list").querySelectorAll("[data-replay-load]").forEach((b) =>
       b.addEventListener("click", (e) => {
         e.preventDefault();
@@ -10178,7 +10634,10 @@
           b,
           async () => {
             try {
-              await apiJson(`/api/history/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" });
+              const delId = b.dataset.del;
+              await apiJson(`/api/history/${encodeURIComponent(delId)}`, { method: "DELETE" });
+              state.historySelected.delete(delId);
+              updateHistoryCompareBar();
               const rendered = await loadHistory();
               if (rendered && $("panel-history")?.classList.contains("active")) {
                 ZaoFocus.restoreFocusAfterRemoval(
@@ -10199,6 +10658,24 @@
         );
       })
     );
+
+    const pagEl = $("history-pagination");
+    if (pagEl) {
+      const showPag = total > 0;
+      pagEl.classList.toggle("hidden", !showPag);
+      if (showPag) {
+        const start = offset + 1;
+        const end = Math.min(offset + data.records.length, total);
+        $("history-page-info").textContent = data.records.length
+          ? t("history.page_info", { start, end, total })
+          : t("history.page_empty");
+        const prevBtn = $("btn-history-prev");
+        const nextBtn = $("btn-history-next");
+        if (prevBtn) prevBtn.disabled = offset <= 0;
+        if (nextBtn) nextBtn.disabled = offset + limit >= total;
+      }
+    }
+    updateHistoryCompareBar();
   }
 
   function setHistoryLoading(loading) {
@@ -10212,9 +10689,15 @@
   }
 
   async function loadHistory() {
-    const params = new URLSearchParams({ limit: "100" });
+    const query = ($("history-search")?.value || "").trim();
+    state.historyQuery = query;
+    const params = new URLSearchParams({
+      limit: String(state.historyLimit),
+      offset: String(state.historyOffset),
+    });
     if (state.historyKind) params.set("kind", state.historyKind);
     if ($("history-status").value) params.set("status", $("history-status").value);
+    if (query) params.set("q", query);
     setHistoryLoading(true);
     let outcome;
     try {
@@ -10235,7 +10718,55 @@
     return true;
   }
 
-  $("history-status").addEventListener("change", loadHistory);
+  let historySearchTimer = null;
+  $("history-search")?.addEventListener("input", () => {
+    clearTimeout(historySearchTimer);
+    historySearchTimer = setTimeout(() => {
+      state.historyOffset = 0;
+      loadHistory();
+    }, 200);
+  });
+  $("history-search")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      clearTimeout(historySearchTimer);
+      state.historyOffset = 0;
+      loadHistory();
+    }
+  });
+  $("history-status").addEventListener("change", () => {
+    state.historyOffset = 0;
+    loadHistory();
+  });
+  $("btn-history-prev")?.addEventListener("click", () => {
+    state.historyOffset = Math.max(0, state.historyOffset - state.historyLimit);
+    loadHistory();
+  });
+  $("btn-history-next")?.addEventListener("click", () => {
+    if (state.historyOffset + state.historyLimit < state.historyTotal) {
+      state.historyOffset += state.historyLimit;
+      loadHistory();
+    }
+  });
+  $("btn-history-compare")?.addEventListener("click", openHistoryCompareDrawer);
+  $("btn-history-clear-selection")?.addEventListener("click", () => {
+    state.historySelected.clear();
+    $("history-list")?.querySelectorAll(".history-select-cb").forEach((cb) => {
+      cb.checked = false;
+    });
+    updateHistoryCompareBar();
+    closeHistoryCompareDrawer();
+  });
+  $("btn-history-compare-close")?.addEventListener("click", closeHistoryCompareDrawer);
+  $("history-compare-diff-only")?.addEventListener("change", renderHistoryCompareDrawer);
+  $("history-compare-drawer")?.addEventListener("click", (e) => {
+    if (e.target === $("history-compare-drawer")) closeHistoryCompareDrawer();
+  });
+  $("history-compare-drawer")?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeHistoryCompareDrawer();
+    }
+  });
   $("btn-refresh-history").addEventListener("click", () =>
     runPendingAction(
       $("btn-refresh-history"),
@@ -10789,6 +11320,7 @@
         renderCommandPaletteList();
       }
       refreshFieldErrorsOnLangChange();
+      updateDocumentTitle();
     });
   }
 

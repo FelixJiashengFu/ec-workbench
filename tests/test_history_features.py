@@ -1,0 +1,706 @@
+"""Unit, backend API, and Playwright browser tests for History search, comparison drawer,
+result reopen, large training dataset restore, model metrics strip, tab badges, and polling."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from app import history
+from tests.test_job_cancellation import HAS_FASTAPI, _import_server_with_stubs
+
+try:
+    from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
+except ImportError:
+    sync_playwright = None
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC = ROOT / "app" / "static"
+
+
+class HistorySearchPaginationSidecarTests(unittest.TestCase):
+    """Dependency-free tests for history search, pagination beyond 100, and result sidecars."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.jobs = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _save(self, job_id: str, idx: int, **kw):
+        rec = history.build_record(job_id, kw.pop("kind", "train"), kw.pop("status", "done"), **kw)
+        history.save_record(self.jobs, rec)
+        path = history.history_dir(self.jobs) / f"{job_id}.json"
+        os.utime(path, (1_700_000_000 + idx, 1_700_000_000 + idx))
+        return rec
+
+    def test_search_and_offset_pagination_beyond_100(self):
+        for i in range(135):
+            model = f"solubility_v{i}" if i % 3 == 0 else f"toxicity_v{i}"
+            self._save(
+                f"run_{i:03d}",
+                i,
+                kind="train" if i % 2 == 0 else "encode",
+                engine="wsl2" if i % 5 == 0 else "windows",
+                params={"模型": model, "cv": 5},
+                summary={"r2": round(0.5 + (i % 40) * 0.01, 3)},
+            )
+
+        page1, stats, total = history.query_records_with_stats(self.jobs, limit=50, offset=0)
+        page3, _stats3, total3 = history.query_records_with_stats(self.jobs, limit=50, offset=100)
+        self.assertEqual(total, 135)
+        self.assertEqual(total3, 135)
+        self.assertEqual(stats["total"], 135)
+        self.assertEqual(len(page1), 50)
+        self.assertEqual(len(page3), 35)
+        self.assertEqual(page1[0]["job_id"], "run_134")
+        self.assertEqual(page3[0]["job_id"], "run_034")
+        self.assertEqual(page3[-1]["job_id"], "run_000")
+
+        # Keyword search across params, engine, job_id, summary
+        q_recs, _q_stats, q_total = history.query_records_with_stats(
+            self.jobs, limit=50, offset=0, q="solubility_v120 wsl2"
+        )
+        self.assertEqual(q_total, 1)
+        self.assertEqual(q_recs[0]["job_id"], "run_120")
+
+        by_id, _, id_total = history.query_records_with_stats(self.jobs, limit=50, q="run_007")
+        self.assertEqual(id_total, 1)
+        self.assertEqual(by_id[0]["job_id"], "run_007")
+
+    def test_result_sidecar_lifecycle_and_exclusion_from_records(self):
+        self._save("job_a", 1, params={"模型": "m1"})
+        self._save("job_b", 2, params={"模型": "m2"})
+        history.save_result_sidecar(self.jobs, "job_a", {"ok": True, "metrics": {"r2": 0.91}})
+        history.save_result_sidecar(self.jobs, "job_b", {"ok": True, "metrics": {"r2": 0.85}})
+
+        # Sidecars must not pollute record listings or stats
+        recs, stats, total = history.query_records_with_stats(self.jobs, limit=50)
+        self.assertEqual(total, 2)
+        self.assertEqual(stats["total"], 2)
+        self.assertEqual([r["job_id"] for r in recs], ["job_b", "job_a"])
+
+        loaded = history.load_result_sidecar(self.jobs, "job_a")
+        self.assertEqual(loaded, {"ok": True, "metrics": {"r2": 0.91}})
+
+        # Delete removes both record and sidecar
+        self.assertTrue(history.delete_record(self.jobs, "job_a"))
+        self.assertIsNone(history.load_result_sidecar(self.jobs, "job_a"))
+
+        # Prune removes oldest record and its sidecar
+        self._save("job_c", 3)
+        history.save_result_sidecar(self.jobs, "job_c", {"ok": True})
+        removed = history.prune_records(self.jobs, keep=1)
+        self.assertEqual(removed, 1)
+        self.assertIsNone(history.load_result_sidecar(self.jobs, "job_b"))
+        self.assertIsNotNone(history.load_result_sidecar(self.jobs, "job_c"))
+
+        # Clear removes all records and sidecars
+        history.clear_records(self.jobs)
+        self.assertIsNone(history.load_result_sidecar(self.jobs, "job_c"))
+
+
+@unittest.skipUnless(HAS_FASTAPI, "fastapi not installed")
+class BackendHistoryAndModelEndpointTests(unittest.TestCase):
+    """Tests for /api/history search/pagination, /result reopen, train CSV restore, and model blocks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls._saved_stubs = _import_server_with_stubs()
+
+    @classmethod
+    def tearDownClass(cls):
+        import sys
+
+        if "app.server" in sys.modules and cls._saved_stubs:
+            sys.modules.pop("app.server", None)
+        for name in cls._saved_stubs:
+            sys.modules.pop(name, None)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.orig_jobs = self.server.JOBS_DIR
+        self.orig_outputs = self.server.OUTPUTS_DIR
+        self.orig_models = self.server.MODELS_DIR
+        self.server.JOBS_DIR = base / "jobs"
+        self.server.OUTPUTS_DIR = base / "outputs"
+        self.server.MODELS_DIR = base / "models"
+        self.server.JOBS_DIR.mkdir()
+        self.server.OUTPUTS_DIR.mkdir()
+        self.server.MODELS_DIR.mkdir()
+        history.clear_record_cache()
+
+    def tearDown(self):
+        self.server.JOBS_DIR = self.orig_jobs
+        self.server.OUTPUTS_DIR = self.orig_outputs
+        self.server.MODELS_DIR = self.orig_models
+        history.clear_record_cache()
+        self.tmp.cleanup()
+
+    def test_list_saved_models_includes_blocks(self):
+        model_path = self.server.MODELS_DIR / "demo_model.joblib"
+        meta_path = self.server.MODELS_DIR / "demo_model.meta.json"
+        model_path.write_bytes(b"stub")
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "engine": "windows",
+                    "task_type": "regression",
+                    "n_samples": 128,
+                    "cv_scores": {"kernel": 0.87, "trees": 0.84},
+                    "blocks": {"kernel": ["zao", "fp"], "trees": ["rdkit"]},
+                    "metrics": {"r2": 0.91, "rmse": 0.32},
+                }
+            ),
+            encoding="utf-8",
+        )
+        models = self.server.list_saved_models()
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]["blocks"], {"kernel": ["zao", "fp"], "trees": ["rdkit"]})
+        self.assertEqual(models[0]["n_samples"], 128)
+        self.assertEqual(models[0]["metrics"]["r2"], 0.91)
+
+    def test_get_history_endpoint_search_and_offset(self):
+        for i in range(60):
+            rec = history.build_record(
+                f"h_{i:03d}",
+                "train",
+                "done",
+                params={"模型": f"model_{i}"},
+                summary={"r2": 0.8},
+            )
+            history.save_record(self.server.JOBS_DIR, rec)
+            p = history.history_dir(self.server.JOBS_DIR) / f"h_{i:03d}.json"
+            os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+
+        res = self.server.get_history(limit=20, offset=40)
+        self.assertEqual(res["total"], 60)
+        self.assertEqual(res["offset"], 40)
+        self.assertFalse(res["has_more"])
+        self.assertEqual(len(res["records"]), 20)
+        self.assertEqual(res["records"][0]["job_id"], "h_019")
+
+        filtered = self.server.get_history(limit=20, offset=0, q="model_55")
+        self.assertEqual(filtered["total"], 1)
+        self.assertEqual(filtered["records"][0]["job_id"], "h_055")
+
+    def test_get_history_result_sidecar_legacy_and_missing_artifact(self):
+        from fastapi import HTTPException
+
+        # 1. Sidecar + existing output file -> succeeds
+        (self.server.MODELS_DIR / "m1.joblib").write_bytes(b"bin")
+        self.server.record_history(
+            "sidecar_1",
+            "train",
+            "done",
+            params={"模型": "m1"},
+            result={
+                "ok": True,
+                "model_name": "m1",
+                "model_filename": "m1.joblib",
+                "metrics": {"r2": 0.93},
+                "parity": [{"smiles": "CCO", "actual": 1.0, "predicted": 1.05}],
+            },
+        )
+        reopened = self.server.get_history_result("sidecar_1")
+        self.assertEqual(reopened["source"], "sidecar")
+        self.assertEqual(reopened["result"]["metrics"]["r2"], 0.93)
+
+        # Deleting the underlying model file triggers a clear 404
+        (self.server.MODELS_DIR / "m1.joblib").unlink()
+        with self.assertRaises(HTTPException) as ctx:
+            self.server.get_history_result("sidecar_1")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertIn("m1.joblib", ctx.exception.detail)
+
+        # 2. Legacy predict record without sidecar -> reconstructs from outputs CSV
+        pred_csv = self.server.OUTPUTS_DIR / "pred_legacy.csv"
+        with pred_csv.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "smiles", "prediction"])
+            w.writerow(["Aspirin", "CC(=O)Oc1ccccc1C(=O)O", "1.23"])
+        rec = history.build_record(
+            "legacy_pred",
+            "predict",
+            "done",
+            params={"模型": "m_old"},
+            outputs=[{"folder": "outputs", "name": "pred_legacy.csv"}],
+        )
+        history.save_record(self.server.JOBS_DIR, rec)
+        legacy = self.server.get_history_result("legacy_pred")
+        self.assertEqual(legacy["source"], "artifact")
+        self.assertEqual(legacy["result"]["rows"][0]["name"], "Aspirin")
+        self.assertAlmostEqual(legacy["result"]["rows"][0]["prediction"], 1.23)
+
+    def test_restore_large_train_inputs_and_security_checks(self):
+        from fastapi import HTTPException
+
+        n_rows = 520
+        csv_name = "train_input_big_job1.csv"
+        csv_path = self.server.OUTPUTS_DIR / csv_name
+        with csv_path.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["smiles", "target"])
+            for i in range(n_rows):
+                w.writerow([f"C{'C' * (i % 5)}O", f"{i * 0.5:.2f}"])
+
+        replay = {
+            "engine": "windows",
+            "smiles": [f"C{'C' * (i % 5)}O" for i in range(n_rows)],
+            "y": [i * 0.5 for i in range(n_rows)],
+            "task_type": "regression",
+            "model_name": "big",
+            "source_csv": csv_name,
+        }
+        rec = history.build_record("train_big_1", "train", "done", replay=replay)
+        self.assertTrue(rec["replay"]["truncated"])
+        self.assertEqual(rec["replay"]["total_rows"], n_rows)
+        self.assertNotIn("smiles", rec["replay"])
+        history.save_record(self.server.JOBS_DIR, rec)
+
+        restored = self.server.get_history_record("train_big_1", restore_inputs=True)
+        self.assertEqual(len(restored["replay"]["smiles"]), n_rows)
+        self.assertEqual(len(restored["replay"]["y"]), n_rows)
+        self.assertAlmostEqual(restored["replay"]["y"][3], 1.5)
+
+        # Path traversal is rejected with 404
+        bad_replay = {"source_csv": "../outside.csv", "task_type": "regression", "total_rows": 1}
+        with self.assertRaises(HTTPException) as ctx:
+            self.server._restore_train_inputs(bad_replay)
+        self.assertEqual(ctx.exception.status_code, 404)
+
+        # Missing CSV returns 404
+        csv_path.unlink()
+        with self.assertRaises(HTTPException) as ctx:
+            self.server.get_history_record("train_big_1", restore_inputs=True)
+        self.assertEqual(ctx.exception.status_code, 404)
+
+
+@unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
+class HistoryFeaturesBrowserTests(unittest.TestCase):
+    """End-to-end Playwright browser tests for all 8 requirements."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.playwright = sync_playwright().start()
+        cls.addClassCleanup(cls.playwright.stop)
+        chromium = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+        try:
+            cls.browser = cls.playwright.chromium.launch(executable_path=chromium, headless=True)
+        except PlaywrightError as exc:
+            raise unittest.SkipTest(f"a Playwright-compatible Chromium is needed: {exc}") from exc
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        self.context = self.browser.new_context(viewport={"width": 1360, "height": 900})
+        self.addCleanup(self.context.close)
+        self.context.add_init_script("localStorage.setItem('zao-lang', 'en')")
+        self.page = self.context.new_page()
+        self.page.set_default_timeout(5000)
+        self.errors: list[str] = []
+        self.models = [
+            {
+                "name": "esol_v1",
+                "filename": "esol_v1.joblib",
+                "size_kb": 42.5,
+                "engine": "windows",
+                "task_type": "regression",
+                "n_samples": 1128,
+                "cv_scores": {"kernel": 0.88, "trees": 0.85},
+                "blocks": {"kernel": ["zao", "fp"], "trees": ["rdkit"]},
+                "metrics": {"r2": 0.912, "rmse": 0.41},
+                "created_at": "2026-12-12 10:00:00",
+            },
+            {
+                "name": "bbbp_clf",
+                "filename": "bbbp_clf.joblib",
+                "size_kb": 31.0,
+                "engine": "windows",
+                "task_type": "classification",
+                "n_samples": 800,
+                "cv_scores": {"kernel": 0.91},
+                "blocks": {"kernel": ["zao"]},
+                "metrics": {"accuracy": 0.925, "f1_weighted": 0.921},
+                "created_at": "2026-12-12 11:00:00",
+            },
+        ]
+        self.records: list[dict] = []
+        for i in range(125):
+            self.records.append(
+                {
+                    "job_id": f"train_{i:03d}",
+                    "kind": "train" if i < 120 else "encode",
+                    "kind_label": "模型训练" if i < 120 else "分子编码",
+                    "status": "done",
+                    "engine": "windows",
+                    "params": {
+                        "模型": f"esol_run_{i}",
+                        "任务": "regression",
+                        "n_trials": 20 + (i % 3) * 10,
+                        "cv": 5,
+                    },
+                    "summary": {
+                        "任务类型": "regression",
+                        "样本数": 120 + i,
+                        "r2": round(0.80 + (i % 15) * 0.01, 3),
+                        "rmse": round(0.55 - (i % 10) * 0.02, 3),
+                    },
+                    "outputs": [{"folder": "models", "name": f"esol_run_{i}.joblib"}],
+                    "replay": {
+                        "engine": "windows",
+                        "model_name": f"esol_run_{i}",
+                        "task_type": "regression",
+                        "truncated": i == 0,
+                        "total_rows": 520 if i == 0 else 10,
+                        "source_csv": "train_input_esol_run_0.csv" if i == 0 else None,
+                    },
+                    "finished_text": f"2026-12-12 12:{i % 60:02d}:00",
+                    "duration_sec": 12.5 + i * 0.5,
+                }
+            )
+        self.result_responses: dict[str, tuple[int, dict]] = {
+            "train_000": (
+                200,
+                {
+                    "job_id": "train_000",
+                    "kind": "train",
+                    "source": "sidecar",
+                    "result": {
+                        "ok": True,
+                        "engine": "windows",
+                        "task_type": "regression",
+                        "model_name": "esol_run_0",
+                        "n_samples": 520,
+                        "cv_scores": {"kernel": 0.89, "trees": 0.86},
+                        "blocks": {"kernel": ["zao", "fp"], "trees": ["rdkit"]},
+                        "metrics": {"r2": 0.91, "rmse": 0.35},
+                        "parity": [
+                            {"smiles": "CCO", "actual": 1.0, "predicted": 1.1},
+                            {"smiles": "CCC", "actual": 2.0, "predicted": 1.9},
+                        ],
+                        "elapsed_sec": 12.5,
+                    },
+                },
+            ),
+            "train_001": (404, {"detail": "结果产物文件已被删除或移动：esol_run_1.joblib"}),
+        }
+        self.queue = {"running": None, "queued": [], "background": [], "total": 0, "active_total": 0}
+        self.job_responses: dict[str, list[tuple[int, dict]]] = {}
+        self.job_poll_counts: dict[str, int] = {}
+        self.hold_job_log = False
+        self.held_job_routes: list = []
+        self.submitted_endpoints: list[str] = []
+        self.page.on("pageerror", lambda err: self.errors.append(str(err)))
+        self.page.route("http://workbench.test/**", self.route)
+        self.page.goto("http://workbench.test/")
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def route(self, route):
+        url = urlsplit(route.request.url)
+        path = url.path
+        qs = parse_qs(url.query)
+        if path == "/":
+            return route.fulfill(path=str(STATIC / "index.html"), content_type="text/html; charset=utf-8")
+        if path.startswith("/static/"):
+            target = STATIC / path.removeprefix("/static/")
+            ctype = (
+                "application/javascript; charset=utf-8"
+                if target.suffix == ".js"
+                else "text/css; charset=utf-8"
+                if target.suffix == ".css"
+                else "application/octet-stream"
+            )
+            return route.fulfill(path=str(target), content_type=ctype)
+        if path == "/favicon.ico":
+            return route.fulfill(status=204)
+        if path == "/api/system":
+            return route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "workbench_version": "0.6.0",
+                        "windows": {"zao": "0.1.0"},
+                        "ram": {"avail_gb": 8, "total_gb": 16},
+                        "gpu": {"available": False, "device": "CPU"},
+                        "windows_ready": True,
+                        "wsl_ready": False,
+                        "models": self.models,
+                        "outputs": [],
+                        "hf_cached": True,
+                    }
+                ),
+            )
+        if path == "/api/system/telemetry":
+            return route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"gpu": {"available": False, "device": "CPU"}}),
+            )
+        if path == "/api/queue":
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps(self.queue))
+        if path == "/api/libraries":
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps({"libraries": []}))
+        if path == "/api/preflight":
+            return route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"eligible_count": 520, "total_count": 520, "dedup_indices": list(range(520))}),
+            )
+        if path == "/api/history":
+            limit = int(qs.get("limit", ["50"])[0])
+            offset = int(qs.get("offset", ["0"])[0])
+            kind = qs.get("kind", [""])[0]
+            status = qs.get("status", [""])[0]
+            q = qs.get("q", [""])[0].strip().lower()
+            matched = []
+            for r in self.records:
+                if kind and r["kind"] != kind:
+                    continue
+                if status and r["status"] != status:
+                    continue
+                if q and q not in json.dumps(r, ensure_ascii=False).lower():
+                    continue
+                matched.append(r)
+            by_kind = {}
+            by_status = {}
+            for r in self.records:
+                by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
+                by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+            page_recs = matched[offset : offset + limit]
+            return route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "records": page_recs,
+                        "stats": {
+                            "total": len(self.records),
+                            "by_kind": by_kind,
+                            "by_status": by_status,
+                            "total_runtime_sec": 1200.0,
+                        },
+                        "total": len(matched),
+                        "offset": offset,
+                        "limit": limit,
+                        "has_more": offset + len(page_recs) < len(matched),
+                    }
+                ),
+            )
+        if path.startswith("/api/history/") and path.endswith("/result"):
+            jid = path.removeprefix("/api/history/").removesuffix("/result")
+            status_code, payload = self.result_responses.get(jid, (404, {"detail": "Not found"}))
+            return route.fulfill(status=status_code, content_type="application/json", body=json.dumps(payload))
+        if path.startswith("/api/history/"):
+            jid = path.removeprefix("/api/history/")
+            if jid == "train_000" and qs.get("restore_inputs") == ["true"]:
+                rec = dict(self.records[0])
+                rec["replay"] = {
+                    **rec["replay"],
+                    "smiles": ["CCO"] * 520,
+                    "y": [1.5] * 520,
+                    "names": [f"Mol_{i+1}" for i in range(520)],
+                }
+                return route.fulfill(status=200, content_type="application/json", body=json.dumps(rec))
+            return route.fulfill(status=404, content_type="application/json", body=json.dumps({"detail": "Not found"}))
+        if path in ("/api/train", "/api/encode", "/api/predict"):
+            self.submitted_endpoints.append(path)
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps({"job_id": "job_new_1"}))
+        if path.startswith("/api/jobs/"):
+            jid = path.removeprefix("/api/jobs/")
+            self.job_poll_counts[jid] = self.job_poll_counts.get(jid, 0) + 1
+            if self.hold_job_log:
+                self.held_job_routes.append((jid, route))
+                return
+            queue = self.job_responses.get(jid)
+            if queue:
+                status_code, payload = queue.pop(0) if len(queue) > 1 else queue[0]
+            else:
+                status_code, payload = 200, {"job_id": jid, "kind": "encode", "status": "running", "logs": ["line 1"]}
+            return route.fulfill(status=status_code, content_type="application/json", body=json.dumps(payload))
+        return route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
+
+    def test_history_search_pagination_compare_reopen_and_large_train_restore(self):
+        self.page.click("#tab-btn-history")
+        expect(self.page.locator("#history-page-info")).to_contain_text("1-50 of 125")
+
+        # Paginate past run 100
+        self.page.click("#btn-history-next")
+        expect(self.page.locator("#history-page-info")).to_contain_text("51-100 of 125")
+        self.page.click("#btn-history-next")
+        expect(self.page.locator("#history-page-info")).to_contain_text("101-125 of 125")
+        expect(self.page.locator('#history-list .history-item[data-id="train_124"]')).to_be_visible()
+
+        # Search filters across runs
+        self.page.fill("#history-search", "esol_run_118")
+        self.page.press("#history-search", "Enter")
+        expect(self.page.locator("#history-page-info")).to_contain_text("1-1 of 1")
+        expect(self.page.locator('#history-list .history-item[data-id="train_118"]')).to_be_visible()
+
+        # Clear search and compare two train runs
+        self.page.fill("#history-search", "")
+        self.page.press("#history-search", "Enter")
+        expect(self.page.locator("#history-page-info")).to_contain_text("1-50 of 125")
+
+        self.page.check('.history-select-cb[data-select-id="train_000"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+        expect(self.page.locator("#btn-history-compare")).to_be_disabled()
+
+        self.page.check('.history-select-cb[data-select-id="train_001"]')
+        expect(self.page.locator("#btn-history-compare")).to_be_enabled()
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+        expect(self.page.locator("#history-compare-body")).to_contain_text("train_000")
+        expect(self.page.locator("#history-compare-body")).to_contain_text("train_001")
+        expect(self.page.locator("#history-compare-body .compare-delta")).to_have_count(4)
+        self.page.click("#btn-history-compare-close")
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+
+        # View results reopens train results without submitting a new job
+        self.page.click('.history-item[data-id="train_000"] > summary')
+        self.page.click('[data-view-result="train_000"]')
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#train-results")).to_be_visible()
+        expect(self.page.locator("#parity-svg-wrap svg")).to_be_visible()
+        self.assertEqual(self.submitted_endpoints, [])
+
+        # Missing artifact shows error toast
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="train_001"] > summary')
+        self.page.click('[data-view-result="train_001"]')
+        expect(self.page.locator("#global-toast")).to_contain_text("esol_run_1.joblib")
+
+        # Load parameters on >500-row train run restores 520 rows
+        self.page.click('.history-item[data-id="train_000"] > summary')
+        self.page.click('[data-replay-load="train_000"]')
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("520")
+
+    def test_model_dropdown_and_summary_strip(self):
+        self.page.click("#tab-btn-train")
+        opt_text = self.page.locator('#pred-model-select option[value="esol_v1"]').text_content()
+        self.assertIn("N=1128", opt_text)
+        self.assertIn("R2 0.912", opt_text)
+        expect(self.page.locator("#pred-model-summary")).to_be_visible()
+        expect(self.page.locator("#pred-model-summary")).to_contain_text("1128 samples")
+        expect(self.page.locator("#pred-model-summary")).to_contain_text("zao+fp")
+
+        self.page.select_option("#pred-model-select", "bbbp_clf")
+        expect(self.page.locator("#pred-model-summary")).to_contain_text("800 samples")
+        expect(self.page.locator("#pred-model-summary")).to_contain_text("ACCURACY")
+
+    def test_tab_badges_document_title_and_visibility_throttling(self):
+        self.job_responses["job_new_1"] = [
+            (200, {"job_id": "job_new_1", "kind": "encode", "status": "running", "logs": ["Running..."], "progress": {"phase": "encoding", "current": 1, "total": 4, "percent": 25}}),
+            (200, {"job_id": "job_new_1", "kind": "encode", "status": "running", "logs": ["Still running..."], "progress": {"phase": "encoding", "current": 2, "total": 4, "percent": 50}}),
+            (
+                200,
+                {
+                    "job_id": "job_new_1",
+                    "kind": "encode",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "valid_count": 2,
+                        "total_count": 2,
+                        "dim": 256,
+                        "elapsed_sec": 1.1,
+                        "peak_vram_mib": 0,
+                        "engine": "windows",
+                        "conformer_backend": "rdkit",
+                        "output_npy_name": "enc.npy",
+                        "output_csv_name": "enc.csv",
+                        "cosine": {"names": [], "matrix": []},
+                        "pca": {"points": [], "explained_ratio": []},
+                        "rows": [],
+                    },
+                },
+            ),
+        ]
+        # Start an encode job, then immediately switch to History tab
+        self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        self.page.click("#btn-run-encode")
+        self.page.click("#tab-btn-history")
+
+        # While running, encode tab shows running badge and title shows running
+        expect(self.page.locator("#tab-badge-encode")).to_have_class("tab-status-badge is-running")
+        self.assertIn("running", self.page.title().lower())
+
+        # Simulate document.hidden = true -> polling pauses
+        self.page.evaluate(
+            """() => {
+                Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }"""
+        )
+        count_when_hidden = self.job_poll_counts.get("job_new_1", 0)
+        time.sleep(0.9)
+        self.assertLessEqual(self.job_poll_counts.get("job_new_1", 0), count_when_hidden + 1)
+
+        # Resume visibility -> polls immediately and finishes
+        self.page.evaluate(
+            """() => {
+                Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }"""
+        )
+        expect(self.page.locator("#tab-badge-encode")).to_have_class("tab-status-badge is-done")
+        self.assertIn("done", self.page.title().lower())
+
+        # Visiting encode tab clears unread badge and restores title
+        self.page.click("#tab-btn-encode")
+        expect(self.page.locator("#tab-badge-encode")).to_have_class("tab-status-badge hidden")
+        self.assertNotIn("done", self.page.title().lower())
+
+    def test_queue_log_loading_placeholder_before_response(self):
+        self.queue = {
+            "running": {
+                "job_id": "q_run_1",
+                "kind": "encode",
+                "label": "Encode 5 molecules",
+                "job_status": "running",
+                "running_sec": 3.0,
+                "cancellable": True,
+                "progress": {"phase": "encoding", "current": 1, "total": 5, "percent": 20},
+            },
+            "queued": [],
+            "background": [],
+            "total": 1,
+            "active_total": 1,
+        }
+        self.hold_job_log = True
+        self.page.click("#tab-btn-history")
+        expect(self.page.locator("#btn-queue-toggle-log")).to_be_visible()
+        self.page.click("#btn-queue-toggle-log")
+        expect(self.page.locator("#queue-running-log-box")).to_be_visible()
+        expect(self.page.locator("#queue-running-log-box")).to_have_text("Loading…")
+        expect(self.page.locator("#queue-running-log-box")).to_have_attribute("aria-busy", "true")
+
+        # Release held response(s)
+        self.assertTrue(self.held_job_routes)
+        self.hold_job_log = False
+        while self.held_job_routes:
+            _jid, held = self.held_job_routes.pop(0)
+            held.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"job_id": "q_run_1", "kind": "encode", "status": "running", "logs": ["[12:00:01] Batch 1/5"]}),
+            )
+        expect(self.page.locator("#queue-running-log-box")).to_contain_text("Batch 1/5")
+        expect(self.page.locator("#queue-running-log-box")).to_have_attribute("aria-busy", "false")
+
+
+if __name__ == "__main__":
+    unittest.main()

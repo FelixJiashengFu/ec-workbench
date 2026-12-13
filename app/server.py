@@ -822,6 +822,7 @@ def list_saved_models() -> list[dict[str, Any]]:
                 "task_type": meta.get("task_type", "regression"),
                 "n_samples": meta.get("n_samples"),
                 "cv_scores": meta.get("cv_scores", {}),
+                "blocks": meta.get("blocks", {}),
                 "metrics": meta.get("metrics", {}),
                 "scoring": meta.get("scoring"),
                 "mw_min": meta.get("mw_min"),
@@ -990,6 +991,8 @@ def record_history(
                 started_at=started_at,
             ),
         )
+        if status == "done" and isinstance(result, dict):
+            job_history.save_result_sidecar(JOBS_DIR, job_id, result)
     except Exception:  # pragma: no cover - history must never break a job
         pass
     invalidate_system_caches()
@@ -2344,6 +2347,20 @@ def start_train(req: TrainRequest):
         queue=True,
     )
 
+    if len(req.smiles) > job_history.MAX_INLINE_REPLAY_ROWS:
+        train_csv_name = f"train_input_{model_stem}_{job_id}.csv"
+        train_csv_path = OUTPUTS_DIR / train_csv_name
+        try:
+            OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+            with train_csv_path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["smiles", "target"])
+                for smi, target_val in zip(req.smiles, req.y, strict=True):
+                    writer.writerow([sanitize_csv_cell(smi), sanitize_csv_cell(target_val)])
+            replay["source_csv"] = train_csv_name
+        except OSError:
+            pass
+
     staging_dir = MODELS_DIR / ".pending" / job_id
     staged_model = staging_dir / model_path.name
     staged_meta = staging_dir / meta_path.name
@@ -3577,14 +3594,31 @@ def get_queue():
 
 
 @app.get("/api/history")
-def get_history(limit: int = 50, kind: str | None = None, status: str | None = None):
-    limit = max(1, min(int(limit), 300))
-    records, summary = job_history.list_records_with_stats(
-        JOBS_DIR, limit=limit, kind=kind, status=status
+def get_history(
+    limit: int = 50,
+    offset: int = 0,
+    kind: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
+):
+    limit = max(1, min(int(limit), job_history.DEFAULT_KEEP))
+    offset = max(0, int(offset))
+    query = q.strip() if isinstance(q, str) and q.strip() else None
+    records, summary, total = job_history.query_records_with_stats(
+        JOBS_DIR,
+        limit=limit,
+        offset=offset,
+        kind=kind,
+        status=status,
+        q=query,
     )
     return {
         "records": records,
         "stats": summary,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(records) < total,
     }
 
 
@@ -3613,6 +3647,228 @@ def _restore_scaffold_inputs(replay: dict[str, Any]) -> dict[str, Any]:
     return {**replay, "names": names, "smiles": smiles, "targets": targets}
 
 
+def _restore_train_inputs(replay: dict[str, Any]) -> dict[str, Any]:
+    """Recover smiles and targets from a large training run's saved CSV in OUTPUTS_DIR."""
+    source_csv = str(replay.get("source_csv") or "")
+    base = OUTPUTS_DIR.resolve()
+    path = (base / source_csv).resolve()
+    if not source_csv or path.parent != base or path.suffix != ".csv" or not path.is_file():
+        raise HTTPException(status_code=404, detail=f"找不到训练输入 CSV：{source_csv or '未知文件'}")
+    names: list[str] = []
+    smiles: list[str] = []
+    y_vals: list[Any] = []
+    is_regression = replay.get("task_type") == "regression"
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
+            header = next(reader, None)
+            if header == ["smiles", "target"]:
+                has_name = False
+            elif header == ["name", "smiles", "target"]:
+                has_name = True
+            else:
+                raise ValueError("表头不符合预期（需为 smiles,target）")
+            expected_cols = 3 if has_name else 2
+            for idx, row in enumerate(reader):
+                if len(row) != expected_cols or len(smiles) >= MAX_SMILES_PER_REQUEST:
+                    raise ValueError("列数或行数不符合预期")
+                if has_name:
+                    names.append(unsanitize_csv_cell(row[0]) or f"Mol_{idx + 1}")
+                    smi_cell, y_cell = unsanitize_csv_cell(row[1]), unsanitize_csv_cell(row[2])
+                else:
+                    names.append(f"Mol_{idx + 1}")
+                    smi_cell, y_cell = unsanitize_csv_cell(row[0]), unsanitize_csv_cell(row[1])
+                smiles.append(smi_cell)
+                if is_regression:
+                    val = float(y_cell)
+                    if not math.isfinite(val):
+                        raise ValueError("回归目标值包含非有限数字")
+                    y_vals.append(val)
+                else:
+                    y_vals.append(y_cell)
+            expected_rows = replay.get("total_rows")
+            if expected_rows is not None and len(smiles) != expected_rows:
+                raise ValueError("行数与历史记录不匹配")
+    except (OSError, ValueError, csv.Error) as exc:
+        raise HTTPException(status_code=400, detail=f"无法恢复训练数据：{exc}") from exc
+    return {**replay, "names": names, "smiles": smiles, "y": y_vals}
+
+
+def _check_history_outputs_exist(outputs: list[dict[str, Any]]) -> list[str]:
+    """Return names of any referenced output/model files that are missing on disk."""
+    missing: list[str] = []
+    for item in outputs or []:
+        if not isinstance(item, dict):
+            continue
+        folder = item.get("folder")
+        name = item.get("name")
+        if folder not in ("outputs", "models") or not isinstance(name, str) or not name:
+            continue
+        base = (OUTPUTS_DIR if folder == "outputs" else MODELS_DIR).resolve()
+        target = (base / name).resolve()
+        if not target.is_relative_to(base) or not target.is_file():
+            missing.append(name)
+    return missing
+
+
+def _reconstruct_legacy_result(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Best-effort result reconstruction for older history records lacking a .result.json sidecar."""
+    kind = record.get("kind")
+    outputs = record.get("outputs") or []
+    first_csv = next(
+        (o["name"] for o in outputs if isinstance(o, dict) and o.get("folder") == "outputs" and str(o.get("name", "")).endswith(".csv")),
+        None,
+    )
+    if kind == "train":
+        model_file = next(
+            (o["name"] for o in outputs if isinstance(o, dict) and o.get("folder") == "models" and str(o.get("name", "")).endswith(".joblib")),
+            None,
+        )
+        if not model_file:
+            return None
+        base = MODELS_DIR.resolve()
+        meta_path = (base / Path(model_file).with_suffix(".meta.json").name).resolve()
+        if not meta_path.is_relative_to(base) or not meta_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return {
+            "ok": True,
+            "engine": meta.get("engine", record.get("engine", "windows")),
+            "task_type": meta.get("task_type", "regression"),
+            "model_name": Path(model_file).stem,
+            "n_samples": meta.get("n_samples"),
+            "cv_scores": meta.get("cv_scores", {}),
+            "blocks": meta.get("blocks", {}),
+            "metrics": meta.get("metrics", {}),
+            "parity": [],
+            "elapsed_sec": record.get("duration_sec") or 0,
+        }
+    if kind == "predict" and first_csv:
+        base = OUTPUTS_DIR.resolve()
+        csv_path = (base / first_csv).resolve()
+        if not csv_path.is_relative_to(base) or not csv_path.is_file():
+            return None
+        rows = []
+        try:
+            with csv_path.open(encoding="utf-8", newline="") as stream:
+                reader = csv.DictReader(stream)
+                for idx, row in enumerate(reader):
+                    pred_raw = row.get("prediction", row.get("predicted", ""))
+                    pred_val: Any = unsanitize_csv_cell(pred_raw)
+                    try:
+                        parsed = float(pred_val)
+                        if math.isfinite(parsed):
+                            pred_val = parsed
+                    except (TypeError, ValueError):
+                        pass
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": unsanitize_csv_cell(row.get("name", "")) or f"Mol_{idx + 1}",
+                            "smiles": unsanitize_csv_cell(row.get("smiles", "")),
+                            "prediction": pred_val,
+                        }
+                    )
+        except (OSError, csv.Error):
+            return None
+        return {
+            "ok": True,
+            "count": len(rows),
+            "model_name": (record.get("params") or {}).get("模型") or (record.get("summary") or {}).get("模型") or "",
+            "output_csv_name": first_csv,
+            "rows": rows,
+        }
+    if kind == "scaffold" and first_csv:
+        base = OUTPUTS_DIR.resolve()
+        csv_path = (base / first_csv).resolve()
+        if not csv_path.is_relative_to(base) or not csv_path.is_file():
+            return None
+        rows = []
+        scaf_counts: dict[str, int] = {}
+        target_col = None
+        try:
+            with csv_path.open(encoding="utf-8", newline="") as stream:
+                reader = csv.reader(stream)
+                header = next(reader, None) or []
+                if len(header) >= 5:
+                    target_col = header[4]
+                for idx, row in enumerate(reader):
+                    if len(row) < 4:
+                        continue
+                    scaf = unsanitize_csv_cell(row[2])
+                    scaf_counts[scaf] = scaf_counts.get(scaf, 0) + 1
+                    item = {
+                        "index": idx,
+                        "name": unsanitize_csv_cell(row[0]),
+                        "smiles": unsanitize_csv_cell(row[1]),
+                        "scaffold": scaf,
+                        "split": unsanitize_csv_cell(row[3]),
+                    }
+                    if len(row) >= 5:
+                        item["target"] = unsanitize_csv_cell(row[4])
+                    rows.append(item)
+        except (OSError, csv.Error):
+            return None
+        total = len(rows)
+        max_cnt = max(scaf_counts.values()) if scaf_counts else 0
+        return {
+            "ok": True,
+            "total_molecules": total,
+            "unique_scaffolds": len(scaf_counts),
+            "max_cluster_count": max_cnt,
+            "max_cluster_pct": round(100.0 * max_cnt / total, 1) if total else 0.0,
+            "output_csv_name": first_csv,
+            "target_col": target_col,
+            "top_scaffolds": [],
+            "rows": rows,
+        }
+    if kind == "egmof_cif":
+        zip_file = next(
+            (o["name"] for o in outputs if isinstance(o, dict) and o.get("folder") == "outputs" and str(o.get("name", "")).endswith(".zip")),
+            None,
+        )
+        if not zip_file:
+            return None
+        return {
+            "ok": True,
+            "zip_filename": zip_file,
+            "success_count": (record.get("summary") or {}).get("success_count"),
+            "requested_count": (record.get("summary") or {}).get("requested_count"),
+        }
+    return None
+
+
+@app.get("/api/history/{job_id}/result")
+def get_history_result(job_id: str):
+    try:
+        record = job_history.load_record(JOBS_DIR, job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="找不到该历史记录")
+    if record.get("status") != "done":
+        raise HTTPException(status_code=400, detail="仅支持重新打开已成功完成的任务结果")
+    missing_files = _check_history_outputs_exist(record.get("outputs") or [])
+    if missing_files:
+        raise HTTPException(
+            status_code=404,
+            detail=f"结果产物文件已被删除或移动：{', '.join(missing_files)}",
+        )
+    sidecar = job_history.load_result_sidecar(JOBS_DIR, job_id)
+    if sidecar is not None:
+        return {"job_id": job_id, "kind": record.get("kind"), "result": sidecar, "source": "sidecar"}
+    reconstructed = _reconstruct_legacy_result(record)
+    if reconstructed is not None:
+        return {"job_id": job_id, "kind": record.get("kind"), "result": reconstructed, "source": "artifact"}
+    raise HTTPException(
+        status_code=404,
+        detail="该历史记录没有可恢复的结果快照或产物文件（可能是旧版本记录）",
+    )
+
+
 @app.get("/api/history/{job_id}")
 def get_history_record(job_id: str, restore_inputs: bool = False):
     try:
@@ -3624,6 +3880,8 @@ def get_history_record(job_id: str, restore_inputs: bool = False):
     replay = record.get("replay") or {}
     if restore_inputs and record.get("kind") == "scaffold" and replay.get("truncated") and replay.get("csv_target_col"):
         record["replay"] = _restore_scaffold_inputs(replay)
+    elif restore_inputs and record.get("kind") == "train" and replay.get("truncated") and replay.get("source_csv"):
+        record["replay"] = _restore_train_inputs(replay)
     return record
 
 
