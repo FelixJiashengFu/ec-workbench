@@ -78,19 +78,22 @@
     est: ["依架构图整理", "依据官方 2D 架构图与文档整理的示意形式，不是 zao 包源码的逐行转写。"],
   };
 
+  const escAttr = (s) => String(s).replace(/<[^>]*>/g, "").replace(/"/g, "&quot;");
+
   function eq(title, mathHtml, note, kind) {
     const badge = kind
       ? `<span class="kind-badge kind-${kind}" title="${KIND[kind][1]}">${KIND[kind][0]}</span>`
       : "";
+    const ariaLabel = title ? `公式：${escAttr(title)}` : "数学公式";
     return `<figure class="eq-block">
       <div class="eq-head">${title ? `<span class="eq-title">${title}</span>` : ""}${badge}</div>
-      <div class="eq-math">${mathHtml}</div>
+      <div class="eq-math" tabindex="0" role="region" aria-label="${ariaLabel}">${mathHtml}</div>
       ${note ? `<figcaption class="eq-note">${note}</figcaption>` : ""}
     </figure>`;
   }
 
   function symbols(rows, captionText = "符号与含义对照表") {
-    return `<div class="sym-table"><table class="data-table">
+    return `<div class="sym-table" tabindex="0" role="region" aria-label="${escAttr(captionText)}"><table class="data-table">
       <caption class="sr-only">${captionText}</caption>
       <thead><tr><th scope="col">符号</th><th scope="col">含义</th><th scope="col">工作台中的取值 / 位置</th></tr></thead>
       <tbody>${rows
@@ -221,7 +224,7 @@
         [Mi(mt("MW")), "平均分子量，RDKit <code>Descriptors.MolWt</code>", "标准化后计算；(100, 1000) Da"],
         [Mi(bf("N", "atoms+H")), "加显式氢后的总原子数", "<code>Chem.AddHs(mol).GetNumAtoms()</code> ≤ 100"],
         [Mi(mi("E")), "MMFF94 构象能量", "[−300, 3000] kcal/mol"],
-      ])}
+      ], "可编码域约束符号与含义对照表")}
       ${srcbar(["app/server.py · inspect_single_molecule()", "POST /api/inspect"])}
       ${jump("tab-btn-encode", "去看实时校验预览")}
       `,
@@ -960,7 +963,7 @@
         [`<code>low</code>`, "所有母体 MOF 的金属节点都不是纯羧酸根，−COOH 只是近似", "徽章「封端近似」"],
         [`<code>unknown</code>`, "节点连接方式未知（如旧版目录）", "徽章「节点未知」"],
         [`<code>null</code>`, "未加 −COOH（全 −H，或用户强制 h / ch3）", "不显示徽章"],
-      ])}
+      ], "封端置信度标签与含义对照表")}
       ${callout(
         "info",
         "能通过 RDKit 价键校验 ≠ 就是真实配体前驱体",
@@ -1036,7 +1039,7 @@
         ["特征块 (block)", "拼接进模型的一组描述符，如 ZAO、ECFP4、Mordred", "§10"],
         ["WMSE", "EGMOF 的生成自洽误差，低于阈值才视为通过", "§13"],
         ["[Lr]", "EGMOF 中标记配体与金属簇连接点的虚原子", "§14"],
-      ])}
+      ], "术语速查与章节位置对照表")}
 
       <h4>参考文献</h4>
       <ol class="ref-list">

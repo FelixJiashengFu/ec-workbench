@@ -61,19 +61,22 @@
     est: ["Architecture Note", "Schematic derived from official 2D diagrams and docs, not verbatim zao package code."],
   };
 
+  const escAttr = (s) => String(s).replace(/<[^>]*>/g, "").replace(/"/g, "&quot;");
+
   function eq(title, mathHtml, note, kind) {
     const badge = kind
       ? `<span class="kind-badge kind-${kind}" title="${KIND[kind][1]}">${KIND[kind][0]}</span>`
       : "";
+    const ariaLabel = title ? `Formula: ${escAttr(title)}` : "Mathematical formula";
     return `<figure class="eq-block">
       <div class="eq-head">${title ? `<span class="eq-title">${title}</span>` : ""}${badge}</div>
-      <div class="eq-math">${mathHtml}</div>
+      <div class="eq-math" tabindex="0" role="region" aria-label="${ariaLabel}">${mathHtml}</div>
       ${note ? `<figcaption class="eq-note">${note}</figcaption>` : ""}
     </figure>`;
   }
 
   function symbols(rows, captionText = "Symbol and definition legend") {
-    return `<div class="sym-table"><table class="data-table">
+    return `<div class="sym-table" tabindex="0" role="region" aria-label="${escAttr(captionText)}"><table class="data-table">
       <caption class="sr-only">${captionText}</caption>
       <thead><tr><th scope="col">Symbol</th><th scope="col">Meaning</th><th scope="col">Value / Location in Workbench</th></tr></thead>
       <tbody>${rows
@@ -197,7 +200,7 @@
         [Mi(mt("MW")), "Average molecular weight via RDKit <code>Descriptors.MolWt</code>", "Computed post-standardization; (100, 1000) Da"],
         [Mi(bf("N", "atoms+H")), "Total atom count including explicit hydrogens", "<code>Chem.AddHs(mol).GetNumAtoms()</code> ≤ 100"],
         [Mi(mi("E")), "MMFF94 conformer potential energy", "[−300, 3000] kcal/mol"],
-      ])}
+      ], "Domain constraint symbols and definitions")}
       ${srcbar(["app/server.py · inspect_single_molecule()", "POST /api/inspect"])}
       ${jump("tab-btn-encode", "Go to Live Domain Check")}
       `,
@@ -936,7 +939,7 @@
         [`<code>low</code>`, "No parent MOF uses pure carboxylate nodes — −COOH is approximate", "Badge: Approx Cap"],
         [`<code>unknown</code>`, "Node link class missing (legacy catalog)", "Badge: Unknown Node"],
         [`<code>null</code>`, "No −COOH applied (all −H, or user forced h / ch3)", "No badge shown"],
-      ])}
+      ], "Cap confidence badges and meanings")}
       ${callout(
         "info",
         "RDKit Validity ≠ True Precursor Chemistry",
@@ -1012,7 +1015,7 @@
         ["Feature Block", "Descriptor set concatenated into downstream models (ZAO, ECFP4, Mordred)", "§10"],
         ["WMSE", "EGMOF generation cycle-consistency error; lower is better", "§13"],
         ["[Lr]", "Dummy attachment atom marking metal-cluster links in EGMOF", "§14"],
-      ])}
+      ], "Quick glossary terms and section references")}
 
       <h4>References</h4>
       <ol class="ref-list">

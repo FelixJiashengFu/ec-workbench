@@ -176,6 +176,11 @@ class Architecture3DAccessibilityTests(unittest.TestCase):
         for selector in (".seg", "button", ".chk-pill", ".cam-toolbar button"):
             block = _extract_css_block(self.html, selector)
             self.assertIn("var(--control-border)", block, f"3D {selector} should use --control-border")
+    def test_segmented_toolbar_wraps_and_reduces_mobile_padding(self) -> None:
+        seg_css = _extract_css_block(self.html, ".seg")
+        self.assertRegex(seg_css, r"flex-wrap\s*:\s*wrap")
+        self.assertRegex(seg_css, r"max-width\s*:\s*100%")
+        self.assertIn("@media (max-width: 480px)", self.html)
 
 
 class Architecture2DAccessibilityTests(unittest.TestCase):
@@ -218,6 +223,11 @@ class Architecture2DAccessibilityTests(unittest.TestCase):
             self.html,
             r'data-id="rdkit"[^>]*>\s*<rect\b[^>]*stroke="var\(--control-border\)"',
         )
+    def test_segmented_toolbar_wraps_and_reduces_mobile_padding(self) -> None:
+        seg_css = _extract_css_block(self.html, ".seg")
+        self.assertRegex(seg_css, r"flex-wrap\s*:\s*wrap")
+        self.assertRegex(seg_css, r"max-width\s*:\s*100%")
+        self.assertIn("@media (max-width: 480px)", self.html)
 
 
 def _find_chromium_executable() -> str | None:
@@ -434,6 +444,40 @@ class ArchitecturePagesBrowserTests(unittest.TestCase):
                             ratio, 3.0,
                             f"{label} {theme} {name} ({color}) vs --{surface_name} ({surfaces[surface_name]}): {ratio:.2f}",
                         )
+    def test_architecture_pages_reflow_at_320px_in_zh_and_en(self) -> None:
+        for html_path in (ARCH_2D_HTML, ARCH_3D_HTML):
+            for lang, query in (("zh", ""), ("en", "?lang=en")):
+                context = self.browser.new_context(viewport={"width": 320, "height": 800})
+                self.addCleanup(context.close)
+                page = context.new_page()
+                page.set_default_timeout(5000)
+                errors: list[str] = []
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.goto(f"{html_path.resolve().as_uri()}{query}")
+                metrics = page.evaluate("""() => {
+                    const docScrollWidth = document.documentElement.scrollWidth;
+                    const header = document.querySelector('header.card');
+                    const hr = header.getBoundingClientRect();
+                    const overflowBtns = [];
+                    document.querySelectorAll('.seg button').forEach((btn) => {
+                        const br = btn.getBoundingClientRect();
+                        if (br.left < hr.left - 1 || br.right > hr.right + 1) {
+                            overflowBtns.push(btn.textContent.trim());
+                        }
+                    });
+                    return { docScrollWidth, overflowBtns };
+                }""")
+                self.assertEqual(errors, [], f"{html_path.name} ({lang}): page errors")
+                self.assertEqual(
+                    metrics["docScrollWidth"],
+                    320,
+                    f"{html_path.name} ({lang}): expected scrollWidth 320, got {metrics['docScrollWidth']}",
+                )
+                self.assertEqual(
+                    metrics["overflowBtns"],
+                    [],
+                    f"{html_path.name} ({lang}): .seg buttons overflowed header card: {metrics['overflowBtns']}",
+                )
 
 
 if __name__ == "__main__":

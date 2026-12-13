@@ -964,6 +964,8 @@ textarea:focus-visible,
 a:focus-visible,
 summary:focus-visible,
 .table-wrap:focus-visible,
+.sym-table:focus-visible,
+.eq-math:focus-visible,
 .log-box:focus-visible,
 .qn-log-box:focus-visible,
 .file-label:has(input:focus-visible),
@@ -983,6 +985,8 @@ summary:focus-visible,
   a:focus-visible,
   summary:focus-visible,
   .table-wrap:focus-visible,
+  .sym-table:focus-visible,
+  .eq-math:focus-visible,
   .log-box:focus-visible,
   .qn-log-box:focus-visible,
   .file-label:focus-within,
@@ -1339,6 +1343,10 @@ input[type="range"].slider::-moz-range-thumb {
 .theory-toc,
 .theory-section {
   border-radius: var(--radius-lg);
+}
+
+.theory-section-head {
+  border-radius: calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0;
 }
 
 .theory-no,
@@ -2273,6 +2281,8 @@ input[type="range"].slider::-moz-range-thumb {
   a:focus-visible,
   summary:focus-visible,
   .table-wrap:focus-visible,
+  .sym-table:focus-visible,
+  .eq-math:focus-visible,
   .log-box:focus-visible,
   .qn-log-box:focus-visible,
   .input-text:focus-visible,
@@ -2292,6 +2302,8 @@ input[type="range"].slider::-moz-range-thumb {
     a:focus-visible,
     summary:focus-visible,
     .table-wrap:focus-visible,
+    .sym-table:focus-visible,
+    .eq-math:focus-visible,
     .log-box:focus-visible,
     .qn-log-box:focus-visible,
     .input-text:focus-visible,
@@ -2823,6 +2835,8 @@ input[type="range"].slider::-moz-range-thumb {
   textarea:focus-visible,
   a:focus-visible,
   .table-wrap:focus-visible,
+  .sym-table:focus-visible,
+  .eq-math:focus-visible,
   .log-box:focus-visible,
   .qn-log-box:focus-visible,
   .shortcut-help-btn:focus-visible,
