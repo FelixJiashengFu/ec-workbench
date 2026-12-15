@@ -557,29 +557,96 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(toggle).to_be_focused()
 
     def test_shortcut_help_moves_focus_and_restores_it(self):
+        popover = self.page.locator("#shortcut-popover")
+        help_btn = self.page.locator("#btn-shortcuts-help")
+        close_btn = self.page.locator("#btn-close-shortcuts")
+        palette = self.page.locator("#command-palette")
+
         # Pressing bare '?' while focused on a button, link, or tab must NOT open #shortcut-popover
         self.page.locator("#btn-run-encode").focus()
         self.page.keyboard.press("?")
-        expect(self.page.locator("#shortcut-popover")).to_have_class(re.compile(r"\bhidden\b"))
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
         self.page.locator("#tab-btn-encode").focus()
         self.page.keyboard.press("?")
-        expect(self.page.locator("#shortcut-popover")).to_have_class(re.compile(r"\bhidden\b"))
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
 
         # Alt+/ opens and closes #shortcut-popover reliably
         self.page.keyboard.press("Alt+/")
-        expect(self.page.locator("#shortcut-popover")).not_to_have_class(re.compile(r"\bhidden\b"))
-        expect(self.page.locator("#btn-close-shortcuts")).to_be_focused()
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "true")
+        expect(close_btn).to_be_focused()
         self.page.keyboard.press("Alt+/")
-        expect(self.page.locator("#shortcut-popover")).to_have_class(re.compile(r"\bhidden\b"))
-        expect(self.page.locator("#btn-shortcuts-help")).to_be_focused()
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
+        expect(help_btn).to_be_focused()
+
+        # Click open + click #btn-shortcuts-help again closes cleanly without reopening
+        help_btn.click()
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(close_btn).to_be_focused()
+        help_btn.click()
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
 
         # Click open + Escape closes and returns focus to #btn-shortcuts-help
-        self.page.locator("#btn-shortcuts-help").click()
-        expect(self.page.locator("#btn-close-shortcuts")).to_be_focused()
+        help_btn.click()
+        expect(close_btn).to_be_focused()
         self.page.keyboard.press("Escape")
-        expect(self.page.locator("#btn-shortcuts-help")).to_be_focused()
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_be_focused()
+
+        # Tab from #btn-close-shortcuts dismisses #shortcut-popover, keeps focus on next control, and re-enables Ctrl+K
+        self.page.keyboard.press("Alt+/")
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(close_btn).to_be_focused()
+        self.page.keyboard.press("Tab")
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
+        expect(self.page.locator("#tab-btn-encode")).to_be_focused()
+        self.page.keyboard.press("Control+k")
+        expect(palette).to_be_visible()
+        palette.evaluate("dlg => { window.__paletteClosed = new Promise(r => dlg.addEventListener('close', () => r(true), { once: true })); }")
+        self.page.keyboard.press("Escape")
+        self.page.evaluate("() => window.__paletteClosed")
+        expect(palette).not_to_be_visible()
+        expect(self.page.locator("#tab-btn-encode")).to_be_focused()
+
+        # Shift+Tab from #btn-close-shortcuts dismisses #shortcut-popover, keeps focus on previous control, and re-enables Ctrl+K
+        self.page.keyboard.press("Alt+/")
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(close_btn).to_be_focused()
+        self.page.keyboard.press("Shift+Tab")
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
+        expect(self.page.locator("#btn-shutdown")).to_be_focused()
+        self.page.keyboard.press("Control+k")
+        expect(palette).to_be_visible()
+        palette.evaluate("dlg => { window.__paletteClosed = new Promise(r => dlg.addEventListener('close', () => r(true), { once: true })); }")
+        self.page.keyboard.press("Escape")
+        self.page.evaluate("() => window.__paletteClosed")
+        expect(palette).not_to_be_visible()
+        expect(self.page.locator("#btn-shutdown")).to_be_focused()
+
         self.page.keyboard.press("Alt+5")
         expect(self.page.locator("#tab-btn-scaffold")).to_be_focused()
+
+    def test_shortcut_popover_stays_open_on_non_focusable_text_click_and_dismisses_on_tab(self):
+        popover = self.page.locator("#shortcut-popover")
+        help_btn = self.page.locator("#btn-shortcuts-help")
+
+        help_btn.click()
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "true")
+
+        # Clicking non-focusable text inside the popover keeps it open for reading/copying
+        self.page.locator("#shortcut-popover .shortcut-list li").first.click()
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "true")
+
+        # A subsequent Tab moves focus into page controls and dismisses the popover
+        self.page.keyboard.press("Tab")
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
 
     def test_scrollable_regions_are_focusable(self):
         self.queue = {
