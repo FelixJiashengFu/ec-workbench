@@ -57,8 +57,9 @@ class NestedFileLabelMarkupTests(unittest.TestCase):
             "pred-file-input": "predict.import_file",
             "scaffold-file-input": "scaffold.import_file",
             "egmof-file-input": "egmof.import_csv",
+            "search-file-input": "search.import_file",
         }
-        self.assertEqual(len(self.file_labels), 5)
+        self.assertEqual(len(self.file_labels), 6)
         seen: dict[str, str] = {}
         for label in self.file_labels:
             label_attrs = label["attrs"]

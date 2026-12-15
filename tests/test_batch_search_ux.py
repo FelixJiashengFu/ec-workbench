@@ -1,0 +1,525 @@
+"""Static wiring and Playwright E2E tests for batch search toolbar, preflight, dedup, and provenance."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import shutil
+import unittest
+from pathlib import Path
+from urllib.parse import urlsplit
+
+try:
+    from playwright.sync_api import Error, expect, sync_playwright
+except ImportError:
+    sync_playwright = None
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC = ROOT / "app" / "static"
+INDEX_HTML = STATIC / "index.html"
+STUDIO_HTML = STATIC / "studio.html"
+APP_JS = STATIC / "app.js"
+DECIMER_JS = STATIC / "decimer.js"
+
+
+class BatchSearchStaticWiringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.index = INDEX_HTML.read_text(encoding="utf-8")
+        cls.studio = STUDIO_HTML.read_text(encoding="utf-8")
+        cls.app = APP_JS.read_text(encoding="utf-8")
+        cls.decimer = DECIMER_JS.read_text(encoding="utf-8")
+
+    def test_search_toolbar_markup_and_wiring_exist(self):
+        for token in (
+            'id="search-query-new-wrap"',
+            'id="search-file-input"',
+            'id="btn-decimer-search"',
+            'id="btn-studio-search"',
+            'id="search-file-status"',
+            'id="search-csv-mapper"',
+            'id="search-csv-smiles-col"',
+            'id="search-csv-name-col"',
+            'id="search-query-smiles"',
+            'id="search-query-count"',
+        ):
+            self.assertIn(token, self.index)
+
+        self.assertIn('<option value="search"', self.studio)
+        self.assertIn('search: "history.kind_search"', self.decimer)
+        for token in (
+            '"panel-search": "btn-studio-search"',
+            '"panel-search": "btn-decimer-search"',
+            'search: "search-query-smiles"',
+            'const studioPanels = ["encode", "pred", "scaffold", "search"];',
+        ):
+            self.assertIn(token, self.app)
+
+
+@unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
+class BatchSearchBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.playwright = sync_playwright().start()
+        cls.addClassCleanup(cls.playwright.stop)
+        chromium = (
+            shutil.which("google-chrome")
+            or shutil.which("chromium")
+            or shutil.which("chromium-browser")
+        )
+        try:
+            cls.browser = cls.playwright.chromium.launch(
+                executable_path=chromium,
+                headless=True,
+                args=["--no-sandbox"],
+            )
+        except Error as exc:
+            raise unittest.SkipTest(f"a Playwright-compatible Chromium is needed: {exc}") from exc
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        self.context = self.browser.new_context(viewport={"width": 1440, "height": 900})
+        self.addCleanup(self.context.close)
+        self.context.add_init_script("localStorage.setItem('zao-lang', 'en')")
+        self.page = self.context.new_page()
+        self.page.set_default_timeout(5000)
+        self.errors = []
+        self.inspect_payloads = []
+        self.preflight_payloads = []
+        self.search_payloads = []
+        self.preflight_handler = None
+        self.search_result = None
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.route("http://workbench.test/**", self.route)
+        self.page.goto("http://workbench.test/")
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def route(self, route):
+        path = urlsplit(route.request.url).path
+        if path == "/":
+            return route.fulfill(path=STATIC / "index.html")
+        if path == "/static/space.wasm":
+            return route.fulfill(path=STATIC / "space.wasm", content_type="application/wasm")
+        if path.startswith("/static/"):
+            return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+        if path == "/api/system":
+            return route.fulfill(json={
+                "workbench_version": "0.6.0",
+                "windows": {"zao": "0.1.0"},
+                "ram": {"avail_gb": 8, "total_gb": 16},
+                "models": [{"name": "demo_esol", "task_type": "regression", "score_str": "R2=0.89"}],
+            })
+        if path == "/api/system/telemetry":
+            return route.fulfill(json={"windows": {"zao": "0.1.0"}, "ram": {"avail_gb": 8, "total_gb": 16}})
+        if path in ("/api/presets", "/api/egmof/status"):
+            return route.fulfill(json={})
+        if path == "/api/queue":
+            return route.fulfill(json={"running": None, "queued": [], "background": [], "total": 0, "active_total": 0})
+        if path == "/api/history":
+            return route.fulfill(json={"stats": {"total": 0, "by_status": {}, "by_kind": {}, "total_runtime_sec": 0}, "records": []})
+        if path == "/api/libraries":
+            return route.fulfill(json={
+                "libraries": [{"stem": "demo_lib", "valid_count": 20, "total_count": 20, "dim": 2048, "usable": True}],
+            })
+        if path == "/api/libraries/demo_lib/molecules":
+            return route.fulfill(json={
+                "library": "demo_lib",
+                "total": 2,
+                "offset": 0,
+                "limit": 50,
+                "has_more": False,
+                "molecules": [
+                    {"index": 0, "name": "LibMol0", "smiles": "CCO", "ok": True},
+                    {"index": 1, "name": "LibMol1", "smiles": "CCC", "ok": True},
+                ],
+            })
+        if path == "/api/parse-csv":
+            return route.fulfill(json={
+                "columns": ["compound", "smiles"],
+                "smiles_col": "smiles",
+                "name_col": "compound",
+                "row_count": 2,
+                "rows": [
+                    {"compound": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"},
+                    {"compound": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"},
+                ],
+            })
+        if path == "/api/inspect":
+            payload = route.request.post_data_json
+            self.inspect_payloads.append(payload)
+            items = [
+                {
+                    "index": i,
+                    "name": (payload.get("names") or ["Q"])[0],
+                    "smiles": smi,
+                    "canonical_smiles": None if smi == "INVALID" else smi,
+                    "eligible": smi != "INVALID",
+                    "reason": "ok" if smi != "INVALID" else "invalid_smiles",
+                    "svg": "",
+                }
+                for i, smi in enumerate(payload.get("smiles") or [])
+            ]
+            return route.fulfill(json={"summary": {"total": len(items), "eligible": sum(1 for x in items if x["eligible"])}, "items": items})
+        if path == "/api/preflight":
+            payload = route.request.post_data_json
+            self.preflight_payloads.append(payload)
+            if self.preflight_handler:
+                return route.fulfill(json=self.preflight_handler(payload))
+            smiles = payload.get("smiles") or []
+            return route.fulfill(json={
+                "total_rows": len(smiles),
+                "evaluated_rows": len(smiles),
+                "sampled": False,
+                "eligible_count": len(smiles),
+                "unique_parents": len(set(smiles)),
+                "salt_collision_groups": 1 if len(set(smiles)) < len(smiles) else 0,
+                "salt_collision_rows": len(smiles) - len(set(smiles)),
+            })
+        if path == "/api/search":
+            self.search_payloads.append(route.request.post_data_json)
+            return route.fulfill(json={"job_id": "search1"})
+        if path == "/api/jobs/search1":
+            return route.fulfill(json={"id": "search1", "status": "done", "logs": ["Done"], "result": self.search_result})
+        if path == "/api/decimer/status":
+            return route.fulfill(json={"available": True, "endpoint": "https://decimer.example", "max_bytes": 10 * 1024 * 1024})
+        if path == "/api/decimer/recognize":
+            event = {
+                "type": "done",
+                "pages": 1,
+                "pages_processed": 1,
+                "truncated": False,
+                "structures_dropped": 0,
+                "warnings": [],
+                "results": [
+                    {
+                        "index": 0,
+                        "page": 1,
+                        "smiles": "c1ccccc1",
+                        "confidence": 0.96,
+                        "valid": True,
+                        "incomplete": False,
+                        "is_structure": True,
+                        "crop": None,
+                    }
+                ],
+            }
+            body = '{"type":"progress","stage":"queued","count":0}\n' + json.dumps(event) + "\n"
+            return route.fulfill(status=200, content_type="application/x-ndjson", body=body)
+        if path == "/api/studio/analyze":
+            payload = route.request.post_data_json or {}
+            items = payload.get("molecules") or []
+            rows = [
+                {
+                    "index": i,
+                    "name": item.get("name") or f"Mol_{i + 1}",
+                    "smiles": item.get("smiles") or "CCO",
+                    "canonical": item.get("smiles") or "CCO",
+                    "valid": True,
+                    "formula": "C9H8O4",
+                    "mw": 180.16 + i,
+                    "exact_mass": 180.04 + i,
+                    "logp": 1.2,
+                    "tpsa": 63.6,
+                    "hbd": 1,
+                    "hba": 4,
+                    "rotors": 3,
+                    "qed": 0.65,
+                    "fsp3": 0.2,
+                    "charge": 0,
+                    "heavy_atoms": 13,
+                    "unspecified_stereo": 0,
+                    "scaffold": "c1ccccc1",
+                    "alerts": [],
+                    "lipinski_violations": 0,
+                    "inchikey": f"KEY{i}",
+                    "inchi": f"InChI=1S/key{i}",
+                    "similarity": None,
+                    "bits": [0, 12 + i, 63],
+                    "duplicate_of": None,
+                    "match": None,
+                    "matched_atoms": [],
+                    "svg": "",
+                }
+                for i, item in enumerate(items)
+            ]
+            return route.fulfill(json={"rows": rows})
+        if path == "/api/studio/draw":
+            return route.fulfill(json={"svg": "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'></svg>"})
+        return route.fulfill(status=404, json={"detail": f"unmocked {path}"})
+
+    def _click_and_read_csv(self, selector: str):
+        with self.page.expect_download() as dl_info:
+            self.page.locator(selector).click()
+        dl = dl_info.value
+        path = dl.path()
+        with open(path, "r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        return dl.suggested_filename, rows
+
+    def _install_clipboard_spy(self):
+        self.page.evaluate(
+            """() => {
+              window.__copiedTexts = [];
+              Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: { writeText: async (text) => { window.__copiedTexts.push(text); } },
+              });
+            }"""
+        )
+
+    def test_search_toolbar_file_import_studio_and_decimer_append(self):
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-mode-new").click()
+        expect(self.page.locator("#search-query-new-wrap")).to_be_visible()
+        expect(self.page.locator("#btn-studio-search")).to_be_visible()
+        expect(self.page.locator("#btn-decimer-search")).to_be_visible()
+
+        # 1. File import (.csv) populates search-query-smiles, shows mapper, and triggers preflight
+        self.page.locator("#search-file-input").set_input_files({
+            "name": "queries.csv",
+            "mimeType": "text/csv",
+            "buffer": b"compound,smiles\nAspirin,CC(=O)Oc1ccccc1C(=O)O\nCaffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C\n",
+        })
+        expect(self.page.locator("#search-csv-mapper")).to_be_visible()
+        expect(self.page.locator("#search-query-smiles")).to_have_value(
+            "Aspirin,CC(=O)Oc1ccccc1C(=O)O\nCaffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C"
+        )
+        expect(self.page.locator("#search-query-count")).to_contain_text("2 query molecules")
+        expect(self.page.locator("#search-rec-card")).to_be_visible()
+        expect(self.page.locator("#search-rec-bullets")).to_contain_text("Batch preflight: 2 / 2")
+
+        # 2. Launch Molecular Studio from Search -> target is "search" and append writes into search-query-smiles
+        self.page.locator("#btn-studio-search").click()
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        frame = self.page.frame_locator("#studio-frame")
+        expect(frame.locator("#target")).to_have_value("search")
+        expect(frame.locator("#rows tr")).to_have_count(2)
+        frame.locator("#all").check()
+        frame.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        lines = self.page.locator("#search-query-smiles").input_value().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(lines[2].startswith("Aspirin_2,"))
+
+        # 3. Launch DECIMER OCR from Search -> review and append into search-query-smiles
+        self.page.locator("#btn-decimer-search").click()
+        expect(self.page.locator("#decimer-dialog")).to_be_visible()
+        expect(self.page.locator("#decimer-endpoint")).to_be_visible()
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "structure.png",
+            "mimeType": "image/png",
+            "buffer": b"\x89PNG\r\n\x1a\nfake",
+        })
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+        row_check = self.page.locator("#decimer-dialog").get_by_role("checkbox", name="Page 1 · Structure 1")
+        expect(row_check).to_be_visible()
+        row_check.check()
+        expect(self.page.locator("#decimer-apply")).to_be_enabled()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("Search")
+        self.page.locator("#decimer-apply").click()
+        expect(self.page.locator("#decimer-dialog")).to_be_hidden()
+        self.assertIn("c1ccccc1", self.page.locator("#search-query-smiles").input_value())
+
+    def test_command_palette_resolves_studio_and_decimer_on_search_panel(self):
+        self.page.locator("#tab-btn-search").click()
+        self.page.evaluate(
+            """() => {
+              window.__clickedIds = [];
+              for (const id of ['btn-studio-search', 'btn-decimer-search', 'btn-studio-encode', 'btn-decimer-encode']) {
+                document.getElementById(id).addEventListener('click', (e) => {
+                  e.stopImmediatePropagation();
+                  window.__clickedIds.push(id);
+                }, true);
+              }
+            }"""
+        )
+
+        # Even starting in library mode, Command Palette resolves Studio & DECIMER to Search buttons and switches to new mode
+        self.page.keyboard.press("Control+k")
+        expect(self.page.locator("#command-palette")).to_be_visible()
+        self.page.locator("#command-palette-input").fill("studio")
+        self.page.locator("#cmd-wf-studio").click()
+        expect(self.page.locator("#search-query-new-wrap")).to_be_visible()
+
+        self.page.keyboard.press("Control+k")
+        expect(self.page.locator("#command-palette")).to_be_visible()
+        self.page.locator("#command-palette-input").fill("decimer")
+        self.page.locator("#cmd-wf-decimer").click()
+
+        self.assertEqual(
+            self.page.evaluate("() => window.__clickedIds"),
+            ["btn-studio-search", "btn-decimer-search"],
+        )
+
+    def test_batch_preflight_invalid_duplicates_over_limit_and_partial_submit(self):
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-mode-new").click()
+
+        # Single-query uses /api/inspect, not /api/preflight
+        self.search_result = {
+            "ok": True,
+            "batch": False,
+            "library": "demo_lib",
+            "library_size": 20,
+            "query_is_new": True,
+            "query_label": "CCO",
+            "returned": 1,
+            "top_score": 0.95,
+            "output_csv_name": "single_out.csv",
+            "hits": [{"rank": 1, "index": 0, "name": "LibMol0", "smiles": "CCO", "score": 0.95}],
+        }
+        self.page.locator("#search-query-smiles").fill("CCO")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-results")).to_be_visible()
+        self.assertEqual(len(self.inspect_payloads), 1)
+        self.assertEqual(len(self.preflight_payloads), 0)
+
+        # Multi-query with invalid + duplicate triggers /api/preflight and displays both warnings in #search-rec-card
+        def custom_preflight(payload):
+            smiles = payload.get("smiles") or []
+            invalid = sum(1 for s in smiles if s.startswith("BAD"))
+            eligible = len(smiles) - invalid
+            valid_list = [s for s in smiles if not s.startswith("BAD")]
+            unique_parents = len(set(valid_list))
+            return {
+                "total_rows": len(smiles),
+                "evaluated_rows": len(smiles),
+                "sampled": False,
+                "eligible_count": eligible,
+                "unique_parents": unique_parents,
+                "salt_collision_groups": 1 if unique_parents < eligible else 0,
+                "salt_collision_rows": eligible - unique_parents,
+            }
+
+        self.preflight_handler = custom_preflight
+        self.page.locator("#search-query-smiles").fill("Q1,CCO\nQ2,CCO\nQ3,BAD_SMI")
+        expect(self.page.locator("#search-rec-card")).to_be_visible()
+        expect(self.page.locator("#search-rec-bullets")).to_contain_text("2 / 3 passed; 1 invalid")
+        expect(self.page.locator("#search-rec-bullets")).to_contain_text("1 duplicate query input")
+
+        # Partial invalid (>= 1 eligible) allows submission with warning toast
+        self.search_result = {
+            "ok": True,
+            "batch": True,
+            "library": "demo_lib",
+            "library_size": 20,
+            "query_is_new": True,
+            "query_count": 3,
+            "returned": 1,
+            "top_score": 0.91,
+            "output_csv_name": "batch_out.csv",
+            "queries": [
+                {"query_index": 0, "query_name": "Q1", "query_smiles": "CCO", "ok": True, "top_score": 0.91, "hits": [{"rank": 1, "index": 0, "name": "LibMol0", "smiles": "CCO", "score": 0.91}]},
+                {"query_index": 1, "query_name": "Q2", "query_smiles": "CCO", "ok": True, "top_score": None, "hits": []},
+                {"query_index": 2, "query_name": "Q3", "query_smiles": "BAD_SMI", "ok": False, "error": "invalid_smiles", "hits": []},
+            ],
+        }
+        prev_search_count = len(self.search_payloads)
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-query-strip")).to_contain_text("3 Query Molecules")
+        self.assertEqual(len(self.search_payloads), prev_search_count + 1)
+
+        # 0 eligible blocks submission
+        self.page.locator("#search-query-smiles").fill("BAD1\nBAD2")
+        expect(self.page.locator("#search-rec-bullets")).to_contain_text("All batch query molecules failed")
+        prev_search_count = len(self.search_payloads)
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#global-toast")).to_contain_text("All batch query molecules failed")
+        self.assertEqual(len(self.search_payloads), prev_search_count)
+
+        # > 50 queries shows limit warning and blocks submission
+        over_limit_text = "\n".join(f"M{i},CCO" for i in range(51))
+        self.page.locator("#search-query-smiles").fill(over_limit_text)
+        expect(self.page.locator("#search-rec-bullets")).to_contain_text("exceeding the batch limit of 50")
+        prev_search_count = len(self.search_payloads)
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#global-toast")).to_contain_text("exceeding the batch limit of 50")
+        self.assertEqual(len(self.search_payloads), prev_search_count)
+
+    def test_batch_hits_dedup_bridge_meta_handoff_copy_and_provenance_csv(self):
+        self._install_clipboard_spy()
+        self.search_result = {
+            "ok": True,
+            "batch": True,
+            "library": "demo_lib",
+            "library_size": 20,
+            "query_is_new": True,
+            "query_count": 2,
+            "returned": 4,
+            "top_score": 0.94,
+            "output_csv_name": "batch_hits.csv",
+            "queries": [
+                {
+                    "query_index": 0,
+                    "query_name": "QueryA",
+                    "query_smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                    "query_label": "QueryA",
+                    "ok": True,
+                    "top_score": 0.85,
+                    "hits": [
+                        {"rank": 1, "index": 8, "name": "HitUniqueA", "smiles": "CCC", "score": 0.85},
+                        {"rank": 2, "index": 5, "name": "SharedLow", "smiles": "CCO", "score": 0.72},
+                    ],
+                },
+                {
+                    "query_index": 1,
+                    "query_name": "QueryB",
+                    "query_smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+                    "query_label": "QueryB",
+                    "ok": True,
+                    "top_score": 0.94,
+                    "hits": [
+                        {"rank": 1, "index": 5, "name": "SharedHigh", "smiles": "CCO", "score": 0.94},
+                        {"rank": 2, "index": 12, "name": "HitUniqueB", "smiles": "CCCC", "score": 0.80},
+                    ],
+                },
+            ],
+        }
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-mode-new").click()
+        self.page.locator("#search-query-smiles").fill("QueryA,CC(=O)Oc1ccccc1C(=O)O\nQueryB,Cn1cnc2c1c(=O)n(C)c(=O)n2C")
+        expect(self.page.locator("#search-rec-bullets")).to_contain_text("Batch preflight: 2 / 2")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-bridge-bar")).to_be_visible()
+
+        # Bridge meta shows total selected and unique count when duplicates exist
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("4 of 4 hit(s) selected (3 unique)")
+
+        # Copy SMILES deduplicates and notifies user
+        self.page.locator("#btn-search-copy-smiles").click()
+        self.assertEqual(self.page.evaluate("() => window.__copiedTexts")[-1], "CCC\nCCO\nCCCC")
+        expect(self.page.locator("#global-toast")).to_contain_text("Copied 3 unique SMILES (removed 1 duplicate(s))")
+
+        # Export selected CSV includes query provenance columns for batch results
+        fname, rows = self._click_and_read_csv("#btn-search-export-csv")
+        self.assertEqual(fname, "batch_hits_selected.csv")
+        self.assertEqual(
+            rows[0],
+            ["query_index", "query_name", "query_smiles", "rank", "index", "name", "smiles", "score"],
+        )
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[1][:4], ["0", "QueryA", "CC(=O)Oc1ccccc1C(=O)O", "1"])
+        self.assertEqual(rows[3][:4], ["1", "QueryB", "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "1"])
+
+        # Send to Predict deduplicates, keeping highest-scoring occurrence ("SharedHigh" over "SharedLow")
+        self.page.locator("#btn-search-to-predict").click()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        self.assertEqual(
+            self.page.locator("#pred-smiles-input").input_value(),
+            "HitUniqueA,CCC\nSharedHigh,CCO\nHitUniqueB,CCCC",
+        )
+        expect(self.page.locator("#global-toast")).to_contain_text("removed 1 duplicate hit(s)")
+
+        # Return to Search, uncheck one duplicate -> bridge meta drops "(X unique)" suffix
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-hit-grid .search-hit-check").nth(1).uncheck()
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("3 of 4 hit(s) selected")
+
+
+if __name__ == "__main__":
+    unittest.main()
