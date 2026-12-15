@@ -118,6 +118,26 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
         bare = re.findall(r'addEventListener\("click",\s*\(\)\s*=>\s*apiJson\("/api/open-folder"', self.app_js)
         self.assertEqual(bare, [])
 
+    def test_busy_buttons_use_aria_disabled_capture_guard_and_cancel_fallback(self):
+        self.assertIn("function findBusyActivationTarget(", self.app_js)
+        self.assertRegex(
+            self.app_js,
+            r'document\.addEventListener\(\s*"click",\s*\(event\)\s*=>\s*\{\s*if\s*\(findBusyActivationTarget\(event\.target\)\)',
+        )
+        self.assertIn("function setCancelButtonBusyState(", self.app_js)
+        self.assertIn("function focusFallbackAfterCancelHide(", self.app_js)
+        self.assertIn("ZAO_ANNOUNCE.status(formatBusyStartAnnouncement(", self.app_js)
+        self.assertIn("ZAO_ANNOUNCE.status(formatBusyDoneAnnouncement(", self.app_js)
+
+        busy_block = re.search(r"\.btn\.is-busy\s*,\s*\.file-label\.is-busy\s*\{([^}]*)\}", self.styles_css, flags=re.S)
+        self.assertIsNotNone(busy_block, ".btn.is-busy rule missing from styles.css")
+        self.assertNotIn("pointer-events: none", busy_block.group(1))
+        self.assertIn("cursor: not-allowed", busy_block.group(1))
+
+        glass_css = (STATIC / "glass.css").read_text(encoding="utf-8")
+        self.assertIn('.btn[aria-disabled="true"]', self.styles_css)
+        self.assertIn(".btn.is-busy", glass_css)
+
 
 if __name__ == "__main__":
     unittest.main()

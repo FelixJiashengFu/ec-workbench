@@ -1421,6 +1421,61 @@
     return t("pending.working");
   }
 
+  function isButtonControl(controlEl) {
+    return Boolean(controlEl && controlEl.tagName === "BUTTON");
+  }
+
+  function extractControlAccessibleLabel(controlEl) {
+    if (!controlEl) return "";
+    const ariaLabel = controlEl.getAttribute("aria-label");
+    if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
+    const clone = controlEl.cloneNode(true);
+    clone.querySelectorAll("kbd, input, .btn-spinner, [aria-hidden='true']").forEach((el) => el.remove());
+    return (clone.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  function formatBusyStartAnnouncement(idleLabel, busyLabel) {
+    if (idleLabel && busyLabel) {
+      return t("pending.announce_start", { action: idleLabel, status: busyLabel });
+    }
+    return busyLabel || idleLabel || t("pending.working");
+  }
+
+  function formatBusyDoneAnnouncement(idleLabel) {
+    if (idleLabel) {
+      return t("pending.announce_done", { action: idleLabel });
+    }
+    return t("pending.done");
+  }
+
+  function findBusyActivationTarget(target) {
+    let node = target instanceof Element ? target : target?.parentElement || null;
+    while (node && node !== document.documentElement) {
+      if (activePendingControls.has(node)) return node;
+      if (
+        node.getAttribute("aria-busy") === "true" &&
+        (node.tagName === "BUTTON" ||
+          node.getAttribute("role") === "button" ||
+          node.classList.contains("is-busy"))
+      ) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (findBusyActivationTarget(event.target)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    },
+    true
+  );
+
   function setControlBusy(controlEl, busy, options = {}) {
     if (!controlEl) return;
     if (busy) {
@@ -1429,7 +1484,11 @@
         if (options.busyKey && existing.busyKey !== options.busyKey) {
           existing.busyKey = options.busyKey;
           existing.busyLabel = options.busyLabel || null;
-          renderBusyControlContent(controlEl, resolveBusyLabel(existing), existing);
+          const nextBusyLabel = resolveBusyLabel(existing);
+          renderBusyControlContent(controlEl, nextBusyLabel, existing);
+          if (options.announce !== false) {
+            ZAO_ANNOUNCE.status(formatBusyStartAnnouncement(existing.idleLabel, nextBusyLabel));
+          }
         }
         return;
       }
@@ -1440,24 +1499,30 @@
       const originalNodes = preserveInput
         ? Array.from(controlEl.childNodes).filter((node) => node !== inputEl)
         : null;
+      const useAriaDisabled = isButtonControl(controlEl);
+      const idleKey = options.idleKey || controlEl.getAttribute("data-i18n") || null;
+      const idleLabel = extractControlAccessibleLabel(controlEl) || (idleKey ? t(idleKey) : "");
       const entry = {
         busyKey: options.busyKey || "pending.working",
         busyLabel: options.busyLabel || null,
-        idleKey: options.idleKey || controlEl.getAttribute("data-i18n") || null,
+        idleKey,
+        idleLabel,
+        announce: options.announce !== false,
         originalHtml: preserveInput ? null : controlEl.innerHTML,
         originalNodes,
         preserveInput,
         inputEl,
+        useAriaDisabled,
         hasDisabledProp: "disabled" in controlEl,
         prevDisabled: "disabled" in controlEl ? Boolean(controlEl.disabled) : false,
         prevAriaDisabled: controlEl.getAttribute("aria-disabled"),
         prevInputDisabled: inputEl ? Boolean(inputEl.disabled) : false,
       };
       activePendingControls.set(controlEl, entry);
-      if (entry.hasDisabledProp) {
-        controlEl.disabled = true;
-      } else {
+      if (entry.useAriaDisabled || !entry.hasDisabledProp) {
         controlEl.setAttribute("aria-disabled", "true");
+      } else {
+        controlEl.disabled = true;
       }
       if (inputEl) {
         inputEl.disabled = true;
@@ -1469,7 +1534,11 @@
           if (node.parentNode === controlEl) controlEl.removeChild(node);
         });
       }
-      renderBusyControlContent(controlEl, resolveBusyLabel(entry), entry);
+      const busyLabel = resolveBusyLabel(entry);
+      renderBusyControlContent(controlEl, busyLabel, entry);
+      if (entry.announce) {
+        ZAO_ANNOUNCE.status(formatBusyStartAnnouncement(entry.idleLabel, busyLabel));
+      }
       return;
     }
 
@@ -1478,12 +1547,14 @@
     activePendingControls.delete(controlEl);
     controlEl.classList.remove("is-busy");
     controlEl.removeAttribute("aria-busy");
-    if (entry.hasDisabledProp) {
-      controlEl.disabled = entry.prevDisabled;
-    } else if (entry.prevAriaDisabled === null) {
-      controlEl.removeAttribute("aria-disabled");
+    if (entry.useAriaDisabled || !entry.hasDisabledProp) {
+      if (entry.prevAriaDisabled === null) {
+        controlEl.removeAttribute("aria-disabled");
+      } else {
+        controlEl.setAttribute("aria-disabled", entry.prevAriaDisabled);
+      }
     } else {
-      controlEl.setAttribute("aria-disabled", entry.prevAriaDisabled);
+      controlEl.disabled = entry.prevDisabled;
     }
     if (entry.inputEl) {
       entry.inputEl.disabled = entry.prevInputDisabled;
@@ -1507,6 +1578,10 @@
         const key = child.getAttribute("data-i18n");
         if (key) child.textContent = t(key);
       });
+    }
+    if (entry.announce && options.announce !== false) {
+      const doneLabel = entry.idleKey ? t(entry.idleKey) : entry.idleLabel;
+      ZAO_ANNOUNCE.status(formatBusyDoneAnnouncement(doneLabel));
     }
   }
 
@@ -4504,10 +4579,78 @@
     }
   }
 
+  const CANCEL_BUTTON_FOCUS_FALLBACKS = {
+    "btn-cancel-encode": ["btn-run-encode", "encode-log-box"],
+    "btn-cancel-train": ["btn-run-train", "train-log-box"],
+    "btn-cancel-predict": ["btn-run-predict", "predict-log-box"],
+    "btn-cancel-search": ["btn-run-search", "search-log-box"],
+    "btn-cancel-cluster": ["btn-run-cluster", "cluster-log-box"],
+    "btn-cancel-egmof-gen": ["btn-run-egmof-gen", "egmof-gen-log-box"],
+    "btn-cancel-egmof-cif": ["btn-egmof-build-cif", "egmof-cif-log-box"],
+  };
+
+  function isElementVisibleForFocus(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.disabled) return false;
+    if (el.classList.contains("hidden") || el.closest(".hidden")) return false;
+    const panel = el.closest(".tab-panel");
+    if (panel && !panel.classList.contains("active")) return false;
+    return true;
+  }
+
+  function focusFallbackAfterCancelHide(btnEl) {
+    const preferredIds = CANCEL_BUTTON_FOCUS_FALLBACKS[btnEl.id] || [];
+    for (const id of preferredIds) {
+      const candidate = $(id);
+      if (isElementVisibleForFocus(candidate)) {
+        candidate.focus();
+        return true;
+      }
+    }
+    const container = btnEl.closest(".card") || btnEl.closest(".tab-panel");
+    if (container) {
+      const fallback = container.querySelector(
+        '.btn-primary:not(.hidden):not(:disabled), .log-box[tabindex="0"]:not(.hidden), button:not(.hidden):not(:disabled)'
+      );
+      if (isElementVisibleForFocus(fallback) && fallback !== btnEl) {
+        fallback.focus();
+        return true;
+      }
+    }
+    const panel = btnEl.closest(".tab-panel");
+    if (panel && panel.classList.contains("active")) {
+      const fallback = panel.querySelector(
+        '.btn-primary:not(.hidden):not(:disabled), .log-box[tabindex="0"]:not(.hidden), button:not(.hidden):not(:disabled)'
+      );
+      if (isElementVisibleForFocus(fallback) && fallback !== btnEl) {
+        fallback.focus();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function setCancelButtonBusyState(btnEl, busy) {
+    if (!btnEl) return;
+    btnEl.disabled = false;
+    if (busy) {
+      btnEl.setAttribute("aria-disabled", "true");
+      btnEl.setAttribute("aria-busy", "true");
+      btnEl.classList.add("is-busy");
+    } else {
+      btnEl.removeAttribute("aria-disabled");
+      btnEl.removeAttribute("aria-busy");
+      btnEl.classList.remove("is-busy");
+    }
+  }
+
   async function cancelJob(jobId, btnEl) {
     if (!jobId || pendingCancellations.has(jobId)) return;
     pendingCancellations.add(jobId);
-    if (btnEl) btnEl.disabled = true;
+    if (btnEl) {
+      setCancelButtonBusyState(btnEl, true);
+      ZAO_ANNOUNCE.status(t("pending.cancelling"));
+    }
     let succeeded = false;
     try {
       await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
@@ -4516,7 +4659,7 @@
       showToast(err.message, "error");
     } finally {
       pendingCancellations.delete(jobId);
-      if (!succeeded && btnEl) btnEl.disabled = false;
+      if (!succeeded && btnEl) setCancelButtonBusyState(btnEl, false);
       refreshQueue();
     }
   }
@@ -4524,9 +4667,15 @@
   function setPanelCancelButton(btnEl, jobId, status) {
     if (!btnEl) return;
     const show = Boolean(jobId) && (status === "queued" || status === "running" || status === "cancelling");
+    const wasFocused =
+      !show && Boolean(document.activeElement && (document.activeElement === btnEl || btnEl.contains(document.activeElement)));
     btnEl.classList.toggle("hidden", !show);
-    btnEl.disabled = status === "cancelling" || pendingCancellations.has(jobId);
+    const isCancelling = show && (status === "cancelling" || pendingCancellations.has(jobId));
+    setCancelButtonBusyState(btnEl, isCancelling);
     btnEl.textContent = status === "cancelling" ? t("common.cancelling") : t("common.cancel_job");
+    if (wasFocused) {
+      focusFallbackAfterCancelHide(btnEl);
+    }
   }
 
   function pollJob(jobId, opts) {
@@ -13370,7 +13519,15 @@
   };
 
   function isCommandButtonAvailable(btn) {
-    if (!btn || btn.disabled) return false;
+    if (
+      !btn ||
+      btn.disabled ||
+      btn.getAttribute("aria-disabled") === "true" ||
+      btn.getAttribute("aria-busy") === "true" ||
+      activePendingControls.has(btn)
+    ) {
+      return false;
+    }
     if (btn.classList.contains("hidden")) return false;
     if (btn.closest(".hidden")) return false;
     return true;
@@ -13968,7 +14125,13 @@
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "Enter") {
       if (e.repeat || popoverOpen) return;
       const targetBtn = getActivePrimaryRunButton();
-      if (targetBtn && !targetBtn.disabled) {
+      if (
+        targetBtn &&
+        !targetBtn.disabled &&
+        targetBtn.getAttribute("aria-disabled") !== "true" &&
+        targetBtn.getAttribute("aria-busy") !== "true" &&
+        !activePendingControls.has(targetBtn)
+      ) {
         e.preventDefault();
         targetBtn.click();
       }

@@ -209,6 +209,9 @@
       "pending.clearing": "清空中…",
       "pending.cancelling": "取消中…",
       "pending.running": "运行中…",
+      "pending.done": "已完成",
+      "pending.announce_start": "{action}：{status}",
+      "pending.announce_done": "{action}已完成",
 
       "encode.eyebrow": "Encode · 4D Conformers",
       "encode.title": "分子 4D 构象编码与空间分析",
@@ -1231,6 +1234,9 @@
       "pending.clearing": "Clearing…",
       "pending.cancelling": "Cancelling…",
       "pending.running": "Running…",
+      "pending.done": "Finished",
+      "pending.announce_start": "{action}: {status}",
+      "pending.announce_done": "{action} finished",
 
       "encode.eyebrow": "Encode · 4D Conformers",
       "encode.title": "4D Molecular Conformer Encoding & Space Analysis",
