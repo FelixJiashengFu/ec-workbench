@@ -9381,8 +9381,17 @@
           chainId,
         });
       }
+      activateTab("tab-btn-train", { focusTarget: "panel" });
+      const fileInput = $("train-file-input");
+      if (fileInput) {
+        setFieldError(fileInput, t("train.toast_need_data"), {
+          i18nKey: "train.toast_need_data",
+          anchor: fileInput.closest(".toolbar-row"),
+          visualTarget: document.querySelector('label[for="train-file-input"]'),
+          statusTarget: $("train-dataset-status"),
+        });
+      }
       pauseWorkflowChain(t("train.toast_need_data"), { i18nKey: "train.toast_need_data" });
-      showToast(t("train.toast_need_data"), "error");
       return false;
     }
     if (step.target === "encode") {
@@ -9405,8 +9414,14 @@
           chainId,
         });
       }
+      activateTab("tab-btn-encode", { focusTarget: "panel" });
+      const encodeInput = $("encode-smiles-input");
+      if (encodeInput) {
+        setFieldError(encodeInput, t("encode.toast_no_smiles"), {
+          i18nKey: "encode.toast_no_smiles",
+        });
+      }
       pauseWorkflowChain(t("encode.toast_no_smiles"), { i18nKey: "encode.toast_no_smiles" });
-      showToast(t("encode.toast_no_smiles"), "error");
       return false;
     }
     return false;
