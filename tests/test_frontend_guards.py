@@ -118,6 +118,35 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
         bare = re.findall(r'addEventListener\("click",\s*\(\)\s*=>\s*apiJson\("/api/open-folder"', self.app_js)
         self.assertEqual(bare, [])
 
+    def test_busy_focus_restore_and_live_region_wiring(self):
+        for symbol in (
+            "const pendingCancelFocus = new Map();",
+            "const CANCEL_BUTTON_FALLBACK_IDS =",
+            "function handlePendingFocusIn(",
+            "function syncPendingFocusListener(",
+            "function captureControlFocusState(",
+            "function restoreControlFocus(",
+            'document.addEventListener("focusin", handlePendingFocusIn, true)',
+            'document.removeEventListener("focusin", handlePendingFocusIn, true)',
+            "el.focus({ preventScroll: true })",
+            "ZAO_ANNOUNCE.status(startMsg)",
+            "ZAO_ANNOUNCE.status(doneMsg)",
+            "function resolveCancelFallback(",
+        ):
+            self.assertIn(symbol, self.app_js, f"missing focus-restore/live-region symbol: {symbol}")
+        for field in ("hadFocus:", "userMovedFocus:", "fallbackFocusEl:"):
+            self.assertIn(field, self.app_js, f"missing focus-restore state field: {field}")
+        for cancel_id in (
+            '"btn-cancel-encode"',
+            '"btn-cancel-train"',
+            '"btn-cancel-predict"',
+            '"btn-cancel-search"',
+            '"btn-cancel-cluster"',
+            '"btn-cancel-egmof-gen"',
+            '"btn-cancel-egmof-cif"',
+        ):
+            self.assertIn(cancel_id, self.app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

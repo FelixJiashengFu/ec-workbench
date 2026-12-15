@@ -1396,7 +1396,193 @@
   // ---------------------------------------------------------------------------
 
   const activePendingControls = new Map();
+  const pendingCancelFocus = new Map();
   const latestScopes = new Map();
+  let pendingFocusListenerActive = false;
+
+  const CANCEL_BUTTON_FALLBACK_IDS = {
+    "btn-cancel-encode": "btn-run-encode",
+    "btn-cancel-train": "btn-run-train",
+    "btn-cancel-predict": "btn-run-predict",
+    "btn-cancel-search": "btn-run-search",
+    "btn-cancel-cluster": "btn-run-cluster",
+    "btn-cancel-egmof-gen": "btn-run-egmof-gen",
+    "btn-cancel-egmof-cif": "btn-egmof-build-cif",
+  };
+
+  function pruneDisconnectedCancelFocus() {
+    pendingCancelFocus.forEach((_, el) => {
+      if (!el || !el.isConnected) {
+        pendingCancelFocus.delete(el);
+      }
+    });
+  }
+
+  function hasTrackedPendingFocus() {
+    pruneDisconnectedCancelFocus();
+    for (const entry of activePendingControls.values()) {
+      if (entry && entry.hadFocus && !entry.userMovedFocus) return true;
+    }
+    for (const entry of pendingCancelFocus.values()) {
+      if (entry && entry.hadFocus && !entry.userMovedFocus) return true;
+    }
+    return false;
+  }
+
+  function isNonInteractiveAncestorContainer(target, controlEl) {
+    return Boolean(
+      target &&
+        controlEl &&
+        target !== controlEl &&
+        typeof target.contains === "function" &&
+        target.contains(controlEl) &&
+        target.getAttribute("tabindex") === "-1"
+    );
+  }
+
+  function handlePendingFocusIn(event) {
+    const target = event && event.target;
+    if (!target || target === document.body || target === document.documentElement) {
+      return;
+    }
+    activePendingControls.forEach((entry, controlEl) => {
+      if (!entry || !entry.hadFocus || entry.userMovedFocus) return;
+      if (
+        target !== controlEl &&
+        !controlEl.contains(target) &&
+        !isNonInteractiveAncestorContainer(target, controlEl)
+      ) {
+        entry.userMovedFocus = true;
+      }
+    });
+    pendingCancelFocus.forEach((entry, controlEl) => {
+      if (!entry || !entry.hadFocus || entry.userMovedFocus) return;
+      if (
+        target !== controlEl &&
+        !controlEl.contains(target) &&
+        !isNonInteractiveAncestorContainer(target, controlEl)
+      ) {
+        entry.userMovedFocus = true;
+      }
+    });
+    syncPendingFocusListener();
+  }
+
+  function syncPendingFocusListener() {
+    const shouldListen = hasTrackedPendingFocus();
+    if (shouldListen && !pendingFocusListenerActive) {
+      document.addEventListener("focusin", handlePendingFocusIn, true);
+      pendingFocusListenerActive = true;
+    } else if (!shouldListen && pendingFocusListenerActive) {
+      document.removeEventListener("focusin", handlePendingFocusIn, true);
+      pendingFocusListenerActive = false;
+    }
+  }
+
+  function captureControlFocusState(controlEl, options = {}) {
+    const activeEl = document.activeElement;
+    const hadFocus = Boolean(
+      controlEl &&
+        activeEl &&
+        (activeEl === controlEl || (typeof controlEl.contains === "function" && controlEl.contains(activeEl)))
+    );
+    return {
+      hadFocus,
+      userMovedFocus: false,
+      fallbackFocusEl: options.fallbackFocusEl || null,
+    };
+  }
+
+  function resolveFallbackElement(fallback) {
+    if (!fallback) return null;
+    if (typeof fallback === "function") {
+      try {
+        return fallback() || null;
+      } catch (_) {
+        return null;
+      }
+    }
+    if (typeof fallback === "string") {
+      return $(fallback);
+    }
+    return fallback;
+  }
+
+  function isControlFocusableForRestore(el) {
+    if (!el || !el.isConnected) return false;
+    if (!isElementVisibleForFocus(el)) return false;
+    if (el.closest(".tab-panel:not(.active)")) return false;
+    if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+    return true;
+  }
+
+  function focusWithoutScroll(el) {
+    if (!el || typeof el.focus !== "function") return false;
+    try {
+      el.focus({ preventScroll: true });
+    } catch (_) {
+      el.focus();
+    }
+    return document.activeElement === el;
+  }
+
+  function restoreControlFocus(controlEl, focusState, { allowPrimary = true } = {}) {
+    if (!focusState || !focusState.hadFocus || focusState.userMovedFocus) {
+      return false;
+    }
+    const activeEl = document.activeElement;
+    const focusIsLost =
+      !activeEl ||
+      activeEl === document.body ||
+      activeEl === document.documentElement ||
+      isNonInteractiveAncestorContainer(activeEl, controlEl);
+    if (!focusIsLost) {
+      return false;
+    }
+    if (allowPrimary && controlEl) {
+      const primaryTarget =
+        focusState.preserveInput && focusState.inputEl && controlEl.tabIndex < 0
+          ? focusState.inputEl
+          : controlEl;
+      if (isControlFocusableForRestore(primaryTarget)) {
+        return focusWithoutScroll(primaryTarget);
+      }
+    }
+    const fallbackEl = resolveFallbackElement(focusState.fallbackFocusEl);
+    if (!fallbackEl) {
+      return false;
+    }
+    if (isControlFocusableForRestore(fallbackEl)) {
+      return focusWithoutScroll(fallbackEl);
+    }
+    // If the fallback control is currently busy in activePendingControls (for example,
+    // pollJob hides the cancel button right before onDone/onError re-enables the run button),
+    // transfer focus ownership so setControlBusy(fallbackEl, false) focuses it on re-enable.
+    const pendingFallback = activePendingControls.get(fallbackEl);
+    if (pendingFallback) {
+      pendingFallback.hadFocus = true;
+      pendingFallback.userMovedFocus = false;
+      syncPendingFocusListener();
+      return true;
+    }
+    if (
+      fallbackEl.isConnected &&
+      !fallbackEl.disabled &&
+      !fallbackEl.hidden &&
+      !fallbackEl.closest(".hidden, [hidden], [aria-hidden='true'], .tab-panel:not(.active)")
+    ) {
+      return focusProgrammatic(fallbackEl, { preventScroll: true });
+    }
+    return false;
+  }
+
+  function resolveControlActionLabel(controlEl, options = {}) {
+    if (options.actionLabel) return String(options.actionLabel).trim();
+    if (!controlEl) return "";
+    const ariaLabel = controlEl.getAttribute("aria-label");
+    if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
+    return (controlEl.textContent || "").replace(/\s+/g, " ").trim();
+  }
 
   function renderBusyControlContent(controlEl, label, entry) {
     if (entry && entry.preserveInput && entry.inputEl) {
@@ -1426,6 +1612,9 @@
     if (busy) {
       if (activePendingControls.has(controlEl)) {
         const existing = activePendingControls.get(controlEl);
+        if (options.fallbackFocusEl && !existing.fallbackFocusEl) {
+          existing.fallbackFocusEl = options.fallbackFocusEl;
+        }
         if (options.busyKey && existing.busyKey !== options.busyKey) {
           existing.busyKey = options.busyKey;
           existing.busyLabel = options.busyLabel || null;
@@ -1433,6 +1622,8 @@
         }
         return;
       }
+      const focusState = captureControlFocusState(controlEl, options);
+      const actionLabel = resolveControlActionLabel(controlEl, options);
       const inputEl =
         options.inputEl ||
         (controlEl.tagName === "LABEL" && controlEl.htmlFor ? $(controlEl.htmlFor) : null);
@@ -1444,6 +1635,13 @@
         busyKey: options.busyKey || "pending.working",
         busyLabel: options.busyLabel || null,
         idleKey: options.idleKey || controlEl.getAttribute("data-i18n") || null,
+        actionLabel,
+        announce: options.announce !== false,
+        busyAnnounce: options.busyAnnounce || null,
+        completeAnnounce: options.completeAnnounce || null,
+        hadFocus: focusState.hadFocus,
+        userMovedFocus: focusState.userMovedFocus,
+        fallbackFocusEl: focusState.fallbackFocusEl,
         originalHtml: preserveInput ? null : controlEl.innerHTML,
         originalNodes,
         preserveInput,
@@ -1454,6 +1652,7 @@
         prevInputDisabled: inputEl ? Boolean(inputEl.disabled) : false,
       };
       activePendingControls.set(controlEl, entry);
+      syncPendingFocusListener();
       if (entry.hasDisabledProp) {
         controlEl.disabled = true;
       } else {
@@ -1469,13 +1668,19 @@
           if (node.parentNode === controlEl) controlEl.removeChild(node);
         });
       }
-      renderBusyControlContent(controlEl, resolveBusyLabel(entry), entry);
+      const busyLabel = resolveBusyLabel(entry);
+      renderBusyControlContent(controlEl, busyLabel, entry);
+      if (entry.announce) {
+        const startMsg = entry.busyAnnounce || (entry.actionLabel ? `${entry.actionLabel}: ${busyLabel}` : busyLabel);
+        ZAO_ANNOUNCE.status(startMsg);
+      }
       return;
     }
 
     const entry = activePendingControls.get(controlEl);
     if (!entry) return;
     activePendingControls.delete(controlEl);
+    syncPendingFocusListener();
     controlEl.classList.remove("is-busy");
     controlEl.removeAttribute("aria-busy");
     if (entry.hasDisabledProp) {
@@ -1508,6 +1713,15 @@
         if (key) child.textContent = t(key);
       });
     }
+    if (entry.announce && options.announce !== false) {
+      const doneLabel = t("common.done");
+      const doneMsg =
+        options.completeAnnounce ||
+        entry.completeAnnounce ||
+        (entry.actionLabel ? `${entry.actionLabel}: ${doneLabel}` : doneLabel);
+      ZAO_ANNOUNCE.status(doneMsg);
+    }
+    restoreControlFocus(controlEl, entry, { allowPrimary: true });
   }
 
   function refreshBusyControlsOnLangChange() {
@@ -4504,10 +4718,28 @@
     }
   }
 
-  async function cancelJob(jobId, btnEl) {
+  function resolveCancelFallback(btnEl, explicitFallback = null) {
+    if (explicitFallback) return explicitFallback;
+    if (!btnEl) return null;
+    const mappedId = btnEl.id ? CANCEL_BUTTON_FALLBACK_IDS[btnEl.id] : null;
+    if (mappedId) {
+      const mappedEl = $(mappedId);
+      if (mappedEl) return mappedEl;
+    }
+    return btnEl.closest(".tab-panel");
+  }
+
+  async function cancelJob(jobId, btnEl, options = {}) {
     if (!jobId || pendingCancellations.has(jobId)) return;
     pendingCancellations.add(jobId);
-    if (btnEl) btnEl.disabled = true;
+    let focusState = null;
+    if (btnEl) {
+      const fallbackFocusEl = resolveCancelFallback(btnEl, options.fallbackFocusEl || null);
+      focusState = captureControlFocusState(btnEl, { fallbackFocusEl });
+      pendingCancelFocus.set(btnEl, focusState);
+      syncPendingFocusListener();
+      btnEl.disabled = true;
+    }
     let succeeded = false;
     try {
       await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
@@ -4516,17 +4748,50 @@
       showToast(err.message, "error");
     } finally {
       pendingCancellations.delete(jobId);
-      if (!succeeded && btnEl) btnEl.disabled = false;
+      if (!succeeded && btnEl) {
+        btnEl.disabled = false;
+        const tracked = pendingCancelFocus.get(btnEl) || focusState;
+        pendingCancelFocus.delete(btnEl);
+        syncPendingFocusListener();
+        restoreControlFocus(btnEl, tracked, { allowPrimary: true });
+      } else if (succeeded && btnEl && !(btnEl.id && CANCEL_BUTTON_FALLBACK_IDS[btnEl.id]) && !options.fallbackFocusEl) {
+        pendingCancelFocus.delete(btnEl);
+        syncPendingFocusListener();
+      }
       refreshQueue();
     }
   }
 
-  function setPanelCancelButton(btnEl, jobId, status) {
+  function setPanelCancelButton(btnEl, jobId, status, options = {}) {
     if (!btnEl) return;
+    const liveFocus = captureControlFocusState(btnEl, {
+      fallbackFocusEl: resolveCancelFallback(btnEl, options.fallbackFocusEl || null),
+    });
+    const savedFocus = pendingCancelFocus.get(btnEl) || null;
     const show = Boolean(jobId) && (status === "queued" || status === "running" || status === "cancelling");
     btnEl.classList.toggle("hidden", !show);
     btnEl.disabled = status === "cancelling" || pendingCancellations.has(jobId);
     btnEl.textContent = status === "cancelling" ? t("common.cancelling") : t("common.cancel_job");
+
+    if (!show) {
+      pendingCancelFocus.delete(btnEl);
+      syncPendingFocusListener();
+      const effectiveFocus = liveFocus.hadFocus
+        ? liveFocus
+        : savedFocus
+          ? {
+              ...savedFocus,
+              fallbackFocusEl: resolveCancelFallback(btnEl, options.fallbackFocusEl || savedFocus.fallbackFocusEl),
+            }
+          : null;
+      if (effectiveFocus) {
+        restoreControlFocus(btnEl, effectiveFocus, { allowPrimary: false });
+      }
+    } else if (!btnEl.disabled && savedFocus) {
+      pendingCancelFocus.delete(btnEl);
+      syncPendingFocusListener();
+      restoreControlFocus(btnEl, savedFocus, { allowPrimary: true });
+    }
   }
 
   function pollJob(jobId, opts) {

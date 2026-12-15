@@ -1930,6 +1930,186 @@ class FrontendBrowserTests(unittest.TestCase):
         new_paths = self.requested_paths[len(before_paths):]
         self.assertFalse(any("cancel" in p or "/api/history/" in p for p in new_paths))
 
+    def test_busy_button_restores_focus_and_announces_live_region_on_refresh_and_scaffold(self):
+        p = self.page
+        p.evaluate(
+            """() => {
+                window.__busyStatusLog = [];
+                const origStatus = window.ZAO_ANNOUNCE.status;
+                window.ZAO_ANNOUNCE.status = (msg) => {
+                    window.__busyStatusLog.push(String(msg));
+                    return origStatus.call(window.ZAO_ANNOUNCE, msg);
+                };
+            }"""
+        )
+
+        # 1. #btn-refresh-system: Enter keeps native disabled=true, blocks duplicate calls,
+        # announces start + completion via #a11y-status-announcer, and restores focus.
+        p.locator("#tab-btn-system").click()
+        expect(p.locator("#panel-system")).to_be_visible()
+
+        held_system_routes = []
+        system_request_count = {"count": 0}
+
+        def hold_system(route):
+            system_request_count["count"] += 1
+            held_system_routes.append(route)
+
+        p.route("http://workbench.test/api/system*", hold_system)
+
+        p.evaluate("window.__busyStatusLog.length = 0")
+        refresh_btn = p.locator("#btn-refresh-system")
+        refresh_btn.focus()
+        expect(refresh_btn).to_be_focused()
+        refresh_btn.press("Enter")
+
+        expect(refresh_btn).to_be_disabled()
+        expect(p.locator("#a11y-status-announcer")).to_contain_text("Refreshing")
+
+        # Duplicate pointer/keyboard activation is blocked by native disabled=true
+        refresh_btn.click(force=True)
+        self.assertEqual(system_request_count["count"], 1)
+
+        held_system_routes.pop(0).fulfill(
+            json={
+                "workbench_version": "0.6.0",
+                "windows": {"zao": "0.1.0"},
+                "ram": {"avail_gb": 8, "total_gb": 16},
+                "models": [],
+            }
+        )
+
+        expect(refresh_btn).to_be_enabled()
+        expect(refresh_btn).to_be_focused()
+        expect(p.locator("#a11y-status-announcer")).to_contain_text("Done")
+        status_log = p.evaluate("window.__busyStatusLog.slice()")
+        self.assertTrue(any("Refreshing" in msg for msg in status_log), status_log)
+        self.assertTrue(any("Done" in msg for msg in status_log), status_log)
+
+        # 2. User intentionally moves focus while request is pending -> focus is NOT yanked back
+        refresh_btn.focus()
+        refresh_btn.press("Enter")
+        expect(refresh_btn).to_be_disabled()
+
+        other_btn = p.locator("#btn-open-outputs-dir")
+        other_btn.focus()
+        expect(other_btn).to_be_focused()
+
+        held_system_routes.pop(0).fulfill(
+            json={
+                "workbench_version": "0.6.0",
+                "windows": {"zao": "0.1.0"},
+                "ram": {"avail_gb": 8, "total_gb": 16},
+                "models": [],
+            }
+        )
+        expect(refresh_btn).to_be_enabled()
+        expect(other_btn).to_be_focused()
+        p.unroute("http://workbench.test/api/system*", hold_system)
+
+        # 3. #btn-run-scaffold: Enter restores focus and announces busy start & completion
+        p.locator("#tab-btn-scaffold").click()
+        p.locator("#scaffold-smiles-input").fill("MolA,CCO\nMolB,c1ccccc1")
+
+        held_scaffold_routes = []
+
+        def hold_scaffold(route, payload):
+            held_scaffold_routes.append(route)
+
+        self.scaffold_handler = hold_scaffold
+        p.evaluate("window.__busyStatusLog.length = 0")
+        scaffold_btn = p.locator("#btn-run-scaffold")
+        scaffold_btn.focus()
+        expect(scaffold_btn).to_be_focused()
+        scaffold_btn.press("Enter")
+
+        expect(scaffold_btn).to_be_disabled()
+        expect(p.locator("#a11y-status-announcer")).to_contain_text("Splitting")
+
+        held_scaffold_routes.pop(0).fulfill(
+            json={
+                "scaffold_type": "murcko",
+                "split_mode": "kfold",
+                "total_molecules": 2,
+                "unique_scaffolds": 2,
+                "folds": [
+                    {"fold": 0, "train_count": 1, "val_count": 1, "train_scaffolds": 1, "val_scaffolds": 1}
+                ],
+                "assignments": [
+                    {"name": "MolA", "smiles": "CCO", "scaffold": "", "fold": 0, "split": "train"},
+                    {"name": "MolB", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "fold": 0, "split": "val"},
+                ],
+                "scaffolds": [
+                    {"scaffold": "c1ccccc1", "count": 1, "svg": None},
+                    {"scaffold": "", "count": 1, "svg": None},
+                ],
+            }
+        )
+
+        expect(scaffold_btn).to_be_enabled()
+        expect(scaffold_btn).to_be_focused()
+        expect(p.locator("#a11y-status-announcer")).to_contain_text("Done")
+
+    def test_cancel_job_restores_focus_on_error_and_moves_to_panel_fallback_when_hidden(self):
+        p = self.page
+        job_state = {"status": "running", "cancel_should_fail": True}
+
+        def handle_encode_submit(route):
+            return route.fulfill(json={"job_id": "enc-cancel-1"})
+
+        def handle_encode_poll(route):
+            if job_state["status"] == "cancelled":
+                return route.fulfill(
+                    json={
+                        "job_id": "enc-cancel-1",
+                        "kind": "encode",
+                        "status": "cancelled",
+                        "error": "Job cancelled",
+                        "logs": ["Cancelled"],
+                    }
+                )
+            return route.fulfill(
+                json={
+                    "job_id": "enc-cancel-1",
+                    "kind": "encode",
+                    "status": job_state["status"],
+                    "logs": ["Encoding…"],
+                }
+            )
+
+        def handle_encode_cancel(route):
+            if job_state["cancel_should_fail"]:
+                return route.fulfill(status=500, json={"detail": "Cancel failed"})
+            job_state["status"] = "cancelled"
+            return route.fulfill(json={"ok": True})
+
+        p.route("http://workbench.test/api/encode", handle_encode_submit)
+        p.route("http://workbench.test/api/jobs/enc-cancel-1", handle_encode_poll)
+        p.route("http://workbench.test/api/jobs/enc-cancel-1/cancel", handle_encode_cancel)
+
+        p.locator("#encode-smiles-input").fill("MolA,CCO")
+        run_btn = p.locator("#btn-run-encode")
+        cancel_btn = p.locator("#btn-cancel-encode")
+        run_btn.click()
+
+        expect(run_btn).to_be_disabled()
+        expect(cancel_btn).to_be_visible()
+        expect(cancel_btn).to_be_enabled()
+
+        # 1. Cancel fails -> focus returns to the re-enabled cancel button
+        cancel_btn.focus()
+        expect(cancel_btn).to_be_focused()
+        cancel_btn.press("Enter")
+        expect(cancel_btn).to_be_enabled()
+        expect(cancel_btn).to_be_focused()
+
+        # 2. Cancel succeeds and poll hides cancel button -> focus moves to panel fallback #btn-run-encode
+        job_state["cancel_should_fail"] = False
+        cancel_btn.press("Enter")
+        expect(cancel_btn).to_be_hidden()
+        expect(run_btn).to_be_enabled()
+        expect(run_btn).to_be_focused()
+
 
 if __name__ == "__main__":
     unittest.main()
