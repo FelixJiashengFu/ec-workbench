@@ -9,11 +9,11 @@
 
 用本机浏览器或独立应用窗口操作 SyntheticGestalt ZAO 小分子多构象模型。工作台将结构校验、分子编码、表征库分析、性质建模、骨架划分和任务记录集中在一个界面。FastAPI 服务在本机运行，界面与原理页资源随仓库提供。
 
-**v0.9.0 · 2026-12-12** 把 DECIMER 结构识别、二维编辑、三维构象复核和指纹筛选接入工作台。可在分子工作室对照 ZAO 近邻排名，也可通过可选的 Rust MCP 服务在 AI 客户端中使用本机工具。[发行说明](https://github.com/FelixJiashengFu/zao-workbench/releases/tag/v0.9.0) · [更新日志](CHANGELOG.md) · [上游 Python 包](https://pypi.org/project/zao/)
+**v0.10.0 · 2026-12-15** 可从分子工作室把选中的三维构象送入 WaveLens，对照 HOMO 和 LUMO。已有实验标签时，可按骨架划分样本，一键训练并评估留出集。工作台、分子工作室和 WaveLens 共享明暗主题。 [发行说明](https://github.com/FelixJiashengFu/zao-workbench/releases/tag/v0.10.0) · [更新日志](CHANGELOG.md) · [上游 Python 包](https://pypi.org/project/zao/)
 
 **[使用说明书 · 六分子实操](docs/USER_MANUAL.md)** · [快速开始](#快速开始) · [实测截图](#实测截图) · [功能与数据流](#功能与数据流) · [安装与平台](#安装与平台) · [排查与自检](#排查与自检) · [文档索引](#文档索引)
 
-## 主分支工作流
+## v0.10.0 工作流
 
 - 按 **Ctrl+K** 查找面板、模型、表征库或历史任务。历史对比中可以换基准、查看结果或载入参数。
 - 在 DECIMER 中拖入或粘贴图片，确认上传后复核识别结果，可把勾选的分子送入工作室。超过 200 条时可分批、均匀抽样或打开空白画布。
@@ -24,7 +24,7 @@
 
 **[打开交互版](https://felixjiashengfu.github.io/zao-workbench/)** · [本机入口](http://127.0.0.1:8765/#wavelens) · [图解、安装和数值验证](docs/WAVELENS.md)
 
-在当前主分支按 **Alt+0**，或从分子工作室把选中的 3D 构象送入 WaveLens。打开丁二烯的 HOMO / LUMO 双窗、检查三重态氧的 α / β 能级，或在水分子电子密度表面查看静电势。
+在工作台按 **Alt+0**，或从分子工作室把选中的 3D 构象送入 WaveLens。打开丁二烯的 HOMO / LUMO 双窗、检查三重态氧的 α / β 能级，或在水分子电子密度表面查看静电势。
 
 ![在 ZAO 主界面打开 WaveLens](docs/screenshots/wavelens-zh.png)
 

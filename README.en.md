@@ -9,11 +9,11 @@
 
 A local browser and desktop-window interface for SyntheticGestalt ZAO, a model that represents small molecules using multiple conformers. The workbench brings structure checks, molecular encoding, embedding library analysis, property modeling, scaffold splitting, and run history into one place. It runs a local FastAPI service and ships its UI and theory assets with the repository.
 
-**v0.9.0 · 2026-12-12** connects DECIMER recognition, 2D editing, 3D conformer review and fingerprint screening. Compare ZAO neighbor rankings in Molecular Studio or use the optional Rust MCP server to access local tools from an AI client. [Release notes](https://github.com/FelixJiashengFu/zao-workbench/releases/tag/v0.9.0) · [Changelog](CHANGELOG.md) · [Upstream Python package](https://pypi.org/project/zao/)
+**v0.10.0 · 2026-12-15** Send a selected 3D conformer from Molecular Studio to WaveLens to compare HOMO and LUMO. For labeled data, train and evaluate a scaffold holdout in one action. The workbench, Studio and WaveLens now share light and dark themes. [Release notes](https://github.com/FelixJiashengFu/zao-workbench/releases/tag/v0.10.0) · [Changelog](CHANGELOG.md) · [Upstream Python package](https://pypi.org/project/zao/)
 
 **[Illustrated user manual (中文)](docs/USER_MANUAL.md)** · [Quick start](#quick-start) · [Screenshots from a live run](#screenshots-from-a-live-run) · [Features and data flow](#features-and-data-flow) · [Installation and platforms](#installation-and-platforms) · [Troubleshooting and checks](#troubleshooting-and-checks) · [Documentation](#documentation)
 
-## Workflows on main
+## Workflows in v0.10.0
 
 - Press **Ctrl+K** to find a panel, model, library or past job. Switch the baseline, reopen results or load parameters from a history comparison.
 - Drop or paste an image into DECIMER, confirm the upload, then review and send selected molecules to Studio. For over 200 entries, choose batches, a uniform sample or an empty canvas.
@@ -24,7 +24,7 @@ A local browser and desktop-window interface for SyntheticGestalt ZAO, a model t
 
 **[Open the interactive workbench](https://felixjiashengfu.github.io/zao-workbench/?lang=en)** · [Local tab](http://127.0.0.1:8765/?lang=en#wavelens) · [Methods, setup and numerical tests](docs/WAVELENS.md#english-guide)
 
-On the current main branch, use **Alt+0** or send a selected 3D conformer from Molecular Studio. Compare butadiene's frontier orbitals, examine the α and β channels of triplet oxygen, or map the potential of water on an electron density surface.
+Press **Alt+0** in the workbench or send a selected 3D conformer from Molecular Studio. Compare butadiene's frontier orbitals, examine the α and β channels of triplet oxygen, or map the potential of water on an electron density surface.
 
 ![Dual orbital view in WaveLens](docs/screenshots/wavelens-split-en.png)
 

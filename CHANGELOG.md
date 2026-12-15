@@ -8,20 +8,35 @@
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-15
+
 ### Added
 
+- 新增[六分子实操手册](docs/USER_MANUAL.md)，附可下载的练习数据和从结构筛选到预测的操作示例。
 - 命令面板支持跳转到模型、表征库与历史任务。历史对比支持切换基准、查看结果和载入参数。
 - DECIMER 增加拖放、粘贴与批量复核。分子工作室支持分批浏览、均匀抽样、近邻参照切换和多次添加检索结果。
 - 增加簇成员分页与散点检视、表征库匹配建议、预测验证标签导入与回放，以及按任务 ID 追踪的骨架划分、训练和留出预测串联。
-- 搜索、预测预检期间防止重复提交。刷新后恢复表征库选择，重置草稿时清除导入映射与验证标签。
+- 支持批量相似性检索、按所选行复制 SMILES 或导出 CSV，并可在浏览器内恢复草稿和结果快照。
 - 波函数分析 WaveLens（Alt+0）接入分子工作室、任务记录和回归建模。支持具体构象交接、批量单点、规范 SMILES 对齐与量化属性散点图。
 - 增加浏览器 RHF/STO-3G、可选 PySCF 单点和静电势、分子轨道对照、实空间差分、二维切片、DOS、布居分析及多格式导出。公开交互页与本机共享前端代码。[方法与限制](docs/WAVELENS.md)
-- Add offline numerical regressions, independent PySCF references, browser checks and an optional ORCA cross-check. [English guide](docs/WAVELENS.md#english-guide)
+- WaveLens 增加离线数值回归、独立 PySCF 参考数据、浏览器测试与可选的 ORCA 交叉验证。[English guide](docs/WAVELENS.md#english-guide)
 
 ### Changed
 
 - 主面板、分子工作室、WaveLens、弹窗与两张离线架构图统一亮暗配色、字体、按钮和键盘焦点样式。主题可随系统或同源窗口的选择即时更新，切换不会重新加载分子或计算结果。
 - 窄窗口将侧栏改为横向标签栏，支持左右方向键。任务状态和草稿操作仍可访问。
+- 本机训练可分块编码并复用已保存的表征库。相似性检索和聚类在后台加载矩阵。大型表格支持分页，密集散点图可切换至 Canvas 渲染。
+- 根据硬件和数据预检结果推荐参数。增加字段校验、图表键盘操作和减少动态效果支持。
+
+### Fixed
+
+- 分子工作室在散点图实际绘图尺寸未改变时保留原图，避免重复重绘干扰首次框选。
+- 搜索和预测在预检期间阻止重复提交。取消串联时按任务 ID 处理，避免误操作其他任务。
+- 修正清理输入、撤销和复跑时验证标签的对应关系。重置草稿会清除列映射和旧标签，采纳表征库建议后刷新页面可恢复选择。
+
+### Security
+
+- 加强本机服务与 EGMOF 配置的访问检查，限制 CSV 行扫描与结构图渲染数量。[本机访问限制](docs/API_REFERENCE.md#本机访问限制)
 
 ## [0.9.0] — 2026-12-12
 
@@ -207,7 +222,8 @@
 
 > `v0.3.0` 是本仓库首个发布的 [GitHub Release](https://github.com/FelixJiashengFu/zao-workbench/releases/tag/v0.3.0)；`0.1.0` / `0.2.0` 只是本日志中的历史里程碑，当时未打 tag，其内容已并入 0.3.0 的发布说明。此后按 `vX.Y.Z` 打 tag。
 
-[Unreleased]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.6.0...v0.7.0

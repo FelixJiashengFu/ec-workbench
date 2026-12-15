@@ -48,9 +48,10 @@
 | `POST` | `/api/search` | 余弦相似度检索（库内分子或新 SMILES 作查询） | `{job_id}` |
 | `POST` | `/api/cluster` | k-means++ 聚类 + MaxMin 多样性挑选 | `{job_id}` |
 | `GET` | `/api/queue` | 模型任务队列、正在处理的独立任务和提交容量 | `{running, queued, total, background, active_total, capacity}` |
-| `GET` | `/api/history` | 运行历史（`?limit=&kind=&status=`）与统计 | `{records, stats}` |
+| `GET` | `/api/history` | 运行历史与统计，支持 `limit`、`offset`、`kind`、`status` 与关键词 `q` | `{records, stats, total, offset, limit, has_more}` |
 | `GET` | `/api/cluster/members` | 按簇浏览已保存的聚类 CSV，支持名称、SMILES 与行号筛选 | `{csv_name, cluster_id, q, offset, limit, total, cluster_total, has_more, items}` |
 | `GET` | `/api/history/{job_id}` | 单条历史记录 | 记录对象；不存在时 404 |
+| `GET` | `/api/history/{job_id}/result` | 重新打开成功任务的结果，来源为快照或可还原的输出文件 | `{job_id, kind, result, source}` |
 | `DELETE` | `/api/history/{job_id}` | 删除一条历史记录（不删除输出文件） | `{ok}` |
 | `POST` | `/api/history/clear` | 清空历史记录（不删除输出文件） | `{ok, removed}` |
 | `GET` | `/api/egmof/status` | 探测 `egmof-rs`、ONNX 模型目录与隔离 CIF 环境 | 环境对象 |
@@ -104,6 +105,7 @@
 | `search_blocks` | `bool` | `true` | 搜索特征块组合 |
 | `use_zao` | `bool` | `true` | 是否拼接 ZAO 表征 |
 | `use_mordred` | `bool` | `false` | 是否加入 Mordred 描述符 |
+| `library` | 字符串或 `null` | `null` | 指定已保存的表征库名（去掉 `.npy`）。启用 `use_zao` 时可复用匹配行 |
 
 ### `PredictRequest` — `/api/predict`
 
@@ -112,6 +114,11 @@
 | `model_name` | `str` | 必填 | `models/` 中已保存的模型 |
 | `smiles` | `list[str]` | 必填 | 待预测分子 |
 | `names` | `list[str] \| null` | `null` | 可选名称 |
+| `library` | 字符串或 `null` | `null` | 指定要复用的表征库名（去掉 `.npy`） |
+| `targets` | 数组或 `null` | `null` | 与 `smiles` 等长的留出标签，允许字符串、数字与缺失值 |
+| `target_col` | 字符串或 `null` | `null` | 真实值列名，最长 128 字符。传入标签时默认使用 `target` |
+
+传入 `targets` 后，预测 CSV 会增加 `actual` 和 `residual`。回归任务的残差为预测值减真实值。分类任务中，预测正确记 0，错误记 1。缺少可比较的值时残差留空。
 
 ### `ScaffoldRequest` — `/api/scaffold`
 
@@ -160,7 +167,9 @@
 | --- | --- | --- | --- |
 | `library` | `str` | 必填 | 表征库名（`.npy` 的文件名去掉扩展名）；含 `/`、`\`、`..` 时 400 |
 | `query_smiles` | `str \| None` | `None` | 新分子查询：先用本机引擎编码（进入任务队列） |
-| `query_index` | `int \| None` | `None` | 库内查询：库 CSV 中的行号（0 起）；与 `query_smiles` 至少给一个 |
+| `query_index` | `int \| None` | `None` | 库内查询使用 CSV 行号（从 0 开始）。单条查询传 `query_index` 或 `query_smiles` |
+| `query_smiles_list` | 字符串数组或 `null` | `null` | 批量查询，优先于单条参数。默认最多 50 条，可通过 `ZAO_MAX_BATCH_SEARCH_QUERIES` 调整 |
+| `query_names` | 字符串数组或 `null` | `null` | 与批量查询逐行对应的名称。省略或长度不符时自动编号 |
 | `top_k` | `int` | `20` | `1–200` |
 | `min_score` | `float` | `-1.0` | `-1–1`，低于此余弦相似度的命中被截断 |
 | `exclude_self` | `bool` | `True` | 库内查询时排除查询分子自身 |
@@ -168,7 +177,9 @@
 | `num_conformers` / `batch_size` / `n_jobs` | `int` | `10` / `16` / `4` | 仅在编码新查询分子时使用 |
 | `save_csv` | `bool` | `True` | 写出 `outputs/search_<库>_<时间>.csv` |
 
-结果：`{library, library_size, query_label, query_svg, query_is_new, returned, top_score, hits: [{rank, index, name, smiles, score, svg}], output_csv_name}`。
+单条检索返回 `{library, library_size, query_label, query_svg, query_is_new, returned, top_score, hits: [{rank, index, name, smiles, score, svg}], output_csv_name}`。
+
+批量检索结果中 `batch` 为 `true`，`query_count` 是查询数，`queries` 包含各查询的命中结果，`returned` 为总命中数。
 
 ### `GET /api/cluster/members`
 
@@ -186,7 +197,7 @@
 | `max_molecules` | `int` | `4000` | `10–50000`，超过则按种子随机抽样 |
 | `render_svg` / `save_csv` | `bool` | `True` | 同上；挑选集只为前 24 个渲染结构 |
 
-结果：`{n_molecules, library_size, k, inertia, silhouette, clusters: [{id, size, share, mean_similarity, representative}], picked: [{…, cluster}], n_picked, pick_spread: {min_distance, mean_distance}, pca: {points: [{x, y, c, name}], explained_ratio}, output_csv_name}`。`silhouette` 在分子数 > 1,500 或簇数不足时为 `null`。
+结果：`{n_molecules, library_size, k, inertia, silhouette, clusters: [{id, size, share, mean_similarity, representative}], picked: [{…, cluster}], n_picked, pick_spread: {min_distance, mean_distance}, pca: {points: [{x, y, c, name, smiles, index, rep, pick}], explained_ratio}, output_csv_name}`。`silhouette` 在分子数 > 1,500 或簇数不足时为 `null`。
 
 ### `OpenFolderRequest` — `/api/open-folder`
 
@@ -201,7 +212,7 @@
 ```jsonc
 {
   "platform": "Windows",              // Windows / Darwin / Linux
-  "workbench_version": "0.9.0",       // Workbench 版本，区别于 windows.zao 所报告的 Python 包版本
+  "workbench_version": "0.10.0",       // Workbench 版本，区别于 windows.zao 所报告的 Python 包版本
   "gpu": { /* nvidia-smi 遥测，macOS 另外提供 apple_mps 可用状态 */ },
   "ram": { /* 平台相关的可用内存信息 */ },
   "hardware_profile": { /* tier、engine、batch_size、chunk_size、n_jobs 等推荐值 */ },
