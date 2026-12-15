@@ -9,7 +9,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from tests.test_studio_browser import analysis_fixture, draw_fixture
-from tests.test_wavelens_browser import BrowserCase, expect, sync_playwright
+from tests.test_wavelens_browser import BrowserCase
+
+try:
+    from playwright.sync_api import expect, sync_playwright
+except ImportError:
+    expect = None
+    sync_playwright = None
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
