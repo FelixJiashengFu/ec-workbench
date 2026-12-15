@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta
+      name="description"
+      content="ZAO WaveLens · Interactive molecular orbitals, spin-resolved energy levels, difference fields and molecular single points."
+    />
+    <title>WaveLens · ZAO 波函数分析</title>
+    <link rel="icon" href="./wavelens/mark.svg" />
+    <link rel="stylesheet" href="./wavelens/workbench.css" />
+    <script>
+      const options = new URLSearchParams(location.search);
+      const root = document.documentElement;
+      root.lang = options.get("lang") === "en" ? "en" : "zh-CN";
+      root.dataset.theme =
+        options.get("theme") || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light");
+      if (window !== parent) root.classList.add("embedded");
+    </script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <img src="./wavelens/mark.svg" width="42" height="42" alt="" />
+        <div>
+          <span class="eyebrow">ZAO WORKBENCH</span>
+          <h1>WaveLens<span class="tag" data-en="Wavefunctions">波函数分析</span></h1>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="back-studio" hidden data-en="Back to Studio">回分子工作室</button>
+        <button id="examples"><i data-icon="library"></i><span data-en="Examples">示例</span></button>
+        <button id="open" class="primary"><i data-icon="folder"></i><span data-en="Open files">打开文件</span></button>
+        <input
+          hidden
+          type="file"
+          id="files"
+          multiple
+          accept=".cube,.cub,.molden,.input,.mld,.fchk,.fch,.xyz,.json,.wfn,.wfx,.out,.log"
+        />
+        <button id="compute"><i data-icon="run"></i><span data-en="Calculate">新建计算</span></button>
+        <button id="export"><i data-icon="download"></i><span data-en="Export">导出</span></button>
+        <button id="help" aria-label="使用说明 / Guide" class="icon"><i data-icon="help"></i></button>
+        <button id="theme" aria-label="明暗主题 / Toggle theme" class="icon standalone">
+          <i data-icon="theme"></i>
+        </button>
+        <button id="lang" class="standalone" aria-label="English / 中文">EN</button>
+      </div>
+    </header>
+    <div id="notice" role="alert" hidden><span></span><button data-en="Dismiss">知道了</button></div>
+    <div id="job" role="status" hidden>
+      <i data-icon="cpu"></i><span></span><progress max="100" value="0"></progress
+      ><button id="cancel-job" data-en="Cancel job">取消计算</button>
+    </div>
+    <div id="batch-status" class="note" hidden></div>
+    <main>
+      <section class="ribbon" aria-label="当前体系 / System">
+        <div class="system">
+          <select id="system" aria-label="当前体系 / Active system"></select>
+          <span class="formula" id="formula"></span>
+          <span class="meta" id="method"></span>
+        </div>
+        <div class="actions">
+          <button id="send" class="quiet" hidden>
+            <i data-icon="send"></i><span data-en="Send to ZAO">送回 ZAO</span>
+          </button>
+          <button id="remove" class="icon quiet" aria-label="移除当前数据 / Remove active dataset">
+            <i data-icon="trash"></i>
+          </button>
+        </div>
+      </section>
+      <div class="workspace">
+        <section class="pane focal">
+          <div class="modes" role="group" aria-label="显示 / Display">
+            <button data-mode="single" aria-pressed="true">
+              <i data-icon="cube"></i><span data-en="3D field">三维等值面</span>
+            </button>
+            <button data-mode="split"><i data-icon="split"></i><span data-en="Compare">双窗对照</span></button>
+            <button data-mode="diff"><i data-icon="delta"></i><span data-en="Difference">差分场</span></button>
+            <button data-mode="slice"><i data-icon="slice"></i><span data-en="Slice">二维切片</span></button>
+            <button data-mode="map"><i data-icon="map"></i><span data-en="Map">表面映射</span></button>
+          </div>
+          <div class="stage" id="stage">
+            <div id="models">
+              <div class="viewport">
+                <div id="canvas-a" class="model" role="img" aria-label="三维视图 A / 3D view A" tabindex="0"></div>
+                <div class="caption" id="caption-a"></div>
+              </div>
+              <div class="viewport" hidden>
+                <div id="canvas-b" class="model" role="img" aria-label="三维视图 B / 3D view B" tabindex="0"></div>
+                <div class="caption" id="caption-b"></div>
+              </div>
+            </div>
+            <div id="slice-view" hidden>
+              <canvas
+                id="slice"
+                tabindex="0"
+                aria-label="场切片，方向键移动探针 / Field slice, use arrow keys to probe"
+              ></canvas>
+              <output id="probe"></output>
+            </div>
+            <div class="viewtools">
+              <button id="fit" aria-label="重置视角 / Reset view"><i data-icon="fit"></i></button>
+              <button id="rotate" aria-label="旋转 / Spin" aria-pressed="false"><i data-icon="rotate"></i></button>
+              <button id="background" aria-label="切换背景 / Contrast"><i data-icon="contrast"></i></button>
+              <button id="snapshot" aria-label="下载 PNG / Save PNG"><i data-icon="camera"></i></button>
+              <button id="expand" aria-label="放大视图 / Expand"><i data-icon="expand"></i></button>
+            </div>
+            <span class="stage-message" id="busy" role="status" data-en="Loading wavefunction…">正在载入波函数…</span>
+            <span class="stage-message" id="stage-note" role="status" hidden></span>
+            <div class="stage-footer">
+              <div id="legend"></div>
+              <span id="grid-info"></span>
+            </div>
+          </div>
+          <div class="controls">
+            <div class="fields" id="fields">
+              <label
+                ><b>A</b
+                ><select id="field-a" aria-label="场 A / Field A"></select
+              ></label>
+              <button class="icon" id="swap" aria-label="交换 A 和 B / Swap"><i data-icon="swap"></i></button>
+              <label id="b-ref"
+                ><b>B</b
+                ><select id="system-b" aria-label="体系 B / System B"></select
+                ><select id="field-b" aria-label="场 B / Field B"></select
+              ></label>
+            </div>
+            <div id="diff-options" class="inline" hidden>
+              <select id="operation" aria-label="差分算法 / Operation">
+                <option value="squared" data-en="Orbital redistribution  |B|² − |A|²">轨道密度重排 |B|² − |A|²</option>
+                <option value="raw" data-en="Field difference  B − A">场相减 B − A</option>
+              </select>
+              <label id="align-label"
+                ><input type="checkbox" id="align" /><span data-en="Align MO sign">对齐轨道相位</span></label
+              >
+              <label
+                ><input type="checkbox" id="interpolate" /><span data-en="Resample B on A">插值 B 到 A</span></label
+              >
+            </div>
+            <div class="inline" id="slice-options" hidden>
+              <select id="plane" aria-label="平面 / Plane">
+                <option>XY</option>
+                <option>XZ</option>
+                <option>YZ</option>
+              </select>
+              <label class="grow"
+                ><span data-en="Layer">切片层</span><input type="range" min="0" id="layer" value="0" /><output
+                  id="layer-value"
+                ></output
+              ></label>
+              <button id="slice-csv" data-en="Slice CSV">切片 CSV</button>
+            </div>
+            <div class="inline" id="map-options" hidden>
+              <span data-en="Map B onto surface A · scale ±">把 B 映射到 A 表面 · 色标 ±</span>
+              <input id="map-limit" type="number" step="any" value="0.04" min="0" aria-label="色标 / Scale" />
+            </div>
+            <div class="inline" id="iso-options">
+              <label class="grow"
+                ><span data-en="Isovalue">等值</span
+                ><input type="range" id="iso" min="-4" max="0" step=".01" value="-1.35"
+              /></label>
+              <input type="number" id="iso-value" aria-label="等值数值 / Isovalue" min="0" step="any" value=".045" />
+              <label class="grow"
+                ><span data-en="Opacity">不透明度</span
+                ><input type="range" id="opacity" min="10" max="100" value="78" /><output id="opacity-value"
+                  >78%</output
+                ></label
+              >
+            </div>
+            <div id="analysis-note" class="note" role="status" hidden></div>
+            <div id="reads" class="reads"></div>
+            <div class="inline sub">
+              <label id="resolution-label"
+                ><span data-en="Grid">网格</span
+                ><select id="resolution">
+                  <option value="40" data-en="Quick · 40">预览 · 40</option>
+                  <option value="64" selected data-en="Standard · 64">标准 · 64</option>
+                  <option value="96" data-en="Fine · 96">精细 · 96</option>
+                  <option value="128" data-en="High · 128">高清 · 128</option>
+                </select></label
+              >
+              <select id="style" aria-label="结构样式 / Molecular style">
+                <option value="ball" data-en="Ball & stick">球棍模型</option>
+                <option value="stick" data-en="Sticks">棍状模型</option>
+                <option value="hidden" data-en="Surface only">只看等值面</option>
+                <option value="atoms" data-en="Structure only">只看结构</option>
+              </select>
+              <label id="wire-label"><input type="checkbox" id="wire" /><span data-en="Wireframe">线框</span></label>
+              <button id="measure" class="quiet" aria-expanded="false">
+                <i data-icon="ruler"></i><span data-en="Measure">测量</span>
+              </button>
+            </div>
+            <div id="measurements" class="inline" hidden></div>
+          </div>
+        </section>
+        <aside class="pane inspector">
+          <div class="tabs" role="group" aria-label="数据 / Inspector">
+            <button data-panel="levels" aria-pressed="true" data-en="Orbitals">轨道能级</button>
+            <button data-panel="charges" data-en="Population">电荷与键级</button>
+            <button data-panel="summary" data-en="Details">体系信息</button>
+          </div>
+          <section id="levels">
+            <div class="titlebar">
+              <h2 data-en="Frontier orbitals">前线轨道</h2>
+              <select id="spin" aria-label="自旋 / Spin">
+                <option value="α">α · Alpha</option>
+                <option value="β">β · Beta</option>
+              </select>
+            </div>
+            <div id="gap"></div>
+            <div id="energy-list"></div>
+            <div class="inline list-controls">
+              <button id="all-levels" class="quiet"></button>
+              <label
+                ><span data-en="Set">选择</span
+                ><select id="assign" aria-label="赋值 / Assign">
+                  <option>A</option>
+                  <option>B</option>
+                </select></label
+              >
+            </div>
+            <div id="dos-block">
+              <div class="titlebar">
+                <h2 data-en="Density of states">态密度</h2>
+                <label
+                  >σ
+                  <select id="sigma" aria-label="DOS σ">
+                    <option>0.15</option>
+                    <option selected>0.3</option>
+                    <option>0.5</option>
+                    <option>0.8</option>
+                  </select>
+                  eV</label
+                >
+              </div>
+              <div id="dos"></div>
+            </div>
+          </section>
+          <section id="charges" hidden></section>
+          <section id="summary" hidden></section>
+        </aside>
+      </div>
+      <section class="pane ledger">
+        <div class="titlebar">
+          <h2><span data-en="Comparison table">体系对照表</span> <span id="total"></span></h2>
+          <div class="actions">
+            <button id="batch-send" hidden data-en="Send targets to ZAO">传给 ZAO 建模</button
+            ><button id="csv"><i data-icon="download"></i><span data-en="Export CSV">导出 CSV</span></button>
+          </div>
+        </div>
+        <div class="scroll"><table id="ledger"></table></div>
+        <p
+          class="fine"
+          data-en="Compare matching methods and spin channels. The orbital energy gap is not an optical excitation energy."
+        >
+          请用一致的方法、基组和自旋通道对照。轨道能隙不等同于光学激发能。
+        </p>
+      </section>
+    </main>
+    <footer>
+      <span id="privacy"></span
+      ><span
+        ><a href="./wavelens/NOTICE.txt" target="_blank" rel="noopener" data-en="Credits">来源与许可</a> ·
+        <a
+          href="https://github.com/FelixJiashengFu/zao-workbench/blob/main/docs/WAVELENS.md"
+          target="_blank"
+          rel="noopener noreferrer"
+          >ZAO Workbench ↗</a
+        ></span
+      >
+    </footer>
+    <dialog id="dialog" aria-labelledby="dialog-title">
+      <div class="titlebar">
+        <h2 id="dialog-title"></h2>
+        <button class="icon" id="dismiss" aria-label="关闭 / Close"><i data-icon="close"></i></button>
+      </div>
+      <div id="dialog-body"></div>
+    </dialog>
+    <script type="module" src="./wavelens/start.mjs"></script>
+  </body>
+</html>

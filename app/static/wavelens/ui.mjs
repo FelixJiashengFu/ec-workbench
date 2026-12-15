@@ -1,0 +1,158 @@
+export const $ = (id) => document.getElementById(id);
+export const all = (sel) => [...document.querySelectorAll(sel)];
+export const en = () => document.documentElement.lang === "en";
+export const t = (zh, eng) => (en() ? eng : zh);
+export const fmt = (x, n = 3) => (Number.isFinite(x) ? (Math.abs(x) < 0.5 * 10 ** -n ? 0 : x).toFixed(n) : "—");
+export const short = (x) =>
+    !Number.isFinite(x)
+        ? "—"
+        : (Math.abs(x) < 0.001 && x !== 0) || Math.abs(x) >= 10000
+          ? x.toExponential(3)
+          : fmt(x, 4);
+export const embedded = typeof window !== "undefined" && window !== parent;
+export const local =
+    typeof location !== "undefined" &&
+    location.pathname === "/static/wavelens.html" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+export const theme = () => document.documentElement.dataset.theme;
+export const emit = (data) => {
+    if (embedded && local) parent.postMessage(data, location.origin);
+};
+
+export function node(tag, text, cls) {
+    const el = document.createElement(tag);
+    if (text != null) el.textContent = text;
+    if (cls) el.className = cls;
+    return el;
+}
+export function add(el, ...children) {
+    el.append(...children);
+    return el;
+}
+export function button(text, fn, cls = "") {
+    const btn = node("button", text, cls);
+    btn.type = "button";
+    btn.onclick = fn;
+    return btn;
+}
+export function choose(el, options, value) {
+    el.replaceChildren(...options.map(([key, label]) => new Option(label, String(key))));
+    if (value != null && options.some(([key]) => String(value) === String(key))) el.value = String(value);
+}
+export function notice(text = "") {
+    $("notice").hidden = !text;
+    $("notice").firstElementChild.textContent = text;
+}
+export function modal(title) {
+    $("dialog-title").textContent = title;
+    $("dialog-body").replaceChildren();
+    if (!$("dialog").open) $("dialog").showModal();
+    return $("dialog-body");
+}
+export function download(name, content, type = "text/plain;charset=utf-8") {
+    const a = node("a");
+    a.download = name.replace(/[^a-z0-9\u3400-\u9fff._-]/gi, "_");
+    a.href = URL.createObjectURL(content instanceof Blob ? content : new Blob([content], { type }));
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 20000);
+}
+export function csv(name, rows) {
+    const cell = (x) => {
+        let value = String(x ?? "");
+        if (typeof x === "string" && /^\s*[-+=@\t\r]/.test(x)) value = "'" + value;
+        return '"' + value.replaceAll('"', '""') + '"';
+    };
+    download(
+        name,
+        "\ufeff" + rows.map((row) => row.map(cell).join(",")).join("\r\n") + "\r\n",
+        "text/csv;charset=utf-8",
+    );
+}
+export async function api(path, body) {
+    if (!local) throw Error("Desktop only · 仅限本机工作台");
+    const r = await fetch("/api/" + path, {
+        method: body ? "POST" : "GET",
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+        cache: "no-store",
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw Error(typeof data.detail === "string" ? data.detail : data.detail?.[0]?.msg || "HTTP " + r.status);
+    return data;
+}
+export async function digest(blob) {
+    if (!crypto.subtle) return null;
+    const array = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    return [...new Uint8Array(array)].map((n) => n.toString(16).padStart(2, "0")).join("");
+}
+
+const icons = {
+    library: "M4 3v18m5-18v18m4-17 5-1 3 17-5 1z",
+    folder: "M3 18V5h6l2 3h10v3M2 20h17l3-8H5z",
+    run: "M7 4 20 12 7 20z",
+    download: "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
+    help: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3v.1",
+    theme: "M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z",
+    cpu: "M5 5h14v14H5zM8 2v3m8-3v3M8 19v3m8-3v3M2 8h3m-3 8h3m14 0h3m-3-8h3",
+    send: "M3 3 22 12 3 21 7 12zM7 12h15",
+    trash: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
+    cube: "m12 2 9 5v10l-9 5-9-5V7Zm0 10L3 7m9 5 9-5m-9 5v10",
+    split: "M3 4h18v16H3zM12 4v16",
+    delta: "M12 3 2 20h20z",
+    slice: "m12 4 10 5-10 5L2 9Zm-10 9 10 5 10-5m-20 4 10 5 10-5",
+    map: "m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3ZM9 3v15m6-12v15",
+    fit: "M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M8 12h8m-4-4v8",
+    rotate: "M4 11a8 8 0 1 1 2 7M4 4v7h7",
+    contrast: "M12 2a10 10 0 0 0 0 20Zm0 0a10 10 0 1 1 0 20m2-15v10m3-8v6",
+    camera: "M3 7h4l2-3h6l2 3h4v13H3zM16 13a4 4 0 1 0-8 0 4 4 0 0 0 8 0",
+    expand: "M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6",
+    swap: "M3 8h17l-4-4M21 16H4l4 4",
+    ruler: "m3 16 13-13 5 5-13 13ZM7 12l2 2m1-5 3 3m0-6 2 2",
+    close: "m5 5 14 14M19 5 5 19",
+};
+export function initStatic() {
+    for (const el of all("i[data-icon]")) {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        const path = document.createElementNS(svg.namespaceURI, "path");
+        for (const [key, value] of Object.entries({
+            width: 16,
+            height: 16,
+            viewBox: "0 0 24 24",
+            stroke: "currentColor",
+            "stroke-width": 1.8,
+            "stroke-linejoin": "round",
+            "stroke-linecap": "round",
+            fill: "none",
+            "aria-hidden": "true",
+        }))
+            svg.setAttribute(key, value);
+        path.setAttribute("d", icons[el.dataset.icon]);
+        svg.append(path);
+        el.replaceWith(svg);
+    }
+    $("notice").lastElementChild.onclick = () => notice();
+    $("dismiss").onclick = () => $("dialog").close();
+}
+export function translate() {
+    for (const el of all("[data-en]")) {
+        el.dataset.zh ||= el.textContent;
+        el.textContent = t(el.dataset.zh, el.dataset.en);
+    }
+    for (const el of all("button[aria-label]")) {
+        const [zh, eng] = el.getAttribute("aria-label").split(" / ");
+        el.title = t(zh, eng || zh);
+    }
+    $("lang").textContent = t("EN", "中文");
+    $("lang").setAttribute("aria-label", t("EN · Switch to English", "中文 · 切换为中文"));
+    $("lang").title = $("lang").getAttribute("aria-label");
+    $("privacy").textContent = local
+        ? t(
+              "导入文件只在浏览器解析。本机计算会写入 ZAO 任务历史。",
+              "Imported files stay in the browser. Local calculations enter ZAO history.",
+          )
+        : t(
+              "浏览器本地分析 · 文件不会上传。刷新前请导出所需结果。",
+              "Browser analysis · No file uploads. Export before reloading.",
+          );
+    document.title = t("WaveLens · ZAO 波函数分析", "WaveLens · ZAO Workbench");
+}

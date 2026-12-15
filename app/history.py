@@ -126,6 +126,7 @@ KIND_LABELS = {
     "cluster": "聚类与挑选",
     "egmof_generate": "MOF 生成",
     "egmof_cif": "CIF 构建",
+    "quantum": "波函数分析",
 }
 
 

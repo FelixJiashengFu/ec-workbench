@@ -1,0 +1,685 @@
+import {
+    $,
+    all,
+    t,
+    en,
+    node,
+    button,
+    add,
+    choose,
+    notice,
+    modal,
+    emit,
+    local,
+    embedded,
+    fmt,
+    short,
+    theme,
+    translate,
+    initStatic,
+} from "./ui.mjs";
+import { frontier, EV, check } from "./model.mjs";
+import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
+import { display, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
+import { slice, initSlice } from "./slice.mjs";
+import { dialogs } from "./dialogs.mjs";
+import { calculation } from "./calculate.mjs";
+
+initStatic();
+translate();
+let worker,
+    seq = 0,
+    mode = "single",
+    frame = null,
+    turn = 0,
+    iso = null,
+    rendering = false,
+    rerun = false,
+    loading = 0;
+const pending = new Map(),
+    items = new Map();
+const entries = () => [...items.values()];
+const active = () => items.get($("system").value);
+const other = () => items.get($("system-b").value);
+const multi = () => ["split", "diff", "map"].includes(mode);
+const fieldEl = (suffix) => $(suffix ? "field-b" : "field-a");
+const fieldName = (i) => fieldEl(i).selectedOptions[0]?.textContent || "";
+const nameStem = () => "ZAO-" + title(active()) + "-" + mode + "-" + fieldName(0);
+function rpc(op, payload) {
+    const id = ++seq;
+    if (!worker) {
+        worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
+        worker.onmessage = ({ data }) => {
+            if (data.ratio != null) return;
+            const ticket = pending.get(data.id);
+            pending.delete(data.id);
+            if (data.error) ticket?.reject(new Error(data.error));
+            else ticket?.resolve(data.value);
+        };
+        worker.onerror = () => {
+            for (const { reject } of pending.values())
+                reject(
+                    Error(t("分析线程停止，请刷新后重新打开。", "Worker stopped. Reload and open your files again.")),
+                );
+            pending.clear();
+        };
+    }
+    return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        worker.postMessage({ ...payload, id, op });
+    });
+}
+
+function available(m) {
+    return !!(m?.grid || m?.hasBasis);
+}
+function fieldOptions(m) {
+    if (!m) return [];
+    if (m.grid) return m.grid.channels.map((c, i) => [i, c]);
+    if (!m.hasBasis) return [];
+    const options = m.mos.map((mo) => [mo.index, mo.label + "  ·  " + mo.number]);
+    if (m.hasEsp) options.unshift(["esp", t("静电势 ESP", "ESP")]);
+    if (m.complete) options.unshift(["rho", t("电子密度 ρ", "Density ρ")]);
+    if (m.unrestricted && m.complete) options.unshift(["spin", t("自旋密度", "Spin density")]);
+    return options;
+}
+function defaultKey(m, idx = 0, spin = "α") {
+    if (!m) return null;
+    if (m.grid) return idx && m.grid.channels.length > 1 ? 1 : 0;
+    const f = frontier(m.mos, spin);
+    return (idx ? f.l || f.h : f.h || f.l)?.index ?? 0;
+}
+function fillFields(reset = false) {
+    const m = active();
+    if (!m) return;
+    const options = entries()
+        .filter(available)
+        .map((x) => [x.id, title(x)]);
+    const b = reset
+        ? (m.grid?.channels.length === 1 ? options.find(([id]) => id !== m.id)?.[0] : null) || m.id
+        : $("system-b").value;
+    choose($("system-b"), options, b);
+    choose($("field-a"), fieldOptions(m), reset ? defaultKey(m) : $("field-a").value);
+    choose(
+        $("field-b"),
+        fieldOptions(other()),
+        reset ? defaultKey(other(), other() === m ? 1 : 0) : $("field-b").value,
+    );
+    if (!available(m)) mode = "single";
+}
+function setControls() {
+    const m = active(),
+        b = other();
+    if (!m) return;
+    const grid = available(m);
+    const hasB = grid && b && available(b);
+    const planar = mode === "slice";
+    $("formula").textContent = formulaLabel(m);
+    $("method").textContent = [method(m), m.meta.program || "", m.meta.multiplicity ? "M = " + m.meta.multiplicity : ""]
+        .filter(Boolean)
+        .join(" · ");
+    for (const el of all("[data-mode]")) {
+        el.setAttribute("aria-pressed", String(el.dataset.mode === mode));
+        el.disabled = el.dataset.mode !== "single" && (!grid || (el.dataset.mode !== "slice" && !hasB));
+    }
+    const compare = multi();
+    $("stage").classList.toggle("split", mode === "split");
+    $("models").hidden = planar;
+    $("canvas-b").parentElement.hidden = mode !== "split";
+    $("slice-view").hidden = !planar;
+    $("slice-options").hidden = !planar;
+    $("diff-options").hidden = mode !== "diff";
+    $("map-options").hidden = mode !== "map";
+    $("align-label").hidden = $("operation").value !== "raw";
+    $("iso-options").hidden = planar || !grid;
+    $("resolution-label").hidden =
+        !grid || ((m.grid || $("field-a").value === "esp") && (!compare || b?.grid || $("field-b").value === "esp"));
+    $("wire-label").hidden = !grid || planar;
+    $("fields").hidden = !grid;
+    $("b-ref").hidden = $("swap").hidden = !compare;
+    $("assign").disabled = !compare;
+    if (!compare) $("assign").value = "A";
+    for (const key of ["measure", "rotate", "style", "fit", "background"]) $(key).hidden = planar;
+    if (planar) $("measurements").hidden = true;
+    $("remove").disabled = items.size < 2;
+    $("style").querySelector('[value="hidden"]').disabled = !grid;
+    if (!grid && $("style").value === "hidden") $("style").value = "ball";
+    inspect(m, selectOrbital);
+}
+
+function selectOrbital(mo, where) {
+    if (where === "b") {
+        $("system-b").value = active().id;
+        choose($("field-b"), fieldOptions(active()), mo.index);
+    } else $("field-a").value = String(mo.index);
+    schedule(true);
+}
+function activate(m, spin = "α", keepMode = false) {
+    choose(
+        $("system"),
+        entries().map((x) => [x.id, title(x)]),
+        m.id,
+    );
+    if (!keepMode) mode = "single";
+    $("align").checked = $("interpolate").checked = false;
+    $("style").value = "ball";
+    $("operation").value = m.grid ? "raw" : "squared";
+    fillFields(true);
+    inspect(m, selectOrbital, true);
+    if (spin !== "α") {
+        $("spin").value = spin;
+        $("field-a").value = String(defaultKey(m, 0, spin));
+        $("field-b").value = String(defaultKey(m, 1, spin));
+    }
+    ledger(entries(), m, activate);
+    schedule(true);
+}
+async function load(blob, name, sample = null, select = true) {
+    loading++;
+    $("busy").hidden = false;
+    $("busy").textContent = t("正在解析…", "Reading…");
+    const key = "m" + ++seq;
+    try {
+        const info = await rpc("load", { blob, name, key });
+        const m = { ...info, id: key, blob, sample };
+        items.set(key, m);
+        if (select) activate(m);
+        return m;
+    } finally {
+        if (!--loading && !rendering) $("busy").hidden = true;
+    }
+}
+async function openFiles(files) {
+    if (!files.length) return;
+    notice();
+    const errors = [],
+        added = [];
+    for (const file of files) {
+        try {
+            added.push(await load(file, file.name, null, false));
+        } catch (e) {
+            errors.push(file.name + " · " + e.message);
+        }
+    }
+    if (added.length) {
+        activate(added[0]);
+        if (added.length > 1 && available(added[0]) && available(added[1])) {
+            $("system-b").value = added[1].id;
+            choose($("field-b"), fieldOptions(added[1]), defaultKey(added[1]));
+            mode = "split";
+            schedule(true);
+        }
+    }
+    if (errors.length) notice(errors.join("\n"));
+}
+async function sample(key, select = true) {
+    const found = entries().find((x) => x.sample === key);
+    if (found) {
+        if (select) activate(found);
+        return found;
+    }
+    const response = await fetch(new URL("./samples/" + key + ".json", import.meta.url));
+    check(response.ok, t("示例载入失败。", "Could not load example."));
+    return load(await response.blob(), key + ".json", key, select);
+}
+function examples() {
+    const body = modal(t("打开已计算的体系", "Open a calculated system"));
+    body.append(
+        node(
+            "p",
+            t(
+                "PySCF · PBE0/6-31G(d) 单点计算。示范坐标，未经结构优化。",
+                "PySCF · PBE0/6-31G(d) single points on illustrative, unoptimized geometries.",
+            ),
+        ),
+    );
+    const list = node("div", null, "rows");
+    for (const [key, names] of Object.entries(samples)) {
+        const choice = button(
+            t(...names),
+            async () => {
+                $("dialog").close();
+                notice();
+                try {
+                    await sample(key);
+                } catch (e) {
+                    notice(e.message);
+                }
+            },
+            active()?.sample === key ? "current" : "",
+        );
+        list.append(add(choice, node("small", names[2] + "   /   " + (key === "oxygen" ? "UKS" : "RKS"))));
+    }
+    body.append(
+        list,
+        button(
+            t("全部加入对照表", "Load all for comparison"),
+            async () => {
+                $("dialog").close();
+                try {
+                    for (const k of Object.keys(samples)) await sample(k, false);
+                    activate(active() || entries()[0]);
+                } catch (e) {
+                    notice(e.message);
+                }
+            },
+            "primary",
+        ),
+    );
+}
+function label(i = 0) {
+    const m = i ? other() : active();
+    const selected = m.mos[+fieldEl(i).value];
+    return {
+        heading: available(m) ? fieldName(i) : title(m),
+        sub: selected ? fmt(selected.energy * EV, 4) + " eV   ·   " + t("占据 ", "occ. ") + selected.occ : method(m),
+    };
+}
+function caption() {
+    for (const i of [0, 1]) {
+        if (i && mode !== "split") continue;
+        const el = $(i ? "caption-b" : "caption-a"),
+            { heading, sub } = label(i);
+        let main = (mode === "split" ? (i ? "B   /   " : "A   /   ") : "") + heading;
+        let small = sub;
+        if (mode === "diff") {
+            main =
+                $("operation").value === "squared"
+                    ? "|B|² − |A|²"
+                    : frame?.comparison?.sign === -1
+                      ? "−B − A"
+                      : "B − A";
+            small = fieldName(0) + "  →  " + fieldName(1);
+        } else if (mode === "map") small = t("着色 · ", "Color · ") + fieldName(1);
+        el.replaceChildren(node("span", main), node("small", small));
+    }
+    const legend = $("legend");
+    legend.replaceChildren();
+    if (!frame?.grids.length || ($("style").value === "atoms" && mode !== "slice")) return;
+    const grid = frame.grids[0];
+    if (mode === "map") {
+        legend.append(
+            node("span", "−" + $("map-limit").value),
+            node("div", null, "scale"),
+            node("span", "+" + $("map-limit").value),
+        );
+        legend.children[1].style.background = "linear-gradient(90deg,#2b5ed6,#fff,#dd3720)";
+    } else
+        for (const sign of [1, -1]) {
+            if (sign < 0 && frame.summaries.every((s) => s.min >= 0)) continue;
+            const dot = node("b");
+            dot.style.background = sign > 0 ? PLUS : MINUS;
+            const value = mode === "slice" ? "" : String(frame.iso);
+            legend.append(add(node("span"), dot, document.createTextNode((sign > 0 ? "+" : "−") + value)));
+        }
+    $("grid-info").textContent =
+        mode === "map" && $("field-b").value === "esp"
+            ? "±" + fmt(+$("map-limit").value * 627.509474, 2) + " kcal/mol · a.u."
+            : grid.dims.join(" × ") + "   ·   " + t("网格", "grid");
+}
+
+function readings() {
+    const m = active(),
+        box = $("reads"),
+        notes = [];
+    box.replaceChildren();
+    box.hidden = !frame.grids.length;
+    function read(name, val) {
+        box.append(add(node("div"), node("span", name), node("strong", val)));
+    }
+    const s = frame.summaries[0],
+        meshes = frame.meshes.flat(),
+        pair = frame.comparison;
+    if (m.warning) notes.push(m.warning);
+    if (s) {
+        const kind = frame.grids[0].kind;
+        if (mode === "diff") {
+            read("∫ Δ dV", short(s.integral));
+            read(t("正区积分", "Positive"), short(s.positive));
+            read(t("负区积分", "Negative"), short(s.negative));
+            read(t("质心间距", "Centroid Δ"), s.separation == null ? "—" : fmt(s.separation) + " Å");
+            if (kind === "transfer")
+                notes.push(
+                    t(
+                        "单轨道密度相减，仅表示重排趋势，不是激发态差分密度。",
+                        "One-orbital density difference only. This does not model an excited state.",
+                    ),
+                );
+            if (pair.resampled) notes.push(t("已把 B 三线性插值到 A 的网格。", "B interpolated on A's lattice."));
+            if (m !== other())
+                notes.push(
+                    t(
+                        "请核对相同坐标系和场单位。未自动旋转或平移。",
+                        "Check field units and coordinate frames. No alignment or translation was applied.",
+                    ),
+                );
+        } else if (mode === "map") {
+            let min = Infinity,
+                max = -Infinity;
+            for (const mesh of meshes)
+                for (const v of mesh.colors) {
+                    min = Math.min(v, min);
+                    max = Math.max(v, max);
+                }
+            const esp = $("field-b").value === "esp";
+            const unit = esp ? " / a.u." : "";
+            read("min B" + unit, short(min));
+            read("max B" + unit, short(max));
+            if (esp) {
+                read("min / kcal·mol⁻¹", fmt(min * 627.509474, 2));
+                read("max / kcal·mol⁻¹", fmt(max * 627.509474, 2));
+            }
+        } else if (mode === "split") {
+            read("∫ A² dV", short(s.norm2));
+            read("∫ B² dV", short(frame.summaries[1].norm2));
+            if (pair) {
+                read(t("归一重叠", "Overlap"), short(pair.cosine));
+                read(t("绝对重叠", "|A| · |B|"), short(pair.absolute));
+            } else {
+                read("max A", short(s.max));
+                read("max B", short(frame.summaries[1].max));
+            }
+        } else {
+            if (kind === "mo") read("∫ |ψ|² dV", short(s.norm2));
+            else read(kind === "rho" ? "∫ ρ dV" : "∫ f dV", short(s.integral));
+            if (mode === "slice") {
+                read("min f", short(s.min));
+                read("max f", short(s.max));
+                read(t("体素数", "Samples"), frame.grids[0].values.length.toLocaleString());
+            } else {
+                const closed = meshes.length && meshes.every((x) => x.volume != null);
+                read(
+                    t("面积", "Area"),
+                    meshes.length
+                        ? fmt(
+                              meshes.reduce((v, x) => v + x.area, 0),
+                              2,
+                          ) + " Å²"
+                        : "—",
+                );
+                read(
+                    t("封闭体积", "Enclosed"),
+                    closed
+                        ? fmt(
+                              meshes.reduce((v, x) => v + x.volume, 0),
+                              2,
+                          ) + " Å³"
+                        : "—",
+                );
+                read(t("三角面", "Triangles"), meshes.reduce((v, x) => v + x.faces.length / 3, 0).toLocaleString());
+            }
+            if (kind === "rho" && Math.abs(s.integral - m.meta.electrons) > 0.05)
+                notes.push(
+                    t(
+                        "网格积分与占据电子数相差超过 0.05 e。核附近需要更密的网格。",
+                        "Integral differs by >0.05 e from occupations. Cores require a finer grid.",
+                    ),
+                );
+            if (kind === "mo" && Math.abs(s.norm2 - 1) > 0.03)
+                notes.push(
+                    t(
+                        "轨道网格范数偏离 1，请复核网格和系数约定。",
+                        "Orbital norm differs from 1. Review extent, grid and coefficient convention.",
+                    ),
+                );
+        }
+        if (meshes.some((x) => x.clipped))
+            notes.push(t("等值面在网格边界处截断，未报告体积。", "Surface clipped at boundary. Volume suppressed."));
+        if (mode !== "slice" && frame.meshes.some((ms) => !ms.length))
+            notes.push(
+                t(
+                    "当前等值没有交点，请减小等值或检查数据范围。",
+                    "No crossings at this isovalue. Check the range or lower the threshold.",
+                ),
+            );
+    }
+    $("analysis-note").hidden = !notes.length;
+    $("analysis-note").textContent = notes.join(" ");
+}
+async function repaint(reset = false) {
+    if (!frame || !active()) return;
+    $("stage-note").hidden = true;
+    caption();
+    readings();
+    if (mode === "slice") {
+        clearModels();
+        slice(frame.grids[0], false);
+        return;
+    }
+    try {
+        await display({ items: mode === "split" ? [active(), other()] : [active()], meshes: frame.meshes }, reset);
+    } catch (e) {
+        clearModels();
+        $("stage-note").hidden = false;
+        $("stage-note").textContent = t(
+            "三维预览不可用，请启用 WebGL，或使用切片与数据导出。",
+            "3D preview unavailable. Enable WebGL or use slices and data export.",
+        );
+        console.warn("WaveLens WebGL", e);
+    }
+}
+
+async function render() {
+    if (rendering) {
+        rerun = true;
+        return;
+    }
+    const m = active(),
+        ticket = turn;
+    if (!m) return;
+    rendering = true;
+    const req = {
+        a: { id: m.id, key: $("field-a").value },
+        b: { id: other()?.id, key: $("field-b").value },
+        mode,
+        iso,
+        resolution: +$("resolution").value,
+        interpolate: $("interpolate").checked,
+        align: $("align").checked,
+        squared: $("operation").value === "squared",
+    };
+    try {
+        const output = available(m) ? await rpc("render", req) : { meshes: [[]], summaries: [], grids: [] };
+        if (ticket !== turn) return;
+        frame = { ...output, req };
+        if (frame.iso) {
+            iso = frame.iso;
+            $("iso-value").value = iso;
+            $("iso").value = Math.log10(iso);
+        }
+        await repaint();
+    } catch (e) {
+        if (ticket !== turn) return;
+        frame = null;
+        clearModels();
+        $("reads").replaceChildren();
+        $("legend").replaceChildren();
+        $("analysis-note").hidden = true;
+        $("stage-note").hidden = false;
+        $("stage-note").textContent = e.message;
+        $("grid-info").textContent = "";
+        $("caption-a").replaceChildren();
+        $("caption-b").replaceChildren();
+    } finally {
+        rendering = false;
+        if (rerun) {
+            rerun = false;
+            render();
+        } else {
+            $("busy").hidden = !loading;
+            $("snapshot").disabled = !frame;
+            $("export").disabled = false;
+        }
+    }
+}
+function schedule(auto = false) {
+    if (auto) iso = null;
+    turn++;
+    setControls();
+    $("busy").hidden = false;
+    $("busy").textContent = t("计算网格中…", "Evaluating…");
+    $("stage-note").hidden = true;
+    $("export").disabled = $("snapshot").disabled = true;
+    render();
+}
+
+async function renderFile(type) {
+    check(frame && !rendering, t("等待计算完成", "Wait for calculation"));
+    const label = title(active()) + " " + $("caption-a").textContent;
+    return rpc(type, { renderId: frame.id, label });
+}
+function setLanguage(lang) {
+    document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+    translate();
+    if (!active()) return;
+    choose(
+        $("system"),
+        entries().map((x) => [x.id, title(x)]),
+        active().id,
+    );
+    fillFields();
+    setControls();
+    ledger(entries(), active(), activate);
+    if (!rendering) repaint();
+}
+function bind() {
+    initSlice();
+    initViewer(() => {
+        if (!rendering) repaint();
+    });
+    const ui = dialogs({ active, other, entries, renderFile, label, nameStem, frame: () => frame });
+    $("export").onclick = ui.exportMenu;
+    $("help").onclick = ui.help;
+    $("send").onclick = ui.send;
+    $("batch-send").onclick = ui.targets;
+    $("snapshot").onclick = () => savePicture(nameStem()).catch((e) => notice(e.message));
+    $("open").onclick = () => $("files").click();
+    $("files").onchange = (e) => {
+        openFiles([...e.target.files]);
+        e.target.value = "";
+    };
+    for (const type of ["dragenter", "dragover", "dragleave", "drop"])
+        window.addEventListener(type, (e) => {
+            e.preventDefault();
+            if (!e.dataTransfer?.types.includes("Files")) return;
+            document.body.classList.toggle("drag", ["dragover", "dragenter"].includes(type));
+            if (type === "drop") openFiles([...e.dataTransfer.files]);
+        });
+    $("examples").onclick = examples;
+    $("system").onchange = () => activate(active());
+    $("system-b").onchange = () => {
+        choose($("field-b"), fieldOptions(other()), defaultKey(other(), active() === other() ? 1 : 0));
+        schedule(true);
+    };
+    $("remove").onclick = async () => {
+        if (!active() || items.size < 2) return;
+        const m = active();
+        items.delete(m.id);
+        rpc("remove", { key: m.id }).catch((e) => notice(e.message));
+        activate(entries()[0]);
+    };
+    $("swap").onclick = () => {
+        const a = active(),
+            b = other(),
+            ka = $("field-a").value,
+            kb = $("field-b").value;
+        $("system").value = b.id;
+        $("system-b").value = a.id;
+        choose($("field-a"), fieldOptions(b), kb);
+        choose($("field-b"), fieldOptions(a), ka);
+        inspect(b, selectOrbital, true);
+        ledger(entries(), b, activate);
+        schedule(true);
+    };
+    for (const el of all("[data-mode]"))
+        el.onclick = () => {
+            const was = mode;
+            mode = el.dataset.mode;
+            if (mode === "map" && was !== "map" && active().hasEsp) {
+                $("field-a").value = "rho";
+                $("system-b").value = active().id;
+                choose($("field-b"), fieldOptions(active()), "esp");
+            } else if (was === "map" && mode !== "map" && $("field-b").value === "esp") fillFields(true);
+            if (mode === "diff" && was !== "diff")
+                $("operation").value =
+                    active().grid ||
+                    ["spin", "rho", "esp"].includes($("field-a").value) ||
+                    ["spin", "rho", "esp"].includes($("field-b").value)
+                        ? "raw"
+                        : "squared";
+            schedule(["diff", "map"].includes(mode) || ["diff", "map"].includes(was));
+        };
+    for (const el of all("[data-panel]")) el.onclick = () => panel(el.dataset.panel);
+    for (const id of ["field-a", "field-b", "operation", "interpolate", "align", "resolution"])
+        $(id).onchange = () => schedule(id !== "resolution");
+    for (const id of ["assign", "sigma"]) $(id).onchange = () => inspect(active(), selectOrbital);
+    $("spin").onchange = () => {
+        const m = active(),
+            spin = $("spin").value;
+        if (m.hasBasis) {
+            $("field-a").value = String(defaultKey(m, 0, spin));
+            if (other() === m) $("field-b").value = String(defaultKey(m, 1, spin));
+        }
+        schedule(true);
+    };
+    $("iso").oninput = () => {
+        iso = Number((10 ** Number($("iso").value)).toPrecision(3));
+        $("iso-value").value = iso;
+        schedule();
+    };
+    $("iso-value").onchange = () => {
+        iso = +$("iso-value").value;
+        if (!Number.isFinite(iso) || iso <= 0) iso = null;
+        schedule();
+    };
+    for (const id of ["wire", "style", "map-limit", "opacity"])
+        $(id).oninput = () => {
+            if (!(+$("map-limit").value > 0)) return;
+            $("opacity-value").textContent = $("opacity").value + "%";
+            if (!rendering) repaint();
+        };
+    $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
+    $("theme").onclick = () => (document.documentElement.dataset.theme = theme() === "light" ? "dark" : "light");
+    const calc = calculation({ active, load, entries });
+    $("compute").onclick = () => calc.open();
+    if (embedded && local) {
+        $("back-studio").onclick = () => emit({ kind: "wl-back" });
+        window.addEventListener("message", async (e) => {
+            if (e.origin !== location.origin || e.source !== parent) return;
+            const msg = e.data;
+            try {
+                if (msg?.kind === "wl-settings") {
+                    $("back-studio").hidden = !msg.studioParked;
+                    if (!msg.studioParked && $("plot-in-studio")) $("plot-in-studio").remove();
+                    if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
+                    document.documentElement.dataset.theme = msg.theme === "dark" ? "dark" : "light";
+                }
+                if (msg?.kind === "wl-geometry") await calc.open(msg);
+                if (msg?.kind === "wl-result") await calc.restore(msg.result, msg.job);
+                if (msg?.kind === "wl-job") calc.watch(msg.job);
+            } catch (err) {
+                notice(err.message);
+            }
+        });
+        window.addEventListener("keydown", (e) => {
+            if (e.altKey && /^Digit\d$/.test(e.code) && !$("dialog").open) {
+                e.preventDefault();
+                emit({ kind: "wl-jump", digit: Number(e.code.at(-1)) });
+            }
+        });
+        emit({ kind: "wl-ready" });
+    }
+}
+bind();
+sample("butadiene", false)
+    .then((m) => {
+        if (!active()) activate(m);
+        else {
+            fillFields();
+            ledger(entries(), active(), activate);
+        }
+    })
+    .catch((e) => {
+        notice(e.message);
+        $("busy").hidden = true;
+    });

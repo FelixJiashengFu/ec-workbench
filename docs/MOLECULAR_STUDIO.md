@@ -26,6 +26,10 @@
 
 数据库查询使用 [Google DeepMind Science Skills](https://github.com/google-deepmind/science-skills) 的两个原版脚本，依赖 `polite-http==0.1.5`。更新现有环境时运行 `python -m pip install -r requirements.txt`。若环境中缺少包，工作台会尝试本机 uv 的离线缓存，不会自动联网安装。查询有 25 秒时限，逐个发起。使用数据请核对 [PubChem 引用规则](https://pubchem.ncbi.nlm.nih.gov/docs/citation-guidelines)、[PUG REST 说明](https://pubchem.ncbi.nlm.nih.gov/docs/pug-rest) 与 [ChEMBL 使用条款](https://chembl.gitbook.io/chembl-interface-documentation/about)。
 
+## 量化结果与化学空间
+
+单个分子可从详情页打开 **波函数分析**，也可在 **查看 3D 构象** 中使用当前构象。返回时保留工作室批次。勾选 1–12 行后点 **批量量化计算**，使用本机 PySCF 计算并将结果按规范 SMILES 写回散点图。可在两条坐标轴选择 HOMO、LUMO 或 Δε。若分子来自表征库，还可对照 ZAO 余弦相似度。量化列只对这次选择和已算结构有效，请及时导出 CSV。详见 [WaveLens 方法和操作](WAVELENS.md)。
+
 ## 如何判断结果
 
 | 项目 | 计算方式 | 解释限制 |
