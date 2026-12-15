@@ -7,7 +7,7 @@
   const embedded = parent !== window;
   const state = {
     items: [], rows: [], visible: [], picked: new Set(), active: 0, ref: null, smarts: "",
-    library: "", demo: false, sort: "index", direction: 1, busy: false,
+    library: "", libraryLimit: 30, demo: false, subset: null, sort: "index", direction: 1, busy: false,
   };
   const axes = {mw:"MW",logp:"cLogP",qed:"QED",tpsa:"TPSA",fsp3:"Fsp³",rotors:t("可旋转键","Rotors"),
     heavy_atoms:t("重原子","Heavy atoms"),similarity:"Tanimoto",cosine:"ZAO cos"};
@@ -34,6 +34,14 @@
     .then(({instance}) => instance.exports).catch(() => null);
   let wasm;
   let sourceTask = null;
+  let catalogAddedCount = 0;
+  const LIBRARY_PAGE_SIZE = 50;
+  const libraryPicker = {
+    stem: "", q: "", offset: 0, limit: LIBRARY_PAGE_SIZE, total: 0, filtered_total: 0, has_more: false, selected: null,
+  };
+  let libraryPickerController = null;
+  let libraryPickerSeq = 0;
+  let libraryFilterTimer = null;
   const svgCache = new Map();
   let drawController = null;
   let drawKey = "";
@@ -55,12 +63,64 @@
     slot.textContent = text;
     slot.classList.toggle("error",error);
   }
+  function renderContext() {
+    const host = $("context");
+    if (state.library) {
+      host.textContent = "ZAO · " + state.library + " · " + t("仅对照以下近邻","Ranks within this set");
+      return;
+    }
+    if (state.demo) {
+      host.textContent = t("示例数据 · 导入或绘图后将替换示例","Demo · Import or draw to replace this example");
+      return;
+    }
+    if (state.subset) {
+      const { mode, offset = 0, limit = 200, total = 0 } = state.subset;
+      const banner = node("span", null, "subset-banner");
+      if (mode === "slice") {
+        const count = state.items.length || Math.min(limit, Math.max(0, total - offset));
+        const start = total ? offset + 1 : 0;
+        const end = Math.min(total, offset + count);
+        banner.append(
+          node("span", t("分批切片", "Slice"), "subset-pill"),
+          node("span", t(`第 ${start}–${end} / ${total} 条`, `Rows ${start}–${end} of ${total}`))
+        );
+        if (embedded && total > limit) {
+          const prev = action(t("上一批", "Prev 200"), () => requestChunk(Math.max(0, offset - limit), limit));
+          prev.id = "chunk-prev";
+          prev.disabled = state.busy || offset <= 0;
+          const next = action(t("下一批", "Next 200"), () => requestChunk(offset + limit, limit));
+          next.id = "chunk-next";
+          next.disabled = state.busy || offset + limit >= total;
+          banner.append(prev, next);
+        }
+      } else if (mode === "sample") {
+        const shown = state.items.length || limit;
+        banner.append(
+          node("span", t("均匀抽样", "Sample"), "subset-pill"),
+          node("span", t(`已抽样 ${shown} / ${total} 条`, `Uniform sample · ${shown} of ${total} rows`))
+        );
+      } else {
+        banner.append(
+          node("span", t("空白画布", "Empty canvas"), "subset-pill"),
+          node("span", t(`原面板共 ${total} 条`, `${total} rows in panel`))
+        );
+      }
+      host.replaceChildren(banner);
+      return;
+    }
+    host.textContent = t("本机分析 · 手性 Morgan 指纹 · 半径 2 / 2048 位","Local · Chiral Morgan · Radius 2 / 2048 bits");
+  }
+  function requestChunk(offset, limit = 200) {
+    if (!embedded || state.busy) return;
+    parent.postMessage({ kind: "studio-chunk", offset, limit }, location.origin);
+  }
   async function task(work) {
     if (state.busy) return;
     state.busy = true;
     const controller = new AbortController();
     if ($("source").open) sourceTask = controller;
     $("studio").setAttribute("aria-busy","true");
+    renderContext();
     status(t("正在处理…","Working…"));
     try { await work(); }
     catch (e) { status(controller.signal.aborted ? "" : e.message || String(e), !controller.signal.aborted); }
@@ -68,6 +128,7 @@
       sourceTask = null;
       state.busy = false;
       $("studio").setAttribute("aria-busy","false");
+      renderContext();
     }
   }
   async function request(path, body, headers = {}, binary = false) {
@@ -128,7 +189,11 @@
       if (!first.has(r.canonical)) first.set(r.canonical, i);
     });
   }
-  async function analyze(items, {pattern = "", library = "", demo = false, ref = 0, active = 0, warning = "", rescanOnly = false} = {}) {
+  async function analyze(items, {
+    pattern = "", library = "", libraryLimit = null, demo = false, subset = null,
+    ref = 0, active = 0, warning = "", rescanOnly = false,
+    keepOpen = false, preserveFilters = false, preservePicked = false,
+  } = {}) {
     if (!items.length || items.length > 200) throw new Error(t("请提供 1 至 200 个分子。","Provide 1–200 molecules."));
     const molecules = normalizeMolecules(items);
     wasm = await fp;
@@ -138,13 +203,23 @@
     sourceTask?.signal.throwIfAborted();
     if (library && !rows[0]?.valid)
       throw new Error(t("原参照分子无法解析，请换一个库内行号。","Cannot parse the original reference. Choose a different library row."));
-    if ($("source").open) $("source").close();
+    if (!keepOpen && $("source").open) $("source").close();
     state.items = items.map((m,i) => ({...m,...molecules[i]}));
     state.rows = rows.map((r,i) => ({...r,cosine:library ? items[i].cosine : null,source:items[i].source || "",
       id:items[i].id || "",library_index:library ? items[i].index : null}));
-    Object.assign(state,{library,demo,active,smarts:pattern});
+    Object.assign(state,{
+      library,
+      libraryLimit: library ? (libraryLimit || Math.max(1, Math.min(199, items.length - 1 || 30))) : state.libraryLimit,
+      demo,
+      subset: library || demo ? null : subset,
+      active,
+      smarts: pattern,
+    });
     syncQuantumAxes();
-    if (!rescanOnly) { state.picked.clear(); resetFilters(); }
+    if (!rescanOnly) {
+      if (!preservePicked) state.picked.clear();
+      if (!preserveFilters) resetFilters();
+    }
     $("smarts").value = pattern;
     $("matches").disabled = !pattern;
     $("matches").checked = !!pattern;
@@ -157,30 +232,34 @@
       $(id).value = rescanOnly && current ? current : library ? (id === "axis-x" ? "similarity" : "cosine")
         : current && current !== "cosine" && current !== "similarity" ? current : id === "axis-x" ? "mw" : "logp";
     }
-    $("context").textContent = library ? "ZAO · " + library + " · " + t("仅对照以下近邻","Ranks within this set")
-      : demo ? t("示例数据 · 导入或绘图后将替换示例","Demo · Import or draw to replace this example")
-      : t("本机分析 · 手性 Morgan 指纹 · 半径 2 / 2048 位","Local · Chiral Morgan · Radius 2 / 2048 bits");
+    renderContext();
     status(warning || (wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled.")),!wasm || !!warning);
     render();
   }
-  async function add(items, warning = "") {
+  async function add(items, warningOrOptions = "") {
+    const opts = typeof warningOrOptions === "string" ? { warning: warningOrOptions } : (warningOrOptions || {});
+    const { warning = "", keepOpen = false, preserveFilters = false, preservePicked = false } = opts;
     sourceTask?.signal.throwIfAborted();
     if (!items.length) throw new Error(t("未读到分子。","No molecules found."));
     if (state.library && !confirm(t("添加新结构会退出近邻对照，是否继续？","Leave neighbor comparison and start a new batch?"))) {
-      status(); return;
+      status(); return false;
     }
-    if (state.demo || state.library || !state.rows.length) return analyze(items, {active:0, warning});
+    if (state.demo || state.library || !state.rows.length) {
+      await analyze(items, { active: 0, warning, keepOpen, preserveFilters: false, preservePicked: false });
+      return true;
+    }
     if (state.items.length + items.length > 200) throw new Error(t("请提供 1 至 200 个分子。","Provide 1–200 molecules."));
     const molecules = normalizeMolecules(items, state.items.length);
     wasm = await fp;
-    const {rows} = await request("studio/analyze", {molecules, smarts:null, draw:false, fingerprints:true, query:null});
+    const activeSmarts = preserveFilters && state.smarts ? state.smarts : null;
+    const {rows} = await request("studio/analyze", {molecules, smarts:activeSmarts, draw:false, fingerprints:true, query:null});
     if (rows.length !== items.length) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
     sourceTask?.signal.throwIfAborted();
-    if ($("source").open) $("source").close();
+    if (!keepOpen && $("source").open) $("source").close();
     const active = state.items.length;
     const addedItems = items.map((m,i) => ({...m,...molecules[i]}));
     const addedRows = rows.map((r,i) => ({...r,cosine:null,source:items[i].source || "",id:items[i].id || "",library_index:null}));
-    if (state.smarts) {
+    if (state.smarts && !preserveFilters) {
       for (const r of state.rows) { r.match = null; r.matched_atoms = []; }
       state.smarts = "";
       $("smarts").value = "";
@@ -191,11 +270,12 @@
     state.rows = state.rows.concat(addedRows);
     reindexAndDedupe(state.rows);
     state.active = active;
-    state.picked.clear();
-    resetFilters();
+    if (!preservePicked) state.picked.clear();
+    if (!preserveFilters) resetFilters();
     reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
     status(warning || (wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled.")),!wasm || !!warning);
     render();
+    return true;
   }
   function tags(r) {
     if (!r.valid) return [t("无效","Invalid")];
@@ -289,7 +369,25 @@
     renderDetail();
     updateSelection();
   }
+  function clearDrawLoading() {
+    const pic = $("picture");
+    pic.classList.remove("loading");
+    pic.setAttribute("aria-busy", "false");
+  }
+  function showDrawLoading() {
+    const pic = $("picture");
+    pic.classList.add("loading");
+    pic.setAttribute("aria-busy", "true");
+    const box = node("div", null, "picture-loading");
+    box.setAttribute("role", "status");
+    box.setAttribute("aria-live", "polite");
+    const spinner = node("span", null, "picture-spinner");
+    spinner.setAttribute("aria-hidden", "true");
+    box.append(spinner, node("span", t("正在渲染结构图…", "Rendering structure…")));
+    pic.replaceChildren(box);
+  }
   function showSvg(svg, r) {
+    clearDrawLoading();
     const image = node("img");
     image.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     image.alt = r.name + " · " + r.canonical;
@@ -300,16 +398,20 @@
     drawController = null;
     drawKey = "";
     drawSeq += 1;
+    clearDrawLoading();
   }
   function renderDetail() {
     const r = state.rows[state.active];
     $("name").textContent = r?.name || t("没有匹配的分子","No matching molecules");
     $("counter").textContent = r ? "#" + (r.index + 1) : "";
     for (const id of ["strings","picture","stats","notice"]) $(id).replaceChildren();
+    clearDrawLoading();
     $("edit").disabled = !r;
     $("view").disabled = !r?.valid;
     $("quantum").disabled = !r?.valid;
-    $("reference").disabled = !r?.valid || !!state.library || !wasm || r.index === state.ref;
+    const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
+    const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
+    $("reference").disabled = !(canPivotLibrary || canSetLocalRef);
     if (!r) { abortDraw(); return; }
     function identifier(label, value) {
       if (!value) return;
@@ -331,39 +433,50 @@
     if (cached) {
       abortDraw();
       showSvg(cached, r);
-    } else if (!drawController || drawKey !== key) {
-      abortDraw();
-      const seq = drawSeq;
-      const controller = new AbortController();
-      drawController = controller;
-      drawKey = key;
-      fetch("/api/studio/draw", {
-        method: "POST",
-        cache: "no-store",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({smiles: r.canonical, smarts: state.smarts || null}),
-        signal: controller.signal,
-      }).then(async resp => {
-        if (!resp.ok) {
-          const error = (await resp.json().catch(() => ({}))).detail;
-          throw new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
-        }
-        return resp.json();
-      }).then(data => {
-        if (seq !== drawSeq) return;
-        drawController = null;
-        drawKey = "";
-        if (data.svg) {
-          svgCache.set(key, data.svg);
-          const active = state.rows[state.active];
-          if (active && active.valid && active.canonical === r.canonical) showSvg(data.svg, active);
-        }
-      }).catch(err => {
-        if (err?.name === "AbortError" || seq !== drawSeq) return;
-        drawController = null;
-        drawKey = "";
-        $("picture").textContent = t("无法渲染结构图。", "Could not render structure.");
-      });
+    } else {
+      const needFetch = !drawController || drawKey !== key;
+      if (needFetch) {
+        abortDraw();
+        showDrawLoading();
+        const seq = drawSeq;
+        const controller = new AbortController();
+        drawController = controller;
+        drawKey = key;
+        fetch("/api/studio/draw", {
+          method: "POST",
+          cache: "no-store",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({smiles: r.canonical, smarts: state.smarts || null}),
+          signal: controller.signal,
+        }).then(async resp => {
+          if (!resp.ok) {
+            const error = (await resp.json().catch(() => ({}))).detail;
+            throw new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
+          }
+          return resp.json();
+        }).then(data => {
+          if (seq !== drawSeq) return;
+          drawController = null;
+          drawKey = "";
+          if (data.svg) {
+            svgCache.set(key, data.svg);
+            const active = state.rows[state.active];
+            if (active && active.valid && active.canonical === r.canonical) showSvg(data.svg, active);
+            else clearDrawLoading();
+          } else {
+            clearDrawLoading();
+            $("picture").textContent = t("无法渲染结构图。", "Could not render structure.");
+          }
+        }).catch(err => {
+          if (err?.name === "AbortError" || seq !== drawSeq) return;
+          drawController = null;
+          drawKey = "";
+          clearDrawLoading();
+          $("picture").textContent = t("无法渲染结构图。", "Could not render structure.");
+        });
+      } else {
+        showDrawLoading();
+      }
     }
     $("notice").textContent = [...tags(r),...r.alerts].join(" · ");
     for (const [key,val] of [
@@ -438,6 +551,7 @@
       svg.setPointerCapture(e.pointerId);
       svg.onpointermove = move => {
         const end=point(move);
+        rect.classList.toggle("subtract", Boolean(move.altKey || e.altKey));
         rect.setAttribute("x",Math.min(start.x,end.x)); rect.setAttribute("y",Math.min(start.y,end.y));
         rect.setAttribute("width",Math.abs(start.x-end.x)); rect.setAttribute("height",Math.abs(start.y-end.y));
       };
@@ -450,20 +564,152 @@
           return;
         }
         const inRect = coords.filter(p => (p.cx-start.x)*(p.cx-end.x)<=0 && (p.cy-start.y)*(p.cy-end.y)<=0);
-        state.picked = new Set(inRect.map(p => p.i));
+        const ids = inRect.map(p => p.i);
+        if (up.altKey || e.altKey) {
+          for (const id of ids) state.picked.delete(id);
+        } else if (up.shiftKey || e.shiftKey) {
+          for (const id of ids) state.picked.add(id);
+        } else {
+          state.picked = new Set(ids);
+        }
         updateSelection();
       };
     };
   }
 
+  function abortLibraryPicker() {
+    clearTimeout(libraryFilterTimer);
+    libraryFilterTimer = null;
+    libraryPickerController?.abort();
+    libraryPickerController = null;
+    libraryPickerSeq += 1;
+  }
+  function updateLibraryCompareButton() {
+    $("compare").disabled = !libraryPicker.stem || !Number.isInteger(libraryPicker.selected);
+  }
+  function updateLibraryPager() {
+    const info = $("library-page-info");
+    const { offset, total, filtered_total, has_more } = libraryPicker;
+    const count = $("library-molecules").querySelectorAll(".library-mol-row").length;
+    if (!libraryPicker.stem) {
+      info.textContent = "";
+      $("library-prev").disabled = $("library-next").disabled = true;
+      return;
+    }
+    if (!count) {
+      info.textContent = total ? t(`0 / 共 ${total} 条`, `0 of ${total}`) : "";
+    } else {
+      const start = offset + 1;
+      const end = offset + count;
+      info.textContent = filtered_total !== total || libraryPicker.q
+        ? t(`显示 ${start}–${end} / ${filtered_total}（共 ${total} 条）`, `Showing ${start}–${end} of ${filtered_total} (${total} total)`)
+        : t(`显示 ${start}–${end} / ${total}`, `Showing ${start}–${end} of ${total}`);
+    }
+    $("library-prev").disabled = offset <= 0;
+    $("library-next").disabled = !has_more;
+  }
+  function selectLibraryRow(index) {
+    libraryPicker.selected = index;
+    for (const el of $("library-molecules").querySelectorAll(".library-mol-row")) {
+      const active = Number(el.dataset.index) === index;
+      el.classList.toggle("active", active);
+      el.setAttribute("aria-selected", String(active));
+    }
+    updateLibraryCompareButton();
+  }
+  function renderLibraryMolecules(data) {
+    const list = $("library-molecules");
+    libraryPicker.total = Number(data.total || 0);
+    libraryPicker.filtered_total = Number(data.filtered_total ?? libraryPicker.total);
+    libraryPicker.offset = Number(data.offset || 0);
+    libraryPicker.has_more = Boolean(data.has_more);
+    const molecules = Array.isArray(data.molecules) ? data.molecules : [];
+    if (!molecules.length) {
+      libraryPicker.selected = null;
+      list.replaceChildren(node("div", t("没有匹配的库内分子。", "No matching library molecules."), "library-picker-empty"));
+      updateLibraryPager();
+      updateLibraryCompareButton();
+      return;
+    }
+    const prev = libraryPicker.selected;
+    const stillValid = Number.isInteger(prev) && molecules.some(m => m.index === prev && m.ok);
+    const firstValid = molecules.find(m => m.ok);
+    libraryPicker.selected = stillValid ? prev : (firstValid ? firstValid.index : null);
+    const fragment = document.createDocumentFragment();
+    for (const m of molecules) {
+      const btn = node("button", null, "library-mol-row" + (m.index === libraryPicker.selected ? " active" : ""));
+      btn.type = "button";
+      btn.role = "option";
+      btn.dataset.index = String(m.index);
+      btn.disabled = !m.ok;
+      btn.setAttribute("aria-selected", String(m.index === libraryPicker.selected));
+      btn.append(
+        node("span", "#" + (m.index + 1), "library-mol-idx"),
+        node("span", m.name || ("Mol_" + (m.index + 1)), "library-mol-name"),
+        node("span", m.ok ? t("有效", "Valid") : t("无效", "Invalid"), "library-mol-badge " + (m.ok ? "ok" : "bad"))
+      );
+      if (m.ok) btn.onclick = () => selectLibraryRow(m.index);
+      fragment.append(btn);
+    }
+    list.replaceChildren(fragment);
+    updateLibraryPager();
+    updateLibraryCompareButton();
+  }
+  async function loadLibraryMolecules({ offset = libraryPicker.offset } = {}) {
+    abortLibraryPicker();
+    const stem = $("libraries").value;
+    libraryPicker.stem = stem;
+    libraryPicker.offset = offset;
+    if (!stem) {
+      libraryPicker.selected = null;
+      $("library-molecules").replaceChildren();
+      updateLibraryPager();
+      updateLibraryCompareButton();
+      return;
+    }
+    const seq = libraryPickerSeq;
+    const controller = new AbortController();
+    libraryPickerController = controller;
+    $("library-molecules").replaceChildren(node("div", t("正在加载分子列表…", "Loading molecules…"), "library-picker-empty"));
+    $("library-prev").disabled = $("library-next").disabled = true;
+    $("compare").disabled = true;
+    const params = new URLSearchParams({ offset: String(offset), limit: String(libraryPicker.limit) });
+    if (libraryPicker.q) params.set("q", libraryPicker.q);
+    try {
+      const resp = await fetch(`/api/libraries/${encodeURIComponent(stem)}/molecules?${params}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const error = (await resp.json().catch(() => ({}))).detail;
+        throw new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
+      }
+      const data = await resp.json();
+      if (seq !== libraryPickerSeq || !$("source").open || stem !== $("libraries").value) return;
+      libraryPickerController = null;
+      renderLibraryMolecules(data);
+      status("");
+    } catch (err) {
+      if (err?.name === "AbortError" || seq !== libraryPickerSeq) return;
+      libraryPickerController = null;
+      libraryPicker.selected = null;
+      $("library-molecules").replaceChildren(node("div", err.message || String(err), "library-picker-empty"));
+      updateLibraryPager();
+      updateLibraryCompareButton();
+      status(err.message || String(err), true);
+    }
+  }
   function openSource(mode) {
     if (state.busy) return;
     for (const id of ["catalog","library","input"]) $("source-" + id).hidden = id !== mode;
     $("source-title").textContent = $(mode).textContent;
     $("source-status").textContent = "";
+    $("source-status").classList.remove("error");
+    if (mode === "catalog") catalogAddedCount = 0;
     $("source").showModal();
   }
   function cancelSource() {
+    abortLibraryPicker();
     sourceTask?.abort();
     $("source").close();
   }
@@ -474,27 +720,63 @@
   $("library").onclick = () => {
     if (state.busy) return;
     openSource("library");
+    abortLibraryPicker();
+    libraryPicker.stem = "";
+    libraryPicker.q = "";
+    libraryPicker.offset = 0;
+    libraryPicker.selected = null;
+    $("library-filter").value = "";
+    $("library-molecules").replaceChildren();
+    updateLibraryPager();
     $("compare").disabled = true;
     $("libraries").replaceChildren();
     task(async () => {
       const {libraries} = await request("libraries");
       const usable = libraries.filter(l => l.usable);
       for (const lib of usable) $("libraries").add(new Option(lib.stem + " · " + lib.n_molecules, lib.stem));
-      $("compare").disabled = !usable.length;
-      status(usable.length ? "" : t("请先在工作台中编码并生成表征库。","Encode molecules in Workbench to create a library first."));
+      if (!usable.length) {
+        $("compare").disabled = true;
+        status(t("请先在工作台中编码并生成表征库。","Encode molecules in Workbench to create a library first."));
+        return;
+      }
+      status("");
+      await loadLibraryMolecules({ offset: 0 });
     });
   };
+  $("libraries").onchange = () => {
+    libraryPicker.q = "";
+    libraryPicker.offset = 0;
+    libraryPicker.selected = null;
+    $("library-filter").value = "";
+    loadLibraryMolecules({ offset: 0 });
+  };
+  $("library-filter").oninput = () => {
+    clearTimeout(libraryFilterTimer);
+    libraryPicker.q = $("library-filter").value.trim();
+    libraryFilterTimer = setTimeout(() => loadLibraryMolecules({ offset: 0 }), 150);
+  };
+  $("library-filter").onkeydown = e => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      clearTimeout(libraryFilterTimer);
+      libraryPicker.q = $("library-filter").value.trim();
+      loadLibraryMolecules({ offset: 0 });
+    }
+  };
+  $("library-prev").onclick = () => loadLibraryMolecules({ offset: Math.max(0, libraryPicker.offset - libraryPicker.limit) });
+  $("library-next").onclick = () => loadLibraryMolecules({ offset: libraryPicker.offset + libraryPicker.limit });
   $("compare").onclick = () => task(async () => {
-    const anchor = +$("anchor").value, limit = +$("limit").value;
-    if (!Number.isInteger(anchor) || anchor<1 || !Number.isInteger(limit) || limit<1 || limit>199)
-      throw new Error(t("请输入有效行号和 1–199 个近邻。","Enter a positive row and 1–199 neighbors."));
+    abortLibraryPicker();
+    const index = libraryPicker.selected, limit = +$("limit").value;
+    if (!Number.isInteger(index) || index < 0 || !Number.isInteger(limit) || limit < 1 || limit > 199)
+      throw new Error(t("请选择有效参照分子并输入 1–199 个近邻。","Select a valid reference molecule and 1–199 neighbors."));
     if (!state.demo && state.items.length && !confirm(t("用库内近邻替换工作室当前批次？原面板输入不变。",
         "Replace the Studio batch with library neighbors? The original panel is unchanged."))) {
       status(); return;
     }
-    const params = new URLSearchParams({library:$("libraries").value,index:anchor-1,limit});
+    const params = new URLSearchParams({library:$("libraries").value,index,limit});
     const response = await request("studio/neighbors?" + params);
-    await analyze(response.molecules,{library:response.library});
+    await analyze(response.molecules,{library:response.library, libraryLimit: limit});
   });
   $("lookup-form").onsubmit = e => {
     e.preventDefault();
@@ -510,7 +792,19 @@
         const hit = node("div",null,"hit");
         const link = node("a", (source === "pubchem" ? "CID " : "") + item.id);
         link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer";
-        hit.append(node("strong",item.name),link,action(t("加入","Add"),()=>task(()=>add([item]))),node("code",item.smiles));
+        const addBtn = action(t("加入","Add"), () => task(async () => {
+          const added = await add([item], { keepOpen: true, preserveFilters: true, preservePicked: true });
+          if (!added) return;
+          catalogAddedCount += 1;
+          hit.classList.add("added");
+          addBtn.textContent = t("已加入", "Added");
+          addBtn.disabled = true;
+          status(t(
+            `已加入 ${item.name}（本次共加入 ${catalogAddedCount} 个分子）`,
+            `Added ${item.name} (${catalogAddedCount} added this session)`
+          ));
+        }));
+        hit.append(node("strong",item.name),link,addBtn,node("code",item.smiles));
         $("hits").append(hit);
       }
       status(molecules.length ? "" : t("没有结构匹配。","No structures found."));
@@ -632,7 +926,22 @@
   };
   $("draw").onclick = () => sketch(false);
   $("edit").onclick = () => sketch(true);
-  $("reference").onclick = () => { reference(state.active); render(); };
+  $("reference").onclick = () => {
+    const r = state.rows[state.active];
+    if (!r?.valid || r.index === state.ref) return;
+    if (state.library) {
+      if (!Number.isInteger(r.library_index)) return;
+      const limit = Math.max(1, Math.min(199, state.libraryLimit || (state.items.length > 1 ? state.items.length - 1 : 30)));
+      task(async () => {
+        const params = new URLSearchParams({ library: state.library, index: r.library_index, limit });
+        const response = await request("studio/neighbors?" + params);
+        await analyze(response.molecules, { library: response.library, libraryLimit: limit });
+      });
+      return;
+    }
+    reference(state.active);
+    render();
+  };
   $("all").onchange = () => {
     state.picked = new Set($("all").checked ? state.visible.filter(r => r.valid).map(r => r.index) : []);
     updateSelection();
@@ -764,14 +1073,28 @@
   }
   render();
   if (embedded) {
-    function start(event) {
-      if (event.source !== parent || event.origin !== location.origin || event.data?.kind !== "studio-start") return;
-      window.removeEventListener("message",start);
-      const {molecules,target} = event.data;
-      $("target").value = target;
-      task(molecules.length ? () => analyze(molecules) : demo);
-    }
-    window.addEventListener("message",start);
+    let started = false;
+    window.addEventListener("message", event => {
+      if (event.source !== parent || event.origin !== location.origin) return;
+      const data = event.data;
+      if (data?.kind === "studio-start" && !started) {
+        started = true;
+        const { molecules = [], target, subset = null } = data;
+        $("target").value = target;
+        if (subset?.mode === "empty") {
+          state.subset = subset;
+          state.demo = false;
+          state.library = "";
+          renderContext();
+          render();
+          status("");
+          return;
+        }
+        task(molecules.length ? () => analyze(molecules, { subset }) : demo);
+      } else if (data?.kind === "studio-batch" && Array.isArray(data.molecules) && data.molecules.length) {
+        task(() => analyze(data.molecules, { subset: data.subset || null }));
+      }
+    });
     parent.postMessage({kind:"studio-ready"},location.origin);
   } else task(demo);
 })();

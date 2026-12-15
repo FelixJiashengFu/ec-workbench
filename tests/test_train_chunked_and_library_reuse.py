@@ -496,6 +496,128 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
                 self.assertEqual(pred_final["result"]["rows"][0]["prediction"], 7.0)
                 self.assertEqual(pred_final["result"]["rows"][1]["prediction"], 6.0)
 
+    @staticmethod
+    def _write_minimal_library(
+        outputs_dir: Path,
+        stem: str,
+        rows: list[tuple[str, str, int]],
+        *,
+        dim: int = 2048,
+        mtime: float | None = None,
+        npy_rows: int | None = None,
+    ) -> None:
+        import os
+
+        n_rows = len(rows) if npy_rows is None else npy_rows
+        header = f"{{'descr': '<f4', 'fortran_order': False, 'shape': ({n_rows}, {dim}), }}"
+        pad_len = (16 - ((10 + len(header) + 1) % 16)) % 16
+        header_bytes = (header + (" " * pad_len) + "\n").encode("latin1")
+        npy_path = outputs_dir / f"{stem}.npy"
+        npy_path.write_bytes(b"\x93NUMPY\x01\x00" + len(header_bytes).to_bytes(2, "little") + header_bytes)
+        csv_lines = ["index,name,smiles,ok"]
+        for i, (name, smi, ok) in enumerate(rows):
+            csv_lines.append(f"{i},{name},{smi},{ok}")
+        csv_path = outputs_dir / f"{stem}_index.csv"
+        csv_path.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+        if mtime is not None:
+            os.utime(npy_path, (mtime, mtime))
+            os.utime(csv_path, (mtime, mtime))
+
+    def test_best_match_library_ranks_coverage_breaks_ties_by_mtime_and_skips_broken(self):
+        srv = self.server
+        srv._library_index_cache.clear()
+        srv._library_cache.clear()
+        sim._DESCRIBE_CACHE.clear()
+
+        now = time.time()
+        # Partial library (1/3 matched)
+        self._write_minimal_library(
+            srv.OUTPUTS_DIR,
+            "partial_lib",
+            [("Ethanol", "CCO", 1), ("Other", "CCCl", 1)],
+            mtime=now - 10,
+        )
+        # Older tie library (2/3 matched)
+        self._write_minimal_library(
+            srv.OUTPUTS_DIR,
+            "older_tie_lib",
+            [("Ethanol", "CCO", 1), ("Propane", "CCC", 1), ("Bad", "CCCC", 0)],
+            mtime=now - 300,
+        )
+        # Newer tie library (2/3 matched) -> should win tie against older_tie_lib
+        self._write_minimal_library(
+            srv.OUTPUTS_DIR,
+            "newer_tie_lib",
+            [("Ethanol", "CCO", 1), ("Propane", "CCC", 1), ("Other", "CCN", 1)],
+            mtime=now - 60,
+        )
+        # Mismatched/unusable library (npy rows != csv rows) -> skipped without error
+        self._write_minimal_library(
+            srv.OUTPUTS_DIR,
+            "broken_lib",
+            [("Ethanol", "CCO", 1), ("Propane", "CCC", 1), ("Butane", "CCCC", 1)],
+            npy_rows=99,
+            mtime=now,
+        )
+        # Library with all rows invalid (ok=0) -> get_library_index raises LibraryError, skipped cleanly
+        self._write_minimal_library(
+            srv.OUTPUTS_DIR,
+            "all_nan_lib",
+            [("Ethanol", "CCO", 0), ("Propane", "CCC", 0)],
+            mtime=now - 5,
+        )
+
+        with (
+            mock.patch.object(srv, "get_library", side_effect=AssertionError("must not load full .npy")),
+            mock.patch.object(sim, "load_matrix", side_effect=AssertionError("must not load full .npy")),
+        ):
+            res = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCCC"]))
+            self.assertEqual(res["library"], "newer_tie_lib")
+            self.assertEqual(res["matched"], 2)
+            self.assertEqual(res["total"], 3)
+            self.assertEqual(res["unmatched"], 1)
+            self.assertAlmostEqual(res["coverage"], 2 / 3, places=5)
+            self.assertFalse(res["truncated"])
+
+            # Zero-match query returns library=None
+            no_hit = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
+            self.assertIsNone(no_hit["library"])
+            self.assertIsNone(no_hit["best"])
+            self.assertEqual(no_hit["matched"], 0)
+            self.assertEqual(no_hit["unmatched"], 1)
+
+            # Empty query returns immediately
+            empty_res = srv.best_match_library(srv.LibraryMatchRequest(smiles=[]))
+            self.assertIsNone(empty_res["library"])
+            self.assertEqual(empty_res["scanned"], 0)
+
+    def test_best_match_library_respects_max_libraries_and_time_budget(self):
+        srv = self.server
+        srv._library_index_cache.clear()
+        srv._library_cache.clear()
+        sim._DESCRIBE_CACHE.clear()
+
+        now = time.time()
+        for idx in range(4):
+            self._write_minimal_library(
+                srv.OUTPUTS_DIR,
+                f"lib_{idx}",
+                [(f"Mol_{idx}", f"C{'C' * idx}O", 1)],
+                mtime=now - (4 - idx) * 10,
+            )
+
+        with mock.patch.object(srv, "BEST_MATCH_MAX_LIBRARIES", 2):
+            res = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
+            self.assertEqual(res["scanned"], 2)
+            self.assertTrue(res["truncated"])
+
+        # Wall-clock budget stops scan after first library when deadline exceeded
+        times = iter([100.0, 102.0, 103.0, 104.0])
+        with mock.patch.object(srv.time, "monotonic", side_effect=lambda: next(times, 200.0)):
+            res = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
+            self.assertEqual(res["scanned"], 1)
+            self.assertTrue(res["truncated"])
+
 
 @unittest.skipUnless(HAS_NUMPY, "needs numpy")
 class WslWorkerChunkedTrainTests(unittest.TestCase):
@@ -794,6 +916,518 @@ class PropertyModelingLibraryReuseBrowserTests(unittest.TestCase):
         self.page.click("#btn-lang-toggle")
         expect(self.page.locator("label[for='tr-library-select']")).to_contain_text("复用已保存的表征库")
         expect(self.page.locator("#tr-library-match-status")).to_contain_text("4/4 条 SMILES 已命中")
+
+
+@unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
+class LibraryHandoffAndAutoMatchBrowserTests(unittest.TestCase):
+    """Browser E2E tests for Predict library handoffs and Train/Predict auto-match recommendations."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.playwright = sync_playwright().start()
+        cls.addClassCleanup(cls.playwright.stop)
+        chromium = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+        try:
+            cls.browser = cls.playwright.chromium.launch(executable_path=chromium, headless=True)
+        except PlaywrightError as exc:
+            raise unittest.SkipTest(f"a Playwright-compatible Chromium is needed: {exc}") from exc
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        self.context = self.browser.new_context(viewport={"width": 1360, "height": 960})
+        self.addCleanup(self.context.close)
+        self.context.add_init_script("localStorage.setItem('zao-lang', 'en')")
+        self.page = self.context.new_page()
+        self.page.set_default_timeout(5000)
+        self.errors: list[str] = []
+        self.best_match_calls: list[list[str]] = []
+        self.match_calls: list[tuple[str, list[str]]] = []
+        self.best_match_handler = None
+        self.page.on("pageerror", lambda err: self.errors.append(str(err)))
+        self.page.route("http://workbench.test/**", self.route)
+        self.page.goto("http://workbench.test/")
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def route(self, route):
+        url = urlsplit(route.request.url)
+        path = url.path
+        if path == "/":
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=(STATIC / "index.html").read_text(encoding="utf-8"))
+            return
+        if path.startswith("/static/"):
+            target = STATIC / path[len("/static/"):]
+            ctype = "application/javascript" if target.suffix == ".js" else "text/css" if target.suffix == ".css" else "application/octet-stream"
+            route.fulfill(status=200, content_type=ctype, body=target.read_bytes())
+            return
+        if path == "/api/system":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "workbench_version": "0.9.0",
+                    "platform": "linux",
+                    "local_engine": {"available": True, "device": "cpu", "model_loaded": False},
+                    "wsl2": {"available": False},
+                    "models": [{"name": "esol_solubility_model", "filename": "esol_solubility_model.joblib", "size_kb": 120, "mtime": "2026-12-12 10:00:00"}],
+                    "recent_files": [],
+                    "telemetry": {"ram_used_gb": 4.2, "ram_total_gb": 16.0},
+                }),
+            )
+            return
+        if path == "/api/telemetry":
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"ram_used_gb": 4.2, "ram_total_gb": 16.0}))
+            return
+        if path == "/api/queue":
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"running": None, "queued": [], "background": [], "total": 0, "active_total": 0}))
+            return
+        if path == "/api/libraries":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "libraries": [
+                        {
+                            "stem": "enc_lib_1",
+                            "npy_name": "enc_lib_1.npy",
+                            "csv_name": "enc_lib_1.csv",
+                            "n_molecules": 12,
+                            "dim": 2048,
+                            "size_kb": 96.0,
+                            "mtime": "2026-12-12 12:00:00",
+                            "usable": True,
+                            "reason": "可用",
+                        },
+                        {
+                            "stem": "search_lib_1",
+                            "npy_name": "search_lib_1.npy",
+                            "csv_name": "search_lib_1.csv",
+                            "n_molecules": 24,
+                            "dim": 2048,
+                            "size_kb": 192.0,
+                            "mtime": "2026-12-11 10:00:00",
+                            "usable": True,
+                            "reason": "可用",
+                        },
+                        {
+                            "stem": "cluster_lib_1",
+                            "npy_name": "cluster_lib_1.npy",
+                            "csv_name": "cluster_lib_1.csv",
+                            "n_molecules": 30,
+                            "dim": 2048,
+                            "size_kb": 240.0,
+                            "mtime": "2026-12-10 08:00:00",
+                            "usable": True,
+                            "reason": "可用",
+                        },
+                    ],
+                    "usable_count": 3,
+                }),
+            )
+            return
+        if path == "/api/libraries/best-match":
+            body = json.loads(route.request.post_data or "{}")
+            smiles = body.get("smiles", [])
+            self.best_match_calls.append(smiles)
+            if self.best_match_handler is not None:
+                self.best_match_handler(route, smiles)
+                return
+            n = len(smiles)
+            if n == 0 or smiles == ["NO_MATCH_SMILES"]:
+                resp = {"best": None, "library": None, "matched": 0, "total": n, "unmatched": n, "coverage": 0.0, "scanned": 3, "truncated": False}
+            else:
+                lib = "enc_lib_1" if "CCO" in smiles else "search_lib_1"
+                resp = {
+                    "best": {"library": lib, "matched": n, "total": n, "unmatched": 0, "coverage": 1.0, "dim": 2048},
+                    "library": lib,
+                    "matched": n,
+                    "total": n,
+                    "unmatched": 0,
+                    "coverage": 1.0,
+                    "dim": 2048,
+                    "scanned": 3,
+                    "truncated": False,
+                }
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(resp))
+            return
+        if path.startswith("/api/libraries/") and path.endswith("/match"):
+            stem = path[len("/api/libraries/"):-len("/match")]
+            body = json.loads(route.request.post_data or "{}")
+            smiles = body.get("smiles", [])
+            self.match_calls.append((stem, smiles))
+            n = len(smiles)
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"library": stem, "matched": n, "total": n, "unmatched": 0, "invalid_hits": 0, "dim": 2048}),
+            )
+            return
+        if path.startswith("/api/libraries/") and path.endswith("/molecules"):
+            stem = path[len("/api/libraries/"):-len("/molecules")]
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "library": stem,
+                    "total": 2,
+                    "filtered_total": 2,
+                    "offset": 0,
+                    "limit": 200,
+                    "has_more": False,
+                    "molecules": [
+                        {"index": 0, "name": "Aspirin", "ok": True},
+                        {"index": 1, "name": "Caffeine", "ok": True},
+                    ],
+                }),
+            )
+            return
+        if path == "/api/preflight":
+            body = json.loads(route.request.post_data or "{}")
+            n = len(body.get("smiles", []))
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "ok": True,
+                    "evaluated_rows": n,
+                    "eligible_count": n,
+                    "total_rows": n,
+                    "pass_rate": 100,
+                    "cv_feasible": True,
+                    "generic_scaffolds": max(1, n),
+                    "max_scaffold_pct": 25,
+                    "recommended_cv": 5,
+                    "failure_breakdown": {},
+                    "applicability": {},
+                }),
+            )
+            return
+        if path == "/api/presets":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "train_demo_esol": [
+                        {"name": "Ethanol", "smiles": "CCO", "logS": -0.5},
+                        {"name": "Propane", "smiles": "CCC", "logS": -1.2},
+                    ]
+                }),
+            )
+            return
+        if path == "/api/encode":
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"job_id": "enc_job_1"}))
+            return
+        if path == "/api/jobs/enc_job_1":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "enc_job_1",
+                    "status": "done",
+                    "result": {
+                        "ok": True,
+                        "valid_count": 2,
+                        "total_count": 2,
+                        "dim": 2048,
+                        "elapsed_sec": 0.2,
+                        "peak_vram_mib": 128,
+                        "engine": "windows",
+                        "conformer_backend": "rdkit",
+                        "output_npy_name": "enc_lib_1.npy",
+                        "output_csv_name": "enc_lib_1.csv",
+                        "rows": [
+                            {"index": 0, "name": "Ethanol", "smiles": "CCO", "ok": True, "preview": [0.1, 0.2]},
+                            {"index": 1, "name": "Propane", "smiles": "CCC", "ok": True, "preview": [0.3, 0.4]},
+                        ],
+                    },
+                }),
+            )
+            return
+        if path == "/api/search":
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"job_id": "search_job_1"}))
+            return
+        if path == "/api/jobs/search_job_1":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "search_job_1",
+                    "status": "done",
+                    "result": {
+                        "ok": True,
+                        "library": "search_lib_1",
+                        "library_size": 24,
+                        "returned": 2,
+                        "top_score": 0.96,
+                        "query_label": "Aspirin",
+                        "query_is_new": False,
+                        "output_csv_name": "search_out.csv",
+                        "hits": [
+                            {"rank": 1, "index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "score": 0.96},
+                            {"rank": 2, "index": 1, "name": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "score": 0.88},
+                        ],
+                    },
+                }),
+            )
+            return
+        if path == "/api/cluster":
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"job_id": "cluster_job_1"}))
+            return
+        if path == "/api/jobs/cluster_job_1":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "cluster_job_1",
+                    "status": "done",
+                    "result": {
+                        "ok": True,
+                        "library": "cluster_lib_1",
+                        "library_size": 30,
+                        "n_molecules": 30,
+                        "silhouette": 0.42,
+                        "k": 1,
+                        "n_picked": 1,
+                        "projection_method": "pca",
+                        "output_csv_name": "cluster_out.csv",
+                        "pca": {
+                            "points": [{"index": 0, "name": "Ibuprofen", "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "x": 0.1, "y": 0.2, "c": 0}],
+                            "explained_ratio": [0.6, 0.4],
+                        },
+                        "clusters": [
+                            {
+                                "id": 0,
+                                "size": 30,
+                                "share": 1.0,
+                                "mean_similarity": 0.85,
+                                "representative": {"index": 0, "name": "Ibuprofen", "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1"},
+                            }
+                        ],
+                        "picked": [
+                            {"rank": 1, "index": 0, "name": "Ibuprofen", "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "cluster": 0}
+                        ],
+                        "pick_spread": {"min_distance": 0.3, "mean_distance": 0.5},
+                    },
+                }),
+            )
+            return
+        if path == "/api/history":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "records": [
+                        {
+                            "job_id": "hist_pred_1",
+                            "kind": "predict",
+                            "status": "done",
+                            "title": "Predict Aspirin",
+                            "created_at": "2026-12-12T10:00:00Z",
+                            "summary": {"model_name": "esol_solubility_model", "n_molecules": 1},
+                            "replay": {
+                                "model_name": "esol_solubility_model",
+                                "library": "search_lib_1",
+                                "names": ["Aspirin"],
+                                "smiles": ["CC(=O)Oc1ccccc1C(=O)O"],
+                            },
+                        }
+                    ],
+                    "stats": {
+                        "total": 1,
+                        "by_status": {"done": 1, "error": 0, "cancelled": 0},
+                        "by_kind": {"predict": 1},
+                    },
+                }),
+            )
+            return
+        if path == "/api/history/hist_pred_1":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "hist_pred_1",
+                    "kind": "predict",
+                    "status": "done",
+                    "replay": {
+                        "model_name": "esol_solubility_model",
+                        "library": "search_lib_1",
+                        "names": ["Aspirin"],
+                        "smiles": ["CC(=O)Oc1ccccc1C(=O)O"],
+                    },
+                }),
+            )
+            return
+        route.fulfill(status=200, content_type="application/json", body="{}")
+
+    def test_handoffs_from_encode_search_cluster_cards_and_history_select_library(self):
+        # 1. Encode -> Send to Predict
+        self.page.fill("#encode-smiles-input", "Ethanol,CCO\nPropane,CCC")
+        self.page.click("#btn-run-encode")
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        self.page.click("#btn-encode-select-all")
+        self.page.click("#btn-encode-to-predict")
+        expect(self.page.locator("#pred-library-select")).to_have_value("enc_lib_1")
+        expect(self.page.locator("#pred-library-match-status")).to_contain_text("2/2 SMILES matched")
+
+        # 2. Search hits -> Send to Predict & molecule card Predict button
+        self.page.click("#tab-btn-search")
+        expect(self.page.locator("#search-library option[value='search_lib_1']")).to_have_count(1)
+        self.page.select_option("#search-library", "search_lib_1")
+        self.page.click("#btn-run-search")
+        expect(self.page.locator("#search-results")).to_be_visible()
+        self.page.click("#btn-search-select-all")
+        self.page.click("#btn-search-to-predict")
+        expect(self.page.locator("#pred-library-select")).to_have_value("search_lib_1")
+        expect(self.page.locator("#pred-library-match-status")).to_contain_text("2/2 SMILES matched")
+
+        # Reset dropdown to verify molecule card action also sets library
+        self.page.select_option("#pred-library-select", "")
+        self.page.click("#tab-btn-search")
+        self.page.locator("#search-hit-grid [data-card-action='predict']").first.click()
+        expect(self.page.locator("#pred-library-select")).to_have_value("search_lib_1")
+        expect(self.page.locator("#pred-library-match-status")).to_contain_text("1/1 SMILES matched")
+
+        # 3. Cluster picks & cluster rep card -> Predict
+        self.page.click("#tab-btn-cluster")
+        expect(self.page.locator("#cluster-library option[value='cluster_lib_1']")).to_have_count(1)
+        self.page.select_option("#cluster-library", "cluster_lib_1")
+        self.page.click("#btn-run-cluster")
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        self.page.click("#btn-cluster-select-all")
+        self.page.click("#btn-cluster-to-predict")
+        expect(self.page.locator("#pred-library-select")).to_have_value("cluster_lib_1")
+        expect(self.page.locator("#pred-library-match-status")).to_contain_text("1/1 SMILES matched")
+
+        self.page.select_option("#pred-library-select", "")
+        self.page.click("#tab-btn-cluster")
+        self.page.locator("#cluster-list [data-card-action='predict']").first.click()
+        expect(self.page.locator("#pred-library-select")).to_have_value("cluster_lib_1")
+        expect(self.page.locator("#pred-library-match-status")).to_contain_text("1/1 SMILES matched")
+
+        # 4. Predict history replay -> restores #pred-library-select via handoffToPanel
+        self.page.select_option("#pred-library-select", "")
+        self.page.click("#tab-btn-history")
+        history_item = self.page.locator("details.history-item[data-id='hist_pred_1']")
+        expect(history_item).to_be_visible()
+        history_item.locator("summary").click()
+        self.page.click("[data-replay-load='hist_pred_1']")
+        expect(self.page.locator("#pred-library-select")).to_have_value("search_lib_1")
+        expect(self.page.locator("#pred-library-match-status")).to_contain_text("1/1 SMILES matched")
+
+    def test_auto_match_recommendations_apply_dismiss_manual_lock_and_zao_toggle(self):
+        self.page.click("#tab-btn-train")
+        expect(self.page.locator("#tr-library-select option[value='enc_lib_1']")).to_have_count(1)
+
+        # Train: load ESOL demo with empty library selector -> auto-match suggests enc_lib_1
+        self.page.click("#btn-load-esol-demo")
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_visible()
+        expect(self.page.locator("#train-lib-rec-summary")).to_contain_text("enc_lib_1.npy")
+
+        # Unchecking #tr-use-zao hides the Train library suggestion
+        self.page.uncheck("#tr-use-zao")
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_hidden()
+        self.page.check("#tr-use-zao")
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_visible()
+
+        # Apply selects enc_lib_1, hides suggestion bar, and updates match status badge
+        self.page.click("#btn-apply-train-lib-rec")
+        expect(self.page.locator("#tr-library-select")).to_have_value("enc_lib_1")
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_hidden()
+        expect(self.page.locator("#tr-library-match-status")).to_contain_text("2/2 SMILES matched")
+
+        # Manually clearing #tr-library-select locks choice for current input set (no re-suggestion)
+        calls_before = len(self.best_match_calls)
+        self.page.select_option("#tr-library-select", "")
+        self.page.wait_for_timeout(350)
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_hidden()
+        self.assertEqual(len(self.best_match_calls), calls_before)
+
+        # Predict: pasting SMILES with empty library selector triggers best-match after debounce
+        self.page.fill("#pred-smiles-input", "Ethanol,CCO")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_visible()
+        expect(self.page.locator("#predict-lib-rec-summary")).to_contain_text("enc_lib_1.npy")
+
+        # Dismiss hides suggestion for current input set
+        self.page.click("#btn-dismiss-predict-lib-rec")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_hidden()
+
+        # Changing Predict SMILES unlocks and surfaces suggestion for new input set
+        self.page.fill("#pred-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_visible()
+        expect(self.page.locator("#predict-lib-rec-summary")).to_contain_text("search_lib_1.npy")
+
+        # Apply selects search_lib_1 and refreshes match badge
+        self.page.click("#btn-apply-predict-lib-rec")
+        expect(self.page.locator("#pred-library-select")).to_have_value("search_lib_1")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_hidden()
+        expect(self.page.locator("#pred-library-match-status")).to_contain_text("1/1 SMILES matched")
+
+        saved = self.page.evaluate("JSON.parse(localStorage.getItem('zao-workbench-state')).fields")
+        self.assertEqual(saved["pred-library-select"], "search_lib_1")
+        # Manually clearing #pred-library-select locks choice until input changes
+        calls_before = len(self.best_match_calls)
+        self.page.select_option("#pred-library-select", "")
+        self.page.wait_for_timeout(350)
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_hidden()
+        self.assertEqual(len(self.best_match_calls), calls_before)
+
+    def test_stale_best_match_response_does_not_overwrite_newer_predict_input(self):
+        self.page.click("#tab-btn-train")
+        expect(self.page.locator("#pred-library-select option[value='enc_lib_1']")).to_have_count(1)
+
+        held_routes: list[tuple[object, list[str]]] = []
+
+        def custom_handler(route, smiles):
+            if smiles == ["CCO"]:
+                held_routes.append((route, smiles))
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "best": {"library": "search_lib_1", "matched": 1, "total": 1, "unmatched": 0, "coverage": 1.0, "dim": 2048},
+                    "library": "search_lib_1",
+                    "matched": 1,
+                    "total": 1,
+                    "unmatched": 0,
+                    "coverage": 1.0,
+                    "dim": 2048,
+                    "scanned": 3,
+                    "truncated": False,
+                }),
+            )
+
+        self.best_match_handler = custom_handler
+        self.page.fill("#pred-smiles-input", "Ethanol,CCO")
+        deadline = time.monotonic() + 3.0
+        while not held_routes and time.monotonic() < deadline:
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(held_routes), 1)
+
+        # User edits input before the first request returns
+        self.page.fill("#pred-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        expect(self.page.locator("#predict-lib-rec-summary")).to_contain_text("search_lib_1.npy")
+
+        # Now fulfill the stale earlier request with enc_lib_1 -> must NOT overwrite search_lib_1
+        stale_route, _ = held_routes.pop(0)
+        stale_route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({
+                "best": {"library": "enc_lib_1", "matched": 1, "total": 1, "unmatched": 0, "coverage": 1.0, "dim": 2048},
+                "library": "enc_lib_1",
+                "matched": 1,
+                "total": 1,
+                "unmatched": 0,
+                "coverage": 1.0,
+                "dim": 2048,
+                "scanned": 3,
+                "truncated": False,
+            }),
+        )
+        self.page.wait_for_timeout(200)
+        expect(self.page.locator("#predict-lib-rec-summary")).to_contain_text("search_lib_1.npy")
 
 
 if __name__ == "__main__":

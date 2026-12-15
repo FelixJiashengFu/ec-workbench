@@ -284,6 +284,85 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
             self.server.get_history_record("train_big_1", restore_inputs=True)
         self.assertEqual(ctx.exception.status_code, 404)
 
+    def test_restore_large_predict_inputs_and_security_checks(self):
+        from fastapi import HTTPException
+
+        n_rows = 520
+        csv_name = "pred_demo_big_1.csv"
+        csv_path = self.server.OUTPUTS_DIR / csv_name
+        with csv_path.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "smiles", "prediction", "actual", "residual"])
+            for i in range(n_rows):
+                nm = "'=Mol_0" if i == 0 else f"Mol_{i + 1}"
+                actual = "'+ACTIVE" if i == 1 else f"{i * 0.25:.2f}"
+                w.writerow([nm, f"C{'C' * (i % 5)}O", f"{i * 0.2:.2f}", actual, "0.05"])
+
+        replay = {
+            "model_name": "demo_esol",
+            "smiles": [f"C{'C' * (i % 5)}O" for i in range(n_rows)],
+            "names": [f"Mol_{i + 1}" for i in range(n_rows)],
+            "targets": [f"{i * 0.25:.2f}" for i in range(n_rows)],
+            "target_col": "logS",
+            "source_csv": csv_name,
+        }
+        rec = history.build_record("pred_big_1", "predict", "done", replay=replay)
+        self.assertTrue(rec["replay"]["truncated"])
+        self.assertEqual(rec["replay"]["total_rows"], n_rows)
+        self.assertNotIn("smiles", rec["replay"])
+        self.assertNotIn("targets", rec["replay"])
+        self.assertEqual(rec["replay"]["target_col"], "logS")
+        history.save_record(self.server.JOBS_DIR, rec)
+
+        restored = self.server.get_history_record("pred_big_1", restore_inputs=True)
+        self.assertEqual(len(restored["replay"]["smiles"]), n_rows)
+        self.assertEqual(len(restored["replay"]["names"]), n_rows)
+        self.assertEqual(len(restored["replay"]["targets"]), n_rows)
+        self.assertEqual(restored["replay"]["target_col"], "logS")
+        self.assertEqual(restored["replay"]["names"][0], "=Mol_0")
+        self.assertEqual(restored["replay"]["targets"][1], "+ACTIVE")
+        self.assertEqual(restored["replay"]["targets"][4], "1.00")
+
+        # Unlabeled 3-column predict CSV restores names and smiles without targets
+        unlabeled_csv = "pred_demo_unlabeled.csv"
+        unlabeled_path = self.server.OUTPUTS_DIR / unlabeled_csv
+        with unlabeled_path.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "smiles", "prediction"])
+            for i in range(n_rows):
+                w.writerow([f"U_{i + 1}", "CCO", "0.5"])
+        rec_unlabeled = history.build_record(
+            "pred_big_unlabeled",
+            "predict",
+            "done",
+            replay={
+                "model_name": "demo_esol",
+                "smiles": ["CCO"] * n_rows,
+                "names": [f"U_{i + 1}" for i in range(n_rows)],
+                "source_csv": unlabeled_csv,
+            },
+        )
+        history.save_record(self.server.JOBS_DIR, rec_unlabeled)
+        restored_u = self.server.get_history_record("pred_big_unlabeled", restore_inputs=True)
+        self.assertEqual(len(restored_u["replay"]["smiles"]), n_rows)
+        self.assertNotIn("targets", restored_u["replay"])
+
+        # Row-count mismatch is rejected with 400
+        with self.assertRaises(HTTPException) as ctx:
+            self.server._restore_predict_inputs({"source_csv": csv_name, "total_rows": n_rows + 1})
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # Path traversal is rejected with 404
+        with self.assertRaises(HTTPException) as ctx:
+            self.server._restore_predict_inputs({"source_csv": "../outside.csv", "total_rows": 1})
+        self.assertEqual(ctx.exception.status_code, 404)
+
+        # Missing CSV returns 404
+        csv_path.unlink()
+        with self.assertRaises(HTTPException) as ctx:
+            self.server.get_history_record("pred_big_1", restore_inputs=True)
+        self.assertEqual(ctx.exception.status_code, 404)
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class HistoryFeaturesBrowserTests(unittest.TestCase):
@@ -700,6 +779,331 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
             )
         expect(self.page.locator("#queue-running-log-box")).to_contain_text("Batch 1/5")
         expect(self.page.locator("#queue-running-log-box")).to_have_attribute("aria-busy", "false")
+
+    def test_compare_drawer_metric_polarity_baseline_swap_and_actions(self):
+        # Insert two regression train runs with explicit polarity tradeoffs
+        self.records.insert(
+            0,
+            {
+                "job_id": "train_pol_b",
+                "kind": "train",
+                "kind_label": "模型训练",
+                "status": "done",
+                "engine": "windows",
+                "params": {"模型": "pol_b", "任务": "regression"},
+                "summary": {
+                    "任务类型": "regression",
+                    "样本数": 140,
+                    "r2": 0.85,
+                    "rmse": 0.30,
+                    "mae": 0.20,
+                },
+                "outputs": [{"folder": "models", "name": "pol_b.joblib"}],
+                "replay": {
+                    "engine": "windows",
+                    "model_name": "pol_b",
+                    "task_type": "regression",
+                    "smiles": ["CCO", "CCC"],
+                    "y": [1.0, 2.0],
+                },
+                "finished_text": "2026-12-12 14:02:00",
+                "duration_sec": 25.0,
+            },
+        )
+        self.records.insert(
+            0,
+            {
+                "job_id": "train_pol_a",
+                "kind": "train",
+                "kind_label": "模型训练",
+                "status": "done",
+                "engine": "windows",
+                "params": {"模型": "pol_a", "任务": "regression"},
+                "summary": {
+                    "任务类型": "regression",
+                    "样本数": 120,
+                    "r2": 0.90,
+                    "rmse": 0.45,
+                    "mae": 0.32,
+                },
+                "outputs": [{"folder": "models", "name": "pol_a.joblib"}],
+                "replay": {
+                    "engine": "windows",
+                    "model_name": "pol_a",
+                    "task_type": "regression",
+                    "smiles": ["CCO", "CCC"],
+                    "y": [1.0, 2.0],
+                },
+                "finished_text": "2026-12-12 14:01:00",
+                "duration_sec": 15.0,
+            },
+        )
+        self.result_responses["train_pol_b"] = (
+            200,
+            {
+                "job_id": "train_pol_b",
+                "kind": "train",
+                "source": "sidecar",
+                "result": {
+                    "ok": True,
+                    "engine": "windows",
+                    "task_type": "regression",
+                    "model_name": "pol_b",
+                    "n_samples": 140,
+                    "cv_scores": {"kernel": 0.85},
+                    "blocks": {"kernel": ["zao"]},
+                    "metrics": {"r2": 0.85, "rmse": 0.30, "mae": 0.20},
+                    "parity": [{"smiles": "CCO", "actual": 1.0, "predicted": 1.05}],
+                    "elapsed_sec": 25.0,
+                },
+            },
+        )
+
+        self.page.click("#tab-btn-history")
+        self.page.check('.history-select-cb[data-select-id="train_pol_a"]')
+        self.page.check('.history-select-cb[data-select-id="train_pol_b"]')
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+
+        # Verify column 0 is baseline and column 1 has "Set as baseline", and no auto-run buttons exist
+        headers = self.page.locator("#history-compare-body thead th")
+        expect(headers.nth(1).locator(".compare-baseline-badge")).to_have_text("Baseline")
+        expect(headers.nth(1).locator("[data-compare-baseline]")).to_have_count(0)
+        expect(headers.nth(2).locator("[data-compare-baseline='train_pol_b']")).to_have_text("Set as baseline")
+        expect(self.page.locator("#history-compare-body [data-replay-run]")).to_have_count(0)
+
+        def row_delta(field_text: str):
+            row = self.page.locator("#history-compare-body tbody tr", has=self.page.locator("th", has_text=field_text)).first
+            return row.locator("td").nth(1).locator(".compare-delta")
+
+        # train_pol_b vs train_pol_a:
+        # duration_sec: 25 vs 15 (+10) -> worse
+        # rmse: 0.30 vs 0.45 (-0.15) -> better
+        # mae: 0.20 vs 0.32 (-0.12) -> better
+        # r2: 0.85 vs 0.90 (-0.05) -> worse
+        # 样本数 (translated to "Samples" in EN): 140 vs 120 (+20) -> neutral
+        expect(row_delta("Duration")).to_have_class("compare-delta worse")
+        expect(row_delta("Duration")).to_have_text("+10")
+        expect(row_delta("rmse")).to_have_class("compare-delta better")
+        expect(row_delta("rmse")).to_have_text("-0.15")
+        expect(row_delta("mae")).to_have_class("compare-delta better")
+        expect(row_delta("mae")).to_have_text("-0.12")
+        expect(row_delta("r2")).to_have_class("compare-delta worse")
+        expect(row_delta("r2")).to_have_text("-0.05")
+        expect(row_delta("Samples")).to_have_class("compare-delta neutral")
+        expect(row_delta("Samples")).to_have_text("+20")
+
+        # Swap baseline to train_pol_b
+        self.page.click('[data-compare-baseline="train_pol_b"]')
+        expect(headers.nth(1)).to_contain_text("train_pol_b")
+        expect(headers.nth(1).locator(".compare-baseline-badge")).to_have_text("Baseline")
+        expect(headers.nth(2)).to_contain_text("train_pol_a")
+        expect(row_delta("Duration")).to_have_class("compare-delta better")
+        expect(row_delta("Duration")).to_have_text("-10")
+        expect(row_delta("rmse")).to_have_class("compare-delta worse")
+        expect(row_delta("rmse")).to_have_text("+0.15")
+        expect(row_delta("mae")).to_have_class("compare-delta worse")
+        expect(row_delta("mae")).to_have_text("+0.12")
+        expect(row_delta("r2")).to_have_class("compare-delta better")
+        expect(row_delta("r2")).to_have_text("+0.05")
+        expect(row_delta("Samples")).to_have_class("compare-delta neutral")
+        expect(row_delta("Samples")).to_have_text("-20")
+
+        # Escape restores focus to trigger button
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-history-compare")
+
+        # Reopen drawer and click "View results" -> closes drawer, opens train panel, lets tab own focus
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+        self.page.click('[data-compare-view-result="train_pol_b"]')
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#train-results")).to_be_visible()
+        self.assertNotEqual(self.page.evaluate("document.activeElement?.id"), "btn-history-compare")
+        self.assertEqual(self.submitted_endpoints, [])
+
+        # Return to History, compare 4 runs, verify compact actions and "Load parameters"
+        self.page.click("#tab-btn-history")
+        self.page.check('.history-select-cb[data-select-id="train_000"]')
+        self.page.check('.history-select-cb[data-select-id="train_001"]')
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+        expect(self.page.locator("#history-compare-body thead th")).to_have_count(5)
+        # Verify compact 4-run header action buttons are rendered with non-zero dimensions and no overflow clipping
+        btn_boxes = self.page.locator("#history-compare-body .compare-col-btn").evaluate_all(
+            "els => els.map(el => ({ text: el.textContent.trim(), w: el.getBoundingClientRect().width, h: el.getBoundingClientRect().height }))"
+        )
+        self.assertGreaterEqual(len(btn_boxes), 8)
+        for box in btn_boxes:
+            self.assertGreater(box["w"], 20, f"Button too narrow / clipped: {box}")
+            self.assertGreater(box["h"], 14, f"Button too short / clipped: {box}")
+        self.page.click('[data-compare-load-params="train_000"]')
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("520")
+        self.assertEqual(self.submitted_endpoints, [])
+
+    def test_compare_drawer_encode_metric_polarity(self):
+        self.records.insert(
+            0,
+            {
+                "job_id": "enc_b",
+                "kind": "encode",
+                "kind_label": "分子编码",
+                "status": "done",
+                "engine": "windows",
+                "params": {"前缀": "enc_b"},
+                "summary": {
+                    "有效分子": "48 / 50",
+                    "维度": "256D",
+                    "耗时": "18.5 s",
+                    "峰值显存": "1024 MiB",
+                    "预测分子": 60,
+                },
+                "outputs": [],
+                "replay": {"engine": "windows", "save_prefix": "enc_b"},
+                "finished_text": "2026-12-12 15:02:00",
+                "duration_sec": 19.0,
+            },
+        )
+        self.records.insert(
+            0,
+            {
+                "job_id": "enc_a",
+                "kind": "encode",
+                "kind_label": "分子编码",
+                "status": "done",
+                "engine": "windows",
+                "params": {"前缀": "enc_a"},
+                "summary": {
+                    "有效分子": "45 / 50",
+                    "维度": "256D",
+                    "耗时": "12.0 s",
+                    "峰值显存": "1536 MiB",
+                    "预测分子": 50,
+                },
+                "outputs": [],
+                "replay": {"engine": "windows", "save_prefix": "enc_a"},
+                "finished_text": "2026-12-12 15:01:00",
+                "duration_sec": 12.5,
+            },
+        )
+
+        self.page.click("#tab-btn-history")
+        self.page.check('.history-select-cb[data-select-id="enc_a"]')
+        self.page.check('.history-select-cb[data-select-id="enc_b"]')
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+
+        def row_delta(field_text: str):
+            row = self.page.locator("#history-compare-body tbody tr", has=self.page.locator("th", has_text=field_text)).first
+            return row.locator("td").nth(1).locator(".compare-delta")
+
+        # duration_sec (+6.5) -> worse, 耗时/Elapsed (+6.5) -> worse, 峰值显存/Peak VRAM (-512) -> better, 预测分子 -> neutral
+        expect(row_delta("Duration")).to_have_class("compare-delta worse")
+        expect(row_delta("Elapsed")).to_have_class("compare-delta worse")
+        expect(row_delta("Peak VRAM")).to_have_class("compare-delta better")
+        expect(row_delta("Predicted")).to_have_class("compare-delta neutral")
+
+    def test_reopen_egmof_cif_and_predict_results(self):
+        self.records.insert(
+            0,
+            {
+                "job_id": "pred_reopen_1",
+                "kind": "predict",
+                "kind_label": "性质预测",
+                "status": "done",
+                "engine": "windows",
+                "params": {"模型": "esol_v1"},
+                "summary": {"预测分子": 1},
+                "outputs": [{"folder": "outputs", "name": "pred_reopen_1.csv"}],
+                "replay": {"engine": "windows", "model_name": "esol_v1", "smiles": ["CCO"]},
+                "finished_text": "2026-12-12 16:02:00",
+                "duration_sec": 2.1,
+            },
+        )
+        self.records.insert(
+            0,
+            {
+                "job_id": "egmof_cif_1",
+                "kind": "egmof_cif",
+                "kind_label": "MOF CIF 组装",
+                "status": "done",
+                "engine": "windows",
+                "params": {"优化": "mmff"},
+                "summary": {"成功组装": "2 / 2"},
+                "outputs": [{"folder": "outputs", "name": "egmof_cifs_demo.zip"}],
+                "replay": {},
+                "finished_text": "2026-12-12 16:01:00",
+                "duration_sec": 8.4,
+            },
+        )
+        self.result_responses["egmof_cif_1"] = (
+            200,
+            {
+                "job_id": "egmof_cif_1",
+                "kind": "egmof_cif",
+                "source": "sidecar",
+                "result": {
+                    "ok": True,
+                    "zip_filename": "egmof_cifs_demo.zip",
+                    "assembled": 2,
+                    "total": 2,
+                },
+            },
+        )
+        self.result_responses["pred_reopen_1"] = (
+            200,
+            {
+                "job_id": "pred_reopen_1",
+                "kind": "predict",
+                "source": "sidecar",
+                "result": {
+                    "ok": True,
+                    "model_name": "esol_v1",
+                    "task_type": "regression",
+                    "output_csv_name": "pred_reopen_1.csv",
+                    "rows": [{"index": 0, "name": "Ethanol", "smiles": "CCO", "prediction": -0.32}],
+                },
+            },
+        )
+
+        # Fresh session: #egmof-mof-results starts hidden
+        self.assertTrue(self.page.locator("#egmof-mof-results").evaluate("el => el.classList.contains('hidden')"))
+
+        # Reopen egmof_cif -> unhides #egmof-mof-results and #dl-egmof-cif-zip
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="egmof_cif_1"] > summary')
+        self.page.click('[data-view-result="egmof_cif_1"]')
+        expect(self.page.locator("#panel-egmof")).to_have_class("tab-panel active")
+        expect(self.page.locator("#egmof-mof-results")).to_be_visible()
+        expect(self.page.locator("#dl-egmof-cif-zip")).to_be_visible()
+        expect(self.page.locator("#dl-egmof-cif-zip")).to_have_attribute(
+            "href", "/api/download/outputs/egmof_cifs_demo.zip"
+        )
+
+        # Reopen predict -> activates train tab, renders predictions, and scrolls #card-predict into view
+        self.page.evaluate(
+            """() => {
+                window.__predictScrollCalls = [];
+                const card = document.getElementById("card-predict");
+                const orig = card.scrollIntoView.bind(card);
+                card.scrollIntoView = (opts) => {
+                    window.__predictScrollCalls.push(opts || true);
+                    return orig(opts);
+                };
+            }"""
+        )
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="pred_reopen_1"] > summary')
+        self.page.click('[data-view-result="pred_reopen_1"]')
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-results")).to_contain_text("Ethanol")
+        scroll_calls = self.page.evaluate("window.__predictScrollCalls")
+        self.assertEqual(scroll_calls, [{"behavior": "smooth", "block": "nearest"}])
 
 
 if __name__ == "__main__":

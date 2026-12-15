@@ -45,7 +45,7 @@
           <span><i></i><span data-en="Candidate">候选</span></span>
           <span><i class="ref"></i><span data-en="Reference">参照</span></span>
           <span><i class="chosen"></i><span data-en="Selected">已选</span></span>
-          <span data-en="Click to inspect · drag a rectangle to select">点选查看 · 拖动框选</span>
+          <span data-en="Click to inspect · drag to select · Shift+drag to add · Alt+drag to remove">点选查看 · 拖动框选 · Shift 拖动加选 · Alt 拖动减选</span>
         </div>
         <form id="search">
           <input class="field" id="find" aria-label="名称 / SMILES / InChIKey" placeholder="名称 / SMILES / InChIKey" data-ph="Name / SMILES / InChIKey">
@@ -141,7 +141,17 @@
     <section id="source-library">
       <p data-en="Use an existing ZAO library to compare cosine and fingerprint rankings. This opens a new comparison, replacing the current Studio batch.">对照向量余弦与指纹相似度排名。仅使用已有的本机 ZAO 库，比较结果会替换工作室当前批次。</p>
       <label><span data-en="Embedding library">表征库</span><select id="libraries"></select></label>
-      <label><span data-en="Reference row (starts at 1)">参照行号（从 1 开始）</span><input id="anchor" type="number" value="1" min="1"></label>
+      <label><span data-en="Search reference molecule">搜索参照分子</span>
+        <input class="field" id="library-filter" type="search" placeholder="名称或 #行号，例如 Aspirin / #12" data-ph="Name or #row, e.g. Aspirin / #12" autocomplete="off">
+      </label>
+      <div id="library-molecules" class="library-picker-list" role="listbox" aria-label="参照分子 / Reference molecule"></div>
+      <div id="library-pager" class="library-pager">
+        <span id="library-page-info"></span>
+        <div class="tools">
+          <button type="button" id="library-prev" data-en="Prev">上一页</button>
+          <button type="button" id="library-next" data-en="Next">下一页</button>
+        </div>
+      </div>
       <label><span data-en="Number of neighbors">近邻数量</span><input type="number" id="limit" min="1" max="199" value="30"></label>
       <button class="btn btn-primary" id="compare" data-en="Compare neighbors">对照近邻</button>
     </section>

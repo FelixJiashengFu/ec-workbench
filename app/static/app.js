@@ -87,6 +87,16 @@
     egmofSamplerRec: null,
     egmofCapRec: null,
     clusterRec: null,
+    trainLibrarySuggestion: null,
+    predictLibrarySuggestion: null,
+    dismissedLibrarySuggestions: {
+      train: null,
+      predict: null,
+    },
+    manualLibraryLock: {
+      train: null,
+      predict: null,
+    },
     dirtyFields: {
       encode: new Set(),
       train: new Set(),
@@ -108,10 +118,15 @@
     draftInputsOmitted: false,
     snapshotStorageAvailable: true,
     snapshotOmittedKeys: new Set(),
+    sessionJustReset: false,
     savedPredModel: null,
+    savedTrainLibrary: null,
+    savedPredictLibrary: null,
     savedSearchLibrary: null,
     savedClusterLibrary: null,
     savedSearchQueryIndex: null,
+    trainLibraryMatchState: null,
+    predictLibraryMatchState: null,
     saveTimer: null,
     smilesImporters: [],
     cleanSnapshots: {
@@ -150,7 +165,9 @@
     "tr-cv",
     "tr-jobs",
     "tr-batch",
+    "tr-library-select",
     "pred-model-select",
+    "pred-library-select",
     "pred-sort-select",
     "pred-filter-min",
     "pred-filter-max",
@@ -746,6 +763,7 @@
     const onDeactivate = typeof options.onDeactivate === "function" ? options.onDeactivate : null;
     const onMouseMove = typeof options.onMouseMove === "function" ? options.onMouseMove : null;
     const onEscape = typeof options.onEscape === "function" ? options.onEscape : null;
+    const onSelect = typeof options.onSelect === "function" ? options.onSelect : null;
 
     const markIndex = new WeakMap();
     let activeIndex = 0;
@@ -843,6 +861,16 @@
       }
     });
 
+    if (onSelect) {
+      svg.addEventListener("click", (evt) => {
+        const mark = resolveMark(evt.target);
+        if (!mark) return;
+        const idx = markIndex.get(mark);
+        setActive(idx, false);
+        onSelect(mark, idx, evt);
+      });
+    }
+
     svg.addEventListener("keydown", (evt) => {
       const mark = resolveMark(evt.target);
       if (!mark) return;
@@ -860,6 +888,10 @@
         next = 0;
       } else if (evt.key === "End") {
         next = items.length - 1;
+      } else if ((evt.key === "Enter" || evt.key === " ") && onSelect) {
+        evt.preventDefault();
+        onSelect(mark, idx, evt);
+        return;
       } else if (evt.key === "Escape") {
         if (onEscape) {
           evt.preventDefault();
@@ -1094,6 +1126,7 @@
       onActivate,
       onDeactivate,
       onEscape,
+      onSelect,
     } = config;
 
     wrap.innerHTML = `
@@ -1198,6 +1231,12 @@
         next = 0;
       } else if (evt.key === "End") {
         next = count - 1;
+      } else if ((evt.key === "Enter" || evt.key === " ") && typeof onSelect === "function") {
+        evt.preventDefault();
+        if (activeIndex >= 0 && activeIndex < count) {
+          onSelect(activeIndex, evt);
+        }
+        return;
       } else if (evt.key === "Escape") {
         evt.preventDefault();
         ring.classList.add("hidden");
@@ -1244,6 +1283,22 @@
         });
       }
     });
+
+    if (typeof onSelect === "function") {
+      canvas.addEventListener("click", (evt) => {
+        if (!count || typeof hitTest !== "function") return;
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const lx = ((evt.clientX - rect.left) / rect.width) * width;
+        const ly = ((evt.clientY - rect.top) / rect.height) * height;
+        const hit = hitTest(lx, ly);
+        if (hit >= 0 && hit < count) {
+          hoveredIndex = hit;
+          activateIndex(hit, { clientX: evt.clientX, clientY: evt.clientY }, true);
+          onSelect(hit, evt);
+        }
+      });
+    }
 
     canvas.addEventListener("mouseleave", (evt) => {
       pendingEvent = null;
@@ -1368,7 +1423,15 @@
   function setControlBusy(controlEl, busy, options = {}) {
     if (!controlEl) return;
     if (busy) {
-      if (activePendingControls.has(controlEl)) return;
+      if (activePendingControls.has(controlEl)) {
+        const existing = activePendingControls.get(controlEl);
+        if (options.busyKey && existing.busyKey !== options.busyKey) {
+          existing.busyKey = options.busyKey;
+          existing.busyLabel = options.busyLabel || null;
+          renderBusyControlContent(controlEl, resolveBusyLabel(existing), existing);
+        }
+        return;
+      }
       const inputEl =
         options.inputEl ||
         (controlEl.tagName === "LABEL" && controlEl.htmlFor ? $(controlEl.htmlFor) : null);
@@ -1746,8 +1809,10 @@
       key = "session.partial";
     } else if (state.snapshotOmittedKeys.size > 0) {
       key = "session.snapshot_partial";
+    } else if (state.sessionJustReset) {
+      key = "session.reset";
     }
-    wrap.classList.toggle("unavailable", key !== "session.saved");
+    wrap.classList.toggle("unavailable", key !== "session.saved" && key !== "session.reset");
     textEl.dataset.i18n = key;
     const text = t(key);
     if (textEl.textContent !== text) textEl.textContent = text;
@@ -1833,6 +1898,22 @@
       try {
         const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
         tx.objectStore(SNAPSHOT_STORE_NAME).delete(key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  async function clearAllSnapshots() {
+    const db = await openSnapshotDb();
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
+        tx.objectStore(SNAPSHOT_STORE_NAME).clear();
         tx.oncomplete = () => resolve(true);
         tx.onerror = () => resolve(false);
         tx.onabort = () => resolve(false);
@@ -1963,6 +2044,17 @@
     });
   }
 
+  function savePredictHoldoutSnapshot() {
+    const snap = typeof predictImporter?.exportTargetSnapshot === "function"
+      ? predictImporter.exportTargetSnapshot()
+      : null;
+    if (!snap) {
+      saveSnapshot("predictHoldout", null);
+      return;
+    }
+    saveSnapshot("predictHoldout", snap);
+  }
+
   function saveEgmofSnapshot() {
     if (!state.egmofExtracted && (!state.egmofMofs || !state.egmofMofs.length)) {
       saveSnapshot("egmofResult", null);
@@ -2023,6 +2115,7 @@
   function saveWorkbenchState() {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
+    state.sessionJustReset = false;
     const activeBtn = document.querySelector(".nav-item.active");
     const fields = {};
     PERSISTED_VALUE_IDS.forEach((id) => {
@@ -2030,6 +2123,10 @@
       if (!el) return;
       if (id === "pred-model-select" && state.savedPredModel) {
         fields[id] = state.savedPredModel;
+      } else if (id === "tr-library-select" && state.savedTrainLibrary) {
+        fields[id] = state.savedTrainLibrary;
+      } else if (id === "pred-library-select" && state.savedPredictLibrary) {
+        fields[id] = state.savedPredictLibrary;
       } else if (id === "search-library" && state.savedSearchLibrary) {
         fields[id] = state.savedSearchLibrary;
       } else if (id === "cluster-library" && state.savedClusterLibrary) {
@@ -2134,6 +2231,14 @@
         if (typeof val !== "string") return;
         if (id === "pred-model-select") {
           state.savedPredModel = val;
+          return;
+        }
+        if (id === "tr-library-select") {
+          state.savedTrainLibrary = val || null;
+          return;
+        }
+        if (id === "pred-library-select") {
+          state.savedPredictLibrary = val || null;
           return;
         }
         if (id === "search-library") {
@@ -2716,10 +2821,18 @@
     const hw = state.hardwareProfile;
     const tp = state.trainTargetProfile;
     const pf = state.trainPreflight;
+    const useZao = $("tr-use-zao")?.checked ?? true;
+    const libRec =
+      useZao &&
+      !$("tr-library-select")?.value &&
+      state.trainLibrarySuggestion &&
+      state.trainLibrarySuggestion.matched > 0
+        ? state.trainLibrarySuggestion
+        : null;
     if (
       !card ||
       state.dismissedRecs.train ||
-      (!hw && !tp && !pf && !state.trainPreflightLoading && !state.trainPreflightError)
+      (!hw && !tp && !pf && !libRec && !state.trainPreflightLoading && !state.trainPreflightError)
     ) {
       if (card) card.classList.add("hidden");
       return;
@@ -2830,7 +2943,7 @@
       });
     }
 
-    if (!bullets.length) {
+    if (!bullets.length && !libRec) {
       card.classList.add("hidden");
       return;
     }
@@ -2876,6 +2989,17 @@
       } else {
         cleanBtn.disabled = true;
         cleanBar.classList.add("hidden");
+      }
+    }
+    const libBar = $("train-lib-rec-bar");
+    const libSummary = $("train-lib-rec-summary");
+    if (libBar && libSummary) {
+      if (libRec) {
+        libSummary.textContent = formatLibrarySuggestionText(libRec);
+        libBar.classList.remove("hidden");
+      } else {
+        libSummary.textContent = "";
+        libBar.classList.add("hidden");
       }
     }
     card.classList.remove("hidden");
@@ -3195,9 +3319,15 @@
     const excludeBtn = $("btn-exclude-pred-ineligible");
     if (!card) return;
     const pf = state.predictPreflight;
+    const libRec =
+      !$("pred-library-select")?.value &&
+      state.predictLibrarySuggestion &&
+      state.predictLibrarySuggestion.matched > 0
+        ? state.predictLibrarySuggestion
+        : null;
     if (
       state.dismissedRecs.predict ||
-      (!pf && !state.predictPreflightLoading && !state.predictPreflightError)
+      (!pf && !libRec && !state.predictPreflightLoading && !state.predictPreflightError)
     ) {
       card.classList.add("hidden");
       return;
@@ -3256,7 +3386,7 @@
       }
     }
 
-    if (!bullets.length) {
+    if (!bullets.length && !libRec) {
       card.classList.add("hidden");
       return;
     }
@@ -3264,10 +3394,23 @@
     if (excludeBtn) {
       excludeBtn.classList.toggle("hidden", !showExclude);
     }
+    const libBar = $("predict-lib-rec-bar");
+    const libSummary = $("predict-lib-rec-summary");
+    if (libBar && libSummary) {
+      if (libRec) {
+        libSummary.textContent = formatLibrarySuggestionText(libRec);
+        libBar.classList.remove("hidden");
+      } else {
+        libSummary.textContent = "";
+        libBar.classList.add("hidden");
+      }
+    }
     card.classList.remove("hidden");
   }
 
   async function runPredictPreflight() {
+    clearTimeout(state.predictPreflightTimer);
+    state.predictPreflightTimer = null;
     const rawText = $("pred-smiles-input")?.value || "";
     const { smiles, names } = parseSmilesLines(rawText);
     const modelName = $("pred-model-select")?.value || null;
@@ -3349,6 +3492,7 @@
     if (!snap) return;
     restoreLabeledRows($("pred-smiles-input"), predictImporter, snap);
     renderPredictHoldoutBadge();
+    savePredictHoldoutSnapshot();
     updatePredictLibraryMatch();
     state.cleanSnapshots.predict = null;
     saveWorkbenchState();
@@ -3391,6 +3535,7 @@
             }
             if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) return;
             renderPredictHoldoutBadge();
+            savePredictHoldoutSnapshot();
             updatePredictLibraryMatch();
             saveWorkbenchState();
             schedulePredictPreflight(0);
@@ -4055,6 +4200,126 @@
     );
   }
 
+  async function resetSessionDrafts() {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+    clearTimeout(state.inspectTimer);
+    state.inspectTimer = null;
+    clearTimeout(state.predictPreflightTimer);
+    state.predictPreflightTimer = null;
+    clearTimeout(state.scaffoldPreflightTimer);
+    state.scaffoldPreflightTimer = null;
+    clearTimeout(predLibMatchTimer);
+    predLibMatchTimer = null;
+
+    try {
+      localStorage.removeItem(STATE_STORAGE_KEY);
+      state.storageAvailable = true;
+    } catch (_) {
+      state.storageAvailable = false;
+    }
+    inspectRunner.abort();
+    trainPreflightRunner.abort();
+    trainBestMatchSeq += 1;
+    predBestMatchSeq += 1;
+    predictHandoffSeq += 1;
+    state.trainLibrarySuggestion = state.predictLibrarySuggestion = null;
+    state.manualLibraryLock = { train: null, predict: null };
+    state.dismissedLibrarySuggestions = { train: null, predict: null };
+    await clearAllSnapshots();
+
+    state.hasSavedSession = false;
+    state.draftInputsOmitted = false;
+    state.snapshotOmittedKeys.clear();
+    state.savedPredModel = null;
+    state.savedTrainLibrary = null;
+    state.savedPredictLibrary = null;
+    state.savedSearchLibrary = null;
+    state.savedClusterLibrary = null;
+    state.savedSearchQueryIndex = null;
+
+    PERSISTED_TEXTAREA_IDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.value = "";
+    });
+    PERSISTED_VALUE_IDS.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      if (el.tagName === "SELECT") {
+        const defaultOpt = Array.from(el.options).find((opt) => opt.defaultSelected);
+        el.value = defaultOpt ? defaultOpt.value : (el.options[0]?.value ?? "");
+      } else {
+        el.value = el.defaultValue ?? "";
+      }
+    });
+    PERSISTED_CHECK_IDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.checked = Boolean(el.defaultChecked);
+    });
+
+    // Drop in-memory column mappings too. Otherwise retyping a SMILES after
+    // clearing the session can silently reattach its previous holdout label.
+    for (const importer of [encodeImporter, predictImporter, scaffoldImporter]) importer.reset();
+    renderPredictHoldoutBadge();
+    state.trainCsvData = null;
+    state.trainDataset = null;
+    state.trainCsvFileName = null;
+    state.trainTargetProfile = null;
+    state.lastTrainDatasetInfo = null;
+    $("train-csv-mapper")?.classList.add("hidden");
+    const trainStatusEl = $("train-dataset-status");
+    if (trainStatusEl) {
+      trainStatusEl.textContent = t("train.no_dataset");
+      trainStatusEl.dataset.i18n = "train.no_dataset";
+    }
+    $("tr-task-autodetect")?.classList.add("hidden");
+
+    state.lastInspect = null;
+    state.trainPreflight = null;
+    state.trainPreflightLoading = false;
+    state.trainPreflightError = null;
+    state.predictPreflight = null;
+    state.predictPreflightLoading = false;
+    state.predictPreflightError = null;
+    state.predictPreflightSig = null;
+    state.predictPreflightSeq += 1;
+    state.scaffoldPreflight = null;
+    state.scaffoldPreflightLoading = false;
+    state.scaffoldPreflightError = null;
+    state.scaffoldPreflightSeq += 1;
+    state.searchQueryValidation = null;
+    Object.keys(state.cleanSnapshots).forEach((k) => {
+      state.cleanSnapshots[k] = null;
+    });
+    Object.keys(state.dismissedRecs).forEach((k) => {
+      state.dismissedRecs[k] = false;
+    });
+    Object.values(state.dirtyFields).forEach((set) => set.clear());
+
+    syncScaffoldParamBounds();
+    updateScaffoldParamLabel();
+    syncTrainScoringOptions({ notify: false, persist: false });
+    updateSearchMinScoreVal();
+    renderEncodeRecommendations();
+    renderTrainRecommendations();
+    renderPredictRecommendations();
+    renderScaffoldRecommendations();
+    renderSearchRecommendations();
+    updateTrainLibraryMatch();
+    updatePredictLibraryMatch();
+
+    state.sessionJustReset = true;
+    updateSessionStatusIndicator();
+    showToast(t("session.reset"));
+  }
+
+  $("btn-reset-session")?.addEventListener("click", () => {
+    if (!confirm(t("confirm.reset_session"))) return;
+    runPendingAction($("btn-reset-session"), () => resetSessionDrafts(), {
+      busyKey: "pending.clearing",
+    });
+  });
+
   $("btn-open-outputs").addEventListener("click", () => openFolderAction("outputs", $("btn-open-outputs")));
   $("btn-open-outputs-dir").addEventListener("click", () => openFolderAction("outputs", $("btn-open-outputs-dir")));
   $("btn-open-models-dir").addEventListener("click", () => openFolderAction("models", $("btn-open-models-dir")));
@@ -4709,6 +4974,7 @@
     textareaId,
     infoKey,
     alwaysShowMapper = false,
+    reconcileBySmiles = false,
     onApplied = null,
   }) {
     const fileInput = $(fileInputId);
@@ -4719,10 +4985,23 @@
     const targetSel = targetColId ? $(targetColId) : null;
     const textarea = $(textareaId);
     if (!fileInput || !mapper || !smilesSel || !nameSel || !textarea) {
-      return { reset() {}, getTargetPayload() { return null; } };
+      return {
+        reset() {},
+        getTargetPayload() { return null; },
+        restoreTargets() {},
+        exportTargetSnapshot() { return null; },
+      };
     }
 
-    const ctx = { data: null, fileName: "", appliedCount: 0, targetCol: "", targets: null, lastText: "" };
+    const ctx = {
+      data: null,
+      fileName: "",
+      appliedCount: 0,
+      targetCol: "",
+      targets: null,
+      labelEntries: null,
+      lastText: "",
+    };
 
     function renderInfo() {
       if (!ctx.data || !infoEl) return;
@@ -4756,6 +5035,7 @@
       ctx.appliedCount = molecules.length;
       ctx.targetCol = tCol;
       ctx.targets = tCol ? molecules.map((m) => String(m.target ?? "").trim()) : null;
+      ctx.labelEntries = tCol ? molecules.map((m, i) => [m.smiles, ctx.targets[i]]) : null;
       textarea.value = formatMoleculeLines(molecules);
       if (molecules.length) clearFieldError(textarea);
       ctx.lastText = textarea.value;
@@ -4839,20 +5119,84 @@
         ctx.appliedCount = 0;
         ctx.targetCol = "";
         ctx.targets = null;
+        ctx.labelEntries = null;
         ctx.lastText = "";
         if (targetSel) targetSel.innerHTML = "";
         mapper.classList.add("hidden");
         if (infoEl) infoEl.textContent = "";
       },
       getTargetPayload(currentText) {
-        if (!ctx.targetCol || !Array.isArray(ctx.targets)) return null;
+        if (!ctx.targetCol) return null;
+        if (reconcileBySmiles) {
+          if (!Array.isArray(ctx.labelEntries) || !ctx.labelEntries.length) return null;
+          const text = typeof currentText === "string" ? currentText : textarea.value;
+          const { smiles } = parseSmilesLines(text);
+          if (!smiles.length) return null;
+          const buckets = new Map();
+          for (let i = 0; i < ctx.labelEntries.length; i++) {
+            const entry = ctx.labelEntries[i];
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const smi = String(entry[0] ?? "").trim();
+            if (!smi) continue;
+            const val = String(entry[1] ?? "").trim();
+            let list = buckets.get(smi);
+            if (!list) {
+              list = [];
+              buckets.set(smi, list);
+            }
+            list.push(val);
+          }
+          const cursors = new Map();
+          const reconciled = [];
+          let matchedCount = 0;
+          for (let i = 0; i < smiles.length; i++) {
+            const smi = smiles[i];
+            const list = buckets.get(smi);
+            const idx = cursors.get(smi) || 0;
+            if (list && idx < list.length) {
+              const val = list[idx];
+              cursors.set(smi, idx + 1);
+              reconciled.push(val);
+              if (val !== "") matchedCount++;
+            } else {
+              reconciled.push("");
+            }
+          }
+          if (matchedCount === 0) return null;
+          const totalCount = smiles.length;
+          return {
+            targets: reconciled,
+            target_col: ctx.targetCol,
+            matchedCount,
+            totalCount,
+            unlabeledCount: totalCount - matchedCount,
+          };
+        }
+        if (!Array.isArray(ctx.targets)) return null;
         if (typeof currentText === "string" && currentText !== ctx.lastText) return null;
         return { targets: ctx.targets.slice(), target_col: ctx.targetCol };
       },
-      restoreTargets(column, values) {
-        ctx.targetCol = column;
-        ctx.targets = values;
+      restoreTargets(column, values, entries = null) {
+        ctx.targetCol = column ? String(column) : "";
+        ctx.targets = Array.isArray(values) ? values.map((v) => String(v ?? "").trim()) : null;
         ctx.lastText = textarea.value;
+        if (Array.isArray(entries)) {
+          ctx.labelEntries = entries
+            .filter((e) => Array.isArray(e) && e.length >= 2 && typeof e[0] === "string" && e[0].trim())
+            .map(([smi, val]) => [smi.trim(), String(val ?? "").trim()]);
+        } else if (ctx.targetCol && Array.isArray(ctx.targets)) {
+          const { smiles } = parseSmilesLines(textarea.value);
+          ctx.labelEntries = smiles.map((smi, i) => [smi, ctx.targets[i] ?? ""]);
+        } else {
+          ctx.labelEntries = null;
+        }
+      },
+      exportTargetSnapshot() {
+        if (!ctx.targetCol || !Array.isArray(ctx.labelEntries) || !ctx.labelEntries.length) return null;
+        return {
+          targetCol: ctx.targetCol,
+          entries: ctx.labelEntries.map(([smi, val]) => [smi, val]),
+        };
       },
     };
   }
@@ -4903,8 +5247,8 @@
         setControlBusy(btn, false);
         state.lastEncodeStatus = "done";
         renderEncodeResults(res);
-        if (state.workflowChain && state.workflowChain.waitingForSlot === "encode") {
-          handleEncodeChainDone(res);
+        if (isChainBoundToJob("encode", jobId)) {
+          handleEncodeChainDone(res, jobId);
         } else {
           showToast(t("encode.toast_done", { valid: res.valid_count, total: res.total_count }));
         }
@@ -4913,7 +5257,7 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastEncodeStatus = cancelled ? "cancelled" : "error";
-        if (state.workflowChain && state.workflowChain.waitingForSlot === "encode") {
+        if (isChainBoundToJob("encode", jobId)) {
           clearWorkflowChain();
         }
         showToast(errMsg, cancelled ? "info" : "error");
@@ -4923,18 +5267,28 @@
 
   $("btn-cancel-encode").addEventListener("click", () => cancelJob(activeJobIds.encode, $("btn-cancel-encode")));
 
-  $("btn-run-encode").addEventListener("click", async () => {
+  async function submitEncodeJob({ fromChain = false, chainId = null } = {}) {
+    if (fromChain && !isChainActive(chainId)) return null;
+    if (isSlotBusy("encode")) {
+      if (fromChain) {
+        showToast(t("chain.slot_busy", { slot: chainStepLabel("encode") }), "error");
+      }
+      return null;
+    }
     const { smiles, names } = parseSmilesLines($("encode-smiles-input").value);
     if (!smiles.length) {
       setFieldError($("encode-smiles-input"), t("encode.toast_no_smiles"), {
         i18nKey: "encode.toast_no_smiles",
       });
-      return;
+      return null;
     }
     clearFieldError($("encode-smiles-input"));
 
     const btn = $("btn-run-encode");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    if (fromChain && isChainActive(chainId)) {
+      state.workflowChain.pendingSubmission = true;
+    }
     state.lastEncodeStatus = "queued";
     $("encode-progress-card").classList.remove("hidden");
     $("encode-results").classList.add("hidden");
@@ -4957,19 +5311,34 @@
         }),
       });
       refreshQueue();
+      if (fromChain) {
+        if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "encode") {
+          state.workflowChain.activeJobId = job_id;
+          state.workflowChain.pendingSubmission = false;
+          attachEncodeJob(job_id);
+          return job_id;
+        }
+        attachEncodeJob(job_id);
+        cancelJob(job_id);
+        return null;
+      }
       attachEncodeJob(job_id);
+      return job_id;
     } catch (err) {
       setControlBusy(btn, false);
       state.lastEncodeStatus = "error";
       applyJobBadge($("encode-status-badge"), "error", 0);
       $("encode-progress-meta").classList.add("hidden");
       $("encode-log-box").textContent = t("common.submit_failed", { msg: err.message });
-      if (state.workflowChain && state.workflowChain.waitingForSlot === "encode") {
+      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "encode") {
         clearWorkflowChain();
       }
       showToast(err.message, "error");
+      return null;
     }
-  });
+  }
+
+  $("btn-run-encode").addEventListener("click", () => submitEncodeJob());
 
   function getVisibleEncodeRows() {
     const rows = state.lastEncodeResult?.rows || [];
@@ -5109,8 +5478,11 @@
       showToast(t("handoff.toast_none_selected"), "error");
       return;
     }
+    const npyName = state.lastEncodeResult?.output_npy_name || "";
+    const encodeStem = npyName ? npyName.replace(/\.npy$/i, "") : "";
     handoffToPanel(target, {
       molecules: selected.map((r) => ({ name: r.name, smiles: r.smiles })),
+      library: target === "predict" && encodeStem ? encodeStem : undefined,
     });
   }
 
@@ -5385,7 +5757,7 @@
   // Tab 2: Train & Predict
   // ---------------------------------------------------------------------------
 
-  function renderTrainDatasetStatus() {
+  function renderTrainDatasetStatus({ refreshMatch = true } = {}) {
     const statusEl = $("train-dataset-status");
     const info = state.lastTrainDatasetInfo;
     if (!statusEl || !info) return;
@@ -5417,22 +5789,246 @@
     } else if (info.mode === "missing") {
       statusEl.textContent = t("train.no_dataset");
     }
-    updateTrainLibraryMatch();
+    if (refreshMatch) {
+      updateTrainLibraryMatch();
+    }
   }
 
   let trainLibMatchSeq = 0;
   let predLibMatchSeq = 0;
+  let trainBestMatchSeq = 0;
+  let predBestMatchSeq = 0;
+  let predictHandoffSeq = 0;
   let predLibMatchTimer = null;
 
-  function renderReuseLibraryDropdowns() {
+  function computeSmilesInputSig(smiles) {
+    if (!Array.isArray(smiles) || !smiles.length) return "";
+    return `${smiles.length}:${smiles.join("\n")}`;
+  }
+
+  function formatLibrarySuggestionText(libRec) {
+    if (!libRec) return "";
+    if (libRec.matched >= libRec.total && libRec.total > 0) {
+      return t("rec.lib_match_all", {
+        library: libRec.library,
+        matched: libRec.matched,
+        total: libRec.total,
+      });
+    }
+    const pct = Math.max(1, Math.round((libRec.coverage || (libRec.total ? libRec.matched / libRec.total : 0)) * 100));
+    return t("rec.lib_match_partial", {
+      library: libRec.library,
+      matched: libRec.matched,
+      total: libRec.total,
+      pct,
+    });
+  }
+
+  async function maybeAutoMatchTrainLibrary() {
+    const useZao = $("tr-use-zao")?.checked ?? true;
+    const sel = $("tr-library-select");
+    const smiles = state.trainDataset?.smiles || [];
+    if (!useZao || !sel || sel.value || !smiles.length) {
+      trainBestMatchSeq += 1;
+      if (state.trainLibrarySuggestion) {
+        state.trainLibrarySuggestion = null;
+        renderTrainRecommendations();
+      }
+      return;
+    }
+    const sig = computeSmilesInputSig(smiles);
+    if (state.dismissedLibrarySuggestions.train === sig || state.manualLibraryLock.train === sig) {
+      trainBestMatchSeq += 1;
+      if (state.trainLibrarySuggestion) {
+        state.trainLibrarySuggestion = null;
+        renderTrainRecommendations();
+      }
+      return;
+    }
+    if (state.trainLibrarySuggestion && state.trainLibrarySuggestion.inputSig === sig) {
+      renderTrainRecommendations();
+      return;
+    }
+    const seq = ++trainBestMatchSeq;
+    try {
+      const res = await apiJson("/api/libraries/best-match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ smiles }),
+      });
+      if (seq !== trainBestMatchSeq) return;
+      if (!($("tr-use-zao")?.checked ?? true)) return;
+      if ($("tr-library-select")?.value) return;
+      const currentSig = computeSmilesInputSig(state.trainDataset?.smiles || []);
+      if (
+        currentSig !== sig ||
+        state.dismissedLibrarySuggestions.train === sig ||
+        state.manualLibraryLock.train === sig
+      ) {
+        return;
+      }
+      if (res && res.library && Number(res.matched || 0) > 0) {
+        state.trainLibrarySuggestion = {
+          library: res.library,
+          matched: Number(res.matched),
+          total: Number(res.total || smiles.length),
+          unmatched: Number(res.unmatched || 0),
+          coverage: Number(res.coverage || 0),
+          dim: res.dim || 2048,
+          inputSig: sig,
+        };
+        state.dismissedRecs.train = false;
+      } else {
+        state.trainLibrarySuggestion = null;
+      }
+      renderTrainRecommendations();
+    } catch {
+      if (seq !== trainBestMatchSeq) return;
+      if (state.trainLibrarySuggestion) {
+        state.trainLibrarySuggestion = null;
+        renderTrainRecommendations();
+      }
+    }
+  }
+
+  async function maybeAutoMatchPredictLibrary() {
+    const sel = $("pred-library-select");
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    if (!sel || sel.value || !smiles.length) {
+      predBestMatchSeq += 1;
+      if (state.predictLibrarySuggestion) {
+        state.predictLibrarySuggestion = null;
+        renderPredictRecommendations();
+      }
+      return;
+    }
+    const sig = computeSmilesInputSig(smiles);
+    if (state.dismissedLibrarySuggestions.predict === sig || state.manualLibraryLock.predict === sig) {
+      predBestMatchSeq += 1;
+      if (state.predictLibrarySuggestion) {
+        state.predictLibrarySuggestion = null;
+        renderPredictRecommendations();
+      }
+      return;
+    }
+    if (state.predictLibrarySuggestion && state.predictLibrarySuggestion.inputSig === sig) {
+      renderPredictRecommendations();
+      return;
+    }
+    const seq = ++predBestMatchSeq;
+    try {
+      const res = await apiJson("/api/libraries/best-match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ smiles }),
+      });
+      if (seq !== predBestMatchSeq) return;
+      if ($("pred-library-select")?.value) return;
+      const currentSmiles = parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
+      const currentSig = computeSmilesInputSig(currentSmiles);
+      if (
+        currentSig !== sig ||
+        state.dismissedLibrarySuggestions.predict === sig ||
+        state.manualLibraryLock.predict === sig
+      ) {
+        return;
+      }
+      if (res && res.library && Number(res.matched || 0) > 0) {
+        state.predictLibrarySuggestion = {
+          library: res.library,
+          matched: Number(res.matched),
+          total: Number(res.total || smiles.length),
+          unmatched: Number(res.unmatched || 0),
+          coverage: Number(res.coverage || 0),
+          dim: res.dim || 2048,
+          inputSig: sig,
+        };
+        state.dismissedRecs.predict = false;
+      } else {
+        state.predictLibrarySuggestion = null;
+      }
+      renderPredictRecommendations();
+    } catch {
+      if (seq !== predBestMatchSeq) return;
+      if (state.predictLibrarySuggestion) {
+        state.predictLibrarySuggestion = null;
+        renderPredictRecommendations();
+      }
+    }
+  }
+
+  async function applyLibrarySuggestion(panel) {
+    const isTrain = panel === "train";
+    const suggestion = isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion;
+    const sel = $(isTrain ? "tr-library-select" : "pred-library-select");
+    if (!suggestion || !suggestion.library || !sel) return;
+    const stem = suggestion.library;
+    await ensureLibrariesLoaded({ loadMolecules: false });
+    if (!Array.from(sel.options).some((o) => o.value === stem)) {
+      await loadLibraries(undefined, { loadMolecules: false });
+    }
+    if (!Array.from(sel.options).some((o) => o.value === stem)) return;
+    const inputs = isTrain ? state.trainDataset?.smiles : parseSmilesLines($("pred-smiles-input").value).smiles;
+    if (sel.value || suggestion.inputSig !== computeSmilesInputSig(inputs) ||
+        suggestion !== (isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion)) return;
+    sel.value = stem;
+    saveWorkbenchState();
+    if (isTrain) {
+      trainBestMatchSeq += 1;
+      state.trainLibrarySuggestion = null;
+      renderTrainRecommendations();
+      updateTrainLibraryMatch();
+    } else {
+      predBestMatchSeq += 1;
+      state.predictLibrarySuggestion = null;
+      renderPredictRecommendations();
+      updatePredictLibraryMatch();
+    }
+  }
+
+  function dismissLibrarySuggestion(panel) {
+    const isTrain = panel === "train";
+    const smiles = isTrain
+      ? state.trainDataset?.smiles || []
+      : parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
+    const sig = computeSmilesInputSig(smiles);
+    if (isTrain) {
+      trainBestMatchSeq += 1;
+      state.dismissedLibrarySuggestions.train = sig;
+      state.trainLibrarySuggestion = null;
+      renderTrainRecommendations();
+    } else {
+      predBestMatchSeq += 1;
+      state.dismissedLibrarySuggestions.predict = sig;
+      state.predictLibrarySuggestion = null;
+      renderPredictRecommendations();
+    }
+  }
+
+  function renderLibraryMatchStatus(statusEl, matchState) {
+    if (!statusEl || !matchState) return;
+    statusEl.classList.remove("is-matched", "is-partial", "is-checking", "is-error");
+    if (matchState.cls) statusEl.classList.add(matchState.cls);
+    const vars = matchState.rawMsg !== undefined
+      ? { msg: matchState.rawMsg ? tx(matchState.rawMsg) : t("common.failed") }
+      : matchState.vars;
+    statusEl.textContent = t(matchState.key, vars);
+  }
+
+  function applyLibraryMatchStatus(statusEl, stateKey, matchState) {
+    state[stateKey] = matchState;
+    renderLibraryMatchStatus(statusEl, matchState);
+  }
+
+  function renderReuseLibraryDropdowns({ refreshMatch = true } = {}) {
     const usableLibs = (state.libraries || []).filter((l) => l.usable);
-    for (const [selId, noneKey] of [
-      ["tr-library-select", "train.reuse_library_none"],
-      ["pred-library-select", "predict.reuse_library_none"],
+    for (const [selId, noneKey, savedStem] of [
+      ["tr-library-select", "train.reuse_library_none", state.savedTrainLibrary],
+      ["pred-library-select", "predict.reuse_library_none", state.savedPredictLibrary],
     ]) {
       const sel = $(selId);
       if (!sel) continue;
-      const keep = sel.value;
+      const keep = sel.value || savedStem;
       const opts = [`<option value="">${escapeHtml(t(noneKey))}</option>`];
       for (const lib of usableLibs) {
         const label = t("train.reuse_library_option", {
@@ -5449,8 +6045,14 @@
         sel.value = "";
       }
     }
-    updateTrainLibraryMatch();
-    updatePredictLibraryMatch();
+    if (state.librariesLoaded) {
+      state.savedTrainLibrary = null;
+      state.savedPredictLibrary = null;
+    }
+    if (refreshMatch) {
+      updateTrainLibraryMatch();
+      updatePredictLibraryMatch();
+    }
   }
 
   async function updateTrainLibraryMatch() {
@@ -5459,18 +6061,46 @@
     const useZao = $("tr-use-zao")?.checked ?? true;
     if (!sel || !statusEl) return;
     sel.disabled = !useZao;
-    statusEl.classList.remove("is-matched", "is-partial");
+    const seq = ++trainLibMatchSeq;
     if (!useZao) {
-      statusEl.textContent = t("train.reuse_library_zao_off");
+      trainBestMatchSeq += 1;
+      if (state.trainLibrarySuggestion) {
+        state.trainLibrarySuggestion = null;
+        renderTrainRecommendations();
+      }
+      applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+        key: "train.reuse_library_zao_off",
+        cls: null,
+      });
       return;
     }
     const stem = sel.value;
     const smiles = state.trainDataset?.smiles || [];
     if (!stem || !smiles.length) {
-      statusEl.textContent = t("train.reuse_library_hint");
+      applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+        key: "train.reuse_library_hint",
+        cls: null,
+      });
+      if (!stem && smiles.length) {
+        maybeAutoMatchTrainLibrary();
+      } else {
+        trainBestMatchSeq += 1;
+        if (state.trainLibrarySuggestion) {
+          state.trainLibrarySuggestion = null;
+          renderTrainRecommendations();
+        }
+      }
       return;
     }
-    const seq = ++trainLibMatchSeq;
+    trainBestMatchSeq += 1;
+    if (state.trainLibrarySuggestion) {
+      state.trainLibrarySuggestion = null;
+      renderTrainRecommendations();
+    }
+    applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+      key: "train.reuse_library_checking",
+      cls: "is-checking",
+    });
     try {
       const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
         method: "POST",
@@ -5479,21 +6109,31 @@
       });
       if (seq !== trainLibMatchSeq || sel.value !== stem) return;
       if (res.matched === res.total && res.total > 0) {
-        statusEl.textContent = t("train.reuse_library_all", { matched: res.matched, total: res.total });
-        statusEl.classList.add("is-matched");
-      } else if (res.matched > 0) {
-        statusEl.textContent = t("train.reuse_library_partial", {
-          matched: res.matched,
-          total: res.total,
-          unmatched: res.unmatched,
+        applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+          key: "train.reuse_library_all",
+          vars: { matched: res.matched, total: res.total },
+          cls: "is-matched",
         });
-        statusEl.classList.add("is-partial");
+      } else if (res.matched > 0) {
+        applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+          key: "train.reuse_library_partial",
+          vars: { matched: res.matched, total: res.total, unmatched: res.unmatched },
+          cls: "is-partial",
+        });
       } else {
-        statusEl.textContent = t("train.reuse_library_none_matched", { total: res.total });
+        applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+          key: "train.reuse_library_none_matched",
+          vars: { total: res.total },
+          cls: null,
+        });
       }
-    } catch {
-      if (seq !== trainLibMatchSeq) return;
-      statusEl.textContent = t("train.reuse_library_hint");
+    } catch (err) {
+      if (seq !== trainLibMatchSeq || sel.value !== stem) return;
+      applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+        key: "train.reuse_library_error",
+        rawMsg: err?.message || "",
+        cls: "is-error",
+      });
     }
   }
 
@@ -5501,14 +6141,34 @@
     const sel = $("pred-library-select");
     const statusEl = $("pred-library-match-status");
     if (!sel || !statusEl) return;
-    statusEl.classList.remove("is-matched", "is-partial");
+    const seq = ++predLibMatchSeq;
     const stem = sel.value;
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     if (!stem || !smiles.length) {
-      statusEl.textContent = t("predict.reuse_library_hint");
+      applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+        key: "predict.reuse_library_hint",
+        cls: null,
+      });
+      if (!stem && smiles.length) {
+        maybeAutoMatchPredictLibrary();
+      } else {
+        predBestMatchSeq += 1;
+        if (state.predictLibrarySuggestion) {
+          state.predictLibrarySuggestion = null;
+          renderPredictRecommendations();
+        }
+      }
       return;
     }
-    const seq = ++predLibMatchSeq;
+    predBestMatchSeq += 1;
+    if (state.predictLibrarySuggestion) {
+      state.predictLibrarySuggestion = null;
+      renderPredictRecommendations();
+    }
+    applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+      key: "predict.reuse_library_checking",
+      cls: "is-checking",
+    });
     try {
       const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
         method: "POST",
@@ -5517,32 +6177,199 @@
       });
       if (seq !== predLibMatchSeq || sel.value !== stem) return;
       if (res.matched === res.total && res.total > 0) {
-        statusEl.textContent = t("predict.reuse_library_all", { matched: res.matched, total: res.total });
-        statusEl.classList.add("is-matched");
-      } else if (res.matched > 0) {
-        statusEl.textContent = t("predict.reuse_library_partial", {
-          matched: res.matched,
-          total: res.total,
-          unmatched: res.unmatched,
+        applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+          key: "predict.reuse_library_all",
+          vars: { matched: res.matched, total: res.total },
+          cls: "is-matched",
         });
-        statusEl.classList.add("is-partial");
+      } else if (res.matched > 0) {
+        applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+          key: "predict.reuse_library_partial",
+          vars: { matched: res.matched, total: res.total, unmatched: res.unmatched },
+          cls: "is-partial",
+        });
       } else {
-        statusEl.textContent = t("predict.reuse_library_none_matched", { total: res.total });
+        applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+          key: "predict.reuse_library_none_matched",
+          vars: { total: res.total },
+          cls: null,
+        });
       }
-    } catch {
-      if (seq !== predLibMatchSeq) return;
-      statusEl.textContent = t("predict.reuse_library_hint");
+    } catch (err) {
+      if (seq !== predLibMatchSeq || sel.value !== stem) return;
+      applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+        key: "predict.reuse_library_error",
+        rawMsg: err?.message || "",
+        cls: "is-error",
+      });
     }
   }
 
-  $("tr-library-select")?.addEventListener("change", () => updateTrainLibraryMatch());
+  $("tr-library-select")?.addEventListener("change", () => {
+    state.savedTrainLibrary = null;
+    state.manualLibraryLock.train = computeSmilesInputSig(state.trainDataset?.smiles || []);
+    state.trainLibrarySuggestion = null;
+    trainBestMatchSeq += 1;
+    renderTrainRecommendations();
+    updateTrainLibraryMatch();
+  });
   $("tr-use-zao")?.addEventListener("change", () => updateTrainLibraryMatch());
-  $("pred-library-select")?.addEventListener("change", () => updatePredictLibraryMatch());
+  $("pred-library-select")?.addEventListener("change", () => {
+    predictHandoffSeq += 1;
+    state.savedPredictLibrary = null;
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    state.manualLibraryLock.predict = computeSmilesInputSig(smiles);
+    state.predictLibrarySuggestion = null;
+    predBestMatchSeq += 1;
+    renderPredictRecommendations();
+    updatePredictLibraryMatch();
+  });
   $("pred-smiles-input")?.addEventListener("input", () => {
-    if (!$("pred-library-select")?.value) return;
+    predictHandoffSeq += 1;
     clearTimeout(predLibMatchTimer);
     predLibMatchTimer = setTimeout(() => updatePredictLibraryMatch(), 250);
   });
+  $("btn-apply-train-lib-rec")?.addEventListener("click", () => applyLibrarySuggestion("train"));
+  $("btn-dismiss-train-lib-rec")?.addEventListener("click", () => dismissLibrarySuggestion("train"));
+  $("btn-apply-predict-lib-rec")?.addEventListener("click", () => applyLibrarySuggestion("predict"));
+  $("btn-dismiss-predict-lib-rec")?.addEventListener("click", () => dismissLibrarySuggestion("predict"));
+
+  const CLIENT_IMBALANCE_RATIO_THRESHOLD = 0.35;
+
+  function inferClientTargetProfile(values, column = "") {
+    const cleaned = [];
+    for (let i = 0; i < (values || []).length; i++) {
+      const v = values[i];
+      if (v === undefined || v === null) continue;
+      const s = String(v).trim();
+      if (!s) continue;
+      const lower = s.toLowerCase();
+      if (lower === "nan" || lower === "none" || lower === "null" || lower === "na") continue;
+      cleaned.push(s);
+    }
+    const n = cleaned.length;
+    if (n === 0) {
+      return {
+        column,
+        inferred_task: "regression",
+        unique_count: 0,
+        non_empty_count: 0,
+        is_binary: false,
+        class_balance_ratio: null,
+        imbalanced: false,
+        recommended_scoring: "r2",
+      };
+    }
+
+    const counts = new Map();
+    for (let i = 0; i < n; i++) {
+      const s = cleaned[i];
+      counts.set(s, (counts.get(s) || 0) + 1);
+    }
+    const uniqueCount = counts.size;
+
+    const parsedUnique = [];
+    let allNumeric = true;
+    for (const s of counts.keys()) {
+      const val = Number(s);
+      if (!Number.isFinite(val)) {
+        allNumeric = false;
+        break;
+      }
+      parsedUnique.push(val);
+    }
+
+    let inferredTask = "regression";
+    const allIntegers = allNumeric && parsedUnique.every((v) => Number.isInteger(v));
+    if (!allNumeric) {
+      inferredTask = "classification";
+    } else if (uniqueCount <= 2 && (allIntegers || n > uniqueCount)) {
+      inferredTask = "classification";
+    } else if (uniqueCount <= 10 && n >= 20 && uniqueCount / n <= 0.2 && allIntegers) {
+      inferredTask = "classification";
+    }
+
+    if (inferredTask === "regression") {
+      return {
+        column,
+        inferred_task: "regression",
+        unique_count: uniqueCount,
+        non_empty_count: n,
+        is_binary: false,
+        class_balance_ratio: null,
+        imbalanced: false,
+        recommended_scoring: "r2",
+      };
+    }
+
+    const isBinary = uniqueCount === 2;
+    let balanceRatio = null;
+    let imbalanced = false;
+    if (uniqueCount >= 2) {
+      let minCount = Infinity;
+      let maxCount = 0;
+      counts.forEach((cnt) => {
+        if (cnt < minCount) minCount = cnt;
+        if (cnt > maxCount) maxCount = cnt;
+      });
+      balanceRatio = maxCount > 0 ? Math.round((minCount / maxCount) * 10000) / 10000 : null;
+      imbalanced = Boolean(balanceRatio !== null && balanceRatio < CLIENT_IMBALANCE_RATIO_THRESHOLD);
+    }
+    const recommendedScoring = isBinary
+      ? imbalanced
+        ? "average_precision"
+        : "roc_auc"
+      : "f1_macro";
+
+    return {
+      column,
+      inferred_task: "classification",
+      unique_count: uniqueCount,
+      non_empty_count: n,
+      is_binary: isBinary,
+      class_balance_ratio: balanceRatio,
+      imbalanced,
+      recommended_scoring: recommendedScoring,
+    };
+  }
+
+  function applyInferredTrainTargetProfile(profile, { notifyScoring = false, reformatDataset = true } = {}) {
+    if (!profile || !profile.non_empty_count || !profile.inferred_task) return;
+    if (state.dirtyFields.train.has("tr-task-type")) return;
+    const taskEl = $("tr-task-type");
+    if (!taskEl) return;
+    const targetTask = profile.inferred_task === "classification" ? "classification" : "regression";
+    const changed = taskEl.value !== targetTask;
+    taskEl.value = targetTask;
+    const autodetectEl = $("tr-task-autodetect");
+    if (autodetectEl) {
+      autodetectEl.classList.toggle("hidden", targetTask !== "classification");
+    }
+    syncTrainScoringOptions({ notify: notifyScoring, persist: false });
+    if (changed && reformatDataset) {
+      if (state.trainCsvData) {
+        rebuildTrainDataset({ autoDetectTask: false, notify: false });
+      } else if (state.trainDataset && Array.isArray(state.trainDataset.y)) {
+        if (targetTask === "classification") {
+          state.trainDataset.y = state.trainDataset.y.map((v) => String(v).trim());
+        } else {
+          const nextSmiles = [];
+          const nextY = [];
+          const nextNames = [];
+          for (let i = 0; i < state.trainDataset.smiles.length; i++) {
+            const num = Number(String(state.trainDataset.y[i]).trim());
+            if (!Number.isFinite(num)) continue;
+            nextSmiles.push(state.trainDataset.smiles[i]);
+            nextY.push(num);
+            nextNames.push(state.trainDataset.names[i]);
+          }
+          state.trainDataset = { smiles: nextSmiles, y: nextY, names: nextNames };
+        }
+        saveWorkbenchState();
+        saveTrainDatasetSnapshot();
+      }
+    }
+  }
 
   async function runTrainPreflight(smiles, y, names) {
     state.trainPreflight = null;
@@ -5569,8 +6396,9 @@
       if (outcome.stale) return;
       const res = outcome.result;
       state.trainPreflight = res;
-      if (!state.trainTargetProfile && res.target_profile) {
+      if (res.target_profile) {
         state.trainTargetProfile = res.target_profile;
+        applyInferredTrainTargetProfile(res.target_profile, { notifyScoring: false, reformatDataset: true });
       }
       state.trainPreflightLoading = false;
       renderTrainRecommendations();
@@ -5778,13 +6606,20 @@
         setControlBusy(btn, false);
         state.lastTrainStatus = "done";
         renderTrainResults(res);
-        refreshSystem(false, { preferredModelName: res.model_name });
-        showToast(t("train.toast_saved", { name: res.model_name }));
+        if (isChainBoundToJob("train", jobId)) {
+          handleTrainChainDone(res, jobId);
+        } else {
+          refreshSystem(false, { preferredModelName: res.model_name });
+          showToast(t("train.toast_saved", { name: res.model_name }));
+        }
       },
       onError: (errMsg, info) => {
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastTrainStatus = cancelled ? "cancelled" : "error";
+        if (isChainBoundToJob("train", jobId)) {
+          clearWorkflowChain();
+        }
         showToast(errMsg, cancelled ? "info" : "error");
       },
     });
@@ -5792,7 +6627,14 @@
 
   $("btn-cancel-train").addEventListener("click", () => cancelJob(activeJobIds.train, $("btn-cancel-train")));
 
-  $("btn-run-train").addEventListener("click", async () => {
+  async function submitTrainJob({ fromChain = false, chainId = null } = {}) {
+    if (fromChain && !isChainActive(chainId)) return null;
+    if (isSlotBusy("train")) {
+      if (fromChain) {
+        showToast(t("chain.slot_busy", { slot: chainStepLabel("train") }), "error");
+      }
+      return null;
+    }
     if (!state.trainDataset || !state.trainDataset.smiles.length) {
       const fileInput = $("train-file-input");
       setFieldError(fileInput, t("train.toast_need_data"), {
@@ -5801,11 +6643,14 @@
         visualTarget: document.querySelector('label[for="train-file-input"]'),
         statusTarget: $("train-dataset-status"),
       });
-      return;
+      return null;
     }
     clearFieldError($("train-file-input"));
     const btn = $("btn-run-train");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    if (fromChain && isChainActive(chainId)) {
+      state.workflowChain.pendingSubmission = true;
+    }
     state.lastTrainStatus = "queued";
     $("train-progress-wrap").classList.remove("hidden");
     $("train-results").classList.add("hidden");
@@ -5837,16 +6682,34 @@
         }),
       });
       refreshQueue();
+      if (fromChain) {
+        if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "train") {
+          state.workflowChain.activeJobId = job_id;
+          state.workflowChain.pendingSubmission = false;
+          attachTrainJob(job_id);
+          return job_id;
+        }
+        attachTrainJob(job_id);
+        cancelJob(job_id);
+        return null;
+      }
       attachTrainJob(job_id);
+      return job_id;
     } catch (err) {
       setControlBusy(btn, false);
       state.lastTrainStatus = "error";
       applyJobBadge($("train-status-badge"), "error", 0);
       $("train-progress-meta").classList.add("hidden");
       $("train-log-box").textContent = t("common.submit_failed", { msg: err.message });
+      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "train") {
+        clearWorkflowChain();
+      }
       showToast(err.message, "error");
+      return null;
     }
-  });
+  }
+
+  $("btn-run-train").addEventListener("click", () => submitTrainJob());
 
   function renderParityPlot(parity) {
     const wrap = $("parity-svg-wrap");
@@ -6144,11 +7007,29 @@
     const textEl = $("pred-holdout-badge-text");
     if (!wrap || !textEl) return;
     const tp = predictImporter.getTargetPayload($("pred-smiles-input").value);
-    if (tp && tp.targets.length) {
-      textEl.textContent = t("predict.holdout_badge", { col: tp.target_col, n: tp.targets.length });
+    const matched = tp ? (tp.matchedCount ?? tp.targets.length) : 0;
+    const total = tp ? (tp.totalCount ?? tp.targets.length) : 0;
+    const unlabeled = tp ? (tp.unlabeledCount ?? Math.max(0, total - matched)) : 0;
+    if (tp && matched > 0) {
+      if (unlabeled > 0) {
+        textEl.textContent = t("predict.holdout_badge_partial", {
+          col: tp.target_col,
+          matched,
+          total,
+          unlabeled,
+        });
+        textEl.classList.remove("badge-info");
+        textEl.classList.add("badge-warn");
+      } else {
+        textEl.textContent = t("predict.holdout_badge", { col: tp.target_col, n: matched });
+        textEl.classList.remove("badge-warn");
+        textEl.classList.add("badge-info");
+      }
       wrap.classList.remove("hidden");
     } else {
       textEl.textContent = "";
+      textEl.classList.remove("badge-warn");
+      textEl.classList.add("badge-info");
       wrap.classList.add("hidden");
     }
   }
@@ -6390,16 +7271,27 @@
 
   $("btn-pred-export-csv")?.addEventListener("click", () => {
     const selected = getVisiblePredictRows().filter((r) => state.predictSelected.has(r.index));
-    const baseName = (state.lastPredictResult?.output_csv_name || "predict.csv").replace(/\.csv$/i, "");
+    const res = state.lastPredictResult;
+    const baseName = (res?.output_csv_name || "predict.csv").replace(/\.csv$/i, "");
+    const hasHoldout = Boolean(res?.target_col || (res?.rows || []).some((r) => r.actual !== undefined));
+    const headers = hasHoldout
+      ? ["index", "name", "smiles", "prediction", "actual", "residual"]
+      : ["index", "name", "smiles", "prediction"];
     exportRowsToCsv({
       filename: `${baseName}_selected.csv`,
-      headers: ["index", "name", "smiles", "prediction"],
-      rows: selected.map((r) => [
-        r.index + 1,
-        r.name ?? "",
-        r.smiles ?? "",
-        isPredictNaN(r.prediction) ? "NaN" : r.prediction,
-      ]),
+      headers,
+      rows: selected.map((r) => {
+        const base = [
+          r.index + 1,
+          r.name ?? "",
+          r.smiles ?? "",
+          isPredictNaN(r.prediction) ? "NaN" : r.prediction,
+        ];
+        if (hasHoldout) {
+          base.push(r.actual ?? "", r.residual ?? "");
+        }
+        return base;
+      }),
     });
   });
 
@@ -6434,6 +7326,9 @@
       onDone: (res) => {
         setControlBusy(btn, false);
         state.lastPredictStatus = "done";
+        if (isChainBoundToJob("predict", jobId)) {
+          clearWorkflowChain();
+        }
         renderPredictResults(res);
         showToast(t("predict.toast_done", { sec: res.elapsed_sec }));
       },
@@ -6441,6 +7336,9 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastPredictStatus = cancelled ? "cancelled" : "error";
+        if (isChainBoundToJob("predict", jobId)) {
+          clearWorkflowChain();
+        }
         showToast(errMsg, cancelled ? "info" : "error");
       },
     });
@@ -6459,13 +7357,21 @@
     schedulePredictPreflight(450);
   });
 
-  $("btn-run-predict").addEventListener("click", async () => {
+  async function submitPredictJob({ fromChain = false, chainId = null } = {}) {
+    if (fromChain && !isChainActive(chainId)) return null;
+    if (isSlotBusy("predict")) {
+      if (fromChain) {
+        showToast(t("chain.slot_busy_abort", { slot: chainStepLabel("predict") }), "error");
+      }
+      return null;
+    }
+    const btn = $("btn-run-predict");
     const modelName = $("pred-model-select").value;
     if (!modelName) {
       setFieldError($("pred-model-select"), t("predict.toast_need_model"), {
         i18nKey: "predict.toast_need_model",
       });
-      return;
+      return null;
     }
     clearFieldError($("pred-model-select"));
     const rawText = $("pred-smiles-input").value;
@@ -6474,20 +7380,43 @@
       setFieldError($("pred-smiles-input"), t("predict.toast_need_smiles"), {
         i18nKey: "predict.toast_need_smiles",
       });
-      return;
+      return null;
     }
     clearFieldError($("pred-smiles-input"));
+    if (fromChain && isChainActive(chainId)) {
+      state.workflowChain.pendingSubmission = true;
+    }
     const sig = JSON.stringify({ modelName, smiles });
     let pf = state.predictPreflightSig === sig ? state.predictPreflight : null;
     if (!pf) {
+      setControlBusy(btn, true, { busyKey: "pending.checking" });
       pf = await runPredictPreflight();
-      if ($("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) return;
+      if ((fromChain && !isChainActive(chainId)) || $("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) {
+        setControlBusy(btn, false);
+        return null;
+      }
+      if (!pf) {
+        setControlBusy(btn, false);
+        if (state.predictPreflightError) {
+          state.dismissedRecs.predict = false;
+          renderPredictRecommendations();
+          showToast(t("rec.preflight_error", { msg: state.predictPreflightError }), "error");
+        }
+        return null;
+      }
     }
-    if (pf && Number(pf.evaluated_rows || 0) > 0 && Number(pf.eligible_count || 0) === 0) {
+    if (Number(pf.evaluated_rows || 0) > 0 && Number(pf.eligible_count || 0) === 0) {
+      setControlBusy(btn, false);
       state.dismissedRecs.predict = false;
       renderPredictRecommendations();
       showToast(t("rec.predict_all_ineligible"), "error");
-      return;
+      return null;
+    }
+    // The preflight owns this button's busy state. Only a reattached job
+    // can take the slot while we await the check.
+    if (activeJobIds.predict) {
+      if (fromChain) showToast(t("chain.slot_busy_abort", { slot: chainStepLabel("predict") }), "error");
+      return null;
     }
     const targetPayload = predictImporter.getTargetPayload(rawText);
     const reqBody = { model_name: modelName, smiles, names };
@@ -6495,7 +7424,6 @@
       reqBody.targets = targetPayload.targets;
       reqBody.target_col = targetPayload.target_col;
     }
-    const btn = $("btn-run-predict");
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastPredictStatus = "queued";
     $("pred-progress-wrap").classList.remove("hidden");
@@ -6511,16 +7439,34 @@
         body: JSON.stringify({ ...reqBody, library: predLibrary }),
       });
       refreshQueue();
+      if (fromChain) {
+        if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "predict") {
+          state.workflowChain.activeJobId = job_id;
+          state.workflowChain.pendingSubmission = false;
+          attachPredictJob(job_id);
+          return job_id;
+        }
+        attachPredictJob(job_id);
+        cancelJob(job_id);
+        return null;
+      }
       attachPredictJob(job_id);
+      return job_id;
     } catch (err) {
       setControlBusy(btn, false);
       state.lastPredictStatus = "error";
       applyJobBadge($("pred-status-badge"), "error", 0);
       $("pred-progress-meta").classList.add("hidden");
       $("pred-log-box").textContent = t("common.submit_failed", { msg: err.message });
+      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "predict") {
+        clearWorkflowChain();
+      }
       showToast(err.message, "error");
+      return null;
     }
-  });
+  }
+
+  $("btn-run-predict").addEventListener("click", () => submitPredictJob());
 
   const predictImporter = attachSmilesFileImport({
     fileInputId: "pred-file-input",
@@ -6528,18 +7474,23 @@
     infoId: "pred-file-status",
     smilesColId: "pred-csv-smiles-col",
     nameColId: "pred-csv-name-col",
+    targetColId: "pred-csv-target-col",
     textareaId: "pred-smiles-input",
     infoKey: "predict.file_loaded",
     alwaysShowMapper: false,
+    reconcileBySmiles: true,
     onApplied: () => {
       schedulePredictPreflight(100);
       renderPredictHoldoutBadge();
+      savePredictHoldoutSnapshot();
+      updatePredictLibraryMatch();
     },
   });
   $("pred-smiles-input").addEventListener("input", () => renderPredictHoldoutBadge());
   $("btn-pred-clear-holdout")?.addEventListener("click", () => {
     predictImporter.reset();
     renderPredictHoldoutBadge();
+    savePredictHoldoutSnapshot();
   });
 
   // ---------------------------------------------------------------------------
@@ -6580,18 +7531,84 @@
       importer.restoreTargets(targets.target_col, targets.targets.concat(additions.map(() => "")));
     }
     if (target === "encode") runInspect();
+    if (target === "pred") {
+      renderPredictHoldoutBadge();
+      savePredictHoldoutSnapshot();
+      updatePredictLibraryMatch();
+      schedulePredictPreflight(100);
+    }
     saveWorkbenchState();
     showToast(t("decimer.appended", { n: additions.length }));
   }
-
-  window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed });
 
   // Isolate large editors in a lazy, same-origin page, keeping the current
   // training state and active jobs alive. Molecules never go into URLs.
   const studio = $("studio-shell");
   const studioFrame = $("studio-frame");
+  const studioEntryDialog = $("studio-entry-dialog");
   const studioPanels = ["encode", "pred", "scaffold"];
+  const STUDIO_BATCH_LIMIT = 200;
   let studioSource = null;
+  let studioFullMolecules = null;
+  let studioPendingEntry = null;
+  function uniformSampleMolecules(items, limit = STUDIO_BATCH_LIMIT) {
+    if (items.length <= limit) return items.slice();
+    const out = [];
+    const step = (items.length - 1) / (limit - 1);
+    for (let i = 0; i < limit; i++) out.push(items[Math.round(i * step)]);
+    return out;
+  }
+  function openStudioModal({ target, molecules, subset = null, fullMolecules = null }) {
+    if (studioParked) {
+      studioParked = false;
+      syncLens();
+    }
+    studioFullMolecules = fullMolecules;
+    studioSource = { target, molecules, subset };
+    const params = new URLSearchParams({
+      lang: document.documentElement.dataset.lang,
+      theme: document.documentElement.dataset.theme,
+    });
+    studioFrame.src = "/static/studio.html?" + params;
+    studio.showModal();
+  }
+  function launchStudioEntry(mode) {
+    const pending = studioPendingEntry;
+    studioPendingEntry = null;
+    if (studioEntryDialog.open) studioEntryDialog.close();
+    if (!pending) return;
+    const { target, molecules: all } = pending;
+    const total = all.length;
+    if (mode === "slice") {
+      const chunk = all.slice(0, STUDIO_BATCH_LIMIT);
+      openStudioModal({
+        target,
+        molecules: chunk,
+        subset: { mode: "slice", offset: 0, limit: STUDIO_BATCH_LIMIT, total },
+        fullMolecules: all,
+      });
+    } else if (mode === "sample") {
+      const sampled = uniformSampleMolecules(all, STUDIO_BATCH_LIMIT);
+      openStudioModal({
+        target,
+        molecules: sampled,
+        subset: { mode: "sample", offset: 0, limit: sampled.length, total },
+        fullMolecules: all,
+      });
+    } else {
+      openStudioModal({
+        target,
+        molecules: [],
+        subset: { mode: "empty", offset: 0, limit: 0, total },
+        fullMolecules: all,
+      });
+    }
+  }
+  $("studio-entry-slice").addEventListener("click", () => launchStudioEntry("slice"));
+  $("studio-entry-sample").addEventListener("click", () => launchStudioEntry("sample"));
+  $("studio-entry-empty").addEventListener("click", () => launchStudioEntry("empty"));
+  $("studio-entry-cancel").addEventListener("click", () => studioEntryDialog.close());
+  studioEntryDialog.addEventListener("close", () => { studioPendingEntry = null; });
   let studioParked = false;
   const lens = $("wavelens-frame");
   let lensReady = false;
@@ -6619,6 +7636,17 @@
     studioParked = false;
     syncLens();
     studio.showModal();
+  }
+  function openStudio(target, molecules) {
+    if (!studioPanels.includes(target) || !Array.isArray(molecules)) return;
+    if (molecules.length > STUDIO_BATCH_LIMIT) {
+      studioPendingEntry = { target, molecules };
+      $("studio-entry-summary").textContent = t("studio.entry_summary", { n: molecules.length });
+      $("studio-entry-sample-desc").textContent = t("studio.entry_sample_desc", { n: molecules.length });
+      studioEntryDialog.showModal();
+      return;
+    }
+    openStudioModal({ target, molecules });
   }
   window.addEventListener("zao-tab-change", ({detail}) => {
     if (detail.panelId === "panel-wavelens") sendLens();
@@ -6662,7 +7690,7 @@
   });
   function receiveStudio({ target, molecules }) {
     if (!studioPanels.includes(target) || !Array.isArray(molecules) || !molecules.length ||
-        molecules.length > 200 || !molecules.every(m => m && typeof m.name === "string" &&
+        molecules.length > STUDIO_BATCH_LIMIT || !molecules.every(m => m && typeof m.name === "string" &&
         typeof m.smiles === "string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles))) return;
     studio.close();
     appendReviewed(target, molecules);
@@ -6673,16 +7701,15 @@
     $("btn-studio-" + target).addEventListener("click", () => {
       if (studioParked) return resumeStudio();
       const { names, smiles } = parseSmilesLines($(target + "-smiles-input").value);
-      if (smiles.length > 200) return showToast(t("studio.limit"), "error");
-      studioSource = { target, molecules: smiles.map((value, i) => ({ name: names[i], smiles: value })) };
-      const params = new URLSearchParams({lang: document.documentElement.dataset.lang, theme: document.documentElement.dataset.theme});
-      studioFrame.src = "/static/studio.html?" + params;
-      studio.showModal();
+      openStudio(target, smiles.map((value, i) => ({ name: names[i], smiles: value })));
     });
   });
+
+  window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed, openStudio });
   studio.addEventListener("close", () => {
     if (studioParked || studio.open) return;
     studioSource = null;
+    studioFullMolecules = null;
     studioFrame.removeAttribute("src");
   });
   window.addEventListener("message", event => {
@@ -6690,6 +7717,16 @@
     const message = event.data;
     if (message?.kind === "studio-ready") {
       event.source.postMessage({kind: "studio-start", ...studioSource}, location.origin);
+    } else if (message?.kind === "studio-chunk") {
+      if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return;
+      const total = studioFullMolecules.length;
+      const limit = Math.max(1, Math.min(STUDIO_BATCH_LIMIT, Number(message.limit) || STUDIO_BATCH_LIMIT));
+      const requested = Number(message.offset);
+      if (!Number.isInteger(requested) || requested < 0 || requested >= total) return;
+      const chunk = studioFullMolecules.slice(requested, requested + limit);
+      const subset = { mode: "slice", offset: requested, limit, total };
+      studioSource = { ...studioSource, molecules: chunk, subset };
+      event.source.postMessage({ kind: "studio-batch", molecules: chunk, subset }, location.origin);
     } else if (message?.kind === "studio-quantum") {
       studioParked = true;
       studio.close();
@@ -6756,6 +7793,25 @@
     return val !== undefined && val !== null && String(val).trim() !== "";
   }
 
+  function getScaffoldTrainHoldoutPartitions(res = state.lastScaffoldResult) {
+    const rows = res?.rows || [];
+    const trainRows = [];
+    const testRows = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || !r.smiles || !hasNonEmptyTarget(r.target)) continue;
+      const splitName = String(r.split || "").trim().toLowerCase();
+      if (splitName === "train") trainRows.push(r);
+      else if (splitName === "test") testRows.push(r);
+    }
+    return {
+      trainRows,
+      testRows,
+      targetCol: res?.target_col || "target",
+      ready: trainRows.length > 0 && testRows.length > 0,
+    };
+  }
+
   function updateScaffoldSelectionUi(visibleRows = null, { announce = true } = {}) {
     const rows = visibleRows || getVisibleScaffoldRows();
     let selCount = 0;
@@ -6794,6 +7850,25 @@
         trainBtn.removeAttribute("aria-disabled");
         trainBtn.removeAttribute("aria-describedby");
         trainBtn.removeAttribute("title");
+      }
+    }
+    const chainBtn = $("btn-scaffold-train-holdout");
+    const chainHint = $("scaffold-train-holdout-hint");
+    if (chainBtn) {
+      const partitions = getScaffoldTrainHoldoutPartitions();
+      const disabledReason = t("scaffold.train_holdout_disabled");
+      if (chainHint) {
+        chainHint.textContent = disabledReason;
+      }
+      chainBtn.disabled = false;
+      if (!partitions.ready) {
+        chainBtn.setAttribute("aria-disabled", "true");
+        if (chainHint) chainBtn.setAttribute("aria-describedby", "scaffold-train-holdout-hint");
+        chainBtn.title = disabledReason;
+      } else {
+        chainBtn.removeAttribute("aria-disabled");
+        chainBtn.removeAttribute("aria-describedby");
+        chainBtn.removeAttribute("title");
       }
     }
   }
@@ -7006,6 +8081,36 @@
     copySmilesList(selected.map((r) => r.smiles));
   });
 
+  async function runScaffoldTrainHoldoutChain() {
+    const partitions = getScaffoldTrainHoldoutPartitions();
+    if (!partitions.ready) {
+      showToast(t("scaffold.train_holdout_disabled"), "error");
+      return false;
+    }
+    return handoffToPanel("train", {
+      molecules: partitions.trainRows.map((r) => ({ name: r.name, smiles: r.smiles, target: r.target })),
+      targetCol: partitions.targetCol,
+      sourceLabel: `${t("nav.scaffold")} · Train`,
+      autoRun: true,
+      chain: [
+        {
+          target: "predict",
+          autoRun: true,
+          payload: {
+            molecules: partitions.testRows.map((r) => ({ name: r.name, smiles: r.smiles })),
+            targets: partitions.testRows.map((r) => r.target ?? ""),
+            targetCol: partitions.targetCol,
+          },
+        },
+      ],
+      toast: t("scaffold.toast_chain_train_holdout", {
+        train: partitions.trainRows.length,
+        test: partitions.testRows.length,
+      }),
+    });
+  }
+
+  $("btn-scaffold-train-holdout")?.addEventListener("click", () => runScaffoldTrainHoldoutChain());
   $("btn-scaffold-to-train").addEventListener("click", () => sendScaffoldTo("train"));
   $("btn-scaffold-to-predict").addEventListener("click", () => sendScaffoldTo("predict"));
   $("btn-scaffold-to-encode").addEventListener("click", () => sendScaffoldTo("encode"));
@@ -7882,9 +8987,47 @@
       .join("\n");
   }
 
+  const CHAIN_SLOT_BUTTON_IDS = {
+    encode: "btn-run-encode",
+    cluster: "btn-run-cluster",
+    train: "btn-run-train",
+    predict: "btn-run-predict",
+  };
+  let workflowChainSeq = 0;
+
+  function isSlotBusy(slot) {
+    if (!slot) return false;
+    if (activeJobIds[slot]) return true;
+    const btnId = CHAIN_SLOT_BUTTON_IDS[slot];
+    const btn = btnId ? $(btnId) : null;
+    if (!btn) return false;
+    return Boolean(
+      activePendingControls.has(btn) ||
+        btn.disabled ||
+        btn.classList.contains("is-busy") ||
+        btn.getAttribute("aria-busy") === "true"
+    );
+  }
+
+  function isChainActive(chainId) {
+    return Boolean(state.workflowChain && chainId && state.workflowChain.chainId === chainId);
+  }
+
+  function isChainBoundToJob(slot, jobId) {
+    return Boolean(
+      state.workflowChain &&
+        slot &&
+        jobId &&
+        state.workflowChain.waitingForSlot === slot &&
+        state.workflowChain.activeJobId === jobId
+    );
+  }
+
   function chainStepLabel(target) {
     if (target === "encode") return t("chain.step_encode");
     if (target === "cluster") return t("chain.step_cluster");
+    if (target === "train") return t("chain.step_train");
+    if (target === "predict") return t("chain.step_predict");
     return target;
   }
 
@@ -7924,16 +9067,32 @@
   }
 
   function startWorkflowChain(steps) {
+    const chainId = `chain_${++workflowChainSeq}`;
     state.workflowChain = {
+      chainId,
       steps,
       currentIndex: 0,
       waitingForSlot: steps[0]?.target || null,
+      activeJobId: null,
+      pendingSubmission: false,
     };
     renderWorkflowChainBanner();
+    return chainId;
   }
 
-  async function handleEncodeChainDone(res) {
-    if (!state.workflowChain || state.workflowChain.waitingForSlot !== "encode") return;
+  async function cancelWorkflowChain() {
+    const chain = state.workflowChain;
+    if (!chain) return;
+    const activeJobId = chain.activeJobId;
+    clearWorkflowChain({ notify: true });
+    if (activeJobId) {
+      await cancelJob(activeJobId);
+    }
+  }
+
+  async function handleEncodeChainDone(res, jobId) {
+    if (!isChainBoundToJob("encode", jobId)) return;
+    const chainId = state.workflowChain.chainId;
     const stem = (res?.output_npy_name || "").replace(/\.npy$/i, "");
     if (!stem || !res?.valid_count || res.valid_count <= 0) {
       clearWorkflowChain();
@@ -7946,8 +9105,15 @@
       clearWorkflowChain();
       return;
     }
+    if (isSlotBusy(nextStep.target)) {
+      clearWorkflowChain();
+      showToast(t("chain.slot_busy_abort", { slot: chainStepLabel(nextStep.target) }), "error");
+      return;
+    }
     state.workflowChain.currentIndex = nextIndex;
     state.workflowChain.waitingForSlot = nextStep.target;
+    state.workflowChain.activeJobId = null;
+    state.workflowChain.pendingSubmission = false;
     renderWorkflowChainBanner();
     if (nextStep.target === "cluster") {
       const kInput = $("cluster-k");
@@ -7958,15 +9124,63 @@
         library: stem,
         autoRun: Boolean(nextStep.autoRun),
         fromChain: true,
+        chainId,
         toast: t("chain.toast_handing_off", { stem }),
       });
-      if (!ok) {
+      if (!ok && isChainActive(chainId)) {
         clearWorkflowChain();
       }
     }
   }
 
-  $("btn-cancel-chain")?.addEventListener("click", () => clearWorkflowChain({ notify: true }));
+  async function handleTrainChainDone(res, jobId) {
+    if (!isChainBoundToJob("train", jobId)) return;
+    const chainId = state.workflowChain.chainId;
+    const modelName = res?.model_name;
+    if (!modelName) {
+      clearWorkflowChain();
+      showToast(t("chain.aborted_no_model"), "error");
+      return;
+    }
+    const nextIndex = state.workflowChain.currentIndex + 1;
+    const nextStep = state.workflowChain.steps[nextIndex];
+    if (!nextStep) {
+      await refreshSystem(false, { preferredModelName: modelName });
+      if (isChainActive(chainId)) clearWorkflowChain();
+      showToast(t("train.toast_saved", { name: modelName }));
+      return;
+    }
+    state.workflowChain.activeJobId = null;
+    state.workflowChain.pendingSubmission = true;
+    await refreshSystem(false, { preferredModelName: modelName });
+    if (!isChainActive(chainId)) return;
+    if (isSlotBusy(nextStep.target)) {
+      clearWorkflowChain();
+      showToast(t("chain.slot_busy_abort", { slot: chainStepLabel(nextStep.target) }), "error");
+      return;
+    }
+    state.workflowChain.currentIndex = nextIndex;
+    state.workflowChain.waitingForSlot = nextStep.target;
+    state.workflowChain.activeJobId = null;
+    state.workflowChain.pendingSubmission = false;
+    renderWorkflowChainBanner();
+    if (nextStep.target === "predict") {
+      const stepPayload = nextStep.payload || {};
+      const ok = await handoffToPanel("predict", {
+        ...stepPayload,
+        modelName,
+        autoRun: Boolean(nextStep.autoRun),
+        fromChain: true,
+        chainId,
+        toast: t("chain.toast_handing_off_predict", { name: modelName }),
+      });
+      if (!ok && isChainActive(chainId)) {
+        clearWorkflowChain();
+      }
+    }
+  }
+
+  $("btn-cancel-chain")?.addEventListener("click", () => cancelWorkflowChain());
 
   async function handoffToPanel(target, payload = {}) {
     const molecules = (payload.molecules || []).filter((m) => m && m.smiles);
@@ -7978,24 +9192,50 @@
         showToast(t("handoff.toast_empty"), "error");
         return false;
       }
+      const startingChain = Array.isArray(payload.chain) && payload.chain.length > 0;
+      if (startingChain && state.workflowChain) {
+        showToast(t("chain.already_active"), "error");
+        return false;
+      }
+      if ((startingChain || payload.autoRun || payload.fromChain) && isSlotBusy("encode")) {
+        showToast(t("chain.slot_busy", { slot: chainStepLabel("encode") }), "error");
+        return false;
+      }
       $("encode-smiles-input").value = lines;
       encodeImporter.reset();
       if (payload.prefix) $("enc-prefix").value = payload.prefix;
       activateTab("tab-btn-encode", { focusTarget: "panel" });
       runInspect();
-      if (Array.isArray(payload.chain) && payload.chain.length) {
-        startWorkflowChain([{ target: "encode", autoRun: Boolean(payload.autoRun) }, ...payload.chain]);
+      let chainId = payload.chainId || null;
+      if (startingChain) {
+        chainId = startWorkflowChain([{ target: "encode", autoRun: Boolean(payload.autoRun) }, ...payload.chain]);
       }
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_encode", { n: count }));
       }
       if (payload.autoRun) {
-        $("btn-run-encode").click();
+        const jobId = await submitEncodeJob({ fromChain: Boolean(startingChain || payload.fromChain), chainId });
+        if (!jobId) {
+          if (chainId && isChainActive(chainId)) clearWorkflowChain();
+          return false;
+        }
       }
       return true;
     }
 
     if (target === "predict") {
+      const startingChain = Array.isArray(payload.chain) && payload.chain.length > 0;
+      if (startingChain && state.workflowChain) {
+        showToast(t("chain.already_active"), "error");
+        return false;
+      }
+      if ((startingChain || payload.autoRun || payload.fromChain) && isSlotBusy("predict")) {
+        showToast(
+          t(payload.fromChain ? "chain.slot_busy_abort" : "chain.slot_busy", { slot: chainStepLabel("predict") }),
+          "error"
+        );
+        return false;
+      }
       if (lines.trim()) {
         $("pred-smiles-input").value = lines;
         predictImporter.reset();
@@ -8003,18 +9243,52 @@
           predictImporter.restoreTargets(payload.targetCol, payload.targets);
         }
         renderPredictHoldoutBadge();
+        savePredictHoldoutSnapshot();
+        saveWorkbenchState();
         schedulePredictPreflight(100);
       } else if (!payload.modelName) {
         showToast(t("handoff.toast_empty"), "error");
         return false;
       }
-      activateTab("tab-btn-train", { focusTarget: payload.focusInput ? "none" : "panel" });
+      const handoffSeq = ++predictHandoffSeq;
+      const hasExplicitLibrary = payload.library !== undefined;
+      activateTab("tab-btn-train", {
+        focusTarget: payload.focusInput ? "none" : "panel",
+        skipLazyLoad: hasExplicitLibrary,
+      });
+      if (hasExplicitLibrary && $("pred-library-select")) {
+        const libSel = $("pred-library-select");
+        const desiredLib = payload.library || "";
+        await ensureLibrariesLoaded({ loadMolecules: false });
+        if (desiredLib && !Array.from(libSel.options).some((o) => o.value === desiredLib)) {
+          await loadLibraries(undefined, { loadMolecules: false });
+        }
+        if (handoffSeq !== predictHandoffSeq || (payload.fromChain && !isChainActive(payload.chainId))) return false;
+        state.savedPredictLibrary = null;
+        if (desiredLib && Array.from(libSel.options).some((o) => o.value === desiredLib)) {
+          libSel.value = desiredLib;
+        } else {
+          libSel.value = "";
+          if (!desiredLib) {
+            const { smiles: curSmiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+            state.manualLibraryLock.predict = computeSmilesInputSig(curSmiles);
+          }
+        }
+        state.predictLibrarySuggestion = null;
+        predBestMatchSeq += 1;
+        renderPredictRecommendations();
+        updatePredictLibraryMatch();
+        saveWorkbenchState();
+      } else if (lines.trim()) {
+        updatePredictLibraryMatch();
+      }
       if (payload.modelName) {
         const sel = $("pred-model-select");
         if (Array.from(sel.options).some((o) => o.value === payload.modelName)) {
           sel.value = payload.modelName;
         } else {
           await refreshSystem(false, { preferredModelName: payload.modelName });
+          if (payload.fromChain && !isChainActive(payload.chainId)) return false;
         }
         if (sel.value !== payload.modelName) {
           showToast(t("handoff.model_missing", { name: payload.modelName }), "error");
@@ -8029,6 +9303,10 @@
       if (payload.focusInput) {
         $("pred-smiles-input").focus();
       }
+      let chainId = payload.chainId || null;
+      if (startingChain) {
+        chainId = startWorkflowChain([{ target: "predict", autoRun: Boolean(payload.autoRun) }, ...payload.chain]);
+      }
       if (!payload.silent) {
         showToast(
           payload.toast ||
@@ -8036,6 +9314,13 @@
               ? t("handoff.toast_predict_model", { name: payload.modelName })
               : t("handoff.toast_predict", { n: count }))
         );
+      }
+      if (payload.autoRun) {
+        const jobId = await submitPredictJob({ fromChain: Boolean(startingChain || payload.fromChain), chainId });
+        if (!jobId) {
+          if (chainId && isChainActive(chainId)) clearWorkflowChain();
+          return false;
+        }
       }
       return true;
     }
@@ -8066,32 +9351,36 @@
         showToast(t("handoff.toast_train_no_targets"), "error");
         return false;
       }
-      let hasNonNumeric = false;
-      for (let i = 0; i < labeled.length; i++) {
-        if (!Number.isFinite(Number(String(labeled[i].target).trim()))) {
-          hasNonNumeric = true;
-          break;
-        }
+      const startingChain = Array.isArray(payload.chain) && payload.chain.length > 0;
+      if (startingChain && state.workflowChain) {
+        showToast(t("chain.already_active"), "error");
+        return false;
       }
+      if ((startingChain || payload.autoRun || payload.fromChain) && isSlotBusy("train")) {
+        showToast(t("chain.slot_busy", { slot: chainStepLabel("train") }), "error");
+        return false;
+      }
+      const tCol = payload.targetCol || "target";
+      const profile = inferClientTargetProfile(
+        labeled.map((m) => m.target),
+        tCol
+      );
+      state.dirtyFields.train.delete("tr-task-type");
       const autodetectEl = $("tr-task-autodetect");
-      if (hasNonNumeric) {
-        $("tr-task-type").value = "classification";
-        if (autodetectEl) autodetectEl.classList.remove("hidden");
-      } else {
-        $("tr-task-type").value = "regression";
-        if (autodetectEl) autodetectEl.classList.add("hidden");
+      $("tr-task-type").value = profile.inferred_task;
+      if (autodetectEl) {
+        autodetectEl.classList.toggle("hidden", profile.inferred_task !== "classification");
       }
-      syncTrainScoringOptions({ notify: true, persist: false });
+      syncTrainScoringOptions({ notify: !payload.autoRun, persist: false });
       const isReg = $("tr-task-type").value === "regression";
       const smiles = labeled.map((m) => m.smiles);
       const names = labeled.map((m, i) => m.name || `Mol_${i + 1}`);
       const y = labeled.map((m) => (isReg ? Number(String(m.target).trim()) : String(m.target).trim()));
-      const tCol = payload.targetCol || "target";
       const source = payload.sourceLabel || t("nav.scaffold");
 
       state.trainCsvData = null;
       state.trainCsvFileName = source;
-      state.trainTargetProfile = null;
+      state.trainTargetProfile = profile;
       state.trainPreflight = null;
       state.trainDataset = { smiles, y, names };
       $("train-csv-mapper")?.classList.add("hidden");
@@ -8101,8 +9390,19 @@
       saveTrainDatasetSnapshot();
       activateTab("tab-btn-train", { focusTarget: "panel" });
       runTrainPreflight(smiles, y, names);
+      let chainId = payload.chainId || null;
+      if (startingChain) {
+        chainId = startWorkflowChain([{ target: "train", autoRun: Boolean(payload.autoRun) }, ...payload.chain]);
+      }
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_train", { n: smiles.length }));
+      }
+      if (payload.autoRun) {
+        const jobId = await submitTrainJob({ fromChain: Boolean(startingChain || payload.fromChain), chainId });
+        if (!jobId) {
+          if (chainId && isChainActive(chainId)) clearWorkflowChain();
+          return false;
+        }
       }
       return true;
     }
@@ -8172,22 +9472,35 @@
     }
 
     if (target === "cluster") {
+      if ((payload.autoRun || payload.fromChain) && isSlotBusy("cluster")) {
+        showToast(
+          t(payload.fromChain ? "chain.slot_busy_abort" : "chain.slot_busy", { slot: chainStepLabel("cluster") }),
+          "error"
+        );
+        return false;
+      }
       const willLoadLibraries = Boolean(payload.library) || !state.libraries || !state.libraries.length;
       activateTab("tab-btn-cluster", { focusTarget: "panel", skipLazyLoad: willLoadLibraries });
       if (payload.library) {
         await loadLibraries(payload.library, { loadMolecules: false });
+        if (payload.fromChain && !isChainActive(payload.chainId)) return false;
         if ($("cluster-library").value !== payload.library) {
           showToast(t("handoff.library_missing", { name: payload.library }), "error");
           return false;
         }
       } else if (!state.libraries || !state.libraries.length) {
         await loadLibraries(undefined, { loadMolecules: false });
+        if (payload.fromChain && !isChainActive(payload.chainId)) return false;
       }
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_cluster_lib", { stem: payload.library || $("cluster-library").value || "" }));
       }
       if (payload.autoRun) {
-        $("btn-run-cluster").click();
+        const jobId = await submitClusterJob({ fromChain: Boolean(payload.fromChain), chainId: payload.chainId || null });
+        if (!jobId) {
+          if (payload.chainId && isChainActive(payload.chainId)) clearWorkflowChain();
+          return false;
+        }
       }
       return true;
     }
@@ -8457,19 +9770,31 @@
     }
   }
 
+  let librariesLoadPromise = null;
+
   async function ensureLibrariesLoaded({ loadMolecules = true } = {}) {
-    if (tabLoaderInFlight.libraries) return;
+    if (librariesLoadPromise) {
+      await librariesLoadPromise;
+      if (loadMolecules && !state.molPending && !state.lastLibraryMolecules && $("search-library").value) {
+        await loadLibraryMolecules();
+      }
+      return;
+    }
     const needsLibs =
       !state.librariesLoaded ||
       state.librariesStale ||
       Date.now() - state.librariesLoadedAt > LIBRARIES_TTL_MS;
     if (needsLibs) {
       tabLoaderInFlight.libraries = true;
-      try {
-        await loadLibraries(undefined, { loadMolecules });
-      } finally {
-        tabLoaderInFlight.libraries = false;
-      }
+      librariesLoadPromise = (async () => {
+        try {
+          await loadLibraries(undefined, { loadMolecules });
+        } finally {
+          tabLoaderInFlight.libraries = false;
+          librariesLoadPromise = null;
+        }
+      })();
+      await librariesLoadPromise;
     } else if (loadMolecules && !state.molPending && !state.lastLibraryMolecules && $("search-library").value) {
       await loadLibraryMolecules();
     }
@@ -8750,7 +10075,7 @@
     const actions = h.smiles
       ? `<div class="hit-card-actions">
           <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}"${libAttr}${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-          <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
+          <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}"${libAttr} title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
         </div>`
       : "";
     const selectHtml = opts.selectable
@@ -8785,6 +10110,7 @@
     } else if (action === "predict") {
       handoffToPanel("predict", {
         molecules: [{ name: name || "Mol_1", smiles }],
+        library: btn.dataset.library || undefined,
         focusInput: false,
       });
     }
@@ -8955,6 +10281,7 @@
     }
     handoffToPanel(target, {
       molecules,
+      library: target === "predict" ? (state.lastSearchResult?.library || undefined) : undefined,
       prefix: target === "encode" ? `${state.lastSearchResult?.library || "search"}_hits` : undefined,
     });
   }
@@ -9020,6 +10347,8 @@
   $("btn-cancel-search").addEventListener("click", () => cancelJob(activeJobIds.search, $("btn-cancel-search")));
 
   $("btn-run-search").addEventListener("click", async () => {
+    const btn = $("btn-run-search");
+    if (activePendingControls.has(btn)) return;
     const library = $("search-library").value;
     if (!library) {
       setFieldError($("search-library"), t("search.toast_no_lib"), {
@@ -9035,7 +10364,8 @@
       exclude_self: $("search-exclude-self").checked,
     };
     if (state.searchMode === "new") {
-      const { smiles, names } = parseSmilesLines($("search-query-smiles").value);
+      const rawQuery = $("search-query-smiles").value;
+      const { smiles, names } = parseSmilesLines(rawQuery);
       if (!smiles.length) {
         setFieldError($("search-query-smiles"), t("search.toast_no_smi"), {
           i18nKey: "search.toast_no_smi",
@@ -9044,12 +10374,17 @@
       }
       clearFieldError($("search-query-smiles"));
       if (smiles.length === 1) {
+        setControlBusy(btn, true, { busyKey: "pending.checking" });
         try {
           const insp = await apiJson("/api/inspect", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ smiles, names: ["Query"] }),
           });
+          if ($("search-query-smiles").value !== rawQuery || state.searchMode !== "new") {
+            setControlBusy(btn, false);
+            return;
+          }
           const item = insp?.items?.[0];
           if (!item || !item.eligible) {
             const reason = item?.reason || "invalid_smiles";
@@ -9057,11 +10392,13 @@
             state.dismissedRecs.search = false;
             renderSearchRecommendations();
             showToast(t("rec.search_query_invalid", { reason: tx(reason) }), "error");
+            setControlBusy(btn, false);
             return;
           }
           state.searchQueryValidation = { valid: true, reason: null };
           renderSearchRecommendations();
         } catch (err) {
+          setControlBusy(btn, false);
           showToast(err.message, "error");
           return;
         }
@@ -9095,7 +10432,6 @@
     }
     if (payload.min_score < 0) payload.min_score = -1;
 
-    const btn = $("btn-run-search");
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastSearchStatus = "queued";
     $("search-progress-card").classList.remove("hidden");
@@ -9308,6 +10644,95 @@
     ctx.stroke();
   }
 
+  function drawClusterSpecialOverlayCanvas(ctx, p, cx, cy, r, palette, isSelected = false) {
+    if (p.pick) {
+      const d = Math.max(r * 1.95, r + 4);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - d);
+      ctx.lineTo(cx + d, cy);
+      ctx.lineTo(cx, cy + d);
+      ctx.lineTo(cx - d, cy);
+      ctx.closePath();
+      ctx.strokeStyle = "#d97706";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    if (p.rep) {
+      const ringR = Math.max(r * 1.85, r + 3.5);
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      ctx.strokeStyle = palette.dotRing;
+      ctx.lineWidth = 3.2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      ctx.strokeStyle = palette.labelStrong;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+    if (isSelected) {
+      const selR = Math.max(r * 2.4, r + 6.5);
+      ctx.beginPath();
+      ctx.arc(cx, cy, selR, 0, Math.PI * 2);
+      ctx.strokeStyle = palette.accent;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
+  }
+
+  function clusterPointRoleBadgesHtml(p) {
+    const badges = [];
+    if (p.rep || p.is_representative) {
+      badges.push(`<span class="member-role-badge is-rep">${escapeHtml(t("cluster.role_rep"))}</span>`);
+    }
+    if (p.pick || p.is_maxmin_pick) {
+      badges.push(`<span class="member-role-badge is-pick">${escapeHtml(t("cluster.role_pick"))}</span>`);
+    }
+    return badges.join("");
+  }
+
+  function hideClusterPointDetail() {
+    const detail = $("cluster-point-detail");
+    if (!detail) return;
+    detail.classList.add("hidden");
+    detail.innerHTML = "";
+    state.clusterSelectedPointIdx = null;
+  }
+
+  function renderClusterPointDetail(p, res) {
+    const detail = $("cluster-point-detail");
+    if (!detail || !p) return;
+    const cLabel = clusterName(p.c);
+    const hasCsv = Boolean(res?.output_csv_name);
+    const hasSmiles = Boolean(p.smiles);
+    const idxAttr = p.index !== undefined && p.index !== null ? ` data-index="${escapeHtml(p.index)}"` : "";
+    const smilesHtml = hasSmiles
+      ? `<div class="cluster-point-detail-smiles" title="${escapeHtml(p.smiles)}">${escapeHtml(p.smiles)}</div>`
+      : `<div class="muted-text" style="font-size:11.5px;">${escapeHtml(t("cluster.point_no_smiles"))}</div>`;
+    const openClusterDisabled = hasCsv ? "" : ` disabled aria-disabled="true" title="${escapeHtml(t("cluster.inspect_no_csv_hint"))}"`;
+    detail.innerHTML = `
+      <div class="cluster-point-detail-head">
+        <div class="cluster-point-detail-title">
+          ${catSwatchHtml(p.c)}
+          <span>${escapeHtml(p.name || "")}</span>
+          <span class="muted-text" style="font-weight:400;">· ${escapeHtml(cLabel)}</span>
+          ${clusterPointRoleBadgesHtml(p)}
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-point-close" aria-label="${escapeHtml(t("cluster.point_close_aria"))}">×</button>
+      </div>
+      ${smilesHtml}
+      <div class="cluster-point-detail-actions">
+        ${
+          hasSmiles
+            ? `<button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" data-library="${escapeHtml(res?.library || "")}"${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
+               <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" data-library="${escapeHtml(res?.library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`
+            : ""
+        }
+        <button type="button" class="hit-card-action cluster-inspect-btn" data-inspect-cluster="${p.c}"${openClusterDisabled}>${escapeHtml(t("cluster.point_open_cluster"))}</button>
+      </div>`;
+    detail.classList.remove("hidden");
+  }
+
   function renderClusterScatter(res, { preserveLegend = false } = {}) {
     const wrap = $("cluster-svg-wrap");
     const pts = res.pca.points || [];
@@ -9326,16 +10751,64 @@
     const r0 = ((res.pca.explained_ratio?.[0] || 0) * 100).toFixed(1);
     const r1 = ((res.pca.explained_ratio?.[1] || 0) * 100).toFixed(1);
 
-    // Draw "其他" first so the eight named slots sit on top.
+    // Draw regular points first (other -> named), then MaxMin picks, then cluster representatives on top.
+    const roleTier = (i) => (pts[i].rep ? 2 : pts[i].pick ? 1 : 0);
     const isOther = (i) => (pts[i].c >= CAT_SLOTS ? 0 : 1);
-    const order = pts.map((p, i) => i).sort((a, b) => isOther(a) - isOther(b));
+    const order = pts
+      .map((_p, i) => i)
+      .sort((a, b) => roleTier(a) - roleTier(b) || isOther(a) - isOther(b));
 
     let focused = preserveLegend ? state.clusterFocusedLegend : null;
     state.clusterFocusedLegend = focused;
+    let selectedPointIdx = null;
+    state.clusterSelectedPointIdx = null;
     const matchesLegend = (cid, key) => (key === "other" ? cid >= CAT_SLOTS : String(cid) === key);
 
     let onLegendChange = null;
+    let onSelectionChange = null;
     hideTip(true);
+    hideClusterPointDetail();
+
+    const scatterKeyEl = $("cluster-scatter-key");
+    if (scatterKeyEl) {
+      const hasRep = pts.some((p) => p.rep);
+      const hasPick = pts.some((p) => p.pick);
+      if (hasRep || hasPick) {
+        const items = [];
+        if (hasRep) {
+          items.push(
+            `<span class="cluster-scatter-key-item"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-width="1.8"></circle><circle cx="7" cy="7" r="2.6" fill="var(--accent)"></circle></svg>${escapeHtml(t("cluster.key_rep"))}</span>`
+          );
+        }
+        if (hasPick) {
+          items.push(
+            `<span class="cluster-scatter-key-item"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><polygon points="7,1.2 12.8,7 7,12.8 1.2,7" fill="none" stroke="#d97706" stroke-width="1.8"></polygon><circle cx="7" cy="7" r="2.2" fill="#d97706"></circle></svg>${escapeHtml(t("cluster.key_pick"))}</span>`
+          );
+        }
+        scatterKeyEl.innerHTML = items.join("");
+        scatterKeyEl.classList.remove("hidden");
+      } else {
+        scatterKeyEl.classList.add("hidden");
+        scatterKeyEl.innerHTML = "";
+      }
+    }
+
+    const formatPointTooltip = (p, cLabel) => {
+      const tags = [];
+      if (p.rep) tags.push(escapeHtml(t("cluster.role_rep")));
+      if (p.pick) tags.push(escapeHtml(t("cluster.role_pick")));
+      const roleSuffix = tags.length ? ` · ${tags.join(" / ")}` : "";
+      return `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(cLabel)}${roleSuffix}</small>`;
+    };
+
+    const selectPoint = (idx) => {
+      const p = pts[idx];
+      if (!p) return;
+      selectedPointIdx = idx;
+      state.clusterSelectedPointIdx = idx;
+      renderClusterPointDetail(p, res);
+      if (onSelectionChange) onSelectionChange();
+    };
 
     if (pts.length > CANVAS_MARK_THRESHOLD) {
       const palette = getCanvasChartPalette();
@@ -9366,12 +10839,11 @@
           const p = pts[idx];
           if (!p) return;
           const cLabel = clusterName(p.c);
-          showTip(
-            anchor,
-            `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(cLabel)}</small>`,
-            `${idx}:${cLabel}`
-          );
+          showTip(anchor, formatPointTooltip(p, cLabel), `${idx}:${cLabel}`);
           $("cluster-hover-info").textContent = label;
+        },
+        onSelect: (idx) => {
+          selectPoint(idx);
         },
         onDeactivate: () => {
           hideTip(false);
@@ -9402,25 +10874,33 @@
         ctx.fillText(`PC2 (${r1}%)`, 0, 0);
         ctx.restore();
 
+        const drawPoint = (idx, scale) => {
+          const p = pts[idx];
+          const ptR = r * scale * (p.rep ? 1.35 : p.pick ? 1.2 : 1);
+          drawCatShapeCanvas(ctx, p.c, coords[idx].x, coords[idx].y, ptR, palette);
+          if (p.rep || p.pick || idx === selectedPointIdx) {
+            drawClusterSpecialOverlayCanvas(ctx, p, coords[idx].x, coords[idx].y, ptR, palette, idx === selectedPointIdx);
+          }
+        };
+
         if (focused === null) {
           ctx.globalAlpha = 0.92;
           for (let k = 0; k < order.length; k++) {
-            const idx = order[k];
-            drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r, palette);
+            drawPoint(order[k], 1);
           }
         } else {
           ctx.globalAlpha = 0.14;
           for (let k = 0; k < order.length; k++) {
             const idx = order[k];
             if (!matchesLegend(pts[idx].c, focused)) {
-              drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r, palette);
+              drawPoint(idx, 1);
             }
           }
           ctx.globalAlpha = 1;
           for (let k = 0; k < order.length; k++) {
             const idx = order[k];
             if (matchesLegend(pts[idx].c, focused)) {
-              drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r * 1.12, palette);
+              drawPoint(idx, 1.12);
             }
           }
         }
@@ -9429,11 +10909,32 @@
 
       drawClusterCanvas();
       onLegendChange = drawClusterCanvas;
+      onSelectionChange = drawClusterCanvas;
     } else {
+      const f = (v) => v.toFixed(1);
       const dots = order
         .map((i) => {
           const p = pts[i];
-          return catShapeSvg(p.c, mx(p.x), my(p.y), r, `class="scatter-mark" data-c="${p.c}" data-i="${i}"`);
+          const cx = mx(p.x);
+          const cy = my(p.y);
+          const extraClasses = `${p.rep ? " is-rep" : ""}${p.pick ? " is-pick" : ""}`;
+          const extraAttrs = `data-c="${p.c}" data-i="${i}"${p.rep ? ' data-rep="1"' : ""}${p.pick ? ' data-pick="1"' : ""}`;
+          if (!p.rep && !p.pick) {
+            return catShapeSvg(p.c, cx, cy, r, `class="scatter-mark" ${extraAttrs}`);
+          }
+          const ptR = r * (p.rep ? 1.35 : 1.2);
+          let overlay = "";
+          if (p.pick) {
+            const d = Math.max(ptR * 1.9, ptR + 4);
+            const poly = `${f(cx)},${f(cy - d)} ${f(cx + d)},${f(cy)} ${f(cx)},${f(cy + d)} ${f(cx - d)},${f(cy)}`;
+            overlay += `<polygon points="${poly}" fill="none" stroke="#d97706" stroke-width="2" class="scatter-pick-ring"></polygon>`;
+          }
+          if (p.rep) {
+            const ringR = Math.max(ptR * 1.8, ptR + 3.5);
+            overlay += `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(ringR)}" fill="none" stroke="var(--chart-dot-ring)" stroke-width="3.2"></circle>`;
+            overlay += `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(ringR)}" fill="none" stroke="var(--chart-label-strong)" stroke-width="1.8" class="scatter-rep-ring"></circle>`;
+          }
+          return `<g class="scatter-mark${extraClasses}" ${extraAttrs}>${catShapeSvg(p.c, cx, cy, ptR)}${overlay}</g>`;
         })
         .join("");
 
@@ -9454,11 +10955,7 @@
         if (!p) return;
         const label = clusterName(p.c);
         const anchor = evt && typeof evt.clientX === "number" ? evt : c;
-        showTip(
-          anchor,
-          `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(label)}</small>`,
-          `${idx}:${label}`
-        );
+        showTip(anchor, formatPointTooltip(p, label), `${idx}:${label}`);
         $("cluster-hover-info").textContent = `${p.name} · ${label}`;
       };
       bindAccessibleChart(svg, svg.querySelectorAll(".scatter-mark"), {
@@ -9467,6 +10964,9 @@
           return `${p.name} · ${clusterName(p.c)}`;
         },
         onActivate: (c, _idx, evt) => activateClusterMark(c, evt),
+        onSelect: (c) => {
+          selectPoint(Number(c.dataset.i));
+        },
         onMouseMove: (c, _idx, evt) => {
           pendingMove = { c, clientX: evt.clientX, clientY: evt.clientY };
           if (!tipRafId) {
@@ -9494,6 +10994,11 @@
           c.classList.toggle("on", focused !== null && matchesLegend(cid, focused));
         });
       };
+      onSelectionChange = () => {
+        svg.querySelectorAll(".scatter-mark").forEach((c) => {
+          c.classList.toggle("is-selected", selectedPointIdx !== null && Number(c.dataset.i) === selectedPointIdx);
+        });
+      };
       if (focused !== null) onLegendChange();
     }
 
@@ -9518,6 +11023,26 @@
         const cid = Number(row.dataset.c);
         row.classList.toggle("hl", focused !== null && matchesLegend(cid, focused));
       });
+      const inspectBar = $("cluster-legend-inspect-bar");
+      const inspectBtn = $("btn-legend-inspect-cluster");
+      const noCsvHint = $("cluster-legend-no-csv-hint");
+      if (inspectBar && inspectBtn) {
+        if (focused !== null && focused !== "other") {
+          const cid = Number(focused);
+          const hasCsv = Boolean(res.output_csv_name);
+          inspectBtn.dataset.inspectCluster = String(cid);
+          inspectBtn.textContent = t("cluster.inspect_legend_btn", {
+            cluster: clusterName(cid),
+            n: sizes[cid] ?? 0,
+          });
+          inspectBtn.disabled = !hasCsv;
+          inspectBtn.setAttribute("aria-disabled", hasCsv ? "false" : "true");
+          if (noCsvHint) noCsvHint.classList.toggle("hidden", hasCsv);
+          inspectBar.classList.remove("hidden");
+        } else {
+          inspectBar.classList.add("hidden");
+        }
+      }
     };
     syncLegendUi();
     legendEl.querySelectorAll("button").forEach((b) => {
@@ -9555,6 +11080,10 @@
     const totalMols = getClusterBridgeMolecules(src, { onlySelected: false });
     $("cluster-bridge-src-picked").classList.toggle("active", src === "picked");
     $("cluster-bridge-src-reps").classList.toggle("active", src === "reps");
+    $("cluster-picks-card")?.classList.toggle("is-bridge-source", src === "picked");
+    $("cluster-reps-card")?.classList.toggle("is-bridge-source", src === "reps");
+    $("cluster-picks-source-badge")?.classList.toggle("hidden", src !== "picked");
+    $("cluster-reps-source-badge")?.classList.toggle("hidden", src !== "reps");
     syncToggleGroupPressed(
       $("cluster-bridge-src-picked").closest(".segmented"),
       "button",
@@ -9582,6 +11111,7 @@
     const idx = Number(cb.dataset.selIdx);
     if (cb.checked) state.clusterPickedSelected.add(idx);
     else state.clusterPickedSelected.delete(idx);
+    state.clusterBridgeSource = "picked";
     updateClusterBridgeBar();
   });
 
@@ -9591,6 +11121,7 @@
     const idx = Number(cb.dataset.selIdx);
     if (cb.checked) state.clusterRepsSelected.add(idx);
     else state.clusterRepsSelected.delete(idx);
+    state.clusterBridgeSource = "reps";
     updateClusterBridgeBar();
   });
 
@@ -9641,6 +11172,7 @@
     }
     handoffToPanel(target, {
       molecules,
+      library: target === "predict" ? (state.lastClusterResult?.library || undefined) : undefined,
       prefix:
         target === "encode"
           ? `${state.lastClusterResult?.library || "cluster"}_${src === "reps" ? "reps" : "picks"}`
@@ -9690,6 +11222,8 @@
     state.lastClusterResult = res;
     if (persist) saveSnapshot("clusterResult", res);
     if (!preserveSelection) {
+      closeClusterMemberDrawer();
+      hideClusterPointDetail();
       state.clusterPickedSelected = new Set(
         (res.picked || []).map((p, idx) => (p?.smiles ? idx : -1)).filter((i) => i >= 0)
       );
@@ -9707,6 +11241,9 @@
     updateClusterBridgeBar({ announce: false });
     renderClusterScatter(res);
 
+    const hasCsv = Boolean(res.output_csv_name);
+    $("cluster-no-csv-hint")?.classList.toggle("hidden", hasCsv);
+
     $("cluster-list").innerHTML = res.clusters
       .map((c, idx) => {
         const rep = c.representative;
@@ -9715,12 +11252,13 @@
         const repCheckHtml = rep?.smiles
           ? `<div class="cluster-row-select"><input type="checkbox" class="cluster-rep-check" data-sel-idx="${idx}" aria-label="${escapeHtml(t("cluster.select_rep_aria", { name: rep.name || clusterName(c.id) }))}"${repChecked} /></div>`
           : `<div class="cluster-row-select"></div>`;
-        const repActions = rep?.smiles
-          ? `<div class="cluster-row-actions">
-              <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}"${repIdxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-              <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
-            </div>`
+        const inspectDisabled = hasCsv ? "" : ` disabled aria-disabled="true" title="${escapeHtml(t("cluster.inspect_no_csv_hint"))}"`;
+        const inspectBtnHtml = `<button type="button" class="hit-card-action cluster-inspect-btn" data-inspect-cluster="${c.id}" aria-label="${escapeHtml(t("cluster.inspect_members_aria", { cluster: clusterName(c.id), n: c.size }))}"${inspectDisabled}>${escapeHtml(t("cluster.inspect_members_btn", { n: c.size }))}</button>`;
+        const repBtnsHtml = rep?.smiles
+          ? `<button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}"${repIdxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
+             <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`
           : "";
+        const repActions = `<div class="cluster-row-actions">${inspectBtnHtml}${repBtnsHtml}</div>`;
         return `
           <div class="cluster-row has-select" data-c="${c.id}">
             ${repCheckHtml}
@@ -9764,6 +11302,403 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Cluster Member Drawer (lazy paginated fetch from outputs/cluster_*.csv)
+  // -------------------------------------------------------------------------
+  const clusterMemberDrawer = {
+    open: false,
+    csvName: null,
+    library: "",
+    clusterId: null,
+    q: "",
+    offset: 0,
+    limit: 24,
+    renderSvg: true,
+    total: 0,
+    clusterTotal: 0,
+    items: [],
+    selectAllMode: true,
+    selectedKeys: new Set(),
+    excludedKeys: new Set(),
+    itemsByKey: new Map(),
+    reqSeq: 0,
+    searchTimer: null,
+    returnFocus: null,
+  };
+
+  function clusterMemberKey(item) {
+    return `${item.index}:${item.smiles || ""}`;
+  }
+
+  function isClusterMemberSelected(item) {
+    const key = clusterMemberKey(item);
+    return clusterMemberDrawer.selectAllMode
+      ? !clusterMemberDrawer.excludedKeys.has(key)
+      : clusterMemberDrawer.selectedKeys.has(key);
+  }
+
+  function getClusterMemberSelectedCount() {
+    if (clusterMemberDrawer.selectAllMode) {
+      return Math.max(0, clusterMemberDrawer.total - clusterMemberDrawer.excludedKeys.size);
+    }
+    return clusterMemberDrawer.selectedKeys.size;
+  }
+
+  function updateClusterMemberDrawerBar({ announce = true } = {}) {
+    const sel = getClusterMemberSelectedCount();
+    const total = clusterMemberDrawer.total;
+    updateBridgeStatus(
+      $("cluster-member-sel-meta"),
+      t("cluster.drawer_sel_meta", { sel, total }),
+      { announce }
+    );
+  }
+
+  function renderClusterMemberDrawerRows() {
+    const body = $("cluster-member-drawer-body");
+    if (!body) return;
+    const { items, renderSvg, library, offset, limit, total } = clusterMemberDrawer;
+    if (!items.length) {
+      body.innerHTML = `<div class="cluster-member-empty">${escapeHtml(t("cluster.drawer_empty"))}</div>`;
+    } else {
+      body.innerHTML = items
+        .map((item) => {
+          const key = clusterMemberKey(item);
+          const checked = isClusterMemberSelected(item) ? " checked" : "";
+          const svgCol = renderSvg
+            ? `<div class="paper-plate">${renderMoleculeSvg(item.svg, t("a11y.mol_structure", { name: item.name }), "")}</div>`
+            : "";
+          const idxAttr = item.index !== undefined && item.index !== null ? ` data-index="${escapeHtml(item.index)}"` : "";
+          const idxTag =
+            item.index !== undefined && item.index !== null
+              ? `<span class="muted-text" style="font-weight:400;font-size:11px;">${escapeHtml(t("cluster.drawer_mol_index", { idx: item.index + 1 }))}</span>`
+              : "";
+          return `
+            <div class="cluster-member-row${renderSvg ? " has-svg" : ""}">
+              <input type="checkbox" class="cluster-member-check" data-member-key="${escapeHtml(key)}" aria-label="${escapeHtml(t("cluster.drawer_select_member_aria", { name: item.name }))}"${checked} />
+              ${svgCol}
+              <div class="cluster-member-info">
+                <div class="cluster-member-head">
+                  <span>${escapeHtml(item.name)}</span>
+                  ${clusterPointRoleBadgesHtml(item)}
+                  ${idxTag}
+                </div>
+                <div class="cluster-member-smiles" title="${escapeHtml(item.smiles || "")}">${escapeHtml(item.smiles || "")}</div>
+              </div>
+              <div class="cluster-member-actions">
+                <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" data-library="${escapeHtml(library || "")}"${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
+                <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" data-library="${escapeHtml(library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
+              </div>
+            </div>`;
+        })
+        .join("");
+    }
+
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const currentPage = Math.min(totalPages, Math.floor(offset / limit) + 1);
+    const pageInfo = $("cluster-member-page-info");
+    if (pageInfo) {
+      pageInfo.textContent = t("cluster.drawer_page_info", {
+        page: currentPage,
+        pages: totalPages,
+        total,
+      });
+    }
+    const prevBtn = $("btn-cluster-member-prev");
+    const nextBtn = $("btn-cluster-member-next");
+    if (prevBtn) prevBtn.disabled = offset <= 0;
+    if (nextBtn) nextBtn.disabled = offset + items.length >= total;
+  }
+
+  async function fetchClusterMembersPage({ resetSelection = false } = {}) {
+    const body = $("cluster-member-drawer-body");
+    if (!body || !clusterMemberDrawer.csvName || clusterMemberDrawer.clusterId === null) return;
+    const seq = ++clusterMemberDrawer.reqSeq;
+    body.innerHTML = `<div class="cluster-member-empty">${escapeHtml(t("cluster.drawer_loading"))}</div>`;
+
+    const params = new URLSearchParams({
+      csv_name: clusterMemberDrawer.csvName,
+      cluster_id: String(clusterMemberDrawer.clusterId),
+      q: clusterMemberDrawer.q,
+      offset: String(clusterMemberDrawer.offset),
+      limit: String(clusterMemberDrawer.limit),
+      render_svg: clusterMemberDrawer.renderSvg ? "true" : "false",
+    });
+
+    try {
+      const data = await apiJson(`/api/cluster/members?${params.toString()}`);
+      if (seq !== clusterMemberDrawer.reqSeq) return;
+      clusterMemberDrawer.items = data.items || [];
+      clusterMemberDrawer.total = Number(data.total ?? clusterMemberDrawer.items.length);
+      clusterMemberDrawer.clusterTotal = Number(data.cluster_total ?? clusterMemberDrawer.total);
+      clusterMemberDrawer.items.forEach((item) => {
+        clusterMemberDrawer.itemsByKey.set(clusterMemberKey(item), item);
+      });
+      if (resetSelection) {
+        clusterMemberDrawer.selectAllMode = true;
+        clusterMemberDrawer.selectedKeys.clear();
+        clusterMemberDrawer.excludedKeys.clear();
+      }
+      const titleEl = $("cluster-member-drawer-title");
+      if (titleEl) {
+        titleEl.innerHTML = `${catSwatchHtml(clusterMemberDrawer.clusterId)} ${escapeHtml(
+          t("cluster.drawer_title", {
+            cluster: clusterName(clusterMemberDrawer.clusterId),
+            total: clusterMemberDrawer.clusterTotal,
+          })
+        )}`;
+      }
+      renderClusterMemberDrawerRows();
+      updateClusterMemberDrawerBar({ announce: false });
+    } catch (err) {
+      if (seq !== clusterMemberDrawer.reqSeq) return;
+      body.innerHTML = `<div class="cluster-member-empty">${escapeHtml(
+        t("cluster.drawer_error", { msg: err?.message || String(err) })
+      )}</div>`;
+    }
+  }
+
+  function openClusterMemberDrawer(clusterId) {
+    const res = state.lastClusterResult;
+    const drawer = $("cluster-member-drawer");
+    if (!drawer || !res || !res.output_csv_name) return;
+    clusterMemberDrawer.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    clusterMemberDrawer.open = true;
+    clusterMemberDrawer.csvName = res.output_csv_name;
+    clusterMemberDrawer.library = res.library || "";
+    clusterMemberDrawer.clusterId = Number(clusterId);
+    clusterMemberDrawer.q = "";
+    clusterMemberDrawer.offset = 0;
+    clusterMemberDrawer.renderSvg = Boolean($("cluster-member-svg-toggle")?.checked ?? true);
+    clusterMemberDrawer.items = [];
+    clusterMemberDrawer.total = 0;
+    clusterMemberDrawer.clusterTotal = 0;
+    clusterMemberDrawer.selectAllMode = true;
+    clusterMemberDrawer.selectedKeys.clear();
+    clusterMemberDrawer.excludedKeys.clear();
+    clusterMemberDrawer.itemsByKey.clear();
+
+    const searchInput = $("cluster-member-search");
+    if (searchInput) searchInput.value = "";
+    drawer.classList.remove("hidden");
+    $("btn-cluster-member-close")?.focus();
+    fetchClusterMembersPage({ resetSelection: true });
+  }
+
+  function closeClusterMemberDrawer() {
+    const drawer = $("cluster-member-drawer");
+    if (!drawer || drawer.classList.contains("hidden")) return;
+    clusterMemberDrawer.open = false;
+    clearTimeout(clusterMemberDrawer.searchTimer);
+    clusterMemberDrawer.reqSeq += 1;
+    drawer.classList.add("hidden");
+    if (clusterMemberDrawer.returnFocus && document.contains(clusterMemberDrawer.returnFocus)) {
+      clusterMemberDrawer.returnFocus.focus();
+    }
+    clusterMemberDrawer.returnFocus = null;
+  }
+
+  async function resolveSelectedClusterMembers() {
+    const selectedCount = getClusterMemberSelectedCount();
+    if (selectedCount <= 0) return [];
+    if (!clusterMemberDrawer.selectAllMode) {
+      const cached = [];
+      let allCached = true;
+      clusterMemberDrawer.selectedKeys.forEach((key) => {
+        const item = clusterMemberDrawer.itemsByKey.get(key);
+        if (item) cached.push(item);
+        else allCached = false;
+      });
+      if (allCached) return cached;
+    } else if (clusterMemberDrawer.offset === 0 && clusterMemberDrawer.items.length >= clusterMemberDrawer.total) {
+      return clusterMemberDrawer.items.filter((item) => !clusterMemberDrawer.excludedKeys.has(clusterMemberKey(item)));
+    }
+
+    // A close, page change or new query invalidates pending multi-page actions.
+    const seq = clusterMemberDrawer.reqSeq;
+    const allItems = [];
+    let nextOffset = 0;
+    const batchLimit = 5000;
+    while (true) {
+      const params = new URLSearchParams({
+        csv_name: clusterMemberDrawer.csvName,
+        cluster_id: String(clusterMemberDrawer.clusterId),
+        q: clusterMemberDrawer.q,
+        offset: String(nextOffset),
+        limit: String(batchLimit),
+        render_svg: "false",
+      });
+      const data = await apiJson(`/api/cluster/members?${params.toString()}`);
+      if (seq !== clusterMemberDrawer.reqSeq) return null;
+      const pageItems = data.items || [];
+      allItems.push(...pageItems);
+      if (!data.has_more || !pageItems.length) break;
+      nextOffset += pageItems.length;
+    }
+    return allItems.filter((item) => isClusterMemberSelected(item));
+  }
+
+  async function sendClusterDrawerMembersTo(target) {
+    try {
+      const selected = await resolveSelectedClusterMembers();
+      if (!selected) return;
+      const molecules = selected.filter((m) => m.smiles).map((m) => ({ name: m.name, smiles: m.smiles }));
+      if (!molecules.length) {
+        showToast(t("handoff.toast_none_selected"), "error");
+        return;
+      }
+      closeClusterMemberDrawer();
+      handoffToPanel(target, {
+        molecules,
+        library: target === "predict" ? clusterMemberDrawer.library || undefined : undefined,
+        prefix:
+          target === "encode"
+            ? `${clusterMemberDrawer.library || "cluster"}_c${clusterMemberDrawer.clusterId + 1}`
+            : undefined,
+      });
+    } catch (err) {
+      showToast(err?.message || String(err), "error");
+    }
+  }
+
+  function handleInspectClusterClick(e) {
+    const btn = e.target.closest("[data-inspect-cluster]");
+    if (!btn || btn.disabled) return;
+    openClusterMemberDrawer(Number(btn.dataset.inspectCluster));
+  }
+
+  $("cluster-list")?.addEventListener("click", handleInspectClusterClick);
+  $("cluster-legend-inspect-bar")?.addEventListener("click", handleInspectClusterClick);
+  $("cluster-point-detail")?.addEventListener("click", (e) => {
+    if (e.target.closest("#btn-cluster-point-close")) {
+      hideClusterPointDetail();
+      return;
+    }
+    handleInspectClusterClick(e);
+    handleMoleculeCardAction(e);
+  });
+
+  $("cluster-member-drawer-body")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-card-action]");
+    if (!btn) return;
+    closeClusterMemberDrawer();
+    handleMoleculeCardAction(e);
+  });
+
+  $("cluster-member-drawer-body")?.addEventListener("change", (e) => {
+    const cb = e.target.closest(".cluster-member-check");
+    if (!cb) return;
+    const key = cb.dataset.memberKey;
+    if (!key) return;
+    if (clusterMemberDrawer.selectAllMode) {
+      if (cb.checked) clusterMemberDrawer.excludedKeys.delete(key);
+      else clusterMemberDrawer.excludedKeys.add(key);
+    } else {
+      if (cb.checked) clusterMemberDrawer.selectedKeys.add(key);
+      else clusterMemberDrawer.selectedKeys.delete(key);
+    }
+    updateClusterMemberDrawerBar();
+  });
+
+  $("btn-cluster-member-select-all")?.addEventListener("click", () => {
+    clusterMemberDrawer.selectAllMode = true;
+    clusterMemberDrawer.selectedKeys.clear();
+    clusterMemberDrawer.excludedKeys.clear();
+    $("cluster-member-drawer-body")?.querySelectorAll(".cluster-member-check").forEach((cb) => {
+      cb.checked = true;
+    });
+    updateClusterMemberDrawerBar();
+  });
+
+  $("btn-cluster-member-clear")?.addEventListener("click", () => {
+    clusterMemberDrawer.selectAllMode = false;
+    clusterMemberDrawer.selectedKeys.clear();
+    clusterMemberDrawer.excludedKeys.clear();
+    $("cluster-member-drawer-body")?.querySelectorAll(".cluster-member-check").forEach((cb) => {
+      cb.checked = false;
+    });
+    updateClusterMemberDrawerBar();
+  });
+
+  $("cluster-member-search")?.addEventListener("input", (e) => {
+    const nextQ = e.target.value || "";
+    if (clusterMemberDrawer.searchTimer) clearTimeout(clusterMemberDrawer.searchTimer);
+    clusterMemberDrawer.searchTimer = setTimeout(() => {
+      clusterMemberDrawer.q = nextQ;
+      clusterMemberDrawer.offset = 0;
+      fetchClusterMembersPage({ resetSelection: true });
+    }, 220);
+  });
+
+  $("cluster-member-svg-toggle")?.addEventListener("change", (e) => {
+    clusterMemberDrawer.renderSvg = Boolean(e.target.checked);
+    fetchClusterMembersPage({ resetSelection: false });
+  });
+
+  $("btn-cluster-member-prev")?.addEventListener("click", () => {
+    if (clusterMemberDrawer.offset <= 0) return;
+    clusterMemberDrawer.offset = Math.max(0, clusterMemberDrawer.offset - clusterMemberDrawer.limit);
+    fetchClusterMembersPage({ resetSelection: false });
+  });
+
+  $("btn-cluster-member-next")?.addEventListener("click", () => {
+    if (clusterMemberDrawer.offset + clusterMemberDrawer.items.length >= clusterMemberDrawer.total) return;
+    clusterMemberDrawer.offset += clusterMemberDrawer.limit;
+    fetchClusterMembersPage({ resetSelection: false });
+  });
+
+  $("btn-cluster-member-export-csv")?.addEventListener("click", async () => {
+    try {
+      const selected = await resolveSelectedClusterMembers();
+      if (!selected) return;
+      if (!selected.length) {
+        showToast(t("handoff.toast_none_selected"), "error");
+        return;
+      }
+      const baseName = (clusterMemberDrawer.csvName || "cluster.csv").replace(/\.csv$/i, "");
+      exportRowsToCsv({
+        filename: `${baseName}_c${clusterMemberDrawer.clusterId + 1}_members.csv`,
+        headers: ["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"],
+        rows: selected.map((m) => [
+          m.name ?? "",
+          m.smiles ?? "",
+          m.cluster ?? clusterMemberDrawer.clusterId,
+          m.is_representative ? 1 : 0,
+          m.is_maxmin_pick ? 1 : 0,
+          m.index ?? "",
+        ]),
+      });
+    } catch (err) {
+      showToast(err?.message || String(err), "error");
+    }
+  });
+
+  $("btn-cluster-member-copy-smiles")?.addEventListener("click", async () => {
+    try {
+      const selected = await resolveSelectedClusterMembers();
+      if (!selected) return;
+      const smilesList = selected.map((m) => m.smiles).filter(Boolean);
+      copySmilesList(smilesList);
+    } catch (err) {
+      showToast(err?.message || String(err), "error");
+    }
+  });
+
+  $("btn-cluster-member-to-predict")?.addEventListener("click", () => sendClusterDrawerMembersTo("predict"));
+  $("btn-cluster-member-to-encode")?.addEventListener("click", () => sendClusterDrawerMembersTo("encode"));
+  $("btn-cluster-member-to-scaffold")?.addEventListener("click", () => sendClusterDrawerMembersTo("scaffold"));
+
+  $("btn-cluster-member-close")?.addEventListener("click", closeClusterMemberDrawer);
+  $("cluster-member-drawer")?.addEventListener("click", (e) => {
+    if (e.target === $("cluster-member-drawer")) closeClusterMemberDrawer();
+  });
+  $("cluster-member-drawer")?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeClusterMemberDrawer();
+    }
+  });
+
   function attachClusterJob(jobId, initialJob = null) {
     const btn = $("btn-run-cluster");
     setControlBusy(btn, true, { busyKey: "pending.running" });
@@ -9785,7 +11720,7 @@
       onDone: (res) => {
         setControlBusy(btn, false);
         state.lastClusterStatus = "done";
-        if (state.workflowChain && state.workflowChain.waitingForSlot === "cluster") {
+        if (isChainBoundToJob("cluster", jobId)) {
           clearWorkflowChain();
         }
         renderClusterResults(res);
@@ -9795,7 +11730,7 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastClusterStatus = cancelled ? "cancelled" : "error";
-        if (state.workflowChain && state.workflowChain.waitingForSlot === "cluster") {
+        if (isChainBoundToJob("cluster", jobId)) {
           clearWorkflowChain();
         }
         showToast(msg, cancelled ? "info" : "error");
@@ -9805,17 +11740,27 @@
 
   $("btn-cancel-cluster").addEventListener("click", () => cancelJob(activeJobIds.cluster, $("btn-cancel-cluster")));
 
-  $("btn-run-cluster").addEventListener("click", async () => {
+  async function submitClusterJob({ fromChain = false, chainId = null } = {}) {
+    if (fromChain && !isChainActive(chainId)) return null;
+    if (isSlotBusy("cluster")) {
+      if (fromChain) {
+        showToast(t("chain.slot_busy_abort", { slot: chainStepLabel("cluster") }), "error");
+      }
+      return null;
+    }
     const library = $("cluster-library").value;
     if (!library) {
       setFieldError($("cluster-library"), t("cluster.toast_no_lib"), {
         i18nKey: "cluster.toast_no_lib",
       });
-      return;
+      return null;
     }
     clearFieldError($("cluster-library"));
     const btn = $("btn-run-cluster");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    if (fromChain && isChainActive(chainId)) {
+      state.workflowChain.pendingSubmission = true;
+    }
     state.lastClusterStatus = "queued";
     $("cluster-progress-card").classList.remove("hidden");
     applyJobBadge($("cluster-status-badge"), "queued", 0);
@@ -9833,17 +11778,32 @@
         }),
       });
       refreshQueue();
+      if (fromChain) {
+        if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "cluster") {
+          state.workflowChain.activeJobId = job_id;
+          state.workflowChain.pendingSubmission = false;
+          attachClusterJob(job_id);
+          return job_id;
+        }
+        attachClusterJob(job_id);
+        cancelJob(job_id);
+        return null;
+      }
       attachClusterJob(job_id);
+      return job_id;
     } catch (err) {
       setControlBusy(btn, false);
       state.lastClusterStatus = "error";
       $("cluster-progress-card").classList.add("hidden");
-      if (state.workflowChain && state.workflowChain.waitingForSlot === "cluster") {
+      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "cluster") {
         clearWorkflowChain();
       }
       showToast(err.message, "error");
+      return null;
     }
-  });
+  }
+
+  $("btn-run-cluster").addEventListener("click", () => submitClusterJob());
 
   // ---------------------------------------------------------------------------
   // Tab: Queue & history
@@ -10293,6 +12253,10 @@
       renderTrainResults(res);
     } else if (kind === "predict") {
       renderPredictResults(res);
+      const predCard = $("card-predict");
+      if (predCard && typeof predCard.scrollIntoView === "function") {
+        predCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
     } else if (kind === "scaffold") {
       renderScaffoldResults(res);
     } else if (kind === "search") {
@@ -10306,8 +12270,16 @@
       renderEgmofExtraction(res, res.metrics || null, res.mof_csv_name || null);
     } else if (kind === "egmof_cif") {
       if (res.zip_filename) {
-        $("dl-egmof-cif-zip").href = `/api/download/outputs/${encodeURIComponent(res.zip_filename)}`;
-        $("dl-egmof-cif-zip").classList.remove("hidden");
+        const mofResultsEl = $("egmof-mof-results");
+        if (mofResultsEl) mofResultsEl.classList.remove("hidden");
+        const dlLink = $("dl-egmof-cif-zip");
+        if (dlLink) {
+          dlLink.href = `/api/download/outputs/${encodeURIComponent(res.zip_filename)}`;
+          dlLink.classList.remove("hidden");
+          if (typeof dlLink.scrollIntoView === "function") {
+            dlLink.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        }
       }
     }
     showToast(t("history.toast_reopened", { panel: kindLabel(kind) }));
@@ -10357,14 +12329,46 @@
     return String(tx(v));
   }
 
-  function formatCompareDelta(baseVal, curVal) {
+  const COMPARE_HIGHER_BETTER = new Set([
+    "r2",
+    "accuracy",
+    "f1_weighted",
+    "最高相似度",
+    "轮廓系数",
+  ]);
+
+  const COMPARE_LOWER_BETTER = new Set([
+    "duration_sec",
+    "耗时",
+    "峰值显存",
+    "rmse",
+    "mae",
+    "loss",
+    "mse",
+  ]);
+
+  function getCompareMetricPolarity(metricKey) {
+    const raw = String(metricKey || "").trim();
+    const lower = raw.toLowerCase();
+    if (COMPARE_HIGHER_BETTER.has(raw) || COMPARE_HIGHER_BETTER.has(lower)) return "higher";
+    if (COMPARE_LOWER_BETTER.has(raw) || COMPARE_LOWER_BETTER.has(lower)) return "lower";
+    return "neutral";
+  }
+
+  function formatCompareDelta(baseVal, curVal, metricKey) {
     const a = parseNumericValue(baseVal);
     const b = parseNumericValue(curVal);
     if (a === null || b === null) return "";
     const diff = b - a;
     if (Math.abs(diff) < 1e-9) return "";
     const sign = diff > 0 ? "+" : "";
-    const cls = diff > 0 ? "pos" : "neg";
+    const polarity = getCompareMetricPolarity(metricKey);
+    let cls = "neutral";
+    if (polarity === "higher") {
+      cls = diff > 0 ? "better" : "worse";
+    } else if (polarity === "lower") {
+      cls = diff < 0 ? "better" : "worse";
+    }
     const text = `${sign}${Number(diff.toFixed(4))}`;
     return `<span class="compare-delta ${cls}">${escapeHtml(text)}</span>`;
   }
@@ -10384,18 +12388,38 @@
     titleEl.textContent = t("history.compare_title", { kind: kindLabel(runs[0].kind) });
 
     const colHeaders = runs
-      .map(
-        (r) => `
+      .map((r, idx) => {
+        const isBaseline = idx === 0;
+        const hasReplay = Boolean(r.replay && typeof r.replay === "object" && Object.keys(r.replay).length);
+        const canViewResult = r.status === "done";
+        const baselineEl = isBaseline
+          ? `<span class="compare-baseline-badge">${escapeHtml(t("history.compare_baseline"))}</span>`
+          : `<button type="button" class="compare-col-btn" data-compare-baseline="${escapeHtml(r.job_id)}">${escapeHtml(t("history.compare_set_baseline"))}</button>`;
+        const viewBtn = canViewResult
+          ? `<button type="button" class="compare-col-btn" data-compare-view-result="${escapeHtml(r.job_id)}">${escapeHtml(t("history.view_results"))}</button>`
+          : "";
+        const loadBtn = hasReplay
+          ? `<button type="button" class="compare-col-btn" data-compare-load-params="${escapeHtml(r.job_id)}">${escapeHtml(t("history.compare_load_params"))}</button>`
+          : "";
+        return `
           <th>
             <div class="compare-col-head">
               <div class="compare-col-head-top">
-                <code>${escapeHtml(r.job_id)}</code>
+                <span class="compare-col-id-wrap">
+                  <code>${escapeHtml(r.job_id)}</code>
+                  ${isBaseline ? baselineEl : ""}
+                </span>
                 <button type="button" class="compare-remove-btn" data-compare-remove="${escapeHtml(r.job_id)}">${escapeHtml(t("history.compare_remove"))}</button>
               </div>
-              <span class="muted-text" style="font-weight:400;font-size:11px;">${escapeHtml(r.finished_text || "")}</span>
+              <span class="muted-text compare-col-time">${escapeHtml(r.finished_text || "")}</span>
+              <div class="compare-col-actions">
+                ${isBaseline ? "" : baselineEl}
+                ${viewBtn}
+                ${loadBtn}
+              </div>
             </div>
-          </th>`
-      )
+          </th>`;
+      })
       .join("");
 
     const buildRows = (sectionTitle, keys, getVal, showDelta = false) => {
@@ -10407,7 +12431,7 @@
         if (diffOnly && !hasDiff) continue;
         const cells = rawVals
           .map((val, idx) => {
-            const deltaHtml = showDelta && idx > 0 ? formatCompareDelta(rawVals[0], val) : "";
+            const deltaHtml = showDelta && idx > 0 ? formatCompareDelta(rawVals[0], val, key) : "";
             return `<td>${escapeHtml(strVals[idx])}${deltaHtml}</td>`;
           })
           .join("");
@@ -10459,6 +12483,39 @@
         renderHistoryCompareDrawer();
       })
     );
+
+    body.querySelectorAll("[data-compare-baseline]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.compareBaseline;
+        const target = state.historySelected.get(id);
+        if (!target) return;
+        const reordered = new Map([[id, target]]);
+        for (const [k, v] of state.historySelected.entries()) {
+          if (k !== id) reordered.set(k, v);
+        }
+        state.historySelected = reordered;
+        renderHistoryCompareDrawer();
+        body.focus();
+      })
+    );
+
+    body.querySelectorAll("[data-compare-view-result]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const rec = state.historySelected.get(btn.dataset.compareViewResult);
+        if (!rec) return;
+        closeHistoryCompareDrawer({ restoreFocus: false });
+        return reopenHistoryResult(rec);
+      })
+    );
+
+    body.querySelectorAll("[data-compare-load-params]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const rec = state.historySelected.get(btn.dataset.compareLoadParams);
+        if (!rec) return;
+        closeHistoryCompareDrawer({ restoreFocus: false });
+        return replayHistoryRecord(rec, { autoRun: false });
+      })
+    );
   }
 
   function openHistoryCompareDrawer() {
@@ -10473,11 +12530,13 @@
     $("btn-history-compare-close")?.focus();
   }
 
-  function closeHistoryCompareDrawer() {
+  function closeHistoryCompareDrawer(opts) {
     const drawer = $("history-compare-drawer");
     if (!drawer || drawer.classList.contains("hidden")) return;
+    const restoreFocus =
+      opts && typeof opts === "object" && "restoreFocus" in opts ? Boolean(opts.restoreFocus) : true;
     drawer.classList.add("hidden");
-    if (historyCompareReturnFocus && document.contains(historyCompareReturnFocus)) {
+    if (restoreFocus && historyCompareReturnFocus && document.contains(historyCompareReturnFocus)) {
       historyCompareReturnFocus.focus();
     }
     historyCompareReturnFocus = null;
@@ -10644,19 +12703,26 @@
     }
 
     if (kind === "predict") {
+      if (replay.truncated && replay.source_csv) {
+        try {
+          const detail = await apiJson(`/api/history/${encodeURIComponent(rec.job_id)}?restore_inputs=true`);
+          if (detail?.replay) {
+            replay = detail.replay;
+          }
+        } catch (err) {
+          showToast(t("history.toast_csv_fallback_err", { file: replay.source_csv, msg: err.message }), "error");
+          return;
+        }
+      }
       const { molecules, error } = await resolveReplayMolecules(replay);
       const loaded = await handoffToPanel("predict", {
         molecules,
         modelName: replay.model_name,
+        library: replay.library,
         targets: replay.targets,
         targetCol: replay.target_col,
         silent: true,
       });
-      if (replay.library !== undefined && $("pred-library-select")) {
-        await ensureLibrariesLoaded({ loadMolecules: false });
-        $("pred-library-select").value = replay.library || "";
-        updatePredictLibraryMatch();
-      }
       if (error) {
         showToast(t("history.toast_csv_fallback_err", { file: replay.source_csv, msg: error }), "error");
         return;
@@ -11093,8 +13159,15 @@
         renderPredictModelSummary();
       }
       renderPredictRecommendations();
+      if (state.libraries) renderReuseLibraryDropdowns({ refreshMatch: false });
+      if (state.trainLibraryMatchState) {
+        renderLibraryMatchStatus($("tr-library-match-status"), state.trainLibraryMatchState);
+      }
+      if (state.predictLibraryMatchState) {
+        renderLibraryMatchStatus($("pred-library-match-status"), state.predictLibraryMatchState);
+      }
       if (state.lastTrainDatasetInfo) {
-        renderTrainDatasetStatus();
+        renderTrainDatasetStatus({ refreshMatch: false });
       }
       if (state.lastTrainResult) renderTrainResults(state.lastTrainResult, { persist: false });
       if (state.lastPredictResult) renderPredictResults(state.lastPredictResult, { preserveSelection: true, resetPage: false, persist: false });
@@ -11185,9 +13258,10 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
   }
 
-  function getActivePrimaryRunButton() {
+  function getActivePrimaryRunButton(focusEl) {
     const panel = document.querySelector(".tab-panel.active");
     if (!panel) return null;
+    const activeEl = focusEl === undefined ? document.activeElement : focusEl;
     switch (panel.id) {
       case "panel-encode":
         return $("btn-run-encode");
@@ -11197,7 +13271,7 @@
         return $("btn-run-cluster");
       case "panel-train": {
         const predCard = $("card-predict");
-        if (predCard && document.activeElement && predCard.contains(document.activeElement)) {
+        if (predCard && activeEl && predCard.contains(activeEl)) {
           return $("btn-run-predict");
         }
         return $("btn-run-train");
@@ -11205,7 +13279,6 @@
       case "panel-scaffold":
         return $("btn-run-scaffold");
       case "panel-egmof": {
-        const activeEl = document.activeElement;
         const mofResults = $("egmof-mof-results");
         if (mofResults && !mofResults.classList.contains("hidden") && activeEl && mofResults.contains(activeEl)) {
           return $("btn-egmof-build-cif");
@@ -11223,6 +13296,54 @@
   }
 
   // Command Palette (Ctrl+K / Cmd+K)
+  const CMD_ASSET_GROUP_LIMIT = 6;
+  const PRIMARY_RUN_LABEL_KEYS = {
+    "btn-run-encode": "encode.run_btn",
+    "btn-run-search": "search.run_btn",
+    "btn-run-cluster": "cluster.run_btn",
+    "btn-run-train": "train.run_btn",
+    "btn-run-predict": "predict.run_btn",
+    "btn-run-scaffold": "scaffold.run_btn",
+    "btn-run-egmof-gen": "egmof.run_gen",
+    "btn-egmof-build-cif": "egmof.build_cif",
+    "btn-extract-linkers": "egmof.extract_btn",
+  };
+  const PANEL_ADVISOR_BUTTONS = {
+    "panel-encode": "btn-apply-encode-rec",
+    "panel-train": "btn-apply-train-rec",
+    "panel-scaffold": "btn-apply-scaffold-rec",
+    "panel-egmof": "btn-apply-egmof-rec",
+    "panel-search": "btn-apply-search-rec",
+    "panel-cluster": "btn-apply-cluster-rec",
+  };
+  const PANEL_STUDIO_BUTTONS = {
+    "panel-encode": "btn-studio-encode",
+    "panel-train": "btn-studio-pred",
+    "panel-scaffold": "btn-studio-scaffold",
+  };
+  const PANEL_DECIMER_BUTTONS = {
+    "panel-encode": "btn-decimer-encode",
+    "panel-train": "btn-decimer-pred",
+    "panel-scaffold": "btn-decimer-scaffold",
+  };
+  const JOB_SLOT_CANCEL_BUTTONS = {
+    encode: "btn-cancel-encode",
+    train: "btn-cancel-train",
+    predict: "btn-cancel-predict",
+    search: "btn-cancel-search",
+    cluster: "btn-cancel-cluster",
+    egmof_generate: "btn-cancel-egmof-gen",
+    egmof_cif: "btn-cancel-egmof-cif",
+  };
+  const PANEL_JOB_SLOTS = {
+    "panel-encode": ["encode"],
+    "panel-train": ["train", "predict"],
+    "panel-search": ["search"],
+    "panel-cluster": ["cluster"],
+    "panel-scaffold": ["scaffold"],
+    "panel-egmof": ["egmof_generate", "egmof_cif"],
+  };
+
   const commandPalette = {
     dialog: $("command-palette"),
     input: $("command-palette-input"),
@@ -11231,10 +13352,45 @@
     items: [],
     activeIndex: 0,
     prevFocus: null,
+    activePanelId: null,
+    primaryRunButton: null,
     restoreOnClose: true,
   };
 
+  function isCommandButtonAvailable(btn) {
+    if (!btn || btn.disabled) return false;
+    if (btn.classList.contains("hidden")) return false;
+    if (btn.closest(".hidden")) return false;
+    return true;
+  }
+
+  function getPrimaryActionLabel(btn) {
+    if (!btn) return "";
+    const key = PRIMARY_RUN_LABEL_KEYS[btn.id];
+    if (key) return t(key);
+    const clone = btn.cloneNode(true);
+    clone.querySelectorAll("kbd").forEach((k) => k.remove());
+    return (clone.textContent || "").trim();
+  }
+
+  function loadEncodePresetByKey(key, preset) {
+    if (!preset || !Array.isArray(preset.items)) return;
+    activateTab("tab-btn-encode", { focusTarget: "panel" });
+    const sel = $("encode-preset-select");
+    if (sel && Array.from(sel.options).some((opt) => opt.value === key)) {
+      sel.value = key;
+    }
+    $("encode-smiles-input").value = formatMoleculeLines(preset.items);
+    clearFieldError($("encode-smiles-input"));
+    encodeImporter.reset();
+    runInspect();
+    saveWorkbenchState();
+  }
+
   function buildCommandPaletteItems() {
+    const activePanelId = commandPalette.activePanelId || document.querySelector(".tab-panel.active")?.id || null;
+    const primaryBtn = commandPalette.primaryRunButton || getActivePrimaryRunButton(commandPalette.prevFocus);
+
     const tabItems = WORKFLOW_TAB_IDS.map((tabId, idx) => {
       const label = t(WORKFLOW_TAB_KEYS[tabId] || tabId);
       const shortcut = `Alt+${(idx + 1) % 10}`;
@@ -11248,24 +13404,31 @@
       };
     });
 
-    const quickActions = [
-      {
+    const quickActions = [];
+    if (isCommandButtonAvailable(primaryBtn)) {
+      const targetLabel = getPrimaryActionLabel(primaryBtn);
+      const primaryLabel = targetLabel
+        ? t("cmd.act_run_primary_target", { target: targetLabel })
+        : t("cmd.act_run_primary");
+      quickActions.push({
         id: "cmd-act-run",
         group: t("cmd.group_actions"),
-        label: t("cmd.act_run_primary"),
+        label: primaryLabel,
         hint: "Ctrl+Enter",
-        keywords: `${t("cmd.act_run_primary")} run execute primary ctrl+enter`.toLowerCase(),
+        keywords: `${primaryLabel} ${t("cmd.act_run_primary")} ${targetLabel} ${primaryBtn.id} run execute primary ctrl+enter 运行 执行`.toLowerCase(),
         run: () => {
-          const btn = getActivePrimaryRunButton();
-          if (btn && !btn.disabled) btn.click();
+          if (primaryBtn && !primaryBtn.disabled) primaryBtn.click();
         },
-      },
+      });
+    }
+
+    quickActions.push(
       {
         id: "cmd-act-theme",
         group: t("cmd.group_actions"),
         label: t("cmd.act_toggle_theme"),
         hint: "",
-        keywords: `${t("cmd.act_toggle_theme")} theme dark light`.toLowerCase(),
+        keywords: `${t("cmd.act_toggle_theme")} theme dark light 主题 暗 亮`.toLowerCase(),
         run: () => $("btn-theme-toggle")?.click(),
       },
       {
@@ -11273,7 +13436,7 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_toggle_lang"),
         hint: "",
-        keywords: `${t("cmd.act_toggle_lang")} language zh en english chinese`.toLowerCase(),
+        keywords: `${t("cmd.act_toggle_lang")} language zh en english chinese 语言 中 英文`.toLowerCase(),
         run: () => $("btn-lang-toggle")?.click(),
       },
       {
@@ -11281,7 +13444,7 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_unload_vram"),
         hint: "",
-        keywords: `${t("cmd.act_unload_vram")} vram gpu cuda mps memory`.toLowerCase(),
+        keywords: `${t("cmd.act_unload_vram")} vram gpu cuda mps memory 显存 释放`.toLowerCase(),
         run: () => $("btn-unload-vram")?.click(),
       },
       {
@@ -11289,7 +13452,7 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_open_outputs"),
         hint: "",
-        keywords: `${t("cmd.act_open_outputs")} outputs folder directory`.toLowerCase(),
+        keywords: `${t("cmd.act_open_outputs")} outputs folder directory 输出 目录 文件夹`.toLowerCase(),
         run: () => $("btn-open-outputs")?.click(),
       },
       {
@@ -11297,7 +13460,7 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_refresh_system"),
         hint: "",
-        keywords: `${t("cmd.act_refresh_system")} refresh system status`.toLowerCase(),
+        keywords: `${t("cmd.act_refresh_system")} refresh system status 刷新 环境 系统`.toLowerCase(),
         run: () => refreshSystem(true),
       },
       {
@@ -11305,21 +13468,310 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_shortcuts"),
         hint: "Alt+/",
-        keywords: `${t("cmd.act_shortcuts")} keyboard shortcuts help`.toLowerCase(),
+        keywords: `${t("cmd.act_shortcuts")} keyboard shortcuts help 快捷键 帮助`.toLowerCase(),
         run: () => setShortcutPopoverOpen(true),
+      }
+    );
+
+    const workflowActions = [];
+    const workflowGroup = t("cmd.group_workflow");
+
+    const explicitWorkflowDefs = [
+      {
+        id: "cmd-wf-train",
+        btnId: "btn-run-train",
+        panelId: "panel-train",
+        tabId: "tab-btn-train",
+        label: t("cmd.act_run_train"),
+        hint: t("nav.train"),
+        keywords: "run train model property 训练 建模 开始训练 模型",
+      },
+      {
+        id: "cmd-wf-predict",
+        btnId: "btn-run-predict",
+        panelId: "panel-train",
+        tabId: "tab-btn-train",
+        label: t("cmd.act_run_predict"),
+        hint: t("nav.train"),
+        keywords: "run predict property inference 预测 性质预测 开始预测",
+      },
+      {
+        id: "cmd-wf-egmof-gen",
+        btnId: "btn-run-egmof-gen",
+        panelId: "panel-egmof",
+        tabId: "tab-btn-egmof",
+        label: t("cmd.act_run_egmof_gen"),
+        hint: t("nav.egmof"),
+        keywords: "run egmof generate mof inverse 生成 逆向生成",
+      },
+      {
+        id: "cmd-wf-egmof-cif",
+        btnId: "btn-egmof-build-cif",
+        panelId: "panel-egmof",
+        tabId: "tab-btn-egmof",
+        label: t("cmd.act_egmof_build_cif"),
+        hint: t("nav.egmof"),
+        keywords: "build egmof cif assemble mof 组装 结构",
+      },
+      {
+        id: "cmd-wf-egmof-linkers",
+        btnId: "btn-extract-linkers",
+        panelId: "panel-egmof",
+        tabId: "tab-btn-egmof",
+        label: t("cmd.act_extract_linkers"),
+        hint: t("nav.egmof"),
+        keywords: "extract validate egmof linkers 配体 提取 校验",
       },
     ];
 
-    return tabItems.concat(quickActions);
+    explicitWorkflowDefs.forEach((def) => {
+      const btn = $(def.btnId);
+      if (!isCommandButtonAvailable(btn)) return;
+      workflowActions.push({
+        id: def.id,
+        group: workflowGroup,
+        label: def.label,
+        hint: def.hint,
+        keywords: `${def.label} ${def.hint} ${def.keywords}`.toLowerCase(),
+        run: () => {
+          if (document.querySelector(".tab-panel.active")?.id !== def.panelId) {
+            activateTab(def.tabId, { focusTarget: "none" });
+          }
+          if (!btn.disabled) btn.click();
+        },
+      });
+    });
+
+    // Context-aware Apply Advisor Recommendations
+    const advisorBtnId = activePanelId ? PANEL_ADVISOR_BUTTONS[activePanelId] : null;
+    const advisorBtn = advisorBtnId ? $(advisorBtnId) : null;
+    if (isCommandButtonAvailable(advisorBtn)) {
+      const label = t("cmd.act_apply_advisor");
+      workflowActions.push({
+        id: "cmd-wf-apply-advisor",
+        group: workflowGroup,
+        label,
+        hint: t("rec.apply"),
+        keywords: `${label} apply advisor recommendations 智能推荐 应用推荐 推荐 参数`.toLowerCase(),
+        run: () => {
+          if (!advisorBtn.disabled) advisorBtn.click();
+        },
+      });
+    }
+
+    // Context-aware Open Molecule Studio
+    const studioBtnId = (activePanelId && PANEL_STUDIO_BUTTONS[activePanelId]) || "btn-studio-encode";
+    const studioBtn = $(studioBtnId);
+    if (isCommandButtonAvailable(studioBtn)) {
+      const label = t("cmd.act_open_studio");
+      workflowActions.push({
+        id: "cmd-wf-studio",
+        group: workflowGroup,
+        label,
+        hint: t("studio.open"),
+        keywords: `${label} open molecule studio 2d 3d conformer 分子工作室 工作室 构象`.toLowerCase(),
+        run: () => {
+          if (!studioBtn.disabled) studioBtn.click();
+        },
+      });
+    }
+
+    // Context-aware Open DECIMER OCR
+    const decimerBtnId = (activePanelId && PANEL_DECIMER_BUTTONS[activePanelId]) || "btn-decimer-encode";
+    const decimerBtn = $(decimerBtnId);
+    if (isCommandButtonAvailable(decimerBtn)) {
+      const label = t("cmd.act_open_decimer");
+      workflowActions.push({
+        id: "cmd-wf-decimer",
+        group: workflowGroup,
+        label,
+        hint: "DECIMER",
+        keywords: `${label} open decimer ocr pdf image structure 识别 结构图 图片`.toLowerCase(),
+        run: () => {
+          if (!decimerBtn.disabled) decimerBtn.click();
+        },
+      });
+    }
+
+    // Context-aware Cancel Active Job(s) and Workflow Chain
+    const activeSlots = Object.entries(activeJobIds).filter(
+      ([, jobId]) => Boolean(jobId) && !pendingCancellations.has(jobId)
+    );
+    const panelSlots = (activePanelId && PANEL_JOB_SLOTS[activePanelId]) || [];
+    activeSlots.sort(([slotA], [slotB]) => {
+      const aMatch = panelSlots.includes(slotA) ? 0 : 1;
+      const bMatch = panelSlots.includes(slotB) ? 0 : 1;
+      return aMatch - bMatch;
+    });
+    activeSlots.forEach(([slot, jobId], idx) => {
+      const kind = kindLabel(slot);
+      const label = t("cmd.act_cancel_job", { kind });
+      const cancelBtn = JOB_SLOT_CANCEL_BUTTONS[slot] ? $(JOB_SLOT_CANCEL_BUTTONS[slot]) : null;
+      workflowActions.push({
+        id: `cmd-wf-cancel-job-${idx}`,
+        group: workflowGroup,
+        label,
+        hint: String(jobId).slice(0, 8),
+        keywords: `${label} ${slot} ${jobId} cancel active job stop abort 取消 任务 停止`.toLowerCase(),
+        run: () => cancelJob(jobId, cancelBtn),
+      });
+    });
+
+    const chainCancelBtn = $("btn-cancel-chain");
+    if (isCommandButtonAvailable(chainCancelBtn)) {
+      const label = t("cmd.act_cancel_chain");
+      workflowActions.push({
+        id: "cmd-wf-cancel-chain",
+        group: workflowGroup,
+        label,
+        hint: t("chain.badge"),
+        keywords: `${label} cancel workflow chain active job 取消 工作流 串联 任务`.toLowerCase(),
+        run: () => {
+          if (!chainCancelBtn.disabled) chainCancelBtn.click();
+        },
+      });
+    }
+
+    // Dynamic cached workspace assets (no network calls)
+    const dynamicItems = [];
+
+    // 1. Saved models from state.modelsByName
+    const models = Object.values(state.modelsByName || {}).filter((m) => m && m.name);
+    const modelGroup = t("cmd.group_models");
+    models.forEach((m, idx) => {
+      const score = formatModelPrimaryScore(m);
+      const hintParts = [m.task_type, score].filter(Boolean);
+      const hint = hintParts.join(" · ") || t("nav.train");
+      dynamicItems.push({
+        id: `cmd-model-${idx}`,
+        group: modelGroup,
+        dynamicGroup: "models",
+        label: m.name,
+        hint,
+        keywords: `${m.name} ${m.task_type || ""} ${m.engine || ""} ${score} model predict 模型 预测`.toLowerCase(),
+        run: () => handoffToPanel("predict", { modelName: m.name, focusInput: true }),
+      });
+    });
+
+    // 2. Usable libraries from state.libraries
+    const libraries = (state.libraries || []).filter((lib) => lib && lib.usable && lib.stem);
+    const libGroup = t("cmd.group_libraries");
+    const libTarget = activePanelId === "panel-cluster" ? "cluster" : "search";
+    const libTargetLabel = libTarget === "cluster" ? t("nav.cluster") : t("nav.search");
+    libraries.forEach((lib, idx) => {
+      const rowsMeta = Number.isFinite(lib.rows) ? `${lib.rows}` : "";
+      const hint = rowsMeta ? `${libTargetLabel} · ${rowsMeta}` : libTargetLabel;
+      dynamicItems.push({
+        id: `cmd-lib-${idx}`,
+        group: libGroup,
+        dynamicGroup: "libraries",
+        label: lib.stem,
+        hint,
+        keywords: `${lib.stem} ${libTargetLabel} library embedding search cluster 表征库 向量库 检索 聚类`.toLowerCase(),
+        run: () => handoffToPanel(libTarget, { library: lib.stem }),
+      });
+    });
+
+    // 3. Demo presets from state.presets
+    if (state.presets && typeof state.presets === "object") {
+      const presetGroup = t("cmd.group_presets");
+      let presetIdx = 0;
+      const encodePresets = state.presets.encode_presets;
+      if (encodePresets && typeof encodePresets === "object") {
+        Object.entries(encodePresets).forEach(([key, preset]) => {
+          if (!preset || !Array.isArray(preset.items) || !preset.items.length) return;
+          const label =
+            key === "classic_drugs"
+              ? t("encode.preset_classic")
+              : key === "kinase_inhibitors"
+                ? t("encode.preset_kinase")
+                : preset.label || key;
+          dynamicItems.push({
+            id: `cmd-preset-${presetIdx++}`,
+            group: presetGroup,
+            dynamicGroup: "presets",
+            label,
+            hint: t("nav.encode"),
+            keywords: `${label} ${key} ${preset.label || ""} preset demo encode 示例 编码`.toLowerCase(),
+            run: () => loadEncodePresetByKey(key, preset),
+          });
+        });
+      }
+      if (Array.isArray(state.presets.train_demo_esol) && state.presets.train_demo_esol.length) {
+        const label = t("train.load_esol");
+        dynamicItems.push({
+          id: `cmd-preset-${presetIdx++}`,
+          group: presetGroup,
+          dynamicGroup: "presets",
+          label,
+          hint: t("nav.train"),
+          keywords: `${label} esol solubility train demo preset 水溶性 训练 建模 示例`.toLowerCase(),
+          run: () => {
+            activateTab("tab-btn-train", { focusTarget: "panel" });
+            $("btn-load-esol-demo")?.click();
+          },
+        });
+      }
+      if (Array.isArray(state.presets.scaffold_preset) && state.presets.scaffold_preset.length) {
+        const label = t("scaffold.load_preset");
+        dynamicItems.push({
+          id: `cmd-preset-${presetIdx++}`,
+          group: presetGroup,
+          dynamicGroup: "presets",
+          label,
+          hint: t("nav.scaffold"),
+          keywords: `${label} scaffold murcko generic demo preset 骨架 示例`.toLowerCase(),
+          run: () => {
+            activateTab("tab-btn-scaffold", { focusTarget: "panel" });
+            $("btn-load-scaffold-preset")?.click();
+          },
+        });
+      }
+    }
+
+    // 4. Recent replayable runs from state.lastHistory.records
+    const historyRecords = (state.lastHistory?.records || []).filter(
+      (rec) => rec && rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length
+    );
+    const historyGroup = t("cmd.group_history");
+    historyRecords.forEach((rec, idx) => {
+      const kind = kindLabel(rec.kind || rec.kind_label);
+      const detail =
+        rec.replay.model_name ||
+        rec.replay.save_prefix ||
+        rec.replay.library ||
+        rec.job_id ||
+        "";
+      const label = detail ? `${kind} · ${detail}` : kind;
+      const hint = rec.finished_text || (rec.job_id ? String(rec.job_id).slice(0, 8) : "");
+      dynamicItems.push({
+        id: `cmd-history-${idx}`,
+        group: historyGroup,
+        dynamicGroup: "history",
+        label,
+        hint,
+        keywords: `${label} ${rec.job_id || ""} ${rec.kind || ""} ${rec.status || ""} ${hint} history recent replay 历史 最近 复现`.toLowerCase(),
+        run: () => replayHistoryRecord(rec, { autoRun: false }),
+      });
+    });
+
+    return tabItems.concat(quickActions, workflowActions, dynamicItems);
   }
 
   function renderCommandPaletteList() {
     if (!commandPalette.list || !commandPalette.input) return;
     const query = commandPalette.input.value.trim().toLowerCase();
     const allItems = buildCommandPaletteItems();
-    const filtered = query
+    const matched = query
       ? allItems.filter((item) => item.label.toLowerCase().includes(query) || item.keywords.includes(query))
       : allItems;
+    const dynamicCounts = Object.create(null);
+    const filtered = matched.filter((item) => {
+      if (!item.dynamicGroup) return true;
+      const next = (dynamicCounts[item.dynamicGroup] || 0) + 1;
+      dynamicCounts[item.dynamicGroup] = next;
+      return next <= CMD_ASSET_GROUP_LIMIT;
+    });
     commandPalette.items = filtered;
     if (commandPalette.activeIndex >= filtered.length) {
       commandPalette.activeIndex = 0;
@@ -11362,7 +13814,10 @@
   function openCommandPalette() {
     const dlg = commandPalette.dialog;
     if (!dlg || dlg.open) return;
-    commandPalette.prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    commandPalette.prevFocus = prevFocus;
+    commandPalette.activePanelId = document.querySelector(".tab-panel.active")?.id || null;
+    commandPalette.primaryRunButton = getActivePrimaryRunButton(prevFocus);
     commandPalette.restoreOnClose = true;
     commandPalette.activeIndex = 0;
     if (commandPalette.input) commandPalette.input.value = "";
@@ -11383,8 +13838,13 @@
       dlg.close();
     } else {
       dlg.removeAttribute("open");
-      if (restoreFocus && commandPalette.prevFocus && commandPalette.prevFocus.isConnected) {
-        commandPalette.prevFocus.focus();
+      const prev = commandPalette.prevFocus;
+      commandPalette.prevFocus = null;
+      commandPalette.activePanelId = null;
+      commandPalette.primaryRunButton = null;
+      commandPalette.restoreOnClose = true;
+      if (restoreFocus && prev && prev.isConnected) {
+        prev.focus();
       }
     }
   }
@@ -11400,6 +13860,8 @@
     const prev = commandPalette.prevFocus;
     const shouldRestore = commandPalette.restoreOnClose;
     commandPalette.prevFocus = null;
+    commandPalette.activePanelId = null;
+    commandPalette.primaryRunButton = null;
     commandPalette.restoreOnClose = true;
     if (shouldRestore && prev && prev.isConnected && typeof prev.focus === "function") {
       prev.focus();
@@ -11555,6 +14017,7 @@
         renderQueueHeader(state.lastQueue);
       }
       state.smilesImporters.forEach((imp) => imp.rerender());
+      renderPredictHoldoutBadge();
 
       const current = activePanelId();
       for (const panelId of ALL_APP_PANELS) {
@@ -11567,6 +14030,7 @@
         }
       }
       refreshBusyControlsOnLangChange();
+      renderWorkflowChainBanner();
       if (commandPalette.dialog?.open) {
         renderCommandPaletteList();
       }
@@ -11675,7 +14139,14 @@
       if (td.trainTargetProfile) state.trainTargetProfile = td.trainTargetProfile;
       if (td.lastTrainDatasetInfo) {
         state.lastTrainDatasetInfo = td.lastTrainDatasetInfo;
-        renderTrainDatasetStatus();
+        renderTrainDatasetStatus({ refreshMatch: false });
+      }
+      if (state.trainDataset) {
+        renderTrainRecommendations();
+        if (state.trainDataset.smiles.length) {
+          runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
+        }
+        updateTrainLibraryMatch();
       }
     }
 
@@ -11687,6 +14158,19 @@
     }
     if (snapshots.predictResult && !activeJobIds.predict && !state.lastPredictResult) {
       renderPredictResults(snapshots.predictResult, { persist: false });
+    }
+    const ph = snapshots.predictHoldout;
+    if (
+      ph &&
+      typeof ph === "object" &&
+      typeof ph.targetCol === "string" &&
+      ph.targetCol &&
+      Array.isArray(ph.entries) &&
+      ph.entries.length &&
+      !predictImporter.exportTargetSnapshot()
+    ) {
+      predictImporter.restoreTargets(ph.targetCol, null, ph.entries);
+      renderPredictHoldoutBadge();
     }
     if (snapshots.scaffoldResult && !activeJobIds.scaffold && !state.lastScaffoldResult) {
       renderScaffoldResults(snapshots.scaffoldResult, { persist: false });
@@ -11766,6 +14250,15 @@
     await Promise.allSettled(bootTasks);
     await reattachActiveJobs(state.lastQueue);
     await hydrateSnapshots();
+    if ($("pred-smiles-input")?.value.trim()) {
+      schedulePredictPreflight(0);
+    }
+    if ($("scaffold-smiles-input")?.value.trim()) {
+      scheduleScaffoldPreflight(0);
+    }
+    if (state.savedTrainLibrary || state.savedPredictLibrary) {
+      ensureLibrariesLoaded({ loadMolecules: false });
+    }
   }
 
   init();

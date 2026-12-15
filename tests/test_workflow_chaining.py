@@ -409,10 +409,18 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.search_payloads = []
         self.encode_payloads = []
         self.cluster_payloads = []
+        self.train_payloads = []
+        self.cancelled_jobs = []
         self.encode_job_status = "done"
+        self.cluster_job_status = "done"
+        self.train_job_status = "done"
         self.encode_valid_count = 3
         self.encode_poll_count = 0
         self.hold_encode_running = False
+        self.hold_cluster_running = False
+        self.hold_train_running = False
+        self.csv_fixture = None
+        self.models = [{"name": "demo_esol", "task_type": "regression", "score_str": "R2=0.89"}]
         self.libraries = [
             {"stem": "demo_lib", "usable": True, "n_molecules": 10, "dim": 2, "size_kb": 1, "mtime": ""}
         ]
@@ -436,7 +444,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
                 "workbench_version": "0.6.0",
                 "windows": {"zao": "0.1.0"},
                 "ram": {"avail_gb": 8, "total_gb": 16},
-                "models": [{"name": "demo_esol", "task_type": "regression", "score_str": "R2=0.89"}],
+                "models": list(self.models),
             })
         if path == "/api/system/telemetry":
             return route.fulfill(json={"windows": {"zao": "0.1.0"}, "ram": {"avail_gb": 8, "total_gb": 16}})
@@ -448,7 +456,17 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
             return route.fulfill(json={"stats": {"total": 0, "by_status": {}, "by_kind": {}, "total_runtime_sec": 0}, "records": []})
         if path == "/api/inspect":
             return route.fulfill(json={"summary": {"total": 0, "eligible": 0}, "items": []})
+        if path == "/api/preflight":
+            # Successful preflight is now required before any prediction,
+            # including an automatic holdout step after training.
+            count = len(route.request.post_data_json["smiles"])
+            return route.fulfill(json={
+                "evaluated_rows": count, "eligible_count": count,
+                "ineligible_count": 0, "ineligible_indices": [],
+            })
         if path == "/api/parse-csv":
+            if self.csv_fixture is not None:
+                return route.fulfill(json=self.csv_fixture)
             return route.fulfill(json={
                 "columns": ["name", "smiles", "logS"],
                 "smiles_col": "smiles",
@@ -497,16 +515,22 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
             for i, smi in enumerate(last["smiles"]):
                 row = {"index": i, "name": last["names"][i], "smiles": smi, "prediction": round(-0.5 - i * 0.4, 2)}
                 if has_targets:
-                    actual = float(last["targets"][i])
-                    row["actual"] = actual
-                    row["residual"] = round(row["prediction"] - actual, 4)
+                    raw_t = last["targets"][i]
+                    if raw_t != "" and raw_t is not None:
+                        actual = float(raw_t)
+                        row["actual"] = actual
+                        row["residual"] = round(row["prediction"] - actual, 4)
+                    else:
+                        row["actual"] = None
+                        row["residual"] = None
                 rows.append(row)
             result = {"elapsed_sec": 0.3, "output_csv_name": "pred_out.csv", "rows": rows}
             if has_targets:
+                n_eval = sum(1 for r in rows if r.get("actual") is not None)
                 result.update({
                     "target_col": last.get("target_col") or "target",
                     "task_type": "regression",
-                    "n_evaluated": len(rows),
+                    "n_evaluated": n_eval,
                     "metrics": {"r2": 0.9123, "rmse": 0.245, "mae": 0.19},
                 })
             return route.fulfill(json={"id": "pred_job", "status": "done", "logs": ["Done"], "result": result})
@@ -565,6 +589,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
             self.encode_poll_count = 0
             return route.fulfill(json={"job_id": "enc_job"})
         if path == "/api/jobs/enc_job/cancel":
+            self.cancelled_jobs.append("enc_job")
             self.encode_job_status = "cancelled"
             self.hold_encode_running = False
             return route.fulfill(json={"ok": True, "status": "cancelled"})
@@ -608,7 +633,21 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
             body = route.request.post_data_json
             self.cluster_payloads.append(body)
             return route.fulfill(json={"job_id": "cl_job"})
+        if path == "/api/jobs/cl_job/cancel":
+            self.cancelled_jobs.append("cl_job")
+            self.cluster_job_status = "cancelled"
+            self.hold_cluster_running = False
+            return route.fulfill(json={"ok": True, "status": "cancelled"})
         if path == "/api/jobs/cl_job":
+            if self.hold_cluster_running:
+                return route.fulfill(json={
+                    "id": "cl_job",
+                    "status": "running",
+                    "logs": ["Clustering…"],
+                    "progress": {"phase": "clustering", "current": 1, "total": 2, "percent": 50.0},
+                })
+            if self.cluster_job_status == "cancelled":
+                return route.fulfill(json={"id": "cl_job", "status": "cancelled", "error": "Cancelled", "logs": ["Cancelled"]})
             last = self.cluster_payloads[-1]
             return route.fulfill(json={
                 "id": "cl_job",
@@ -637,6 +676,48 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
                         {"rank": 1, "index": 0, "name": "Mol1", "smiles": "CCO", "cluster": 0, "svg": None},
                         {"rank": 2, "index": 1, "name": "Mol2", "smiles": "CCC", "cluster": 1, "svg": None},
                     ],
+                },
+            })
+        if path == "/api/train":
+            body = route.request.post_data_json
+            self.train_payloads.append(body)
+            return route.fulfill(json={"job_id": "train_job"})
+        if path == "/api/jobs/train_job/cancel":
+            self.cancelled_jobs.append("train_job")
+            self.train_job_status = "cancelled"
+            self.hold_train_running = False
+            return route.fulfill(json={"ok": True, "status": "cancelled"})
+        if path == "/api/jobs/train_job":
+            if self.hold_train_running:
+                return route.fulfill(json={
+                    "id": "train_job",
+                    "status": "running",
+                    "logs": ["Training…"],
+                    "progress": {"phase": "training", "current": 1, "total": 5, "percent": 20.0},
+                })
+            if self.train_job_status == "cancelled":
+                return route.fulfill(json={"id": "train_job", "status": "cancelled", "error": "Cancelled", "logs": ["Cancelled"]})
+            last = self.train_payloads[-1]
+            model_name = last.get("model_name") or "zao_model"
+            if not any(m["name"] == model_name for m in self.models):
+                self.models.insert(0, {
+                    "name": model_name,
+                    "task_type": last.get("task_type") or "regression",
+                    "score_str": "ROC_AUC=0.92" if last.get("task_type") == "classification" else "R2=0.91",
+                })
+            return route.fulfill(json={
+                "id": "train_job",
+                "status": "done",
+                "logs": ["Done"],
+                "result": {
+                    "model_name": model_name,
+                    "task_type": last.get("task_type") or "regression",
+                    "best_score": 0.92,
+                    "scoring": last.get("scoring") or ("roc_auc" if last.get("task_type") == "classification" else "r2"),
+                    "best_params": {"model": "Ridge"},
+                    "elapsed_sec": 0.4,
+                    "n_samples": len(last.get("smiles") or []),
+                    "parity": [],
                 },
             })
         return route.fulfill(status=404, json={"detail": f"unhandled {path}"})
@@ -701,6 +782,162 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.assertEqual(self.predict_payloads[-1]["smiles"], ["CCCO"])
         self.assertEqual(self.predict_payloads[-1]["targets"], ["-0.30"])
 
+    def test_reset_drops_labels_even_when_the_same_smiles_are_entered_again(self):
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        self.page.locator("#scaffold-split-filter").select_option("Test")
+        self.page.locator("#btn-scaffold-to-predict").click()
+        badge = self.page.locator("#pred-holdout-badge")
+        expect(badge).to_be_visible()
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        self.page.locator("#btn-reset-session").click()
+        field = self.page.locator("#pred-smiles-input")
+        expect(field).to_have_value("")
+        field.fill("New sample,CCO")
+        expect(badge).to_be_hidden(timeout=1000)
+        expect(self.page.locator("#scaffold-csv-mapper")).to_be_hidden()
+
+    def test_predict_direct_csv_target_import_edit_safe_reconciliation_reload_and_export(self):
+        self.page.route(
+            "**/api/parse-csv",
+            lambda route: route.fulfill(json={
+                "columns": ["name", "smiles", "logS"],
+                "smiles_col": "smiles",
+                "target_candidates": ["logS"],
+                "row_count": 4,
+                "rows": [
+                    {"name": "EthanolA", "smiles": "CCO", "logS": "0.10"},
+                    {"name": "BadMol", "smiles": "BAD_SMI", "logS": "-9.99"},
+                    {"name": "Propanol", "smiles": "CCCO", "logS": "-0.30"},
+                    {"name": "EthanolB", "smiles": "CCO", "logS": "0.25"},
+                ],
+            }),
+        )
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-file-input").set_input_files({
+            "name": "holdout.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,logS\nEthanolA,CCO,0.10\nBadMol,BAD_SMI,-9.99\nPropanol,CCCO,-0.30\nEthanolB,CCO,0.25\n",
+        })
+        expect(self.page.locator("#pred-csv-mapper")).to_be_visible()
+        expect(self.page.locator("#pred-csv-target-col")).to_be_visible()
+        expect(self.page.locator("#pred-csv-target-col")).to_have_value("logS")
+        expect(self.page.locator("#pred-holdout-badge")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text("Holdout labels: logS (4)")
+
+        # Delete invalid row, reorder remaining rows (preserving duplicate CCO occurrence order), and append an unlabeled row
+        edited = "Propanol,CCCO\nEthanolA,CCO\nNewMol,CCCC\nEthanolB,CCO"
+        self.page.locator("#pred-smiles-input").fill(edited)
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text(
+            "Holdout labels: logS (3/4 matched, 1 unlabeled)"
+        )
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_class("badge badge-warn")
+
+        # Reload browser tab and verify both SMILES input and holdout labels restore
+        self.page.wait_for_timeout(350)
+        self.page.reload()
+        expect(self.page.locator("#pred-smiles-input")).to_have_value(edited)
+        expect(self.page.locator("#pred-holdout-badge")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text(
+            "Holdout labels: logS (3/4 matched, 1 unlabeled)"
+        )
+
+        # Run prediction and verify aligned targets (including "" for the appended row)
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
+        self.assertEqual(self.predict_payloads[-1]["target_col"], "logS")
+        self.assertEqual(self.predict_payloads[-1]["smiles"], ["CCCO", "CCO", "CCCC", "CCO"])
+        self.assertEqual(self.predict_payloads[-1]["targets"], ["-0.30", "0.10", "", "0.25"])
+
+        # Export selected holdout rows -> 6 columns including actual & residual
+        with self.page.expect_download() as dl_info:
+            self.page.locator("#btn-pred-export-csv").click()
+        csv_text = dl_info.value.path().read_text(encoding="utf-8-sig")
+        csv_lines = [line.split(",") for line in csv_text.strip().splitlines()]
+        self.assertEqual(csv_lines[0], ["index", "name", "smiles", "prediction", "actual", "residual"])
+        self.assertEqual(len(csv_lines), 5)
+        self.assertEqual(csv_lines[1][4], "-0.3")
+        self.assertEqual(csv_lines[3][4], "")
+
+        # Clearing holdout labels removes badge, runs unlabeled prediction, and exports 4 columns
+        self.page.locator("#btn-pred-clear-holdout").click()
+        expect(self.page.locator("#pred-holdout-badge")).to_be_hidden()
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_hidden()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.assertNotIn("targets", self.predict_payloads[-1])
+        with self.page.expect_download() as dl_unlabeled:
+            self.page.locator("#btn-pred-export-csv").click()
+        unlabeled_text = dl_unlabeled.value.path().read_text(encoding="utf-8-sig")
+        unlabeled_lines = [line.split(",") for line in unlabeled_text.strip().splitlines()]
+        self.assertEqual(unlabeled_lines[0], ["index", "name", "smiles", "prediction"])
+
+    def test_predict_large_history_replay_restores_holdout_targets(self):
+        n_rows = 505
+        restored_calls = []
+        truncated_record = {
+            "job_id": "pred_big_hist",
+            "kind": "predict",
+            "status": "done",
+            "label": f"Predict {n_rows} molecules",
+            "engine": "windows",
+            "created_at": "2026-12-14T10:00:00Z",
+            "duration_sec": 1.2,
+            "params": {"模型": "demo_esol", "分子数": n_rows, "验证标签": "logS"},
+            "outputs": [{"folder": "outputs", "name": "pred_big_hist.csv"}],
+            "replay": {
+                "model_name": "demo_esol",
+                "target_col": "logS",
+                "source_csv": "pred_big_hist.csv",
+                "truncated": True,
+                "total_rows": n_rows,
+            },
+        }
+        restored_replay = {
+            **truncated_record["replay"],
+            "names": [f"Mol_{i + 1}" for i in range(n_rows)],
+            "smiles": [f"C{'C' * (i % 4)}O" for i in range(n_rows)],
+            "targets": [f"{i * 0.1:.1f}" for i in range(n_rows)],
+        }
+
+        def history_handler(route):
+            url = route.request.url
+            if "/api/history/pred_big_hist" in url:
+                if "restore_inputs=true" in url:
+                    restored_calls.append(url)
+                    return route.fulfill(json={**truncated_record, "replay": restored_replay})
+                return route.fulfill(json=truncated_record)
+            return route.fulfill(json={
+                "stats": {"total": 1, "by_status": {"done": 1}, "by_kind": {"predict": 1}, "total_runtime_sec": 1.2},
+                "records": [truncated_record],
+                "total": 1,
+                "offset": 0,
+                "limit": 100,
+                "has_more": False,
+            })
+
+        self.page.route("**/api/history**", history_handler)
+        self.page.locator("#tab-btn-history").click()
+        expect(self.page.locator('#history-list .history-item[data-id="pred_big_hist"]')).to_be_visible()
+        self.page.click('.history-item[data-id="pred_big_hist"] > summary')
+        self.page.click('[data-replay-load="pred_big_hist"]')
+
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        self.assertEqual(len(restored_calls), 1)
+        expect(self.page.locator("#pred-holdout-badge")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text(f"Holdout labels: logS ({n_rows})")
+
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.assertEqual(self.predict_payloads[-1]["target_col"], "logS")
+        self.assertEqual(len(self.predict_payloads[-1]["targets"]), n_rows)
+        self.assertEqual(self.predict_payloads[-1]["targets"][0], "0.0")
+        self.assertEqual(self.predict_payloads[-1]["targets"][-1], f"{(n_rows - 1) * 0.1:.1f}")
+
     def test_predict_five_molecules_to_batch_similarity_search(self):
         self.page.locator("#tab-btn-train").click()
         five = "\n".join(f"Hit{i + 1},{'C' * (i + 2)}O" for i in range(5))
@@ -747,15 +984,238 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#workflow-chain-text")).to_contain_text("Cluster")
 
-        # Click Cancel Chain while encode is running
+        # Click Cancel Chain while encode is running -> must cancel bound encode job & hide banner
+        self.page.locator("#btn-cancel-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#encode-status-badge")).to_have_text("Cancelled")
+        self.assertIn("enc_job", self.cancelled_jobs)
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        self.assertEqual(self.cluster_payloads, [])
+
+    def test_busy_encode_slot_rejects_chain_without_hijacking(self):
+        self.hold_encode_running = True
+        self.page.locator("#encode-smiles-input").fill("Existing,c1ccccc1")
+        self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-status-badge")).to_have_text("Running")
+
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#global-toast")).to_contain_text("busy")
+        self.assertEqual(len(self.encode_payloads), 1)
+        self.assertEqual(self.page.locator("#encode-smiles-input").input_value(), "Existing,c1ccccc1")
+
+        # Complete the unrelated encode job -> must NOT hijack or launch Cluster
+        self.hold_encode_running = False
+        self.page.locator("#tab-btn-encode").click()
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(self.cluster_payloads, [])
+
+    def test_busy_cluster_slot_aborts_encode_to_cluster_chain(self):
+        self.hold_cluster_running = True
+        self.page.locator("#tab-btn-cluster").click()
+        expect(self.page.locator("#cluster-library")).to_have_value("demo_lib")
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-status-badge")).to_have_text("Running")
+
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#global-toast")).to_contain_text("busy")
+        self.assertEqual(len(self.encode_payloads), 1)
+        self.assertEqual(len(self.cluster_payloads), 1)
+
+        # Unrelated cluster job remains undisturbed and finishes normally
+        self.hold_cluster_running = False
+        self.page.locator("#tab-btn-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        self.assertEqual(len(self.cluster_payloads), 1)
+
+    def test_cancel_chain_during_in_flight_submission_cancels_returned_job(self):
+        gate = {"release": False}
+
+        def delayed_encode(route):
+            body = route.request.post_data_json
+            self.encode_payloads.append(body)
+            deadline = time.time() + 5.0
+            while not gate["release"] and time.time() < deadline:
+                self.page.wait_for_timeout(25)
+            return route.fulfill(json={"job_id": "enc_job"})
+
+        self.hold_encode_running = True
+        self.page.route("**/api/encode", delayed_encode)
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         self.page.locator("#btn-cancel-chain").click()
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
 
-        # Let encode finish now -> must stay on Encode and NOT run Cluster
-        self.hold_encode_running = False
-        expect(self.page.locator("#encode-results")).to_be_visible()
-        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        gate["release"] = True
+        expect(self.page.locator("#encode-status-badge")).to_have_text("Cancelled")
+        self.assertIn("enc_job", self.cancelled_jobs)
         self.assertEqual(self.cluster_payloads, [])
+
+    def test_scaffold_binary_targets_select_classification_and_preflight_respects_manual_override(self):
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 4,
+            "rows": [
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "active": "1"},
+                {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "active": "0"},
+                {"name": "Ethanol", "smiles": "CCO", "active": "1"},
+                {"name": "Propanol", "smiles": "CCCO", "active": "0"},
+            ],
+        }
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#tr-task-type").select_option("regression")
+        self.page.locator("#tr-scoring").select_option("r2")
+
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "binary.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.page.locator("#scaffold-split-filter").select_option("Train")
+        self.page.locator("#btn-scaffold-to-train").click()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#tr-task-type")).to_have_value("classification")
+        expect(self.page.locator("#tr-scoring")).to_have_value("auto")
+
+        self.page.locator("#btn-run-train").click()
+        expect(self.page.locator("#train-results")).to_be_visible()
+        self.assertEqual(self.train_payloads[-1]["task_type"], "classification")
+        self.assertEqual(self.train_payloads[-1]["y"], ["1", "0"])
+
+        # Verify /api/preflight target_profile auto-applies when user has not overridden #tr-task-type
+        def preflight_clf(route):
+            return route.fulfill(json={
+                "evaluated_rows": 2,
+                "eligible_count": 2,
+                "ineligible_indices": [],
+                "target_profile": {
+                    "column": "grade",
+                    "inferred_task": "classification",
+                    "unique_count": 3,
+                    "non_empty_count": 24,
+                    "is_binary": False,
+                    "class_balance_ratio": 0.8,
+                    "imbalanced": False,
+                    "recommended_scoring": "f1_macro",
+                },
+            })
+
+        self.page.route("**/api/preflight", preflight_clf)
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "grade"],
+            "smiles_col": "smiles",
+            "target_candidates": ["grade"],
+            "row_count": 4,
+            "rows": [
+                {"name": "M1", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "grade": "1"},
+                {"name": "M2", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "grade": "2"},
+                {"name": "M3", "smiles": "CCO", "grade": "3"},
+                {"name": "M4", "smiles": "CCCO", "grade": "4"},
+            ],
+        }
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "grades.csv", "mimeType": "text/csv", "buffer": b"name,smiles,grade\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        self.page.locator("#btn-scaffold-to-train").click()
+        expect(self.page.locator("#tr-task-type")).to_have_value("classification")
+
+    def test_scaffold_train_holdout_predict_one_click_chain_and_cancel(self):
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 4,
+            "rows": [
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "active": "1"},
+                {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "active": "0"},
+                {"name": "Ethanol", "smiles": "CCO", "active": "1"},
+                {"name": "Propanol", "smiles": "CCCO", "active": "0"},
+            ],
+        }
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "binary.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#btn-scaffold-train-holdout")).to_be_enabled()
+
+        # Hold train briefly to verify banner text, then release to complete holdout predict
+        self.hold_train_running = True
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Train")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Holdout Predict")
+
+        self.hold_train_running = False
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+        self.assertEqual(len(self.train_payloads), 1)
+        self.assertEqual(self.train_payloads[0]["task_type"], "classification")
+        self.assertEqual(self.train_payloads[0]["y"], ["1", "0"])
+        self.assertEqual(len(self.predict_payloads), 1)
+        self.assertEqual(self.predict_payloads[0]["model_name"], self.train_payloads[0]["model_name"])
+        self.assertEqual(self.predict_payloads[0]["target_col"], "active")
+        self.assertEqual(self.predict_payloads[0]["targets"], ["1", "0"])
+
+        # Now test cancelling during Train step
+        self.hold_train_running = True
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        self.page.locator("#btn-cancel-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#train-status-badge")).to_have_text("Cancelled")
+        self.assertIn("train_job", self.cancelled_jobs)
+        self.assertEqual(len(self.predict_payloads), 1)
+
+    def test_new_chain_ui_and_toasts_render_in_zh_and_en(self):
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#btn-scaffold-train-holdout")).to_have_text("Train & Holdout Predict")
+
+        # Switch to Chinese locale
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#btn-scaffold-train-holdout")).to_have_text("一键训练并留出预测")
+
+        self.hold_train_running = True
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("模型训练")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("留出预测")
+        self.page.locator("#btn-cancel-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
 
     def test_cancel_encode_job_clears_chain_and_aborts_cluster(self):
         self.hold_encode_running = True

@@ -689,6 +689,136 @@ class LibraryApiTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertEqual(set(self.tmp.rglob("*")), before_files)
 
+    def test_cluster_pca_points_metadata_and_members_api(self):
+        job = self.wait(self.client.post("/api/cluster", json={
+            "library": self.stem, "k": 4, "pick_count": 4, "seed": 0, "n_init": 8,
+        }).json()["job_id"])
+        self.assertEqual(job["status"], "done", job.get("error"))
+        res = job["result"]
+
+        # pca.points carries smiles, index, rep, pick flags matching clusters & picked
+        points = res["pca"]["points"]
+        self.assertEqual(len(points), len(LIBRARY))
+        rep_indices = {c["representative"]["index"] for c in res["clusters"] if c.get("representative")}
+        pick_indices = {p["index"] for p in res["picked"]}
+        for pt in points:
+            self.assertIn("smiles", pt)
+            self.assertIn("index", pt)
+            self.assertIn("rep", pt)
+            self.assertIn("pick", pt)
+            self.assertTrue(pt["smiles"])
+            self.assertEqual(pt["rep"], pt["index"] in rep_indices)
+            self.assertEqual(pt["pick"], pt["index"] in pick_indices)
+
+        # GET /api/cluster/members returns exact cluster members, pagination, search, and bounded SVG
+        csv_name = res["output_csv_name"]
+        target_cluster = res["clusters"][0]
+        cid = target_cluster["id"]
+        page1 = self.client.get(
+            "/api/cluster/members",
+            params={"csv_name": csv_name, "cluster_id": cid, "offset": 0, "limit": 2, "render_svg": "true"},
+        )
+        self.assertEqual(page1.status_code, 200, page1.text)
+        data1 = page1.json()
+        self.assertEqual(data1["total"], target_cluster["size"])
+        self.assertEqual(data1["cluster_total"], target_cluster["size"])
+        self.assertEqual(len(data1["items"]), min(2, target_cluster["size"]))
+        self.assertTrue(all(item["cluster"] == cid for item in data1["items"]))
+        self.assertTrue(all(item.get("svg") and "<svg" in item["svg"] for item in data1["items"]))
+
+        if target_cluster["size"] > 2:
+            self.assertTrue(data1["has_more"])
+            page2 = self.client.get(
+                "/api/cluster/members",
+                params={"csv_name": csv_name, "cluster_id": cid, "offset": 2, "limit": 10},
+            )
+            self.assertEqual(page2.status_code, 200, page2.text)
+            data2 = page2.json()
+            self.assertEqual(len(data1["items"]) + len(data2["items"]), target_cluster["size"])
+            self.assertFalse(data2["has_more"])
+
+        # Search query q filters by name / SMILES
+        first_name = data1["items"][0]["name"]
+        filtered = self.client.get(
+            "/api/cluster/members",
+            params={"csv_name": csv_name, "cluster_id": cid, "q": first_name.lower()},
+        )
+        self.assertEqual(filtered.status_code, 200, filtered.text)
+        self.assertGreaterEqual(filtered.json()["total"], 1)
+        self.assertTrue(any(it["name"] == first_name for it in filtered.json()["items"]))
+
+        # Formula-escaped CSV cells are unsanitized on read
+        formula_csv = self.server.OUTPUTS_DIR / "cluster_formula_roundtrip.csv"
+        self.server.sim.write_rows_csv(
+            formula_csv,
+            ["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"],
+            [["=SUM(A1)", "CCO", 0, 1, 0, 0]],
+        )
+        f_resp = self.client.get(
+            "/api/cluster/members",
+            params={"csv_name": formula_csv.name, "cluster_id": 0},
+        )
+        self.assertEqual(f_resp.status_code, 200, f_resp.text)
+        self.assertEqual(f_resp.json()["items"][0]["name"], "=SUM(A1)")
+
+        # SVG rendering is bounded to MAX_CLUSTER_MEMBER_SVG (36) even if limit > 36
+        many_csv = self.server.OUTPUTS_DIR / "cluster_svg_cap.csv"
+        self.server.sim.write_rows_csv(
+            many_csv,
+            ["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"],
+            [[f"M{i}", "CCO", 0, int(i == 0), 0, i] for i in range(42)],
+        )
+        cap_resp = self.client.get(
+            "/api/cluster/members",
+            params={"csv_name": many_csv.name, "cluster_id": 0, "limit": 42, "render_svg": "true"},
+        )
+        self.assertEqual(cap_resp.status_code, 200, cap_resp.text)
+        cap_items = cap_resp.json()["items"]
+        self.assertEqual(len(cap_items), 42)
+        self.assertEqual(sum(1 for it in cap_items if it.get("svg")), 36)
+
+        # Path traversal, non-cluster filenames, and missing files return 400 or 404
+        for bad_name in (
+            "../secret.csv",
+            "..\\secret.csv",
+            "sub/cluster_a.csv",
+            "search_123.csv",
+            "cluster_bad.txt",
+            "",
+        ):
+            r = self.client.get("/api/cluster/members", params={"csv_name": bad_name, "cluster_id": 0})
+            self.assertEqual(r.status_code, 400, f"expected 400 for {bad_name!r}, got {r.status_code}")
+        missing = self.client.get("/api/cluster/members", params={"csv_name": "cluster_does_not_exist.csv", "cluster_id": 0})
+        self.assertEqual(missing.status_code, 404)
+
+    def test_cluster_downsampling_above_3000_retains_all_reps_and_picks(self):
+        import numpy as np
+
+        n = 3050
+        rng = np.random.default_rng(42)
+        centers = rng.standard_normal((4, 8)).astype(np.float32)
+        vecs = np.vstack([centers[i % 4] + 0.05 * rng.standard_normal(8).astype(np.float32) for i in range(n)])
+        stem = "bigclusterlib"
+        np.save(self.server.OUTPUTS_DIR / f"{stem}.npy", vecs)
+        self.server.sim.write_rows_csv(
+            self.server.OUTPUTS_DIR / f"{stem}_index.csv",
+            ["name", "smiles"],
+            [[f"BigMol_{i}", "CCO"] for i in range(n)],
+        )
+        job = self.wait(self.client.post("/api/cluster", json={
+            "library": stem, "k": 4, "pick_count": 7, "seed": 0, "n_init": 1, "max_molecules": n, "render_svg": False,
+        }).json()["job_id"])
+        self.assertEqual(job["status"], "done", job.get("error"))
+        res = job["result"]
+        points = res["pca"]["points"]
+        point_indices = {pt["index"] for pt in points}
+        rep_indices = {c["representative"]["index"] for c in res["clusters"] if c.get("representative")}
+        pick_indices = {p["index"] for p in res["picked"]}
+        self.assertTrue(rep_indices.issubset(point_indices))
+        self.assertTrue(pick_indices.issubset(point_indices))
+        self.assertEqual(sum(1 for pt in points if pt["rep"]), len(rep_indices))
+        self.assertEqual(sum(1 for pt in points if pt["pick"]), len(pick_indices))
+
 
 if __name__ == "__main__":
     unittest.main()
