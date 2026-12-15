@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
-    from playwright.sync_api import Error as PlaywrightError, sync_playwright
+    from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 except ImportError:
     PlaywrightError = Exception
     sync_playwright = None
@@ -234,7 +234,8 @@ class BrowserAriaHelpersTests(unittest.TestCase):
                 )
                 stat = page.locator("#demo-boltzmann .demo-stat")
                 self.assertEqual(stat.get_attribute("role"), "status")
-                self.assertEqual(stat.get_attribute("aria-live"), "polite")
+                # muteDuring restores inline regions on the next animation frame.
+                expect(stat).to_have_attribute("aria-live", "polite")
 
                 page.locator("#demo-boltzmann-t").evaluate(
                     "el => { el.value = '2.5'; el.dispatchEvent(new Event('input', { bubbles: true })); }"
