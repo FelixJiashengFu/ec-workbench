@@ -278,7 +278,12 @@
     try {
       const lib = await import("/static/vendor/3dmol-3.0.0.js");
       if (!dialog.open) return;
-      const viewer = lib.createViewer(stage, { backgroundColor: "#e8eff7" });
+      const background = () => getComputedStyle(stage).getPropertyValue("--viewer-bg").trim();
+      const viewer = lib.createViewer(stage, { backgroundColor: background() });
+      window.addEventListener("zao-theme-change", () => {
+        viewer.setBackgroundColor(background());
+        viewer.render();
+      }, { signal });
       const observer = new ResizeObserver(() => { if (dialog.open) viewer.resize(); });
       observer.observe(stage);
       signal.addEventListener("abort", () => {

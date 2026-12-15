@@ -14,7 +14,6 @@ export const local =
     typeof location !== "undefined" &&
     location.pathname === "/static/wavelens.html" &&
     ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-export const theme = () => document.documentElement.dataset.theme;
 export const emit = (data) => {
     if (embedded && local) parent.postMessage(data, location.origin);
 };
@@ -92,7 +91,6 @@ const icons = {
     run: "M7 4 20 12 7 20z",
     download: "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
     help: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3v.1",
-    theme: "M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z",
     cpu: "M5 5h14v14H5zM8 2v3m8-3v3M8 19v3m8-3v3M2 8h3m-3 8h3m14 0h3m-3-8h3",
     send: "M3 3 22 12 3 21 7 12zM7 12h15",
     trash: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",

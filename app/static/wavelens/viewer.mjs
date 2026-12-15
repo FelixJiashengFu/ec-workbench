@@ -16,7 +16,7 @@ let lib,
     prevScene = null,
     measuring = false,
     picks = [];
-const paper = () => $("stage").classList.contains("paper");
+const stageColor = () => getComputedStyle($("stage")).getPropertyValue("--stage-bg").trim();
 const rgb = (x, limit) => {
     const q = Math.min(1, Math.abs(x) / limit);
     const end = x < 0 ? [43, 94, 214] : [221, 55, 32];
@@ -39,7 +39,7 @@ export function clearModels() {
 function setup(suffix) {
     const element = $("canvas-" + suffix);
     const viewer = lib.createViewer(element, {
-        backgroundColor: paper() ? "#ffffff" : "#111f2e",
+        backgroundColor: stageColor(),
         antialias: true,
         disableFog: true,
         orthographic: true,
@@ -127,7 +127,7 @@ function showPicks() {
 function paint(viewer, item, surfaces, index, fresh) {
     // Both calls trigger show(). Do them before disposing the old attribute buffers.
     if (!fresh) {
-        viewer.setBackgroundColor(paper() ? "#ffffff" : "#111f2e");
+        viewer.setBackgroundColor(stageColor());
         viewer.removeAllLabels().removeAllShapes().removeAllModels();
     }
     if (item.atoms.length) {
@@ -243,13 +243,23 @@ export async function display(scene, resetView = false) {
     showPicks();
     spin(rotation);
 }
-export function initViewer(refresh) {
+export function initViewer() {
     $("fit").onclick = fit;
     $("rotate").onclick = () => spin(!rotation);
-    $("background").onclick = () => {
-        $("stage").classList.toggle("paper");
-        refresh();
-    };
+    // Repaint only the background. Preserve camera, measurements and computed grids.
+    function setPaper(value) {
+        $("stage").classList.toggle("paper", value);
+        $("background").setAttribute("aria-pressed", String(value));
+        const color = stageColor();
+        for (const viewer of models) {
+            viewer.setBackgroundColor(color);
+            viewer.render();
+        }
+    }
+    const followTheme = () => setPaper(document.documentElement.dataset.theme === "light");
+    followTheme();
+    window.addEventListener("zao-theme-change", followTheme);
+    $("background").onclick = () => setPaper(!$("stage").classList.contains("paper"));
     $("measure").onclick = () => {
         measuring = !measuring;
         $("measure").setAttribute("aria-expanded", String(measuring));
@@ -283,9 +293,9 @@ export async function savePicture(name) {
     canvas.width = width;
     canvas.height = Math.max(...images.map((img) => img.height)) + 2 * pad;
     const ctx = canvas.getContext("2d");
-    ctx.fillStyle = paper() ? "#fff" : "#111f2e";
+    ctx.fillStyle = stageColor();
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = paper() ? "#152332" : "#effaff";
+    ctx.fillStyle = getComputedStyle($("stage")).color;
     ctx.font = "bold 15px system-ui";
     let x = 0;
     images.forEach((img, i) => {

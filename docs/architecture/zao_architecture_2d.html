@@ -4,52 +4,92 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ZAO 4D 分子基础模型 · 2D 全景技术架构图</title>
+  <!-- These diagrams stay usable as single, offline HTML files. -->
+  <script>
+    const palette = (() => {
+      const root = document.documentElement;
+      const media = matchMedia("(prefers-color-scheme: dark)");
+      const key = "zao-theme";
+      const valid = v => v === "light" || v === "dark";
+      const query = new URLSearchParams(location.search).get("theme");
+      let preview = valid(query);
+      const saved = () => {
+        try { return localStorage.getItem(key); } catch { return null; }
+      };
+      let choice = preview ? query : saved();
+      function apply() {
+        const dark = valid(choice) ? choice === "dark" : media.matches;
+        root.classList.toggle("dark", dark);
+        root.dataset.theme = dark ? "dark" : "light";
+        window.dispatchEvent(new Event("zao-theme-change"));
+      }
+      apply();
+      media.addEventListener("change", () => { if (!valid(choice)) apply(); });
+      window.addEventListener("storage", e => {
+        if (preview || (e.key !== key && e.key !== null)) return;
+        choice = saved();
+        apply();
+      });
+      return { toggle() {
+        preview = false;
+        choice = root.dataset.theme === "dark" ? "light" : "dark";
+        try { localStorage.setItem(key, choice); } catch {}
+        apply();
+      } };
+    })();
+  </script>
   <style>
     :root {
-      --background: #f6f8fa;
-      --card: #ffffff;
-      --secondary: #eef2f6;
-      --secondary-foreground: #334155;
-      --border: #dde3ea;
-      --control-border: #64748b;
-      --foreground: #111827;
-      --muted-foreground: #556275;
-      --primary: #0f766e;
+      color-scheme: light;
+      --sky: #d4e2ea;
+      --shadow: 0 10px 30px -12px rgb(30 60 90 / 22%);
+      --background: #e3edf2;
+      --card: #f4f8fb;
+      --secondary: #edf2f6;
+      --secondary-foreground: #354355;
+      --border: #cfdae4;
+      --control-border: #6f7d8f;
+      --foreground: #18212e;
+      --muted-foreground: #4a5668;
+      --primary: #b03624;
       --primary-foreground: #ffffff;
-      --chart-1: #0369a1;
-      --chart-2: #0f766e;
+      --chart-1: #075f97;
+      --chart-2: #006e69;
       --chart-3: #6d28d9;
-      --chart-4: #9a4408;
-      --chart-5: #047857;
-      --focus-ring: #0f766e;
+      --chart-4: #874309;
+      --chart-5: #056443;
+      --focus-ring: #b03624;
       --focus-ring-offset: #ffffff;
     }
     html.dark {
-      --background: #0b1120;
-      --card: #111827;
-      --secondary: #1e293b;
-      --secondary-foreground: #cbd5e1;
-      --border: #263244;
-      --control-border: #73849c;
-      --foreground: #f1f5f9;
-      --muted-foreground: #94a3b8;
-      --primary: #14b8a6;
-      --primary-foreground: #042f2e;
+      color-scheme: dark;
+      --sky: #0e1d35;
+      --shadow: 0 12px 34px -14px rgb(0 0 0 / 65%);
+      --background: #0a1526;
+      --card: #13213a;
+      --secondary: #192a43;
+      --secondary-foreground: #d7dfeb;
+      --border: #31415b;
+      --control-border: #6c7e98;
+      --foreground: #e9eef6;
+      --muted-foreground: #a9b5c7;
+      --primary: #f67e6a;
+      --primary-foreground: #0a1526;
       --chart-1: #38bdf8;
-      --chart-2: #2dd4bf;
+      --chart-2: #59deca;
       --chart-3: #b49afa;
       --chart-4: #fbbf24;
       --chart-5: #34d399;
-      --focus-ring: #5eead4;
-      --focus-ring-offset: #0b1120;
+      --focus-ring: #f67e6a;
+      --focus-ring-offset: #0a1526;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       padding: 16px 20px;
-      background: var(--background);
+      background: linear-gradient(var(--sky), var(--background) 70%) fixed;
       color: var(--foreground);
-      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
       font-size: 13px;
       line-height: 1.5;
     }
@@ -66,13 +106,13 @@
       white-space: nowrap;
       border: 0;
     }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 20px; box-shadow: var(--shadow); padding: 14px 16px; min-width: 0; }
     .header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
     .header > div { min-width: 0; max-width: 100%; }
     .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     h1 { margin: 0; font-size: 17px; font-weight: 700; overflow-wrap: anywhere; }
     .pill {
-      font-family: "Cascadia Code", Consolas, monospace;
+      font-family: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
       font-size: 11.5px;
       padding: 2px 8px;
       border-radius: 5px;
@@ -84,7 +124,7 @@
     }
     .sub { margin: 3px 0 0; font-size: 12px; color: var(--muted-foreground); }
     .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
-    .seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--background); border: 1px solid var(--control-border); border-radius: 6px; padding: 2px; gap: 2px; }
+    .seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--background); border: 1px solid var(--control-border); border-radius: 18px; padding: 2px; gap: 2px; }
     button {
       font-family: inherit;
       font-size: 12px;
@@ -92,10 +132,12 @@
       border: 1px solid var(--control-border);
       background: var(--background);
       color: var(--foreground);
-      border-radius: 5px;
+      border-radius: 999px;
+      min-height: 30px;
       padding: 5px 10px;
       font-weight: 500;
     }
+    button:hover { color: var(--primary); background: var(--secondary); }
     .seg button { border: none; background: transparent; color: var(--muted-foreground); }
     .seg button.active { background: var(--primary); color: var(--primary-foreground); }
     button:focus-visible {
@@ -162,7 +204,7 @@
       height: auto;
       padding: 10px 13px;
       color: var(--foreground);
-      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
       font-size: 11px;
       line-height: 1.4;
       overflow-wrap: anywhere;
@@ -243,7 +285,7 @@
     }
     .node-code-sub {
       margin-top: 3px;
-      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
       font-size: 10.5px;
       font-weight: 600;
       color: var(--chart-3);
@@ -254,10 +296,10 @@
     .insp-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--border); gap: 8px; }
     .insp-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
     .insp-title-wrap h2 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
-    .insp-params { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; font-weight: 600; color: var(--primary); }
+    .insp-params { font-family: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace; font-size: 12px; font-weight: 600; color: var(--primary); }
     .insp-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; font-size: 12px; }
     .kv-box { background: var(--background); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; overflow-wrap: anywhere; }
-    .mono { font-family: "Cascadia Code", Consolas, monospace; }
+    .mono { font-family: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace; }
     .muted { color: var(--muted-foreground); }
     .bar-wrap { width: 100%; height: 18px; border-radius: 5px; overflow: hidden; display: flex; border: 1px solid var(--border); margin: 8px 0 10px; }
     .bar-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
@@ -1097,8 +1139,9 @@
         setFlowPaused(!flowPaused);
       });
 
-      document.getElementById("toggle-theme").addEventListener("click", () => {
-        const isDark = document.documentElement.classList.toggle("dark");
+      document.getElementById("toggle-theme").addEventListener("click", palette.toggle);
+      window.addEventListener("zao-theme-change", () => {
+        const isDark = document.documentElement.classList.contains("dark");
         const dict = UI_TEXT[currentLang];
         document.getElementById("toggle-theme").textContent = isDark ? dict.theme_light : dict.theme_dark;
       });

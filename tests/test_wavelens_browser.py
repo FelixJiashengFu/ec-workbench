@@ -189,7 +189,15 @@ class WaveLensBrowserTests(BrowserCase):
         p.locator("#lang").click()
         expect(p.locator("#formula")).to_be_visible()
         expect(p.locator("#system option:checked")).to_have_text("1,3-丁二烯")
+        # The initial preview is temporary. Explicit choices survive a new visit.
+        self.assertIsNone(p.evaluate("localStorage.getItem('zao-theme')"))
+        expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
         p.locator("#theme").click()
+        expect(p.locator("html")).to_have_attribute("data-theme", "dark")
+        expect(p.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        expect(p.locator("#theme")).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(p.evaluate("localStorage.getItem('zao-theme')"), "dark")
+        p.goto(self.base + "?lang=en")
         expect(p.locator("html")).to_have_attribute("data-theme", "dark")
 
 
@@ -260,6 +268,32 @@ class WaveLensStudioTests(BrowserCase):
         self.studio = p.frame_locator("#studio-frame")
         self.lens = p.frame_locator("#wavelens-frame")
         expect(self.studio.locator("#rows tr")).to_have_count(2)
+
+    def test_shared_theme_survives_studio_and_wavelens_handoffs(self):
+        p, st, wl = self.page, self.studio, self.lens
+        for icon in ("moon", "sun"):
+            visible = st.locator(f"#btn-theme-toggle .icon-{icon}")
+            expect(visible).to_be_visible()
+            self.assertGreaterEqual(visible.bounding_box()["width"], 16)
+            if icon == "moon":
+                st.locator("#btn-theme-toggle").press("Enter")
+        for context in (p, st):
+            expect(context.locator("html")).to_have_attribute("data-theme", "dark")
+            expect(context.locator("#btn-theme-toggle")).to_have_attribute("aria-pressed", "true")
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        expect(wl.locator("html")).to_have_attribute("data-theme", "dark")
+        p.locator("#btn-theme-toggle").click()
+        for context in (p, wl, st):
+            expect(context.locator("html")).to_have_attribute("data-theme", "light")
+        # Changing theme must keep the pending calculation and the original selections.
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        wl.locator("#dismiss").click()
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#all")).to_be_checked()
+        self.assertEqual(self.submitted, [])
 
     def test_selected_geometry_round_trip_and_no_implicit_calculation(self):
         st, wl = self.studio, self.lens

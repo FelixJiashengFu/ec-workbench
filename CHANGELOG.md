@@ -18,6 +18,11 @@
 - 增加浏览器 RHF/STO-3G、可选 PySCF 单点和静电势、分子轨道对照、实空间差分、二维切片、DOS、布居分析及多格式导出。公开交互页与本机共享前端代码。[方法与限制](docs/WAVELENS.md)
 - Add offline numerical regressions, independent PySCF references, browser checks and an optional ORCA cross-check. [English guide](docs/WAVELENS.md#english-guide)
 
+### Changed
+
+- 主面板、分子工作室、WaveLens、弹窗与两张离线架构图统一亮暗配色、字体、按钮和键盘焦点样式。主题可随系统或同源窗口的选择即时更新，切换不会重新加载分子或计算结果。
+- 窄窗口将侧栏改为横向标签栏，支持左右方向键。任务状态和草稿操作仍可访问。
+
 ## [0.9.0] — 2026-12-12
 
 ### Added

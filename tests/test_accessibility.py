@@ -25,6 +25,7 @@ INDEX_HTML = STATIC / "index.html"
 APP_JS = STATIC / "app.js"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
+THEME_CSS = STATIC / "theme.css"
 THEORY_JS = STATIC / "theory.js"
 THEORY_EN_JS = STATIC / "theory_en.js"
 ARCH_2D_HTML = ROOT / "docs" / "architecture" / "zao_architecture_2d.html"
@@ -236,6 +237,7 @@ class ContrastTokenRegressionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.styles_css = STYLES_CSS.read_text(encoding="utf-8")
+        cls.theme_css = THEME_CSS.read_text(encoding="utf-8")
         cls.glass_css = GLASS_CSS.read_text(encoding="utf-8")
 
     def _extract_block(self, css: str, selector: str) -> str:
@@ -246,7 +248,7 @@ class ContrastTokenRegressionTests(unittest.TestCase):
 
     def test_semantic_contrast_tokens_defined_in_light_and_dark_themes(self):
         for selector in (":root", ':root[data-theme="dark"]'):
-            block = self._extract_block(self.glass_css, selector)
+            block = self._extract_block(self.theme_css, selector)
             self.assertRegex(block, r"--text-on-accent:\s*#ffffff\s*;")
             self.assertRegex(block, r"--text-placeholder:\s*var\(--text-muted\)\s*;")
             self.assertRegex(block, r"--text-counter:\s*var\(--text-muted\)\s*;")
@@ -286,7 +288,7 @@ class ContrastTokenRegressionTests(unittest.TestCase):
 
     def test_forced_colors_overrides_preserved(self):
         self.assertIn("@media (forced-colors: active)", self.glass_css)
-        self.assertIn("@media (prefers-contrast: more)", self.glass_css)
+        self.assertIn("@media (prefers-contrast: more)", self.theme_css)
 
     def test_control_border_and_track_tokens_applied_to_interactive_controls(self):
         for selector in (
@@ -315,7 +317,7 @@ class ContrastTokenRegressionTests(unittest.TestCase):
             (':root[data-theme="dark"]', (19.0, 33.0, 58.0)),  # dark surface #13213a
         ]
         for selector, surface in themes:
-            block = self._extract_block(self.glass_css, selector)
+            block = self._extract_block(self.theme_css, selector)
             for key in cat_keys:
                 match = re.search(rf"{re.escape(key)}:\s*(#[0-9a-fA-F]{{6}})\s*;", block)
                 self.assertIsNotNone(match, f"{selector} missing solid hex token {key}")
@@ -324,7 +326,7 @@ class ContrastTokenRegressionTests(unittest.TestCase):
                 self.assertGreaterEqual(ratio, 3.0, f"{selector} {key} ({match.group(1)}) ratio {ratio:.2f} < 3.0")
 
     def test_bridge_bar_accent_uses_opaque_light_surface_with_wcag_aa_contrast(self):
-        root_block = self._extract_block(self.glass_css, ":root")
+        root_block = self._extract_block(self.theme_css, ":root")
         self.assertRegex(root_block, r"--bridge-accent-bg:\s*#f9efed\s*;")
 
         bridge_block = self._extract_block(self.glass_css, ".bridge-bar.bridge-bar-accent")

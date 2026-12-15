@@ -64,16 +64,16 @@ function plotDOS(mos, reference, sigma) {
     for (let i = 0; i <= 4; i++) {
         const x = 16 + 65 * i,
             energy = lo + ((hi - lo) * i) / 4;
-        element("path", { d: "M" + x + " 10V91", stroke: "var(--rule)", "stroke-dasharray": "3 4" });
+        element("path", { d: "M" + x + " 10V91", stroke: "var(--border-strong)", "stroke-dasharray": "3 4" });
         element(
             "text",
-            { x, y: 109, "text-anchor": "middle", "font-size": 11, fill: "var(--muted)" },
+            { x, y: 109, "text-anchor": "middle", "font-size": 11, fill: "var(--text-secondary)" },
             +energy.toFixed(1),
         );
     }
-    element("text", { x: 297, y: 87, "text-anchor": "end", "font-size": 10, fill: "var(--muted)" }, "eV");
+    element("text", { x: 297, y: 87, "text-anchor": "end", "font-size": 10, fill: "var(--text-secondary)" }, "eV");
     vals.forEach((row, k) => {
-        const color = k ? "var(--accent)" : "var(--teal)";
+        const color = k ? "var(--accent)" : "var(--positive-phase)";
         const d =
             "M16 90 " + row.map((v, i) => "L" + (16 + i) + " " + (90 - (78 * v) / max).toFixed(1)).join("") + " V90Z";
         element("path", { d, stroke: color, fill: color, "fill-opacity": 0.12, "stroke-width": 1.65 });
@@ -83,7 +83,7 @@ function plotDOS(mos, reference, sigma) {
             const x = 16 + (260 * (e - lo)) / (hi - lo);
             element("path", {
                 d: "M" + x + " 84V94",
-                stroke: k ? "var(--accent)" : "var(--teal)",
+                stroke: k ? "var(--accent)" : "var(--positive-phase)",
                 "stroke-width": 1.5,
             });
         }

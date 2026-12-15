@@ -918,7 +918,7 @@
     const css = getComputedStyle(document.documentElement);
     return [
       hexToRgb(css.getPropertyValue("--heat-lo") || "#eef2f6"),
-      hexToRgb(css.getPropertyValue("--heat-hi") || "#0f766e"),
+      hexToRgb(css.getPropertyValue("--heat-hi") || "#b03624"),
     ];
   }
 
@@ -1028,8 +1028,9 @@
       labelStrong: val("--chart-label-strong", "#1e293b"),
       guide: val("--chart-guide", "#94a3b8"),
       dotRing: val("--chart-dot-ring", "#ffffff"),
-      accent: val("--accent", "#0f766e"),
-      accentSoft: val("--accent", "#0f766e"),
+      accent: val("--accent", "#b03624"),
+      accentSoft: val("--accent-soft", "rgba(176, 54, 36, 0.1)"),
+      warn: val("--warn", "#8a4f05"),
       cats,
       catOther: val("--cat-other", "#94a3b8"),
     };
@@ -2466,6 +2467,18 @@
   });
 
   if (navList) {
+    const narrow = matchMedia("(max-width: 900px)");
+    const alignTabs = () => {
+      navList.setAttribute("aria-orientation", narrow.matches ? "horizontal" : "vertical");
+      const active = navList.querySelector(".active");
+      if (!narrow.matches || !active) return;
+      const { left, right } = active.getBoundingClientRect();
+      const viewport = navList.getBoundingClientRect();
+      if (left < viewport.left || right > viewport.right) navList.scrollLeft += left - viewport.left - 8;
+    };
+    alignTabs();
+    narrow.addEventListener("change", alignTabs);
+    window.addEventListener("zao-tab-change", alignTabs);
     navList.addEventListener("keydown", (event) => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;
       const currentTab = event.target.closest(".nav-item");
@@ -2475,9 +2488,9 @@
       if (currentIndex === -1) return;
 
       let nextIndex = -1;
-      if (event.key === "ArrowDown") {
+      if (event.key === "ArrowDown" || (narrow.matches && event.key === "ArrowRight")) {
         nextIndex = (currentIndex + 1) % tabs.length;
-      } else if (event.key === "ArrowUp") {
+      } else if (event.key === "ArrowUp" || (narrow.matches && event.key === "ArrowLeft")) {
         nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
       } else if (event.key === "Home") {
         nextIndex = 0;
@@ -4165,10 +4178,10 @@
           systemRunner.abort();
           document.removeEventListener("visibilitychange", handleVisibilityChange);
           document.body.innerHTML = `
-            <main style="display:flex;align-items:center;justify-content:center;height:100vh;background:var(--bg-canvas,#f6f8fa);font-family:var(--font-sans,'Segoe UI',sans-serif);">
-              <div style="background:var(--bg-surface,#fff);border:1px solid var(--border-default,#dde3ea);border-radius:12px;padding:28px 36px;text-align:center;max-width:420px;">
-                <h2 id="shutdown-heading" tabindex="-1" style="margin:0 0 8px;color:var(--text-primary,#111827);">${escapeHtml(t("shutdown.title"))}</h2>
-                <p style="margin:0;color:var(--text-secondary,#556275);">${escapeHtml(t("shutdown.desc"))}</p>
+            <main class="shutdown-screen">
+              <div class="card">
+                <h2 id="shutdown-heading" tabindex="-1">${escapeHtml(t("shutdown.title"))}</h2>
+                <p>${escapeHtml(t("shutdown.desc"))}</p>
               </div>
             </main>`;
           ZaoFocus.focusProgrammatic($("shutdown-heading"));
@@ -7567,7 +7580,6 @@
     studioSource = { target, molecules, subset };
     const params = new URLSearchParams({
       lang: document.documentElement.dataset.lang,
-      theme: document.documentElement.dataset.theme,
     });
     studioFrame.src = "/static/studio.html?" + params;
     studio.showModal();
@@ -7617,7 +7629,7 @@
     if (!lensReady) {
       if (message) lensMessages.push(message);
       if (!lens.hasAttribute("src")) {
-        const params = new URLSearchParams({ lang: currentLang(), theme: document.documentElement.dataset.theme });
+        const params = new URLSearchParams({ lang: currentLang() });
         lens.src = "/static/wavelens.html?" + params;
       }
       return;
@@ -7625,7 +7637,7 @@
     if (message) lens.contentWindow.postMessage(message, location.origin);
   }
   function syncLens() {
-    if (lensReady) sendLens({kind:"wl-settings", lang:currentLang(), theme:document.documentElement.dataset.theme, studioParked});
+    if (lensReady) sendLens({kind:"wl-settings", lang:currentLang(), studioParked});
   }
   function showLens(message) {
     activateTab("tab-btn-wavelens", { focusTarget: "panel" });
@@ -7652,7 +7664,7 @@
     if (detail.panelId === "panel-wavelens") sendLens();
   });
   new MutationObserver(syncLens).observe(document.documentElement, {
-    attributes: true, attributeFilter: ["data-theme","data-lang"],
+    attributes: true, attributeFilter: ["data-lang"],
   });
   window.addEventListener("message", event => {
     if (!lens.hasAttribute("src") || event.origin !== location.origin || event.source !== lens.contentWindow) return;
@@ -10653,7 +10665,7 @@
       ctx.lineTo(cx, cy + d);
       ctx.lineTo(cx - d, cy);
       ctx.closePath();
-      ctx.strokeStyle = "#d97706";
+      ctx.strokeStyle = palette.warn;
       ctx.lineWidth = 2;
       ctx.stroke();
     }
@@ -10782,7 +10794,7 @@
         }
         if (hasPick) {
           items.push(
-            `<span class="cluster-scatter-key-item"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><polygon points="7,1.2 12.8,7 7,12.8 1.2,7" fill="none" stroke="#d97706" stroke-width="1.8"></polygon><circle cx="7" cy="7" r="2.2" fill="#d97706"></circle></svg>${escapeHtml(t("cluster.key_pick"))}</span>`
+            `<span class="cluster-scatter-key-item"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><polygon points="7,1.2 12.8,7 7,12.8 1.2,7" fill="none" stroke="var(--warn)" stroke-width="1.8"></polygon><circle cx="7" cy="7" r="2.2" fill="var(--warn)"></circle></svg>${escapeHtml(t("cluster.key_pick"))}</span>`
           );
         }
         scatterKeyEl.innerHTML = items.join("");
@@ -10927,7 +10939,7 @@
           if (p.pick) {
             const d = Math.max(ptR * 1.9, ptR + 4);
             const poly = `${f(cx)},${f(cy - d)} ${f(cx + d)},${f(cy)} ${f(cx)},${f(cy + d)} ${f(cx - d)},${f(cy)}`;
-            overlay += `<polygon points="${poly}" fill="none" stroke="#d97706" stroke-width="2" class="scatter-pick-ring"></polygon>`;
+            overlay += `<polygon points="${poly}" fill="none" stroke="var(--warn)" stroke-width="2" class="scatter-pick-ring"></polygon>`;
           }
           if (p.rep) {
             const ringR = Math.max(ptR * 1.8, ptR + 3.5);

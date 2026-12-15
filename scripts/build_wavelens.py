@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app/static"
 BROWSER_FILES = (
     "wavelens.html",
+    "theme.css",
+    "theme.js",
     "vendor/3dmol-3.0.0.js",
     "vendor/LICENSES.txt",
     "wavelens/mark.svg",
