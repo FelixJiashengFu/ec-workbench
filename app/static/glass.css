@@ -2213,6 +2213,32 @@ input[type="range"].slider::-moz-range-thumb {
   justify-content: flex-end;
 }
 
+#history-compare-drawer {
+  margin: 0 0 0 auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  width: min(920px, 94vw);
+  max-width: 94vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+}
+
+#history-compare-drawer[open] {
+  display: flex;
+}
+
+#history-compare-drawer::backdrop {
+  background: var(--backdrop);
+  backdrop-filter: blur(4px);
+}
+
+#history-compare-drawer > .compare-drawer-panel {
+  width: 100%;
+}
+
 .compare-drawer-panel {
   width: min(920px, 94vw);
   height: 100%;

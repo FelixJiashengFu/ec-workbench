@@ -203,6 +203,31 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn('"shortcuts.btn_title": "键盘快捷键 (Alt+/)"', self.i18n_js)
         self.assertIn('"shortcuts.btn_title": "Keyboard shortcuts (Alt+/)"', self.i18n_js)
 
+    def test_history_compare_drawer_uses_native_dialog_outside_panel(self) -> None:
+        self.assertRegex(
+            self.html,
+            r'<dialog\b[^>]*id="history-compare-drawer"[^>]*aria-labelledby="history-compare-title"',
+            "#history-compare-drawer must be a native <dialog> element",
+        )
+        self.assertNotRegex(
+            self.html,
+            r'<div\b[^>]*id="history-compare-drawer"',
+            "#history-compare-drawer must not use a custom <div>",
+        )
+        panel_match = re.search(
+            r'<section\b[^>]*id="panel-history"[^>]*>.*?</section>',
+            self.html,
+            flags=re.S,
+        )
+        self.assertIsNotNone(panel_match, "missing #panel-history section")
+        self.assertNotIn(
+            'id="history-compare-drawer"',
+            panel_match.group(0),
+            "#history-compare-drawer must live outside #panel-history alongside other top-level <dialog> modals",
+        )
+        self.assertIn('$("history-compare-drawer")?.open', self.app_js)
+        self.assertIn('itemSelector: "[data-compare-remove]"', self.app_js)
+
 
 if __name__ == "__main__":
     unittest.main()
