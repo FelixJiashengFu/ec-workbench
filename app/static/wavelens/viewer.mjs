@@ -1,0 +1,300 @@
+import { $, t, node, add, button, choose, fmt, notice, download } from "./ui.mjs";
+import { BOHR, symbols, xyz, norm, difference, cross, dot } from "./model.mjs";
+
+export const PLUS = "#29d6cb",
+    MINUS = "#ff714e";
+const styles = {
+    ball: { sphere: { scale: 0.245 }, stick: { radius: 0.115 } },
+    atoms: { sphere: { scale: 0.29 }, stick: { radius: 0.135 } },
+    stick: { stick: { radius: 0.16 } },
+    hidden: {},
+};
+let lib,
+    models = [],
+    observers = [],
+    rotation = false,
+    prevScene = null,
+    measuring = false,
+    picks = [];
+const paper = () => $("stage").classList.contains("paper");
+const rgb = (x, limit) => {
+    const q = Math.min(1, Math.abs(x) / limit);
+    const end = x < 0 ? [43, 94, 214] : [221, 55, 32];
+    return (
+        (Math.round(255 + q * (end[0] - 255)) << 16) +
+        (Math.round(255 + q * (end[1] - 255)) << 8) +
+        Math.round(255 + q * (end[2] - 255))
+    );
+};
+export function clearModels() {
+    for (const o of observers) o.disconnect();
+    observers = [];
+    for (const v of models) {
+        v.spin(false);
+        v.destroy();
+    }
+    models = [];
+    for (const suffix of ["a", "b"]) $("canvas-" + suffix).replaceChildren();
+}
+function setup(suffix) {
+    const element = $("canvas-" + suffix);
+    const viewer = lib.createViewer(element, {
+        backgroundColor: paper() ? "#ffffff" : "#111f2e",
+        antialias: true,
+        disableFog: true,
+        orthographic: true,
+    });
+    const observer = new ResizeObserver(() => {
+        if (element.clientWidth && element.clientHeight) viewer.resize();
+    });
+    observer.observe(element);
+    observers.push(observer);
+    element.onkeydown = (e) => {
+        const r = { ArrowUp: [-10, "x"], ArrowDown: [10, "x"], ArrowLeft: [-10, "y"], ArrowRight: [10, "y"] }[e.key];
+        if (r) viewer.rotate(...r);
+        else if (["+", "=", "-"].includes(e.key)) viewer.zoom(e.key === "-" ? 1 / 1.16 : 1.16);
+        else if (e.key === "Home") fit();
+        else return;
+        e.preventDefault();
+    };
+    return viewer;
+}
+
+function angle(a, b) {
+    return (Math.acos(Math.max(-1, Math.min(1, dot(a, b) / norm(a) / norm(b)))) * 180) / Math.PI;
+}
+export function measurement(coords) {
+    if (coords.length < 2) return "";
+    const [p, q, r, s] = coords;
+    const a = difference(p, q);
+    if (!r) return fmt(BOHR * norm(a), 4) + " Å";
+    const b = difference(r, q);
+    if (!s) return fmt(angle(a, b), 2) + "°";
+    const c = difference(s, r);
+    const n = cross(a, b),
+        m = cross(c, b);
+    if (norm(n) * norm(m) * norm(b) < 1e-10) return "—";
+    return fmt((Math.atan2(dot(cross(n, m), b) / norm(b), dot(n, m)) * 180) / Math.PI, 2) + "°";
+}
+function showPicks() {
+    const root = $("measurements");
+    root.hidden = !measuring;
+    root.replaceChildren();
+    const viewer = models[0],
+        atoms = prevScene?.items[0]?.atoms;
+    if (!viewer || !atoms) return;
+    viewer.removeAllLabels();
+    if (measuring) {
+        const options = [["", "—"], ...atoms.map((a, i) => [i, symbols[a.z] + (i + 1)])];
+        for (let i = 0; i < 4; i++) {
+            const el = node("select");
+            el.setAttribute("aria-label", t("测量原子 ", "Atom ") + (i + 1));
+            choose(el, options, picks[i] ?? "");
+            el.disabled = i > picks.length;
+            el.onchange = () => {
+                picks = picks.slice(0, i);
+                if (el.value !== "" && !picks.includes(+el.value)) picks.push(+el.value);
+                showPicks();
+                root.querySelectorAll("select")[i]?.focus();
+            };
+            root.append(el);
+        }
+        for (const idx of picks) {
+            const a = atoms[idx],
+                [x, y, z] = a.r.map((v) => v * BOHR);
+            viewer.addLabel(symbols[a.z] + (idx + 1), {
+                position: { x, y, z },
+                backgroundColor: "#132638",
+                fontColor: "white",
+                fontSize: 12,
+            });
+        }
+        root.append(
+            node("output", measurement(picks.map((i) => atoms[i].r))),
+            button(
+                t("清空", "Clear"),
+                () => {
+                    picks = [];
+                    showPicks();
+                },
+                "quiet",
+            ),
+        );
+    }
+    viewer.render();
+}
+
+function paint(viewer, item, surfaces, index, fresh) {
+    // Both calls trigger show(). Do them before disposing the old attribute buffers.
+    if (!fresh) {
+        viewer.setBackgroundColor(paper() ? "#ffffff" : "#111f2e");
+        viewer.removeAllLabels().removeAllShapes().removeAllModels();
+    }
+    if (item.atoms.length) {
+        viewer.addModel(xyz(item.atoms), "xyz", { keepH: true });
+        viewer.setStyle({}, styles[$("style").value]);
+        if (index === 0)
+            viewer.setClickable({}, true, (a) => {
+                if (!measuring || picks.length === 4) picks = [];
+                measuring = true;
+                $("measure").setAttribute("aria-expanded", "true");
+                if (!picks.includes(a.index)) picks.push(a.index);
+                showPicks();
+            });
+    }
+    if ($("style").value !== "atoms")
+        for (const mesh of surfaces) {
+            const { vertices, faces, normals, colors } = mesh;
+            const vector = (buf, i) => ({ x: buf[i], y: buf[i + 1], z: buf[i + 2] });
+            const vertexArr = [],
+                normalArr = [];
+            for (let i = 0; i < vertices.length; i += 3) {
+                vertexArr.push(vector(vertices, i));
+                normalArr.push(vector(normals, i));
+            }
+            const limit = Number($("map-limit").value);
+            const color = colors.length
+                ? Array.from(colors, (n) => lib.CC.color(rgb(n, limit)))
+                : mesh.level > 0
+                  ? PLUS
+                  : MINUS;
+            viewer.addCustom({
+                vertexArr,
+                normalArr,
+                faceArr: faces,
+                color,
+                opacity: Number($("opacity").value) / 100,
+                wireframe: $("wire").checked,
+            });
+        }
+    viewer.render();
+}
+
+function reset(v, index) {
+    const { items, meshes } = prevScene;
+    v.setView([0, 0, 0, 0, 0, 0, 0, 1]);
+    if (!items[index].atoms.length && meshes[index].length) {
+        const points = [];
+        for (const mesh of meshes[index]) {
+            const pts = mesh.vertices;
+            let low = [Infinity, Infinity, Infinity],
+                high = [-Infinity, -Infinity, -Infinity];
+            for (let i = 0; i < pts.length; i++) {
+                low[i % 3] = Math.min(low[i % 3], pts[i]);
+                high[i % 3] = Math.max(high[i % 3], pts[i]);
+            }
+            for (const [x, y, z] of [low, high]) points.push({ x, y, z, elem: "X" });
+        }
+        v.addModel().addAtoms(points);
+        v.setStyle({}, {});
+    }
+    v.zoomTo();
+    v.rotate(-42, "x").rotate(12, "y").rotate(9, "z");
+    const target = index === 0 ? "a" : "b",
+        host = $("canvas-" + target);
+    const aspect = host.clientWidth / (host.clientHeight || 1);
+    const extent = [0, 1, 2].map((i) => items[index].atoms.map((a) => a.r[i]));
+    const span = norm(extent.map((row) => Math.max(...row) - Math.min(...row))) * BOHR;
+    const factor = span <= 6 ? 1.95 : span < 9 ? 1.55 : 1.15;
+    v.zoom(factor * Math.min(1, aspect * 1.15)).render();
+}
+function fit() {
+    if (!prevScene) return;
+    models.forEach(reset);
+}
+function spin(next) {
+    rotation = next;
+    $("rotate").setAttribute("aria-pressed", String(next));
+    if (models.length) models[0].spin(next ? "y" : false, 0.38, true);
+}
+export async function display(scene, resetView = false) {
+    const need = scene.items.length;
+    const old = prevScene;
+    if (!lib) lib = await import("../vendor/3dmol-3.0.0.js");
+    const fresh = models.length !== need;
+    if (fresh) {
+        clearModels();
+        resetView = true;
+        for (let i = 0; i < need; i++) models.push(setup(i ? "b" : "a"));
+    }
+    if (old?.items[0] !== scene.items[0]) picks = [];
+    prevScene = scene;
+    models.forEach((v, i) => {
+        v.setViewChangeCallback(null);
+        paint(v, scene.items[i], scene.meshes[i], i, fresh);
+        if (resetView || old?.items[i] !== scene.items[i]) reset(v, i);
+    });
+    if (need === 2) {
+        // Share orientation, not origins: centering a different molecule at A's origin can hide it.
+        let updating = false;
+        models.forEach((v, i) =>
+            v.setViewChangeCallback(() => {
+                if (updating) return;
+                updating = true;
+                try {
+                    const target = models[1 - i];
+                    if (target) target.setView([...target.getView().slice(0, 3), ...v.getView().slice(3)]);
+                } finally {
+                    updating = false;
+                }
+            }),
+        );
+    }
+    showPicks();
+    spin(rotation);
+}
+export function initViewer(refresh) {
+    $("fit").onclick = fit;
+    $("rotate").onclick = () => spin(!rotation);
+    $("background").onclick = () => {
+        $("stage").classList.toggle("paper");
+        refresh();
+    };
+    $("measure").onclick = () => {
+        measuring = !measuring;
+        $("measure").setAttribute("aria-expanded", String(measuring));
+        showPicks();
+    };
+    $("expand").onclick = () => document.body.classList.toggle("expanded");
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !$("dialog").open) document.body.classList.remove("expanded");
+    });
+}
+export async function savePicture(name) {
+    if (!$("slice-view").hidden) {
+        $("slice").toBlob((blob) => blob && download(name + ".png", blob));
+        return;
+    }
+    if (!models.length) return notice(t("三维图尚不可用。", "3D view unavailable."));
+    const images = await Promise.all(
+        models.map(
+            (v) =>
+                new Promise((resolve, reject) => {
+                    const img = new Image();
+                    img.onload = () => resolve(img);
+                    img.onerror = reject;
+                    img.src = v.pngURI();
+                }),
+        ),
+    );
+    const canvas = node("canvas");
+    const pad = 28,
+        width = images.reduce((w, img) => w + img.width, 0);
+    canvas.width = width;
+    canvas.height = Math.max(...images.map((img) => img.height)) + 2 * pad;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = paper() ? "#fff" : "#111f2e";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = paper() ? "#152332" : "#effaff";
+    ctx.font = "bold 15px system-ui";
+    let x = 0;
+    images.forEach((img, i) => {
+        ctx.drawImage(img, x, 2 * pad);
+        const caption = $(i ? "caption-b" : "caption-a");
+        ctx.fillText(caption.firstChild?.textContent || "", x + 16, 23, img.width - 32);
+        ctx.font = "13px monospace";
+        ctx.fillText(caption.querySelector("small")?.textContent || "", x + 16, 43, img.width - 32);
+        x += img.width;
+    });
+    canvas.toBlob((blob) => blob && download(name + ".png", blob));
+}

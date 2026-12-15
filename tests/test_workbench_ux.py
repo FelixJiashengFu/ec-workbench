@@ -96,7 +96,7 @@ class WorkbenchUxWiringTests(unittest.TestCase):
             self.assertIn(f'"{control_id}"', self.app_js, f"{control_id} missing from persisted IDs")
         self.assertIn('document.addEventListener("keydown"', self.app_js)
 
-    def test_nine_tab_shortcuts_and_command_palette_wiring(self):
+    def test_ten_tab_shortcuts_and_command_palette_wiring(self):
         match = re.search(r"const WORKFLOW_TAB_IDS = \[(.*?)\];", self.app_js, flags=re.S)
         self.assertIsNotNone(match, "WORKFLOW_TAB_IDS array not found in app.js")
         tab_ids = re.findall(r'"(tab-btn-[a-z]+)"', match.group(1))
@@ -112,10 +112,12 @@ class WorkbenchUxWiringTests(unittest.TestCase):
                 "tab-btn-history",
                 "tab-btn-theory",
                 "tab-btn-system",
+                "tab-btn-wavelens",
             ],
         )
         self.assertIn("/^[1-9]$/", self.app_js)
         self.assertIn("/^Digit[1-9]$/", self.app_js)
+        self.assertIn('e.code === "Digit0"', self.app_js)
         self.assertIn('id="command-palette"', self.index)
         self.assertIn('id="command-palette-input"', self.index)
         self.assertIn('id="command-palette-list"', self.index)
@@ -309,6 +311,10 @@ class WorkbenchUxBrowserTests(unittest.TestCase):
 
     def test_egmof_ctrl_enter_routes_by_focus(self):
         self.page.locator("#tab-btn-egmof").click()
+        # This fixture returns an unconfigured EGMOF. Let the lazy status
+        # response finish disabling the controls before installing click spies.
+        expect(self.page.locator("#btn-egmof-build-cif")).to_be_disabled()
+        expect(self.page.locator("#btn-run-egmof-gen")).to_be_disabled()
         self.page.evaluate("""() => {
           window.__clicked = [];
           for (const id of ['btn-run-egmof-gen', 'btn-extract-linkers', 'btn-egmof-build-cif']) {

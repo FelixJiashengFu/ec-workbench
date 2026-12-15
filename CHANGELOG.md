@@ -8,6 +8,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- 波函数分析 WaveLens（Alt+0）接入分子工作室、任务记录和回归建模。支持具体构象交接、批量单点、规范 SMILES 对齐与量化属性散点图。
+- 增加浏览器 RHF/STO-3G、可选 PySCF 单点和静电势、分子轨道对照、实空间差分、二维切片、DOS、布居分析及多格式导出。公开交互页与本机共享前端代码。[方法与限制](docs/WAVELENS.md)
+- Add offline numerical regressions, independent PySCF references, browser checks and an optional ORCA cross-check. [English guide](docs/WAVELENS.md#english-guide)
+
 ## [0.9.0] — 2026-12-12
 
 ### Added

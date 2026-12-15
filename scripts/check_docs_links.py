@@ -84,7 +84,7 @@ def validate_tree(root: Path = ROOT) -> list[tuple[Path, int, str]]:
     broken: list[tuple[Path, int, str]] = []
     for md_file in sorted(root.rglob("*.md")):
         # Virtual environments and caches are not documentation.
-        if any(part in {".git", ".venv", "venv", "node_modules", "__pycache__"} for part in md_file.parts):
+        if any(part in {".git", ".venv", ".venv-wavelens", "venv", "node_modules", "__pycache__"} for part in md_file.parts):
             continue
         broken.extend(check_file(md_file))
     return broken

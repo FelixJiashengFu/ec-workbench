@@ -20,7 +20,9 @@
 | `POST` | `/api/studio/analyze` | 描述符、重复、SMARTS 与指纹 | `{rows}` |
 | `POST` | `/api/studio/draw` | 单个分子的 2D 结构 SVG（支持可选 SMARTS 高亮） | `{svg, match, matched_atoms}` |
 | `POST` | `/api/studio/match` | 批量 SMARTS 子结构匹配（不计算描述符、指纹或 SVG） | `{rows}` |
-| `POST` | `/api/studio/conformers` | ETKDGv3 本机构象 | `{method, energy_unit, seed, canonical, unspecified_stereo, conformers}` |
+| `POST` | `/api/studio/conformers` | ETKDGv3 本机构象 | `{method, energy_unit, seed, canonical, charge, radical_electrons, unspecified_stereo, conformers}` |
+| `GET` | `/api/quantum/status` | 本机 PySCF 解释器与可选参数 | `{configured, methods, bases, max_atoms, max_electrons, timeout}` |
+| `POST` | `/api/quantum/calculate` | 提交固定几何单点 | HTTP 202，`{job_id}` |
 | `POST` | `/api/studio/import` | 解析 MOL、SDF、InChI 或 SELFIES | `{molecules, warnings}` |
 | `POST` | `/api/studio/export` | 重新生成二维坐标、写出结构与描述符 | `chemical/x-mdl-sdfile` |
 | `GET` | `/api/studio/neighbors` | 已编码库中的参照行与近邻 | `{library, valid_count, molecules}` |
@@ -292,6 +294,25 @@ curl -fsS -X POST http://127.0.0.1:8765/api/inspect \
 - `/import` 接收 multipart 的 `file` 字段，扩展名为 `.mol`、`.sd`、`.sdf`、`.inchi` 或 `.selfies`，UTF-8、最大 5 MiB。只取结构和名称。CSV 与 SMI 沿用 `/api/parse-csv`。`/export` 接受与分析相同的 `molecules`。这四项化学操作使用本机独立工作进程，每个服务进程最多并发两个，25 秒超时，忙时 429，超时 408。
 - `/neighbors?library=demo&index=0&limit=30` 的 `index` 是原始库行号，从 0 开始。首行为参照，其后按余弦值降序排列，`limit` 为 1–199。无效参照返回 400。不会提交模型任务。
 - `/lookup` 需遵循主机控制策略，并提供单个 `X-ZAO-Lookup` 请求头，值与 `{"source":"pubchem","query":"aspirin"}` 中的 `source` 一致。来源为 `pubchem` 或 `chembl`，关键词最长 100 字符。只发送单个关键词或 ID，禁止客户端传 URL 或脚本路径。并发或频繁请求返回 429，客户端不可用返回 503。详见[使用条款和来源](../integrations/science-skills/NOTICE.md)。
+
+### WaveLens 单点计算
+
+两个量化端点沿用本机 Host、Origin 与客户端地址检查，参见上文的本机访问限制。状态接口只检查解释器配置，不启动求解器。Web Worker 的文件导入和浏览器 RHF 不访问这些端点。
+
+```json
+{
+  "name": "Water",
+  "smiles": "O",
+  "atoms": [["O", 0, 0, 0], ["H", -0.75695, 0.58588, 0], ["H", 0.75695, 0.58588, 0]],
+  "charge": 0, "multiplicity": 1, "method": "HF", "basis": "sto-3g", "esp": true
+}
+```
+
+- `atoms` 中每行为元素符号和三维 Å 坐标。1–48 个 H–Ar 原子，坐标绝对值不超过 500 Å，核间距至少 0.25 Å。电子数 1–160，基函数数目最多 400，必须保留虚轨道。基组维数在独立进程中检查。
+- `charge` 取 −5 到 5，`multiplicity` 取 1 到 7，均为整数。默认 0 和 1。需符合电子数奇偶性。`method` 取 `HF`（默认）、`PBE0` 或 `B3LYP`。`basis` 取 `sto-3g`、`6-31g*`（默认）或 `def2-svp`。`esp` 默认 false，启用时另存 40³ 个小端 float32 静电势样本（Base64），内部格点以 bohr 表示。
+- `name`、`smiles` 和 `geometry` 是可选标识，不参与能量计算。调用方负责核对身份。禁止把可执行文件、路径、命令或自定义基组作为求解参数。
+- 当前环境不允许操作时返回 403，非法结构或参数返回 422，队列满返回 429，未配置引擎返回 503。通过 `GET /api/jobs/{job_id}` 跟踪，使用 `POST /api/jobs/{job_id}/cancel` 中止。任务类型为 `quantum`。求解阶段超时 300 秒。失败或取消不会生成可用波函数。
+- 成功的 `result` 使用 `zao.wavelens/1`，含 Molden 文本、能量（Eh）、偶极矩向量（D）、电荷对（Mulliken、Löwdin，单位 e）、Mayer 键级（原子下标从 0 开始）、自旋、收敛信息和可选静电势。`GET /api/history/{job_id}/result` 可重读。原始波函数只进本机结果快照，不写入简短的历史摘要。[使用指南](WAVELENS.md)
 
 ### DECIMER 结构识别
 

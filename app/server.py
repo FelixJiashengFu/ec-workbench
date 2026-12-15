@@ -43,6 +43,7 @@ from zao.preprocess.standardize import standardize_smiles
 from . import __version__ as workbench_version
 from . import catalog
 from . import history as job_history
+from . import quantum
 from . import similarity as sim
 from .advisor import (
     assess_predict_applicability,
@@ -927,6 +928,8 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
             "耗时": f"{res.get('elapsed_sec', '-')} s",
             "峰值显存": f"{res.get('peak_vram_mib', 0)} MiB",
         }
+    elif kind == "quantum":
+        summary = {key: res[key] for key in ("model", "method", "basis", "electrons", "energy", "s2") if key in res}
     elif kind == "train":
         metrics = res.get("metrics") or res.get("cv_scores") or {}
         summary = {"任务类型": res.get("task_type"), "样本数": res.get("n_samples")}
@@ -4084,6 +4087,75 @@ def _require_host_control(request: Request | None) -> None:
                 f"如确需启用，请设置环境变量 {ALLOW_REMOTE_HOST_CONTROL_ENV}=1。"
             ),
         )
+
+
+class QuantumRequest(BaseModel):
+    name: str = Field(default="Molecule", min_length=1, max_length=128)
+    smiles: str = Field(default="", max_length=2048)
+    atoms: list[tuple[str, float, float, float]] = Field(min_length=1, max_length=quantum.MAX_ATOMS)
+    geometry: str = Field(default="Cartesian · Å", max_length=200)
+    charge: int = Field(default=0, ge=-5, le=5, strict=True)
+    multiplicity: int = Field(default=1, ge=1, le=7, strict=True)
+    method: Literal["HF", "PBE0", "B3LYP"] = "HF"
+    basis: Literal["sto-3g", "6-31g*", "def2-svp"] = "6-31g*"
+    esp: bool = Field(default=False, strict=True)
+
+
+@app.get("/api/quantum/status")
+def quantum_status(request: Request):
+    _require_host_control(request)
+    return {"configured": quantum.interpreter() is not None, "methods": quantum.METHODS, "bases": quantum.BASES,
+            "max_atoms": quantum.MAX_ATOMS, "max_electrons": quantum.MAX_ELECTRONS, "timeout": quantum.MAX_SECONDS}
+
+
+@app.post("/api/quantum/calculate", status_code=202)
+def quantum_calculate(req: QuantumRequest, request: Request):
+    """Run one molecular single point with the same queue, cancellation and result history as Encode."""
+    _require_host_control(request)
+    try:
+        electrons = quantum.validate_geometry(req.atoms, req.charge, req.multiplicity, req.method, req.basis)
+    except quantum.QuantumError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if quantum.interpreter() is None:
+        raise HTTPException(status_code=503, detail="PySCF is not configured. See docs/WAVELENS.md.")
+    params = {"method": req.method, "basis": req.basis, "atoms": len(req.atoms), "electrons": electrons,
+              "charge": req.charge, "multiplicity": req.multiplicity, "esp": req.esp}
+    job_id, cancel, ticket = _register_cancellable_job(
+        "quantum", label=f"WaveLens · {req.method}/{req.basis} · {electrons} e⁻", engine="PySCF", params=params,
+    )
+
+    def phase(step: str, percent: int) -> None:
+        _set_job_progress(job_id, step, percent=percent)
+        append_job_log(job_id, f"PySCF · {step}")
+
+    def worker() -> None:
+        with _job_lock(ticket):
+            if not _begin_running_job(job_id, cancel, ticket):
+                return
+            started = time.time()
+            try:
+                phase("starting", 5)
+                result = quantum.run_calculation(req.model_dump(), cancel, phase)
+                with _jobs_lock:
+                    if cancel.is_set():
+                        raise quantum.Cancelled
+                    # Commit point. No cancellation can race the history write.
+                    _cancel_events.pop(job_id, None)
+                record_history(job_id, "quantum", "done", engine="PySCF", params=params, result=result, started_at=started)
+                _set_job_progress(job_id, "done", percent=100)
+                _finish_job(job_id, "done", result=result)
+            except quantum.Cancelled:
+                _finish_cancelled_job(job_id, started_at=started)
+            except Exception as exc:
+                if cancel.is_set():
+                    _finish_cancelled_job(job_id, started_at=started)
+                    return
+                error = str(exc) if isinstance(exc, quantum.QuantumError) else "Could not run the PySCF worker."
+                _finish_job(job_id, "error", error=error)
+                record_history(job_id, "quantum", "error", engine="PySCF", params=params, error=error, started_at=started)
+
+    _start_job_worker(job_id, worker)
+    return {"job_id": job_id}
 
 
 @app.post("/api/open-folder")

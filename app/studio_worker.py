@@ -400,6 +400,8 @@ def _conformers(request: Any) -> dict:
         result["relative_energy"] = result["energy"] - results[0]["energy"]
     return {
         "method": method, "energy_unit": "kcal/mol", "seed": SEED, "canonical": Chem.MolToSmiles(source),
+        "charge": Chem.GetFormalCharge(mol),
+        "radical_electrons": sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms()),
         "unspecified_stereo": _unspecified(source), "conformers": results,
     }
 
