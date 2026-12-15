@@ -201,7 +201,7 @@
 ```jsonc
 {
   "platform": "Windows",              // Windows / Darwin / Linux
-  "workbench_version": "0.9.0",       // Workbench 版本，区别于 windows.zao 所报告的 Python 包版本
+  "workbench_version": "0.10.0",       // Workbench 版本，区别于 windows.zao 所报告的 Python 包版本
   "gpu": { /* nvidia-smi 遥测，macOS 另外提供 apple_mps 可用状态 */ },
   "ram": { /* 平台相关的可用内存信息 */ },
   "hardware_profile": { /* tier、engine、batch_size、chunk_size、n_jobs 等推荐值 */ },
