@@ -277,9 +277,15 @@ class WaveLensStudioTests(BrowserCase):
         self.assertIn("#2", self.submitted[0]["geometry"])
         self.assertNotIn("Water", self.page.locator("#wavelens-frame").get_attribute("src"))
         wl.locator("#back-studio").click()
+        # The same iframe survives while parked. A value assertion alone
+        # can succeed before its asynchronous resume message is delivered.
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        expect(selector).to_be_visible()
         expect(selector).to_have_value("1")
-        self.page.keyboard.press("Escape")
+        selector.press("Escape")
+        expect(st.locator("#sv-conformers")).to_have_count(0)
         st.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
         wl.locator("#send").click()
         wl.get_by_role("button", name="Encode", exact=True).click()
         expect(self.draft).to_have_value("Water,O\nRepeat,O\nWater_2,O")
