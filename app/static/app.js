@@ -7684,6 +7684,24 @@
       if (msg?.kind === "wl-jump" && Number.isInteger(msg.digit) && msg.digit >= 0 && msg.digit <= 9) {
         return activateTab(WORKFLOW_TAB_IDS[(msg.digit+9)%10], { focusTarget: "tab" });
       }
+      if (msg?.kind === "wl-shortcut" && !$("decimer-dialog").open) {
+        const paletteOpen = Boolean(commandPalette.dialog?.open);
+        const popover = $("shortcut-popover");
+        const popoverOpen = Boolean(popover && !popover.classList.contains("hidden"));
+        if (msg.action === "palette") {
+          if (!paletteOpen && !popoverOpen) openCommandPalette();
+          return;
+        }
+        if (msg.action === "shortcuts") {
+          if (!paletteOpen && popover) {
+            const open = popover.classList.contains("hidden");
+            setShortcutPopoverOpen(open);
+            if (!open) $("btn-shortcuts-help")?.focus();
+          }
+          return;
+        }
+        return;
+      }
       if (!Array.isArray(msg?.molecules) || !msg.molecules.length || msg.molecules.length > 16 ||
           !msg.molecules.every(m=>m && typeof m.name==="string" && m.name.length<=128 && !/[\r\n\0]/.test(m.name)
             && typeof m.smiles==="string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles))) return;

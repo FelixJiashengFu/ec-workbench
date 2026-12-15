@@ -35,10 +35,11 @@ function paint(x, y) {
     ctx.lineTo(cursor.x + 19, cursor.y);
     ctx.moveTo(cursor.x, cursor.y - 19);
     ctx.lineTo(cursor.x, cursor.y + 19);
-    ctx.strokeStyle = "#0b2237";
+    const paper = $("stage").classList.contains("paper");
+    ctx.strokeStyle = paper ? "rgba(255, 255, 255, 0.92)" : "#0b2237";
     ctx.lineWidth = 5;
     ctx.stroke();
-    ctx.strokeStyle = "white";
+    ctx.strokeStyle = paper ? "#132432" : "white";
     ctx.lineWidth = 2;
     ctx.stroke();
     const p = point(current.x, current.y);
@@ -80,10 +81,11 @@ function draw() {
             cells[y * nx + x] = v;
             high = Math.max(high, Math.abs(v));
         }
+    const paper = $("stage").classList.contains("paper");
+    const start = paper ? [244, 248, 252] : [20, 35, 54];
     for (let n = 0; n < cells.length; n++) {
         const level = Math.asinh((20 * Math.abs(cells[n])) / (high || 1)) / Math.asinh(20);
         const end = cells[n] < 0 ? [255, 113, 78] : [41, 214, 203];
-        const start = [20, 35, 54];
         for (let i = 0; i < 3; ++i) image.data[n * 4 + i] = Math.round(start[i] + (end[i] - start[i]) * level);
         image.data[n * 4 + 3] = 255;
     }
@@ -104,6 +106,9 @@ export function slice(grid, reset = true) {
 }
 
 export function initSlice() {
+    window.addEventListener("wavelens-stage-change", () => {
+        if (current) draw();
+    });
     $("layer").oninput = draw;
     $("plane").onchange = () => slice(current.grid);
     $("slice").onpointerdown = (e) => {

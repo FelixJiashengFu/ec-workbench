@@ -246,6 +246,7 @@ export async function display(scene, resetView = false) {
 export function initViewer() {
     $("fit").onclick = fit;
     $("rotate").onclick = () => spin(!rotation);
+    let manualContrast = false;
     // Repaint only the background. Preserve camera, measurements and computed grids.
     function setPaper(value) {
         $("stage").classList.toggle("paper", value);
@@ -255,11 +256,18 @@ export function initViewer() {
             viewer.setBackgroundColor(color);
             viewer.render();
         }
+        window.dispatchEvent(new CustomEvent("wavelens-stage-change", { detail: { paper: value } }));
     }
-    const followTheme = () => setPaper(document.documentElement.dataset.theme === "light");
+    const followTheme = () => {
+        if (manualContrast) return;
+        setPaper(document.documentElement.dataset.theme === "light");
+    };
     followTheme();
     window.addEventListener("zao-theme-change", followTheme);
-    $("background").onclick = () => setPaper(!$("stage").classList.contains("paper"));
+    $("background").onclick = () => {
+        manualContrast = true;
+        setPaper(!$("stage").classList.contains("paper"));
+    };
     $("measure").onclick = () => {
         measuring = !measuring;
         $("measure").setAttribute("aria-expanded", String(measuring));
