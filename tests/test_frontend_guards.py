@@ -98,8 +98,20 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
     def test_preview_loading_markup_and_styles_exist(self):
         self.assertIn('id="inspect-loading"', self.index_html)
         self.assertIn('data-i18n="encode.inspect_loading"', self.index_html)
-        for css_selector in (".btn-spinner", ".btn.is-busy", ".inline-loading", ".mol-grid.is-loading"):
+        self.assertIn('id="btn-reset-session"', self.index_html)
+        self.assertIn('data-i18n="btn.reset_session"', self.index_html)
+        for css_selector in (
+            ".btn-spinner",
+            ".btn.is-busy",
+            ".inline-loading",
+            ".mol-grid.is-loading",
+            ".library-match-status.is-checking",
+            ".library-match-status.is-error",
+        ):
             self.assertIn(css_selector, self.styles_css)
+        self.assertIn('"tr-library-select"', self.app_js)
+        self.assertIn('"pred-library-select"', self.app_js)
+        self.assertIn("btn-reset-session", self.app_js)
 
     def test_no_unhandled_open_folder_arrow_calls(self):
         # Ensure bare one-liner apiJson("/api/open-folder"...) calls without catch are gone

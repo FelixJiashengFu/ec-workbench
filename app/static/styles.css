@@ -721,6 +721,16 @@ code {
   font-weight: 500;
 }
 
+.library-match-status.is-checking {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.library-match-status.is-error {
+  color: var(--danger);
+  font-weight: 500;
+}
+
 .status-pills-row {
   display: flex;
   flex-wrap: wrap;

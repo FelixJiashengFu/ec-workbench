@@ -108,10 +108,15 @@
     draftInputsOmitted: false,
     snapshotStorageAvailable: true,
     snapshotOmittedKeys: new Set(),
+    sessionJustReset: false,
     savedPredModel: null,
+    savedTrainLibrary: null,
+    savedPredictLibrary: null,
     savedSearchLibrary: null,
     savedClusterLibrary: null,
     savedSearchQueryIndex: null,
+    trainLibraryMatchState: null,
+    predictLibraryMatchState: null,
     saveTimer: null,
     smilesImporters: [],
     cleanSnapshots: {
@@ -150,7 +155,9 @@
     "tr-cv",
     "tr-jobs",
     "tr-batch",
+    "tr-library-select",
     "pred-model-select",
+    "pred-library-select",
     "pred-sort-select",
     "pred-filter-min",
     "pred-filter-max",
@@ -1368,7 +1375,15 @@
   function setControlBusy(controlEl, busy, options = {}) {
     if (!controlEl) return;
     if (busy) {
-      if (activePendingControls.has(controlEl)) return;
+      if (activePendingControls.has(controlEl)) {
+        const existing = activePendingControls.get(controlEl);
+        if (options.busyKey && existing.busyKey !== options.busyKey) {
+          existing.busyKey = options.busyKey;
+          existing.busyLabel = options.busyLabel || null;
+          renderBusyControlContent(controlEl, resolveBusyLabel(existing), existing);
+        }
+        return;
+      }
       const inputEl =
         options.inputEl ||
         (controlEl.tagName === "LABEL" && controlEl.htmlFor ? $(controlEl.htmlFor) : null);
@@ -1746,8 +1761,10 @@
       key = "session.partial";
     } else if (state.snapshotOmittedKeys.size > 0) {
       key = "session.snapshot_partial";
+    } else if (state.sessionJustReset) {
+      key = "session.reset";
     }
-    wrap.classList.toggle("unavailable", key !== "session.saved");
+    wrap.classList.toggle("unavailable", key !== "session.saved" && key !== "session.reset");
     textEl.dataset.i18n = key;
     const text = t(key);
     if (textEl.textContent !== text) textEl.textContent = text;
@@ -1833,6 +1850,22 @@
       try {
         const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
         tx.objectStore(SNAPSHOT_STORE_NAME).delete(key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  async function clearAllSnapshots() {
+    const db = await openSnapshotDb();
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
+        tx.objectStore(SNAPSHOT_STORE_NAME).clear();
         tx.oncomplete = () => resolve(true);
         tx.onerror = () => resolve(false);
         tx.onabort = () => resolve(false);
@@ -2023,6 +2056,7 @@
   function saveWorkbenchState() {
     clearTimeout(state.saveTimer);
     state.saveTimer = null;
+    state.sessionJustReset = false;
     const activeBtn = document.querySelector(".nav-item.active");
     const fields = {};
     PERSISTED_VALUE_IDS.forEach((id) => {
@@ -2030,6 +2064,10 @@
       if (!el) return;
       if (id === "pred-model-select" && state.savedPredModel) {
         fields[id] = state.savedPredModel;
+      } else if (id === "tr-library-select" && state.savedTrainLibrary) {
+        fields[id] = state.savedTrainLibrary;
+      } else if (id === "pred-library-select" && state.savedPredictLibrary) {
+        fields[id] = state.savedPredictLibrary;
       } else if (id === "search-library" && state.savedSearchLibrary) {
         fields[id] = state.savedSearchLibrary;
       } else if (id === "cluster-library" && state.savedClusterLibrary) {
@@ -2134,6 +2172,14 @@
         if (typeof val !== "string") return;
         if (id === "pred-model-select") {
           state.savedPredModel = val;
+          return;
+        }
+        if (id === "tr-library-select") {
+          state.savedTrainLibrary = val || null;
+          return;
+        }
+        if (id === "pred-library-select") {
+          state.savedPredictLibrary = val || null;
           return;
         }
         if (id === "search-library") {
@@ -3268,6 +3314,8 @@
   }
 
   async function runPredictPreflight() {
+    clearTimeout(state.predictPreflightTimer);
+    state.predictPreflightTimer = null;
     const rawText = $("pred-smiles-input")?.value || "";
     const { smiles, names } = parseSmilesLines(rawText);
     const modelName = $("pred-model-select")?.value || null;
@@ -4054,6 +4102,114 @@
       { busyKey: "pending.opening" }
     );
   }
+
+  async function resetSessionDrafts() {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+    clearTimeout(state.inspectTimer);
+    state.inspectTimer = null;
+    clearTimeout(state.predictPreflightTimer);
+    state.predictPreflightTimer = null;
+    clearTimeout(state.scaffoldPreflightTimer);
+    state.scaffoldPreflightTimer = null;
+    clearTimeout(predLibMatchTimer);
+    predLibMatchTimer = null;
+
+    try {
+      localStorage.removeItem(STATE_STORAGE_KEY);
+      state.storageAvailable = true;
+    } catch (_) {
+      state.storageAvailable = false;
+    }
+    await clearAllSnapshots();
+
+    state.hasSavedSession = false;
+    state.draftInputsOmitted = false;
+    state.snapshotOmittedKeys.clear();
+    state.savedPredModel = null;
+    state.savedTrainLibrary = null;
+    state.savedPredictLibrary = null;
+    state.savedSearchLibrary = null;
+    state.savedClusterLibrary = null;
+    state.savedSearchQueryIndex = null;
+
+    PERSISTED_TEXTAREA_IDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.value = "";
+    });
+    PERSISTED_VALUE_IDS.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      if (el.tagName === "SELECT") {
+        const defaultOpt = Array.from(el.options).find((opt) => opt.defaultSelected);
+        el.value = defaultOpt ? defaultOpt.value : (el.options[0]?.value ?? "");
+      } else {
+        el.value = el.defaultValue ?? "";
+      }
+    });
+    PERSISTED_CHECK_IDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.checked = Boolean(el.defaultChecked);
+    });
+
+    state.trainCsvData = null;
+    state.trainDataset = null;
+    state.trainCsvFileName = null;
+    state.trainTargetProfile = null;
+    state.lastTrainDatasetInfo = null;
+    $("train-csv-mapper")?.classList.add("hidden");
+    const trainStatusEl = $("train-dataset-status");
+    if (trainStatusEl) {
+      trainStatusEl.textContent = t("train.no_dataset");
+      trainStatusEl.dataset.i18n = "train.no_dataset";
+    }
+    $("tr-task-autodetect")?.classList.add("hidden");
+
+    state.lastInspect = null;
+    state.trainPreflight = null;
+    state.trainPreflightLoading = false;
+    state.trainPreflightError = null;
+    state.predictPreflight = null;
+    state.predictPreflightLoading = false;
+    state.predictPreflightError = null;
+    state.predictPreflightSig = null;
+    state.predictPreflightSeq += 1;
+    state.scaffoldPreflight = null;
+    state.scaffoldPreflightLoading = false;
+    state.scaffoldPreflightError = null;
+    state.scaffoldPreflightSeq += 1;
+    state.searchQueryValidation = null;
+    Object.keys(state.cleanSnapshots).forEach((k) => {
+      state.cleanSnapshots[k] = null;
+    });
+    Object.keys(state.dismissedRecs).forEach((k) => {
+      state.dismissedRecs[k] = false;
+    });
+    Object.values(state.dirtyFields).forEach((set) => set.clear());
+
+    syncScaffoldParamBounds();
+    updateScaffoldParamLabel();
+    syncTrainScoringOptions({ notify: false, persist: false });
+    updateSearchMinScoreVal();
+    renderEncodeRecommendations();
+    renderTrainRecommendations();
+    renderPredictRecommendations();
+    renderScaffoldRecommendations();
+    renderSearchRecommendations();
+    updateTrainLibraryMatch();
+    updatePredictLibraryMatch();
+
+    state.sessionJustReset = true;
+    updateSessionStatusIndicator();
+    showToast(t("session.reset"));
+  }
+
+  $("btn-reset-session")?.addEventListener("click", () => {
+    if (!confirm(t("confirm.reset_session"))) return;
+    runPendingAction($("btn-reset-session"), () => resetSessionDrafts(), {
+      busyKey: "pending.clearing",
+    });
+  });
 
   $("btn-open-outputs").addEventListener("click", () => openFolderAction("outputs", $("btn-open-outputs")));
   $("btn-open-outputs-dir").addEventListener("click", () => openFolderAction("outputs", $("btn-open-outputs-dir")));
@@ -5384,7 +5540,7 @@
   // Tab 2: Train & Predict
   // ---------------------------------------------------------------------------
 
-  function renderTrainDatasetStatus() {
+  function renderTrainDatasetStatus({ refreshMatch = true } = {}) {
     const statusEl = $("train-dataset-status");
     const info = state.lastTrainDatasetInfo;
     if (!statusEl || !info) return;
@@ -5416,22 +5572,39 @@
     } else if (info.mode === "missing") {
       statusEl.textContent = t("train.no_dataset");
     }
-    updateTrainLibraryMatch();
+    if (refreshMatch) {
+      updateTrainLibraryMatch();
+    }
   }
 
   let trainLibMatchSeq = 0;
   let predLibMatchSeq = 0;
   let predLibMatchTimer = null;
 
-  function renderReuseLibraryDropdowns() {
+  function renderLibraryMatchStatus(statusEl, matchState) {
+    if (!statusEl || !matchState) return;
+    statusEl.classList.remove("is-matched", "is-partial", "is-checking", "is-error");
+    if (matchState.cls) statusEl.classList.add(matchState.cls);
+    const vars = matchState.rawMsg !== undefined
+      ? { msg: matchState.rawMsg ? tx(matchState.rawMsg) : t("common.failed") }
+      : matchState.vars;
+    statusEl.textContent = t(matchState.key, vars);
+  }
+
+  function applyLibraryMatchStatus(statusEl, stateKey, matchState) {
+    state[stateKey] = matchState;
+    renderLibraryMatchStatus(statusEl, matchState);
+  }
+
+  function renderReuseLibraryDropdowns({ refreshMatch = true } = {}) {
     const usableLibs = (state.libraries || []).filter((l) => l.usable);
-    for (const [selId, noneKey] of [
-      ["tr-library-select", "train.reuse_library_none"],
-      ["pred-library-select", "predict.reuse_library_none"],
+    for (const [selId, noneKey, savedStem] of [
+      ["tr-library-select", "train.reuse_library_none", state.savedTrainLibrary],
+      ["pred-library-select", "predict.reuse_library_none", state.savedPredictLibrary],
     ]) {
       const sel = $(selId);
       if (!sel) continue;
-      const keep = sel.value;
+      const keep = sel.value || savedStem;
       const opts = [`<option value="">${escapeHtml(t(noneKey))}</option>`];
       for (const lib of usableLibs) {
         const label = t("train.reuse_library_option", {
@@ -5448,8 +5621,14 @@
         sel.value = "";
       }
     }
-    updateTrainLibraryMatch();
-    updatePredictLibraryMatch();
+    if (state.librariesLoaded) {
+      state.savedTrainLibrary = null;
+      state.savedPredictLibrary = null;
+    }
+    if (refreshMatch) {
+      updateTrainLibraryMatch();
+      updatePredictLibraryMatch();
+    }
   }
 
   async function updateTrainLibraryMatch() {
@@ -5458,18 +5637,27 @@
     const useZao = $("tr-use-zao")?.checked ?? true;
     if (!sel || !statusEl) return;
     sel.disabled = !useZao;
-    statusEl.classList.remove("is-matched", "is-partial");
+    const seq = ++trainLibMatchSeq;
     if (!useZao) {
-      statusEl.textContent = t("train.reuse_library_zao_off");
+      applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+        key: "train.reuse_library_zao_off",
+        cls: null,
+      });
       return;
     }
     const stem = sel.value;
     const smiles = state.trainDataset?.smiles || [];
     if (!stem || !smiles.length) {
-      statusEl.textContent = t("train.reuse_library_hint");
+      applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+        key: "train.reuse_library_hint",
+        cls: null,
+      });
       return;
     }
-    const seq = ++trainLibMatchSeq;
+    applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+      key: "train.reuse_library_checking",
+      cls: "is-checking",
+    });
     try {
       const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
         method: "POST",
@@ -5478,21 +5666,31 @@
       });
       if (seq !== trainLibMatchSeq || sel.value !== stem) return;
       if (res.matched === res.total && res.total > 0) {
-        statusEl.textContent = t("train.reuse_library_all", { matched: res.matched, total: res.total });
-        statusEl.classList.add("is-matched");
-      } else if (res.matched > 0) {
-        statusEl.textContent = t("train.reuse_library_partial", {
-          matched: res.matched,
-          total: res.total,
-          unmatched: res.unmatched,
+        applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+          key: "train.reuse_library_all",
+          vars: { matched: res.matched, total: res.total },
+          cls: "is-matched",
         });
-        statusEl.classList.add("is-partial");
+      } else if (res.matched > 0) {
+        applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+          key: "train.reuse_library_partial",
+          vars: { matched: res.matched, total: res.total, unmatched: res.unmatched },
+          cls: "is-partial",
+        });
       } else {
-        statusEl.textContent = t("train.reuse_library_none_matched", { total: res.total });
+        applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+          key: "train.reuse_library_none_matched",
+          vars: { total: res.total },
+          cls: null,
+        });
       }
-    } catch {
-      if (seq !== trainLibMatchSeq) return;
-      statusEl.textContent = t("train.reuse_library_hint");
+    } catch (err) {
+      if (seq !== trainLibMatchSeq || sel.value !== stem) return;
+      applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+        key: "train.reuse_library_error",
+        rawMsg: err?.message || "",
+        cls: "is-error",
+      });
     }
   }
 
@@ -5500,14 +5698,20 @@
     const sel = $("pred-library-select");
     const statusEl = $("pred-library-match-status");
     if (!sel || !statusEl) return;
-    statusEl.classList.remove("is-matched", "is-partial");
+    const seq = ++predLibMatchSeq;
     const stem = sel.value;
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     if (!stem || !smiles.length) {
-      statusEl.textContent = t("predict.reuse_library_hint");
+      applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+        key: "predict.reuse_library_hint",
+        cls: null,
+      });
       return;
     }
-    const seq = ++predLibMatchSeq;
+    applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+      key: "predict.reuse_library_checking",
+      cls: "is-checking",
+    });
     try {
       const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
         method: "POST",
@@ -5516,27 +5720,43 @@
       });
       if (seq !== predLibMatchSeq || sel.value !== stem) return;
       if (res.matched === res.total && res.total > 0) {
-        statusEl.textContent = t("predict.reuse_library_all", { matched: res.matched, total: res.total });
-        statusEl.classList.add("is-matched");
-      } else if (res.matched > 0) {
-        statusEl.textContent = t("predict.reuse_library_partial", {
-          matched: res.matched,
-          total: res.total,
-          unmatched: res.unmatched,
+        applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+          key: "predict.reuse_library_all",
+          vars: { matched: res.matched, total: res.total },
+          cls: "is-matched",
         });
-        statusEl.classList.add("is-partial");
+      } else if (res.matched > 0) {
+        applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+          key: "predict.reuse_library_partial",
+          vars: { matched: res.matched, total: res.total, unmatched: res.unmatched },
+          cls: "is-partial",
+        });
       } else {
-        statusEl.textContent = t("predict.reuse_library_none_matched", { total: res.total });
+        applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+          key: "predict.reuse_library_none_matched",
+          vars: { total: res.total },
+          cls: null,
+        });
       }
-    } catch {
-      if (seq !== predLibMatchSeq) return;
-      statusEl.textContent = t("predict.reuse_library_hint");
+    } catch (err) {
+      if (seq !== predLibMatchSeq || sel.value !== stem) return;
+      applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+        key: "predict.reuse_library_error",
+        rawMsg: err?.message || "",
+        cls: "is-error",
+      });
     }
   }
 
-  $("tr-library-select")?.addEventListener("change", () => updateTrainLibraryMatch());
+  $("tr-library-select")?.addEventListener("change", () => {
+    state.savedTrainLibrary = null;
+    updateTrainLibraryMatch();
+  });
   $("tr-use-zao")?.addEventListener("change", () => updateTrainLibraryMatch());
-  $("pred-library-select")?.addEventListener("change", () => updatePredictLibraryMatch());
+  $("pred-library-select")?.addEventListener("change", () => {
+    state.savedPredictLibrary = null;
+    updatePredictLibraryMatch();
+  });
   $("pred-smiles-input")?.addEventListener("input", () => {
     if (!$("pred-library-select")?.value) return;
     clearTimeout(predLibMatchTimer);
@@ -6459,6 +6679,8 @@
   });
 
   $("btn-run-predict").addEventListener("click", async () => {
+    const btn = $("btn-run-predict");
+    if (activePendingControls.has(btn)) return;
     const modelName = $("pred-model-select").value;
     if (!modelName) {
       setFieldError($("pred-model-select"), t("predict.toast_need_model"), {
@@ -6479,10 +6701,24 @@
     const sig = JSON.stringify({ modelName, smiles });
     let pf = state.predictPreflightSig === sig ? state.predictPreflight : null;
     if (!pf) {
+      setControlBusy(btn, true, { busyKey: "pending.checking" });
       pf = await runPredictPreflight();
-      if ($("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) return;
+      if ($("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) {
+        setControlBusy(btn, false);
+        return;
+      }
+      if (!pf) {
+        setControlBusy(btn, false);
+        if (state.predictPreflightError) {
+          state.dismissedRecs.predict = false;
+          renderPredictRecommendations();
+          showToast(t("rec.preflight_error", { msg: state.predictPreflightError }), "error");
+        }
+        return;
+      }
     }
-    if (pf && Number(pf.evaluated_rows || 0) > 0 && Number(pf.eligible_count || 0) === 0) {
+    if (Number(pf.evaluated_rows || 0) > 0 && Number(pf.eligible_count || 0) === 0) {
+      setControlBusy(btn, false);
       state.dismissedRecs.predict = false;
       renderPredictRecommendations();
       showToast(t("rec.predict_all_ineligible"), "error");
@@ -6494,7 +6730,6 @@
       reqBody.targets = targetPayload.targets;
       reqBody.target_col = targetPayload.target_col;
     }
-    const btn = $("btn-run-predict");
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastPredictStatus = "queued";
     $("pred-progress-wrap").classList.remove("hidden");
@@ -8944,6 +9179,8 @@
   $("btn-cancel-search").addEventListener("click", () => cancelJob(activeJobIds.search, $("btn-cancel-search")));
 
   $("btn-run-search").addEventListener("click", async () => {
+    const btn = $("btn-run-search");
+    if (activePendingControls.has(btn)) return;
     const library = $("search-library").value;
     if (!library) {
       setFieldError($("search-library"), t("search.toast_no_lib"), {
@@ -8959,7 +9196,8 @@
       exclude_self: $("search-exclude-self").checked,
     };
     if (state.searchMode === "new") {
-      const { smiles, names } = parseSmilesLines($("search-query-smiles").value);
+      const rawQuery = $("search-query-smiles").value;
+      const { smiles, names } = parseSmilesLines(rawQuery);
       if (!smiles.length) {
         setFieldError($("search-query-smiles"), t("search.toast_no_smi"), {
           i18nKey: "search.toast_no_smi",
@@ -8968,12 +9206,17 @@
       }
       clearFieldError($("search-query-smiles"));
       if (smiles.length === 1) {
+        setControlBusy(btn, true, { busyKey: "pending.checking" });
         try {
           const insp = await apiJson("/api/inspect", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ smiles, names: ["Query"] }),
           });
+          if ($("search-query-smiles").value !== rawQuery || state.searchMode !== "new") {
+            setControlBusy(btn, false);
+            return;
+          }
           const item = insp?.items?.[0];
           if (!item || !item.eligible) {
             const reason = item?.reason || "invalid_smiles";
@@ -8981,11 +9224,13 @@
             state.dismissedRecs.search = false;
             renderSearchRecommendations();
             showToast(t("rec.search_query_invalid", { reason: tx(reason) }), "error");
+            setControlBusy(btn, false);
             return;
           }
           state.searchQueryValidation = { valid: true, reason: null };
           renderSearchRecommendations();
         } catch (err) {
+          setControlBusy(btn, false);
           showToast(err.message, "error");
           return;
         }
@@ -9019,7 +9264,6 @@
     }
     if (payload.min_score < 0) payload.min_score = -1;
 
-    const btn = $("btn-run-search");
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastSearchStatus = "queued";
     $("search-progress-card").classList.remove("hidden");
@@ -11014,8 +11258,15 @@
         renderPredictModelSummary();
       }
       renderPredictRecommendations();
+      if (state.libraries) renderReuseLibraryDropdowns({ refreshMatch: false });
+      if (state.trainLibraryMatchState) {
+        renderLibraryMatchStatus($("tr-library-match-status"), state.trainLibraryMatchState);
+      }
+      if (state.predictLibraryMatchState) {
+        renderLibraryMatchStatus($("pred-library-match-status"), state.predictLibraryMatchState);
+      }
       if (state.lastTrainDatasetInfo) {
-        renderTrainDatasetStatus();
+        renderTrainDatasetStatus({ refreshMatch: false });
       }
       if (state.lastTrainResult) renderTrainResults(state.lastTrainResult, { persist: false });
       if (state.lastPredictResult) renderPredictResults(state.lastPredictResult, { preserveSelection: true, resetPage: false, persist: false });
@@ -11592,7 +11843,14 @@
       if (td.trainTargetProfile) state.trainTargetProfile = td.trainTargetProfile;
       if (td.lastTrainDatasetInfo) {
         state.lastTrainDatasetInfo = td.lastTrainDatasetInfo;
-        renderTrainDatasetStatus();
+        renderTrainDatasetStatus({ refreshMatch: false });
+      }
+      if (state.trainDataset) {
+        renderTrainRecommendations();
+        if (state.trainDataset.smiles.length) {
+          runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
+        }
+        updateTrainLibraryMatch();
       }
     }
 
@@ -11674,6 +11932,15 @@
     await Promise.allSettled(bootTasks);
     await reattachActiveJobs(state.lastQueue);
     await hydrateSnapshots();
+    if ($("pred-smiles-input")?.value.trim()) {
+      schedulePredictPreflight(0);
+    }
+    if ($("scaffold-smiles-input")?.value.trim()) {
+      scheduleScaffoldPreflight(0);
+    }
+    if (state.savedTrainLibrary || state.savedPredictLibrary) {
+      ensureLibrariesLoaded({ loadMolecules: false });
+    }
   }
 
   init();
