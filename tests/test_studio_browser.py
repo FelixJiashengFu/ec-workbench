@@ -93,6 +93,7 @@ class StudioBrowserTests(unittest.TestCase):
         }]
         self.wasm_requests = 0
         self.ocl_requests = 0
+        self.analyze_hook = None
         self.draw_hook = None
         self.page = self.browser.new_page(viewport={"width": 1400, "height": 1000})
         self.addCleanup(self.page.close)
@@ -145,6 +146,8 @@ class StudioBrowserTests(unittest.TestCase):
             return route.fulfill(json={"items": [], "inspected": 0, "total_received": 0})
         if path == "/api/studio/analyze":
             self.batches.append(req.post_data_json)
+            if self.analyze_hook is not None:
+                return route.fulfill(json=self.analyze_hook(self.batches[-1]))
             return route.fulfill(json=analysis_fixture(self.batches[-1]))
         if path == "/api/studio/draw":
             payload = req.post_data_json
@@ -539,3 +542,106 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
         expect(self.studio.locator("#picture .picture-loading")).to_have_count(0)
         expect(self.studio.locator("#picture")).to_have_attribute("aria-busy", "false")
+
+    def test_active_row_aria_current_and_localized_copy_button_labels(self):
+        def enriched_analysis(payload):
+            data = analysis_fixture(payload)
+            for row in data["rows"]:
+                if row["valid"]:
+                    row.update(
+                        inchikey=f"INCHIKEY-{row['index']}",
+                        inchi=f"InChI=1S/{row['canonical']}",
+                        scaffold="c1ccccc1",
+                        qm_gap=4.25,
+                        qm_homo=-6.10,
+                        qm_lumo=-1.85,
+                        qm_source="PySCF · B3LYP/6-31G*",
+                    )
+            return data
+
+        self.analyze_hook = enriched_analysis
+
+        def verify_locale(lang, expected_valid_names, expected_invalid_name):
+            self.page.goto(f"http://workbench.test/?lang={lang}")
+            expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+            self.draft.fill(DRAFT)
+            self.page.locator("#btn-studio-encode").click()
+            expect(self.rows).to_have_count(5)
+
+            # Initial active row button exposes aria-current="true" exclusively.
+            active_buttons = self.studio.locator('#rows button[aria-current="true"]')
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("◆ Seed")
+            expect(self.rows.filter(has_text="Near").locator("button")).not_to_have_attribute("aria-current", re.compile(".+"))
+
+            # Clicking another row moves aria-current="true" exclusively without moving the reference marker.
+            self.rows.filter(has_text="Near").locator("button").click()
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("Near")
+            expect(self.rows.filter(has_text="Seed").locator("button")).to_have_text("◆ Seed")
+            expect(self.rows.filter(has_text="Seed").locator("button")).not_to_have_attribute("aria-current", re.compile(".+"))
+
+            # Filtering out the active row falls back to the first visible row; empty filter leaves none.
+            self.studio.locator("#find").fill("Ring")
+            expect(self.rows).to_have_count(1)
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("Ring")
+
+            self.studio.locator("#find").fill("NoSuchMolecule")
+            expect(self.rows).to_have_count(0)
+            expect(active_buttons).to_have_count(0)
+
+            self.studio.locator("#find").clear()
+            expect(self.rows).to_have_count(5)
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("◆ Seed")
+
+            # Invalid molecule exposes a single localized SMILES copy button.
+            self.rows.filter(has_text="Broken").locator("button").click()
+            expect(active_buttons).to_have_text("Broken")
+            expect(self.studio.locator("#strings button")).to_have_count(1)
+            expect(self.studio.locator("#strings").get_by_role("button", name=expected_invalid_name, exact=True)).to_have_count(1)
+
+            # Add a catalog hit so Source is also rendered alongside SMILES, WaveLens, InChIKey, InChI, and Murcko scaffold.
+            self.studio.locator("#catalog").click()
+            self.studio.locator("#provider").select_option("chembl")
+            self.studio.locator("#keyword").fill("CHEMBL25")
+            self.studio.locator("#lookup-form button").click()
+            self.studio.locator("#hits button").click()
+            expect(self.rows).to_have_count(6)
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("Aspirin")
+
+            copy_buttons = self.studio.locator("#strings button")
+            expect(copy_buttons).to_have_count(len(expected_valid_names))
+            actual_labels = copy_buttons.evaluate_all("els => els.map(el => el.getAttribute('aria-label'))")
+            self.assertEqual(actual_labels, expected_valid_names)
+            self.assertEqual(len(set(actual_labels)), len(expected_valid_names))
+            for name in expected_valid_names:
+                expect(self.studio.locator("#strings").get_by_role("button", name=name, exact=True)).to_have_count(1)
+
+        verify_locale(
+            "en",
+            [
+                "Copy SMILES",
+                "Copy WaveLens",
+                "Copy InChIKey",
+                "Copy InChI",
+                "Copy Murcko scaffold",
+                "Copy Source",
+            ],
+            "Copy SMILES",
+        )
+        verify_locale(
+            "zh",
+            [
+                "复制 SMILES",
+                "复制 WaveLens",
+                "复制 InChIKey",
+                "复制 InChI",
+                "复制 Murcko 骨架",
+                "复制 数据来源",
+            ],
+            "复制 SMILES",
+        )
+
