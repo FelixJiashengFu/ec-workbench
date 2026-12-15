@@ -55,7 +55,7 @@
           <span data-en="Click to inspect · drag to select · Shift+drag to add · Alt+drag to remove">点选查看 · 拖动框选 · Shift 拖动加选 · Alt 拖动减选</span>
         </div>
         <form id="search">
-          <input class="field" id="find" aria-label="名称 / SMILES / InChIKey" placeholder="名称 / SMILES / InChIKey" data-ph="Name / SMILES / InChIKey">
+          <input class="field" id="find" aria-label="名称 / SMILES / InChIKey" data-aria-en="Name / SMILES / InChIKey" placeholder="名称 / SMILES / InChIKey" data-ph="Name / SMILES / InChIKey">
           <input class="field" id="smarts" aria-label="SMARTS" placeholder="SMARTS，例如 c1ccccc1" data-ph="SMARTS, e.g. c1ccccc1" maxlength="256" spellcheck="false">
           <button type="submit" data-en="Match">匹配子结构</button>
         </form>
@@ -72,7 +72,7 @@
           <table>
             <caption class="sr-only" data-en="Molecules. Click a column heading to sort.">分子列表。点击列名排序。</caption>
             <thead><tr>
-              <th><input type="checkbox" id="all" aria-label="选择全部可见分子 / Select visible"></th>
+              <th><input type="checkbox" id="all" aria-label="选择全部可见分子" data-aria-en="Select visible"></th>
               <th><button data-sort="name" data-en="Molecule">分子</button></th>
               <th><button data-sort="similarity">Tanimoto</button></th>
               <th class="zcol"><button data-sort="cosine">ZAO cos</button></th>
@@ -113,9 +113,9 @@
       <button id="none" data-en="Deselect">取消勾选</button>
       <button id="quantum-batch" data-en="Batch single points">批量量化计算</button>
       <div class="tools right">
-        <select id="format" aria-label="导出格式 / Export format"><option>CSV</option><option>SDF</option><option>SMI</option><option>JSON</option></select>
+        <select id="format" aria-label="导出格式" data-aria-en="Export format"><option>CSV</option><option>SDF</option><option>SMI</option><option>JSON</option></select>
         <button id="download" data-en="Export">导出</button>
-        <select id="target" aria-label="追加目标 / Append to">
+        <select id="target" aria-label="追加目标" data-aria-en="Append to">
           <option value="encode" data-en="Encode">分子编码</option>
           <option value="pred" data-en="Predict">性质预测</option>
           <option value="scaffold" data-en="Scaffold split">骨架划分</option>
@@ -138,8 +138,8 @@
     <section id="source-catalog">
       <p data-en="Only the typed query goes to the selected database when you click Search. No automatic submission of your molecule list.">点击查询时，仅向所选数据库发送下方关键词。工作室不会自动发送分子列表。</p>
       <form class="tools" id="lookup-form">
-        <select id="provider" aria-label="Database"><option value="pubchem">PubChem</option><option value="chembl">ChEMBL</option></select>
-        <input class="field" aria-label="Compound name or ID" id="keyword" placeholder="aspirin / 2244 / CHEMBL25" maxlength="100" required>
+        <select id="provider" aria-label="数据库" data-aria-en="Database"><option value="pubchem">PubChem</option><option value="chembl">ChEMBL</option></select>
+        <input class="field" aria-label="化合物名称或编号" data-aria-en="Compound name or ID" id="keyword" placeholder="aspirin / 2244 / CHEMBL25" maxlength="100" required>
         <button class="btn btn-primary" data-en="Search">查询</button>
       </form>
       <div id="hits"></div>
@@ -151,7 +151,7 @@
       <label><span data-en="Search reference molecule">搜索参照分子</span>
         <input class="field" id="library-filter" type="search" placeholder="名称或 #行号，例如 Aspirin / #12" data-ph="Name or #row, e.g. Aspirin / #12" autocomplete="off">
       </label>
-      <div id="library-molecules" class="library-picker-list" role="listbox" aria-label="参照分子 / Reference molecule"></div>
+      <div id="library-molecules" class="library-picker-list" role="listbox" aria-label="参照分子" data-aria-en="Reference molecule"></div>
       <div id="library-pager" class="library-pager">
         <span id="library-page-info"></span>
         <div class="tools">
