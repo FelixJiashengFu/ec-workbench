@@ -5235,8 +5235,8 @@
         setControlBusy(btn, false);
         state.lastEncodeStatus = "done";
         renderEncodeResults(res);
-        if (state.workflowChain && state.workflowChain.waitingForSlot === "encode") {
-          handleEncodeChainDone(res);
+        if (isChainBoundToJob("encode", jobId)) {
+          handleEncodeChainDone(res, jobId);
         } else {
           showToast(t("encode.toast_done", { valid: res.valid_count, total: res.total_count }));
         }
@@ -5245,7 +5245,7 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastEncodeStatus = cancelled ? "cancelled" : "error";
-        if (state.workflowChain && state.workflowChain.waitingForSlot === "encode") {
+        if (isChainBoundToJob("encode", jobId)) {
           clearWorkflowChain();
         }
         showToast(errMsg, cancelled ? "info" : "error");
@@ -5255,18 +5255,28 @@
 
   $("btn-cancel-encode").addEventListener("click", () => cancelJob(activeJobIds.encode, $("btn-cancel-encode")));
 
-  $("btn-run-encode").addEventListener("click", async () => {
+  async function submitEncodeJob({ fromChain = false, chainId = null } = {}) {
+    if (fromChain && !isChainActive(chainId)) return null;
+    if (isSlotBusy("encode")) {
+      if (fromChain) {
+        showToast(t("chain.slot_busy", { slot: chainStepLabel("encode") }), "error");
+      }
+      return null;
+    }
     const { smiles, names } = parseSmilesLines($("encode-smiles-input").value);
     if (!smiles.length) {
       setFieldError($("encode-smiles-input"), t("encode.toast_no_smiles"), {
         i18nKey: "encode.toast_no_smiles",
       });
-      return;
+      return null;
     }
     clearFieldError($("encode-smiles-input"));
 
     const btn = $("btn-run-encode");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    if (fromChain && isChainActive(chainId)) {
+      state.workflowChain.pendingSubmission = true;
+    }
     state.lastEncodeStatus = "queued";
     $("encode-progress-card").classList.remove("hidden");
     $("encode-results").classList.add("hidden");
@@ -5289,19 +5299,34 @@
         }),
       });
       refreshQueue();
+      if (fromChain) {
+        if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "encode") {
+          state.workflowChain.activeJobId = job_id;
+          state.workflowChain.pendingSubmission = false;
+          attachEncodeJob(job_id);
+          return job_id;
+        }
+        attachEncodeJob(job_id);
+        cancelJob(job_id);
+        return null;
+      }
       attachEncodeJob(job_id);
+      return job_id;
     } catch (err) {
       setControlBusy(btn, false);
       state.lastEncodeStatus = "error";
       applyJobBadge($("encode-status-badge"), "error", 0);
       $("encode-progress-meta").classList.add("hidden");
       $("encode-log-box").textContent = t("common.submit_failed", { msg: err.message });
-      if (state.workflowChain && state.workflowChain.waitingForSlot === "encode") {
+      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "encode") {
         clearWorkflowChain();
       }
       showToast(err.message, "error");
+      return null;
     }
-  });
+  }
+
+  $("btn-run-encode").addEventListener("click", () => submitEncodeJob());
 
   function getVisibleEncodeRows() {
     const rows = state.lastEncodeResult?.rows || [];
@@ -6190,6 +6215,143 @@
   $("btn-apply-predict-lib-rec")?.addEventListener("click", () => applyLibrarySuggestion("predict"));
   $("btn-dismiss-predict-lib-rec")?.addEventListener("click", () => dismissLibrarySuggestion("predict"));
 
+  const CLIENT_IMBALANCE_RATIO_THRESHOLD = 0.35;
+
+  function inferClientTargetProfile(values, column = "") {
+    const cleaned = [];
+    for (let i = 0; i < (values || []).length; i++) {
+      const v = values[i];
+      if (v === undefined || v === null) continue;
+      const s = String(v).trim();
+      if (!s) continue;
+      const lower = s.toLowerCase();
+      if (lower === "nan" || lower === "none" || lower === "null" || lower === "na") continue;
+      cleaned.push(s);
+    }
+    const n = cleaned.length;
+    if (n === 0) {
+      return {
+        column,
+        inferred_task: "regression",
+        unique_count: 0,
+        non_empty_count: 0,
+        is_binary: false,
+        class_balance_ratio: null,
+        imbalanced: false,
+        recommended_scoring: "r2",
+      };
+    }
+
+    const counts = new Map();
+    for (let i = 0; i < n; i++) {
+      const s = cleaned[i];
+      counts.set(s, (counts.get(s) || 0) + 1);
+    }
+    const uniqueCount = counts.size;
+
+    const parsedUnique = [];
+    let allNumeric = true;
+    for (const s of counts.keys()) {
+      const val = Number(s);
+      if (!Number.isFinite(val)) {
+        allNumeric = false;
+        break;
+      }
+      parsedUnique.push(val);
+    }
+
+    let inferredTask = "regression";
+    const allIntegers = allNumeric && parsedUnique.every((v) => Number.isInteger(v));
+    if (!allNumeric) {
+      inferredTask = "classification";
+    } else if (uniqueCount <= 2 && (allIntegers || n > uniqueCount)) {
+      inferredTask = "classification";
+    } else if (uniqueCount <= 10 && n >= 20 && uniqueCount / n <= 0.2 && allIntegers) {
+      inferredTask = "classification";
+    }
+
+    if (inferredTask === "regression") {
+      return {
+        column,
+        inferred_task: "regression",
+        unique_count: uniqueCount,
+        non_empty_count: n,
+        is_binary: false,
+        class_balance_ratio: null,
+        imbalanced: false,
+        recommended_scoring: "r2",
+      };
+    }
+
+    const isBinary = uniqueCount === 2;
+    let balanceRatio = null;
+    let imbalanced = false;
+    if (uniqueCount >= 2) {
+      let minCount = Infinity;
+      let maxCount = 0;
+      counts.forEach((cnt) => {
+        if (cnt < minCount) minCount = cnt;
+        if (cnt > maxCount) maxCount = cnt;
+      });
+      balanceRatio = maxCount > 0 ? Math.round((minCount / maxCount) * 10000) / 10000 : null;
+      imbalanced = Boolean(balanceRatio !== null && balanceRatio < CLIENT_IMBALANCE_RATIO_THRESHOLD);
+    }
+    const recommendedScoring = isBinary
+      ? imbalanced
+        ? "average_precision"
+        : "roc_auc"
+      : "f1_macro";
+
+    return {
+      column,
+      inferred_task: "classification",
+      unique_count: uniqueCount,
+      non_empty_count: n,
+      is_binary: isBinary,
+      class_balance_ratio: balanceRatio,
+      imbalanced,
+      recommended_scoring: recommendedScoring,
+    };
+  }
+
+  function applyInferredTrainTargetProfile(profile, { notifyScoring = false, reformatDataset = true } = {}) {
+    if (!profile || !profile.non_empty_count || !profile.inferred_task) return;
+    if (state.dirtyFields.train.has("tr-task-type")) return;
+    const taskEl = $("tr-task-type");
+    if (!taskEl) return;
+    const targetTask = profile.inferred_task === "classification" ? "classification" : "regression";
+    const changed = taskEl.value !== targetTask;
+    taskEl.value = targetTask;
+    const autodetectEl = $("tr-task-autodetect");
+    if (autodetectEl) {
+      autodetectEl.classList.toggle("hidden", targetTask !== "classification");
+    }
+    syncTrainScoringOptions({ notify: notifyScoring, persist: false });
+    if (changed && reformatDataset) {
+      if (state.trainCsvData) {
+        rebuildTrainDataset({ autoDetectTask: false, notify: false });
+      } else if (state.trainDataset && Array.isArray(state.trainDataset.y)) {
+        if (targetTask === "classification") {
+          state.trainDataset.y = state.trainDataset.y.map((v) => String(v).trim());
+        } else {
+          const nextSmiles = [];
+          const nextY = [];
+          const nextNames = [];
+          for (let i = 0; i < state.trainDataset.smiles.length; i++) {
+            const num = Number(String(state.trainDataset.y[i]).trim());
+            if (!Number.isFinite(num)) continue;
+            nextSmiles.push(state.trainDataset.smiles[i]);
+            nextY.push(num);
+            nextNames.push(state.trainDataset.names[i]);
+          }
+          state.trainDataset = { smiles: nextSmiles, y: nextY, names: nextNames };
+        }
+        saveWorkbenchState();
+        saveTrainDatasetSnapshot();
+      }
+    }
+  }
+
   async function runTrainPreflight(smiles, y, names) {
     state.trainPreflight = null;
     state.trainPreflightError = null;
@@ -6215,8 +6377,9 @@
       if (outcome.stale) return;
       const res = outcome.result;
       state.trainPreflight = res;
-      if (!state.trainTargetProfile && res.target_profile) {
+      if (res.target_profile) {
         state.trainTargetProfile = res.target_profile;
+        applyInferredTrainTargetProfile(res.target_profile, { notifyScoring: false, reformatDataset: true });
       }
       state.trainPreflightLoading = false;
       renderTrainRecommendations();
@@ -6424,13 +6587,20 @@
         setControlBusy(btn, false);
         state.lastTrainStatus = "done";
         renderTrainResults(res);
-        refreshSystem(false, { preferredModelName: res.model_name });
-        showToast(t("train.toast_saved", { name: res.model_name }));
+        if (isChainBoundToJob("train", jobId)) {
+          handleTrainChainDone(res, jobId);
+        } else {
+          refreshSystem(false, { preferredModelName: res.model_name });
+          showToast(t("train.toast_saved", { name: res.model_name }));
+        }
       },
       onError: (errMsg, info) => {
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastTrainStatus = cancelled ? "cancelled" : "error";
+        if (isChainBoundToJob("train", jobId)) {
+          clearWorkflowChain();
+        }
         showToast(errMsg, cancelled ? "info" : "error");
       },
     });
@@ -6438,7 +6608,14 @@
 
   $("btn-cancel-train").addEventListener("click", () => cancelJob(activeJobIds.train, $("btn-cancel-train")));
 
-  $("btn-run-train").addEventListener("click", async () => {
+  async function submitTrainJob({ fromChain = false, chainId = null } = {}) {
+    if (fromChain && !isChainActive(chainId)) return null;
+    if (isSlotBusy("train")) {
+      if (fromChain) {
+        showToast(t("chain.slot_busy", { slot: chainStepLabel("train") }), "error");
+      }
+      return null;
+    }
     if (!state.trainDataset || !state.trainDataset.smiles.length) {
       const fileInput = $("train-file-input");
       setFieldError(fileInput, t("train.toast_need_data"), {
@@ -6447,11 +6624,14 @@
         visualTarget: document.querySelector('label[for="train-file-input"]'),
         statusTarget: $("train-dataset-status"),
       });
-      return;
+      return null;
     }
     clearFieldError($("train-file-input"));
     const btn = $("btn-run-train");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    if (fromChain && isChainActive(chainId)) {
+      state.workflowChain.pendingSubmission = true;
+    }
     state.lastTrainStatus = "queued";
     $("train-progress-wrap").classList.remove("hidden");
     $("train-results").classList.add("hidden");
@@ -6483,16 +6663,34 @@
         }),
       });
       refreshQueue();
+      if (fromChain) {
+        if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "train") {
+          state.workflowChain.activeJobId = job_id;
+          state.workflowChain.pendingSubmission = false;
+          attachTrainJob(job_id);
+          return job_id;
+        }
+        attachTrainJob(job_id);
+        cancelJob(job_id);
+        return null;
+      }
       attachTrainJob(job_id);
+      return job_id;
     } catch (err) {
       setControlBusy(btn, false);
       state.lastTrainStatus = "error";
       applyJobBadge($("train-status-badge"), "error", 0);
       $("train-progress-meta").classList.add("hidden");
       $("train-log-box").textContent = t("common.submit_failed", { msg: err.message });
+      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "train") {
+        clearWorkflowChain();
+      }
       showToast(err.message, "error");
+      return null;
     }
-  });
+  }
+
+  $("btn-run-train").addEventListener("click", () => submitTrainJob());
 
   function renderParityPlot(parity) {
     const wrap = $("parity-svg-wrap");
@@ -7109,6 +7307,9 @@
       onDone: (res) => {
         setControlBusy(btn, false);
         state.lastPredictStatus = "done";
+        if (isChainBoundToJob("predict", jobId)) {
+          clearWorkflowChain();
+        }
         renderPredictResults(res);
         showToast(t("predict.toast_done", { sec: res.elapsed_sec }));
       },
@@ -7116,6 +7317,9 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastPredictStatus = cancelled ? "cancelled" : "error";
+        if (isChainBoundToJob("predict", jobId)) {
+          clearWorkflowChain();
+        }
         showToast(errMsg, cancelled ? "info" : "error");
       },
     });
@@ -7134,15 +7338,21 @@
     schedulePredictPreflight(450);
   });
 
-  $("btn-run-predict").addEventListener("click", async () => {
+  async function submitPredictJob({ fromChain = false, chainId = null } = {}) {
+    if (fromChain && !isChainActive(chainId)) return null;
+    if (isSlotBusy("predict")) {
+      if (fromChain) {
+        showToast(t("chain.slot_busy_abort", { slot: chainStepLabel("predict") }), "error");
+      }
+      return null;
+    }
     const btn = $("btn-run-predict");
-    if (activePendingControls.has(btn)) return;
     const modelName = $("pred-model-select").value;
     if (!modelName) {
       setFieldError($("pred-model-select"), t("predict.toast_need_model"), {
         i18nKey: "predict.toast_need_model",
       });
-      return;
+      return null;
     }
     clearFieldError($("pred-model-select"));
     const rawText = $("pred-smiles-input").value;
@@ -7151,17 +7361,20 @@
       setFieldError($("pred-smiles-input"), t("predict.toast_need_smiles"), {
         i18nKey: "predict.toast_need_smiles",
       });
-      return;
+      return null;
     }
     clearFieldError($("pred-smiles-input"));
+    if (fromChain && isChainActive(chainId)) {
+      state.workflowChain.pendingSubmission = true;
+    }
     const sig = JSON.stringify({ modelName, smiles });
     let pf = state.predictPreflightSig === sig ? state.predictPreflight : null;
     if (!pf) {
       setControlBusy(btn, true, { busyKey: "pending.checking" });
       pf = await runPredictPreflight();
-      if ($("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) {
+      if ((fromChain && !isChainActive(chainId)) || $("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) {
         setControlBusy(btn, false);
-        return;
+        return null;
       }
       if (!pf) {
         setControlBusy(btn, false);
@@ -7170,7 +7383,7 @@
           renderPredictRecommendations();
           showToast(t("rec.preflight_error", { msg: state.predictPreflightError }), "error");
         }
-        return;
+        return null;
       }
     }
     if (Number(pf.evaluated_rows || 0) > 0 && Number(pf.eligible_count || 0) === 0) {
@@ -7178,7 +7391,13 @@
       state.dismissedRecs.predict = false;
       renderPredictRecommendations();
       showToast(t("rec.predict_all_ineligible"), "error");
-      return;
+      return null;
+    }
+    // The preflight owns this button's busy state. Only a reattached job
+    // can take the slot while we await the check.
+    if (activeJobIds.predict) {
+      if (fromChain) showToast(t("chain.slot_busy_abort", { slot: chainStepLabel("predict") }), "error");
+      return null;
     }
     const targetPayload = predictImporter.getTargetPayload(rawText);
     const reqBody = { model_name: modelName, smiles, names };
@@ -7201,16 +7420,34 @@
         body: JSON.stringify({ ...reqBody, library: predLibrary }),
       });
       refreshQueue();
+      if (fromChain) {
+        if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "predict") {
+          state.workflowChain.activeJobId = job_id;
+          state.workflowChain.pendingSubmission = false;
+          attachPredictJob(job_id);
+          return job_id;
+        }
+        attachPredictJob(job_id);
+        cancelJob(job_id);
+        return null;
+      }
       attachPredictJob(job_id);
+      return job_id;
     } catch (err) {
       setControlBusy(btn, false);
       state.lastPredictStatus = "error";
       applyJobBadge($("pred-status-badge"), "error", 0);
       $("pred-progress-meta").classList.add("hidden");
       $("pred-log-box").textContent = t("common.submit_failed", { msg: err.message });
+      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "predict") {
+        clearWorkflowChain();
+      }
       showToast(err.message, "error");
+      return null;
     }
-  });
+  }
+
+  $("btn-run-predict").addEventListener("click", () => submitPredictJob());
 
   const predictImporter = attachSmilesFileImport({
     fileInputId: "pred-file-input",
@@ -7535,6 +7772,25 @@
     return val !== undefined && val !== null && String(val).trim() !== "";
   }
 
+  function getScaffoldTrainHoldoutPartitions(res = state.lastScaffoldResult) {
+    const rows = res?.rows || [];
+    const trainRows = [];
+    const testRows = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || !r.smiles || !hasNonEmptyTarget(r.target)) continue;
+      const splitName = String(r.split || "").trim().toLowerCase();
+      if (splitName === "train") trainRows.push(r);
+      else if (splitName === "test") testRows.push(r);
+    }
+    return {
+      trainRows,
+      testRows,
+      targetCol: res?.target_col || "target",
+      ready: trainRows.length > 0 && testRows.length > 0,
+    };
+  }
+
   function updateScaffoldSelectionUi(visibleRows = null, { announce = true } = {}) {
     const rows = visibleRows || getVisibleScaffoldRows();
     let selCount = 0;
@@ -7573,6 +7829,25 @@
         trainBtn.removeAttribute("aria-disabled");
         trainBtn.removeAttribute("aria-describedby");
         trainBtn.removeAttribute("title");
+      }
+    }
+    const chainBtn = $("btn-scaffold-train-holdout");
+    const chainHint = $("scaffold-train-holdout-hint");
+    if (chainBtn) {
+      const partitions = getScaffoldTrainHoldoutPartitions();
+      const disabledReason = t("scaffold.train_holdout_disabled");
+      if (chainHint) {
+        chainHint.textContent = disabledReason;
+      }
+      chainBtn.disabled = false;
+      if (!partitions.ready) {
+        chainBtn.setAttribute("aria-disabled", "true");
+        if (chainHint) chainBtn.setAttribute("aria-describedby", "scaffold-train-holdout-hint");
+        chainBtn.title = disabledReason;
+      } else {
+        chainBtn.removeAttribute("aria-disabled");
+        chainBtn.removeAttribute("aria-describedby");
+        chainBtn.removeAttribute("title");
       }
     }
   }
@@ -7785,6 +8060,36 @@
     copySmilesList(selected.map((r) => r.smiles));
   });
 
+  async function runScaffoldTrainHoldoutChain() {
+    const partitions = getScaffoldTrainHoldoutPartitions();
+    if (!partitions.ready) {
+      showToast(t("scaffold.train_holdout_disabled"), "error");
+      return false;
+    }
+    return handoffToPanel("train", {
+      molecules: partitions.trainRows.map((r) => ({ name: r.name, smiles: r.smiles, target: r.target })),
+      targetCol: partitions.targetCol,
+      sourceLabel: `${t("nav.scaffold")} · Train`,
+      autoRun: true,
+      chain: [
+        {
+          target: "predict",
+          autoRun: true,
+          payload: {
+            molecules: partitions.testRows.map((r) => ({ name: r.name, smiles: r.smiles })),
+            targets: partitions.testRows.map((r) => r.target ?? ""),
+            targetCol: partitions.targetCol,
+          },
+        },
+      ],
+      toast: t("scaffold.toast_chain_train_holdout", {
+        train: partitions.trainRows.length,
+        test: partitions.testRows.length,
+      }),
+    });
+  }
+
+  $("btn-scaffold-train-holdout")?.addEventListener("click", () => runScaffoldTrainHoldoutChain());
   $("btn-scaffold-to-train").addEventListener("click", () => sendScaffoldTo("train"));
   $("btn-scaffold-to-predict").addEventListener("click", () => sendScaffoldTo("predict"));
   $("btn-scaffold-to-encode").addEventListener("click", () => sendScaffoldTo("encode"));
@@ -8661,9 +8966,47 @@
       .join("\n");
   }
 
+  const CHAIN_SLOT_BUTTON_IDS = {
+    encode: "btn-run-encode",
+    cluster: "btn-run-cluster",
+    train: "btn-run-train",
+    predict: "btn-run-predict",
+  };
+  let workflowChainSeq = 0;
+
+  function isSlotBusy(slot) {
+    if (!slot) return false;
+    if (activeJobIds[slot]) return true;
+    const btnId = CHAIN_SLOT_BUTTON_IDS[slot];
+    const btn = btnId ? $(btnId) : null;
+    if (!btn) return false;
+    return Boolean(
+      activePendingControls.has(btn) ||
+        btn.disabled ||
+        btn.classList.contains("is-busy") ||
+        btn.getAttribute("aria-busy") === "true"
+    );
+  }
+
+  function isChainActive(chainId) {
+    return Boolean(state.workflowChain && chainId && state.workflowChain.chainId === chainId);
+  }
+
+  function isChainBoundToJob(slot, jobId) {
+    return Boolean(
+      state.workflowChain &&
+        slot &&
+        jobId &&
+        state.workflowChain.waitingForSlot === slot &&
+        state.workflowChain.activeJobId === jobId
+    );
+  }
+
   function chainStepLabel(target) {
     if (target === "encode") return t("chain.step_encode");
     if (target === "cluster") return t("chain.step_cluster");
+    if (target === "train") return t("chain.step_train");
+    if (target === "predict") return t("chain.step_predict");
     return target;
   }
 
@@ -8703,16 +9046,32 @@
   }
 
   function startWorkflowChain(steps) {
+    const chainId = `chain_${++workflowChainSeq}`;
     state.workflowChain = {
+      chainId,
       steps,
       currentIndex: 0,
       waitingForSlot: steps[0]?.target || null,
+      activeJobId: null,
+      pendingSubmission: false,
     };
     renderWorkflowChainBanner();
+    return chainId;
   }
 
-  async function handleEncodeChainDone(res) {
-    if (!state.workflowChain || state.workflowChain.waitingForSlot !== "encode") return;
+  async function cancelWorkflowChain() {
+    const chain = state.workflowChain;
+    if (!chain) return;
+    const activeJobId = chain.activeJobId;
+    clearWorkflowChain({ notify: true });
+    if (activeJobId) {
+      await cancelJob(activeJobId);
+    }
+  }
+
+  async function handleEncodeChainDone(res, jobId) {
+    if (!isChainBoundToJob("encode", jobId)) return;
+    const chainId = state.workflowChain.chainId;
     const stem = (res?.output_npy_name || "").replace(/\.npy$/i, "");
     if (!stem || !res?.valid_count || res.valid_count <= 0) {
       clearWorkflowChain();
@@ -8725,8 +9084,15 @@
       clearWorkflowChain();
       return;
     }
+    if (isSlotBusy(nextStep.target)) {
+      clearWorkflowChain();
+      showToast(t("chain.slot_busy_abort", { slot: chainStepLabel(nextStep.target) }), "error");
+      return;
+    }
     state.workflowChain.currentIndex = nextIndex;
     state.workflowChain.waitingForSlot = nextStep.target;
+    state.workflowChain.activeJobId = null;
+    state.workflowChain.pendingSubmission = false;
     renderWorkflowChainBanner();
     if (nextStep.target === "cluster") {
       const kInput = $("cluster-k");
@@ -8737,15 +9103,63 @@
         library: stem,
         autoRun: Boolean(nextStep.autoRun),
         fromChain: true,
+        chainId,
         toast: t("chain.toast_handing_off", { stem }),
       });
-      if (!ok) {
+      if (!ok && isChainActive(chainId)) {
         clearWorkflowChain();
       }
     }
   }
 
-  $("btn-cancel-chain")?.addEventListener("click", () => clearWorkflowChain({ notify: true }));
+  async function handleTrainChainDone(res, jobId) {
+    if (!isChainBoundToJob("train", jobId)) return;
+    const chainId = state.workflowChain.chainId;
+    const modelName = res?.model_name;
+    if (!modelName) {
+      clearWorkflowChain();
+      showToast(t("chain.aborted_no_model"), "error");
+      return;
+    }
+    const nextIndex = state.workflowChain.currentIndex + 1;
+    const nextStep = state.workflowChain.steps[nextIndex];
+    if (!nextStep) {
+      await refreshSystem(false, { preferredModelName: modelName });
+      if (isChainActive(chainId)) clearWorkflowChain();
+      showToast(t("train.toast_saved", { name: modelName }));
+      return;
+    }
+    state.workflowChain.activeJobId = null;
+    state.workflowChain.pendingSubmission = true;
+    await refreshSystem(false, { preferredModelName: modelName });
+    if (!isChainActive(chainId)) return;
+    if (isSlotBusy(nextStep.target)) {
+      clearWorkflowChain();
+      showToast(t("chain.slot_busy_abort", { slot: chainStepLabel(nextStep.target) }), "error");
+      return;
+    }
+    state.workflowChain.currentIndex = nextIndex;
+    state.workflowChain.waitingForSlot = nextStep.target;
+    state.workflowChain.activeJobId = null;
+    state.workflowChain.pendingSubmission = false;
+    renderWorkflowChainBanner();
+    if (nextStep.target === "predict") {
+      const stepPayload = nextStep.payload || {};
+      const ok = await handoffToPanel("predict", {
+        ...stepPayload,
+        modelName,
+        autoRun: Boolean(nextStep.autoRun),
+        fromChain: true,
+        chainId,
+        toast: t("chain.toast_handing_off_predict", { name: modelName }),
+      });
+      if (!ok && isChainActive(chainId)) {
+        clearWorkflowChain();
+      }
+    }
+  }
+
+  $("btn-cancel-chain")?.addEventListener("click", () => cancelWorkflowChain());
 
   async function handoffToPanel(target, payload = {}) {
     const molecules = (payload.molecules || []).filter((m) => m && m.smiles);
@@ -8757,24 +9171,50 @@
         showToast(t("handoff.toast_empty"), "error");
         return false;
       }
+      const startingChain = Array.isArray(payload.chain) && payload.chain.length > 0;
+      if (startingChain && state.workflowChain) {
+        showToast(t("chain.already_active"), "error");
+        return false;
+      }
+      if ((startingChain || payload.autoRun || payload.fromChain) && isSlotBusy("encode")) {
+        showToast(t("chain.slot_busy", { slot: chainStepLabel("encode") }), "error");
+        return false;
+      }
       $("encode-smiles-input").value = lines;
       encodeImporter.reset();
       if (payload.prefix) $("enc-prefix").value = payload.prefix;
       activateTab("tab-btn-encode", { focusTarget: "panel" });
       runInspect();
-      if (Array.isArray(payload.chain) && payload.chain.length) {
-        startWorkflowChain([{ target: "encode", autoRun: Boolean(payload.autoRun) }, ...payload.chain]);
+      let chainId = payload.chainId || null;
+      if (startingChain) {
+        chainId = startWorkflowChain([{ target: "encode", autoRun: Boolean(payload.autoRun) }, ...payload.chain]);
       }
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_encode", { n: count }));
       }
       if (payload.autoRun) {
-        $("btn-run-encode").click();
+        const jobId = await submitEncodeJob({ fromChain: Boolean(startingChain || payload.fromChain), chainId });
+        if (!jobId) {
+          if (chainId && isChainActive(chainId)) clearWorkflowChain();
+          return false;
+        }
       }
       return true;
     }
 
     if (target === "predict") {
+      const startingChain = Array.isArray(payload.chain) && payload.chain.length > 0;
+      if (startingChain && state.workflowChain) {
+        showToast(t("chain.already_active"), "error");
+        return false;
+      }
+      if ((startingChain || payload.autoRun || payload.fromChain) && isSlotBusy("predict")) {
+        showToast(
+          t(payload.fromChain ? "chain.slot_busy_abort" : "chain.slot_busy", { slot: chainStepLabel("predict") }),
+          "error"
+        );
+        return false;
+      }
       if (lines.trim()) {
         $("pred-smiles-input").value = lines;
         predictImporter.reset();
@@ -8823,6 +9263,7 @@
           sel.value = payload.modelName;
         } else {
           await refreshSystem(false, { preferredModelName: payload.modelName });
+          if (payload.fromChain && !isChainActive(payload.chainId)) return false;
         }
         if (sel.value !== payload.modelName) {
           showToast(t("handoff.model_missing", { name: payload.modelName }), "error");
@@ -8837,6 +9278,10 @@
       if (payload.focusInput) {
         $("pred-smiles-input").focus();
       }
+      let chainId = payload.chainId || null;
+      if (startingChain) {
+        chainId = startWorkflowChain([{ target: "predict", autoRun: Boolean(payload.autoRun) }, ...payload.chain]);
+      }
       if (!payload.silent) {
         showToast(
           payload.toast ||
@@ -8844,6 +9289,13 @@
               ? t("handoff.toast_predict_model", { name: payload.modelName })
               : t("handoff.toast_predict", { n: count }))
         );
+      }
+      if (payload.autoRun) {
+        const jobId = await submitPredictJob({ fromChain: Boolean(startingChain || payload.fromChain), chainId });
+        if (!jobId) {
+          if (chainId && isChainActive(chainId)) clearWorkflowChain();
+          return false;
+        }
       }
       return true;
     }
@@ -8874,32 +9326,36 @@
         showToast(t("handoff.toast_train_no_targets"), "error");
         return false;
       }
-      let hasNonNumeric = false;
-      for (let i = 0; i < labeled.length; i++) {
-        if (!Number.isFinite(Number(String(labeled[i].target).trim()))) {
-          hasNonNumeric = true;
-          break;
-        }
+      const startingChain = Array.isArray(payload.chain) && payload.chain.length > 0;
+      if (startingChain && state.workflowChain) {
+        showToast(t("chain.already_active"), "error");
+        return false;
       }
+      if ((startingChain || payload.autoRun || payload.fromChain) && isSlotBusy("train")) {
+        showToast(t("chain.slot_busy", { slot: chainStepLabel("train") }), "error");
+        return false;
+      }
+      const tCol = payload.targetCol || "target";
+      const profile = inferClientTargetProfile(
+        labeled.map((m) => m.target),
+        tCol
+      );
+      state.dirtyFields.train.delete("tr-task-type");
       const autodetectEl = $("tr-task-autodetect");
-      if (hasNonNumeric) {
-        $("tr-task-type").value = "classification";
-        if (autodetectEl) autodetectEl.classList.remove("hidden");
-      } else {
-        $("tr-task-type").value = "regression";
-        if (autodetectEl) autodetectEl.classList.add("hidden");
+      $("tr-task-type").value = profile.inferred_task;
+      if (autodetectEl) {
+        autodetectEl.classList.toggle("hidden", profile.inferred_task !== "classification");
       }
-      syncTrainScoringOptions({ notify: true, persist: false });
+      syncTrainScoringOptions({ notify: !payload.autoRun, persist: false });
       const isReg = $("tr-task-type").value === "regression";
       const smiles = labeled.map((m) => m.smiles);
       const names = labeled.map((m, i) => m.name || `Mol_${i + 1}`);
       const y = labeled.map((m) => (isReg ? Number(String(m.target).trim()) : String(m.target).trim()));
-      const tCol = payload.targetCol || "target";
       const source = payload.sourceLabel || t("nav.scaffold");
 
       state.trainCsvData = null;
       state.trainCsvFileName = source;
-      state.trainTargetProfile = null;
+      state.trainTargetProfile = profile;
       state.trainPreflight = null;
       state.trainDataset = { smiles, y, names };
       $("train-csv-mapper")?.classList.add("hidden");
@@ -8909,8 +9365,19 @@
       saveTrainDatasetSnapshot();
       activateTab("tab-btn-train", { focusTarget: "panel" });
       runTrainPreflight(smiles, y, names);
+      let chainId = payload.chainId || null;
+      if (startingChain) {
+        chainId = startWorkflowChain([{ target: "train", autoRun: Boolean(payload.autoRun) }, ...payload.chain]);
+      }
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_train", { n: smiles.length }));
+      }
+      if (payload.autoRun) {
+        const jobId = await submitTrainJob({ fromChain: Boolean(startingChain || payload.fromChain), chainId });
+        if (!jobId) {
+          if (chainId && isChainActive(chainId)) clearWorkflowChain();
+          return false;
+        }
       }
       return true;
     }
@@ -8980,22 +9447,35 @@
     }
 
     if (target === "cluster") {
+      if ((payload.autoRun || payload.fromChain) && isSlotBusy("cluster")) {
+        showToast(
+          t(payload.fromChain ? "chain.slot_busy_abort" : "chain.slot_busy", { slot: chainStepLabel("cluster") }),
+          "error"
+        );
+        return false;
+      }
       const willLoadLibraries = Boolean(payload.library) || !state.libraries || !state.libraries.length;
       activateTab("tab-btn-cluster", { focusTarget: "panel", skipLazyLoad: willLoadLibraries });
       if (payload.library) {
         await loadLibraries(payload.library, { loadMolecules: false });
+        if (payload.fromChain && !isChainActive(payload.chainId)) return false;
         if ($("cluster-library").value !== payload.library) {
           showToast(t("handoff.library_missing", { name: payload.library }), "error");
           return false;
         }
       } else if (!state.libraries || !state.libraries.length) {
         await loadLibraries(undefined, { loadMolecules: false });
+        if (payload.fromChain && !isChainActive(payload.chainId)) return false;
       }
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_cluster_lib", { stem: payload.library || $("cluster-library").value || "" }));
       }
       if (payload.autoRun) {
-        $("btn-run-cluster").click();
+        const jobId = await submitClusterJob({ fromChain: Boolean(payload.fromChain), chainId: payload.chainId || null });
+        if (!jobId) {
+          if (payload.chainId && isChainActive(payload.chainId)) clearWorkflowChain();
+          return false;
+        }
       }
       return true;
     }
@@ -11206,7 +11686,7 @@
       onDone: (res) => {
         setControlBusy(btn, false);
         state.lastClusterStatus = "done";
-        if (state.workflowChain && state.workflowChain.waitingForSlot === "cluster") {
+        if (isChainBoundToJob("cluster", jobId)) {
           clearWorkflowChain();
         }
         renderClusterResults(res);
@@ -11216,7 +11696,7 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastClusterStatus = cancelled ? "cancelled" : "error";
-        if (state.workflowChain && state.workflowChain.waitingForSlot === "cluster") {
+        if (isChainBoundToJob("cluster", jobId)) {
           clearWorkflowChain();
         }
         showToast(msg, cancelled ? "info" : "error");
@@ -11226,17 +11706,27 @@
 
   $("btn-cancel-cluster").addEventListener("click", () => cancelJob(activeJobIds.cluster, $("btn-cancel-cluster")));
 
-  $("btn-run-cluster").addEventListener("click", async () => {
+  async function submitClusterJob({ fromChain = false, chainId = null } = {}) {
+    if (fromChain && !isChainActive(chainId)) return null;
+    if (isSlotBusy("cluster")) {
+      if (fromChain) {
+        showToast(t("chain.slot_busy_abort", { slot: chainStepLabel("cluster") }), "error");
+      }
+      return null;
+    }
     const library = $("cluster-library").value;
     if (!library) {
       setFieldError($("cluster-library"), t("cluster.toast_no_lib"), {
         i18nKey: "cluster.toast_no_lib",
       });
-      return;
+      return null;
     }
     clearFieldError($("cluster-library"));
     const btn = $("btn-run-cluster");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    if (fromChain && isChainActive(chainId)) {
+      state.workflowChain.pendingSubmission = true;
+    }
     state.lastClusterStatus = "queued";
     $("cluster-progress-card").classList.remove("hidden");
     applyJobBadge($("cluster-status-badge"), "queued", 0);
@@ -11254,17 +11744,32 @@
         }),
       });
       refreshQueue();
+      if (fromChain) {
+        if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "cluster") {
+          state.workflowChain.activeJobId = job_id;
+          state.workflowChain.pendingSubmission = false;
+          attachClusterJob(job_id);
+          return job_id;
+        }
+        attachClusterJob(job_id);
+        cancelJob(job_id);
+        return null;
+      }
       attachClusterJob(job_id);
+      return job_id;
     } catch (err) {
       setControlBusy(btn, false);
       state.lastClusterStatus = "error";
       $("cluster-progress-card").classList.add("hidden");
-      if (state.workflowChain && state.workflowChain.waitingForSlot === "cluster") {
+      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "cluster") {
         clearWorkflowChain();
       }
       showToast(err.message, "error");
+      return null;
     }
-  });
+  }
+
+  $("btn-run-cluster").addEventListener("click", () => submitClusterJob());
 
   // ---------------------------------------------------------------------------
   // Tab: Queue & history
@@ -13491,6 +13996,7 @@
         }
       }
       refreshBusyControlsOnLangChange();
+      renderWorkflowChainBanner();
       if (commandPalette.dialog?.open) {
         renderCommandPaletteList();
       }
