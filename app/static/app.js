@@ -6589,11 +6589,69 @@
   // training state and active jobs alive. Molecules never go into URLs.
   const studio = $("studio-shell");
   const studioFrame = $("studio-frame");
+  const studioEntryDialog = $("studio-entry-dialog");
   const studioPanels = ["encode", "pred", "scaffold"];
+  const STUDIO_BATCH_LIMIT = 200;
   let studioSource = null;
+  let studioFullMolecules = null;
+  let studioPendingEntry = null;
+  function uniformSampleMolecules(items, limit = STUDIO_BATCH_LIMIT) {
+    if (items.length <= limit) return items.slice();
+    const out = [];
+    const step = (items.length - 1) / (limit - 1);
+    for (let i = 0; i < limit; i++) out.push(items[Math.round(i * step)]);
+    return out;
+  }
+  function openStudioModal({ target, molecules, subset = null, fullMolecules = null }) {
+    studioFullMolecules = fullMolecules;
+    studioSource = { target, molecules, subset };
+    const params = new URLSearchParams({
+      lang: document.documentElement.dataset.lang,
+      theme: document.documentElement.dataset.theme,
+    });
+    studioFrame.src = "/static/studio.html?" + params;
+    studio.showModal();
+  }
+  function launchStudioEntry(mode) {
+    const pending = studioPendingEntry;
+    studioPendingEntry = null;
+    if (studioEntryDialog.open) studioEntryDialog.close();
+    if (!pending) return;
+    const { target, molecules: all } = pending;
+    const total = all.length;
+    if (mode === "slice") {
+      const chunk = all.slice(0, STUDIO_BATCH_LIMIT);
+      openStudioModal({
+        target,
+        molecules: chunk,
+        subset: { mode: "slice", offset: 0, limit: STUDIO_BATCH_LIMIT, total },
+        fullMolecules: all,
+      });
+    } else if (mode === "sample") {
+      const sampled = uniformSampleMolecules(all, STUDIO_BATCH_LIMIT);
+      openStudioModal({
+        target,
+        molecules: sampled,
+        subset: { mode: "sample", offset: 0, limit: sampled.length, total },
+        fullMolecules: all,
+      });
+    } else {
+      openStudioModal({
+        target,
+        molecules: [],
+        subset: { mode: "empty", offset: 0, limit: 0, total },
+        fullMolecules: all,
+      });
+    }
+  }
+  $("studio-entry-slice").addEventListener("click", () => launchStudioEntry("slice"));
+  $("studio-entry-sample").addEventListener("click", () => launchStudioEntry("sample"));
+  $("studio-entry-empty").addEventListener("click", () => launchStudioEntry("empty"));
+  $("studio-entry-cancel").addEventListener("click", () => studioEntryDialog.close());
+  studioEntryDialog.addEventListener("close", () => { studioPendingEntry = null; });
   function receiveStudio({ target, molecules }) {
     if (!studioPanels.includes(target) || !Array.isArray(molecules) || !molecules.length ||
-        molecules.length > 200 || !molecules.every(m => m && typeof m.name === "string" &&
+        molecules.length > STUDIO_BATCH_LIMIT || !molecules.every(m => m && typeof m.name === "string" &&
         typeof m.smiles === "string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles))) return;
     studio.close();
     appendReviewed(target, molecules);
@@ -6603,15 +6661,20 @@
   studioPanels.forEach(target => {
     $("btn-studio-" + target).addEventListener("click", () => {
       const { names, smiles } = parseSmilesLines($(target + "-smiles-input").value);
-      if (smiles.length > 200) return showToast(t("studio.limit"), "error");
-      studioSource = { target, molecules: smiles.map((value, i) => ({ name: names[i], smiles: value })) };
-      const params = new URLSearchParams({lang: document.documentElement.dataset.lang, theme: document.documentElement.dataset.theme});
-      studioFrame.src = "/static/studio.html?" + params;
-      studio.showModal();
+      const allMolecules = smiles.map((value, i) => ({ name: names[i], smiles: value }));
+      if (allMolecules.length > STUDIO_BATCH_LIMIT) {
+        studioPendingEntry = { target, molecules: allMolecules };
+        $("studio-entry-summary").textContent = t("studio.entry_summary", { n: allMolecules.length });
+        $("studio-entry-sample-desc").textContent = t("studio.entry_sample_desc", { n: allMolecules.length });
+        studioEntryDialog.showModal();
+        return;
+      }
+      openStudioModal({ target, molecules: allMolecules, subset: null, fullMolecules: null });
     });
   });
   studio.addEventListener("close", () => {
     studioSource = null;
+    studioFullMolecules = null;
     studioFrame.removeAttribute("src");
   });
   window.addEventListener("message", event => {
@@ -6619,6 +6682,16 @@
     const message = event.data;
     if (message?.kind === "studio-ready") {
       event.source.postMessage({kind: "studio-start", ...studioSource}, location.origin);
+    } else if (message?.kind === "studio-chunk") {
+      if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return;
+      const total = studioFullMolecules.length;
+      const limit = Math.max(1, Math.min(STUDIO_BATCH_LIMIT, Number(message.limit) || STUDIO_BATCH_LIMIT));
+      const requested = Number(message.offset);
+      if (!Number.isInteger(requested) || requested < 0 || requested >= total) return;
+      const chunk = studioFullMolecules.slice(requested, requested + limit);
+      const subset = { mode: "slice", offset: requested, limit, total };
+      studioSource = { ...studioSource, molecules: chunk, subset };
+      event.source.postMessage({ kind: "studio-batch", molecules: chunk, subset }, location.origin);
     } else if (message?.kind === "studio-close") studio.close();
     else if (message?.kind === "studio-import") receiveStudio(message);
   });

@@ -5,7 +5,7 @@ import re
 import shutil
 import unittest
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 try:
     from playwright.sync_api import Error, expect, sync_playwright
@@ -85,6 +85,12 @@ class StudioBrowserTests(unittest.TestCase):
         self.draws = []
         self.matches = []
         self.lookups = []
+        self.neighbors_calls = []
+        self.library_mol_calls = []
+        self.lookup_hits = [{
+            "source": "chembl", "id": "CHEMBL25", "name": "Aspirin", "inchikey": "",
+            "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://www.ebi.ac.uk/chembl/explore/compound/CHEMBL25",
+        }]
         self.wasm_requests = 0
         self.ocl_requests = 0
         self.draw_hook = None
@@ -152,10 +158,51 @@ class StudioBrowserTests(unittest.TestCase):
             return route.fulfill(json=match_fixture(payload))
         if path == "/api/studio/lookup":
             self.lookups.append((req.method, req.headers.get("x-zao-lookup"), req.post_data_json))
-            return route.fulfill(json={"molecules": [{
-                "source": "chembl", "id": "CHEMBL25", "name": "Aspirin", "inchikey": "",
-                "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://www.ebi.ac.uk/chembl/explore/compound/CHEMBL25",
-            }]})
+            return route.fulfill(json={"molecules": self.lookup_hits})
+        if path == "/api/libraries":
+            return route.fulfill(json={"libraries": [
+                {"stem": "demo_lib", "n_molecules": 60, "usable": True},
+                {"stem": "bad_lib", "n_molecules": 5, "usable": False},
+            ]})
+        if path == "/api/libraries/demo_lib/molecules":
+            qs = parse_qs(url.query)
+            q = qs.get("q", [""])[0].strip().lower()
+            offset = int(qs.get("offset", ["0"])[0])
+            limit = int(qs.get("limit", ["50"])[0])
+            self.library_mol_calls.append({"q": q, "offset": offset, "limit": limit})
+            all_rows = []
+            for i in range(60):
+                name = {1: "BrokenMol", 2: "Aspirin", 54: "Caffeine"}.get(i, f"LibMol_{i + 1}")
+                all_rows.append({"index": i, "name": name, "ok": i != 1})
+            filtered = [r for r in all_rows if not q or q in r["name"].lower() or q in f"#{r['index'] + 1}"]
+            page_rows = filtered[offset:offset + limit]
+            return route.fulfill(json={
+                "library": "demo_lib",
+                "molecules": page_rows,
+                "total": len(all_rows),
+                "filtered_total": len(filtered),
+                "offset": offset,
+                "limit": limit,
+                "has_more": offset + len(page_rows) < len(filtered),
+            })
+        if path == "/api/studio/neighbors":
+            qs = parse_qs(url.query)
+            lib = qs.get("library", [""])[0]
+            idx = int(qs.get("index", ["0"])[0])
+            limit = int(qs.get("limit", ["30"])[0])
+            self.neighbors_calls.append({"library": lib, "index": idx, "limit": limit})
+            if idx == 2:
+                mols = [
+                    {"index": 2, "name": "Aspirin", "smiles": "CCO", "cosine": 1.0},
+                    {"index": 54, "name": "Caffeine", "smiles": "CCN", "cosine": 0.88},
+                    {"index": 0, "name": "LibMol_1", "smiles": "c1ccccc1", "cosine": 0.42},
+                ]
+            else:
+                mols = [
+                    {"index": 54, "name": "Caffeine", "smiles": "CCN", "cosine": 1.0},
+                    {"index": 2, "name": "Aspirin", "smiles": "CCO", "cosine": 0.88},
+                ]
+            return route.fulfill(json={"library": lib, "valid_count": 59, "molecules": mols})
         if path in ("/api/presets", "/api/egmof/status"):
             return route.fulfill(json={})
         return route.fulfill(status=404, json={"detail": "Not mocked"})
@@ -293,3 +340,187 @@ class StudioBrowserTests(unittest.TestCase):
                 pass
         expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Ring · c1ccccc1")
         expect(self.studio.locator("#picture img")).to_have_attribute("src", re.compile(r"data-smiles%3D%22c1ccccc1%22"))
+
+    def test_large_batch_entry_chooser_slice_sample_and_empty(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        large = "\n".join(f"Mol_{i},CCO" for i in range(1, 251))
+        self.draft.fill(large)
+        self.page.locator("#btn-studio-encode").click()
+        dialog = self.page.locator("#studio-entry-dialog")
+        expect(dialog).to_be_visible()
+        expect(self.page.locator("#studio-entry-summary")).to_contain_text("250")
+
+        # 1) First 200 rows + chunk navigation to rows 201-250
+        self.page.locator("#studio-entry-slice").click()
+        expect(dialog).to_be_hidden()
+        expect(self.rows).to_have_count(200)
+        expect(self.studio.locator("#context")).to_contain_text("Rows 1–200 of 250")
+        expect(self.studio.locator("#chunk-prev")).to_be_disabled()
+        expect(self.studio.locator("#chunk-next")).to_be_enabled()
+        self.studio.locator("#chunk-next").click()
+        expect(self.rows).to_have_count(50)
+        expect(self.studio.locator("#context")).to_contain_text("Rows 201–250 of 250")
+        expect(self.rows.first).to_contain_text("Mol_201")
+        expect(self.rows.last).to_contain_text("Mol_250")
+        expect(self.studio.locator("#chunk-prev")).to_be_enabled()
+        expect(self.studio.locator("#chunk-next")).to_be_disabled()
+
+        # 2) Uniform 200-row sample
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.page.locator("#btn-studio-encode").click()
+        expect(dialog).to_be_visible()
+        self.page.locator("#studio-entry-sample").click()
+        expect(self.rows).to_have_count(200)
+        expect(self.studio.locator("#context")).to_contain_text("Uniform sample · 200 of 250 rows")
+        expect(self.rows.first).to_contain_text("Mol_1")
+        expect(self.rows.last).to_contain_text("Mol_250")
+
+        # 3) Empty canvas
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.page.locator("#btn-studio-encode").click()
+        expect(dialog).to_be_visible()
+        self.page.locator("#studio-entry-empty").click()
+        expect(self.rows).to_have_count(0)
+        expect(self.studio.locator("#context")).to_contain_text("Empty canvas")
+        expect(self.studio.locator("#context")).to_contain_text("250")
+
+    def test_library_picker_search_validity_pagination_and_reference_pivot(self):
+        self.page.on("dialog", lambda d: d.accept())
+        self.studio.locator("#library").click()
+        rows = self.studio.locator("#library-molecules .library-mol-row")
+        expect(rows).to_have_count(50)
+        broken = rows.filter(has_text="BrokenMol")
+        expect(broken).to_be_disabled()
+        expect(broken).to_contain_text("Invalid")
+        expect(self.studio.locator("#library-next")).to_be_enabled()
+
+        # Paginate to page 2
+        self.studio.locator("#library-next").click()
+        expect(rows).to_have_count(10)
+        expect(rows.filter(has_text="Caffeine")).to_have_count(1)
+        expect(self.studio.locator("#library-next")).to_be_disabled()
+        expect(self.studio.locator("#library-prev")).to_be_enabled()
+
+        # Filter by name and compare neighbors
+        self.studio.locator("#library-filter").fill("Aspirin")
+        self.studio.locator("#library-filter").press("Enter")
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text("#3")
+        expect(rows.first).to_contain_text("Aspirin")
+        expect(rows.first).to_contain_text("Valid")
+        rows.first.click()
+        self.studio.locator("#compare").click()
+
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(self.rows).to_have_count(3)
+        self.assertEqual(self.neighbors_calls[-1], {"library": "demo_lib", "index": 2, "limit": 30})
+        # Active reference row cannot be re-pivoted
+        expect(self.studio.locator("#reference")).to_be_disabled()
+
+        # Clicking a valid neighbor enables #reference and pivots via /api/studio/neighbors
+        self.rows.filter(has_text="Caffeine").click()
+        expect(self.studio.locator("#reference")).to_be_enabled()
+        self.studio.locator("#reference").click()
+        expect(self.rows).to_have_count(2)
+        self.assertEqual(self.neighbors_calls[-1], {"library": "demo_lib", "index": 54, "limit": 30})
+        expect(self.rows.first).to_contain_text("◆ Caffeine")
+
+    def test_catalog_multi_add_keeps_modal_open_and_preserves_filters_and_picked(self):
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+            {"source": "pubchem", "id": "3672", "name": "Ibuprofen", "inchikey": "",
+             "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/3672"},
+        ]
+        # Activate a filter and pick a row before opening catalog lookup
+        self.studio.locator("#unique").check()
+        self.rows.filter(has_text="Near").get_by_role("checkbox").check()
+        expect(self.studio.locator("#rows input:checked")).to_have_count(1)
+
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("analgesic")
+        self.studio.locator("#lookup-form button").click()
+        hits = self.studio.locator("#hits .hit")
+        expect(hits).to_have_count(3)
+
+        for idx, expected_count in enumerate((1, 2, 3)):
+            btn = hits.nth(idx).locator("button")
+            btn.click()
+            expect(self.studio.locator("#source")).to_be_visible()
+            expect(btn).to_have_text("Added")
+            expect(btn).to_be_disabled()
+            expect(self.studio.locator("#source-status")).to_contain_text(f"{expected_count} added")
+
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(self.rows.filter(has_text="Near").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Aspirin")).to_have_count(1)
+        expect(self.rows.filter(has_text="Caffeine")).to_have_count(1)
+        expect(self.rows.filter(has_text="Ibuprofen")).to_have_count(1)
+
+    def test_scatter_lasso_replace_shift_union_and_alt_subtract(self):
+        expect(self.studio.locator("#plot circle")).to_have_count(4)
+        coords = self.studio.locator("#plot svg").evaluate("""svg => {
+            const box = svg.getBoundingClientRect();
+            const map = {};
+            for (const c of svg.querySelectorAll('circle[data-index]')) {
+                const r = c.getBoundingClientRect();
+                map[c.dataset.index] = {x: r.left + r.width / 2, y: r.top + r.height / 2};
+            }
+            return {box: {left: box.left, top: box.top}, map};
+        }""")
+        frame_box = self.page.locator("#studio-frame").bounding_box()
+
+        def drag_around(pt, key=None):
+            x = frame_box["x"] + pt["x"]
+            y = frame_box["y"] + pt["y"]
+            if key:
+                self.page.keyboard.down(key)
+            self.page.mouse.move(x - 14, y - 14)
+            self.page.mouse.down()
+            self.page.mouse.move(x + 14, y + 14, steps=4)
+            self.page.mouse.up()
+            if key:
+                self.page.keyboard.up(key)
+
+        # Plain drag around Seed (index 0)
+        drag_around(coords["map"]["0"])
+        expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).not_to_be_checked()
+
+        # Shift+drag around Ring (index 3) adds Ring without clearing Seed
+        drag_around(coords["map"]["3"], key="Shift")
+        expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
+
+        # Alt+drag around Seed (index 0) removes Seed while keeping Ring
+        drag_around(coords["map"]["0"], key="Alt")
+        expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
+
+    def test_uncached_draw_shows_loading_indicator_until_resolved_or_aborted(self):
+        held = []
+
+        def hold_ccn(route, payload):
+            if payload["smiles"] == "CCN":
+                held.append((route, payload))
+                return
+            return route.fulfill(json=draw_fixture(payload))
+
+        self.draw_hook = hold_ccn
+        self.rows.filter(has_text="Near").click()
+        expect(self.studio.locator("#picture .picture-loading")).to_be_visible()
+        expect(self.studio.locator("#picture .picture-spinner")).to_be_visible()
+        expect(self.studio.locator("#picture")).to_have_attribute("aria-busy", "true")
+
+        route, payload = held.pop()
+        route.fulfill(json=draw_fixture(payload))
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
+        expect(self.studio.locator("#picture .picture-loading")).to_have_count(0)
+        expect(self.studio.locator("#picture")).to_have_attribute("aria-busy", "false")
