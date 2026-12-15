@@ -307,6 +307,7 @@
               <div class="inspect-header-meta">
                 <span class="muted-text" id="inspect-summary" role="status" aria-live="polite" data-i18n="encode.inspect_waiting">等待输入 SMILES…</span>
                 <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-clean-encode" data-i18n="encode.clean_ineligible_btn">移除不合格行</button>
+                <div id="encode-clean-undo-bar" class="clean-undo-bar clean-undo-bar-compact hidden" data-clean-undo-panel="encode"></div>
                 <span class="inline-loading hidden" id="inspect-loading" role="status" aria-live="polite">
                   <span class="btn-spinner" aria-hidden="true"></span>
                   <span data-i18n="encode.inspect_loading">校验中… · 正在更新最新输入</span>
@@ -490,6 +491,7 @@
                     <button type="button" class="btn btn-primary btn-sm" id="btn-clean-train-dataset" data-i18n="rec.clean_dedup_btn">一键清洗并去重</button>
                   </div>
                 </div>
+                <div id="train-clean-undo-bar" class="clean-undo-bar hidden" data-clean-undo-panel="train"></div>
                 <div id="train-lib-rec-bar" class="rec-library-bar hidden">
                   <span class="rec-library-summary" id="train-lib-rec-summary"></span>
                   <div class="rec-library-actions">
@@ -637,6 +639,7 @@
                   </div>
                 </div>
                 <ul class="rec-bullets" id="predict-rec-bullets"></ul>
+                <div id="predict-clean-undo-bar" class="clean-undo-bar hidden" data-clean-undo-panel="predict"></div>
                 <div id="predict-lib-rec-bar" class="rec-library-bar hidden">
                   <span class="rec-library-summary" id="predict-lib-rec-summary"></span>
                   <div class="rec-library-actions">
@@ -781,6 +784,7 @@
                 <button type="button" id="btn-studio-scaffold" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="studio-shell" data-i18n="studio.open">分子工作室</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-clean-scaffold" data-i18n="scaffold.clean_btn">清理无效 SMILES</button>
                 <span class="muted-text" id="scaffold-file-status"></span>
+                <div id="scaffold-clean-undo-bar" class="clean-undo-bar clean-undo-bar-compact hidden" data-clean-undo-panel="scaffold"></div>
               </div>
               <div class="toolbar-group">
                 <label for="scaf-type" data-i18n="scaffold.type_label">骨架定义</label>

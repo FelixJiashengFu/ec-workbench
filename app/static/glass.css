@@ -1242,6 +1242,22 @@ input[type="range"].slider::-moz-range-thumb {
   box-shadow: inset 0 1px 0 var(--glass-edge), var(--glass-shadow-lg);
 }
 
+.toast-dismiss-btn:focus-visible,
+.toast-action-btn:focus-visible,
+.clean-undo-bar button:focus-visible {
+  outline: 2px solid var(--focus-color);
+  outline-offset: 2px;
+}
+
+.clean-undo-bar {
+  border-radius: var(--radius-md);
+  box-shadow: inset 0 1px 0 var(--glass-edge);
+}
+
+.clean-undo-bar-compact {
+  border-radius: var(--radius-pill);
+}
+
 .callout {
   border-radius: var(--radius-md);
 }
@@ -3230,6 +3246,9 @@ input[type="range"].slider::-moz-range-thumb {
   .card,
   .metric-box,
   .toast,
+  .toast-action-btn,
+  .toast-dismiss-btn,
+  .clean-undo-bar,
   .shortcut-popover,
   .btn,
   .chip,

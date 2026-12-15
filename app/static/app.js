@@ -347,32 +347,178 @@
     });
   }
 
+  const toastState = {
+    timer: null,
+    remainingMs: 0,
+    startedAt: 0,
+    paused: false,
+    persistent: false,
+    hasAction: false,
+    interactionBound: false,
+    escBound: false,
+    previousFocusEl: null,
+  };
+
+  function hideToast({ restoreFocus = false } = {}) {
+    const el = $("global-toast");
+    if (!el) return;
+    clearTimeout(toastState.timer);
+    toastState.timer = null;
+    el._hideTimer = null;
+    const focusWasInside = Boolean(document.activeElement && el.contains(document.activeElement));
+    toastState.paused = false;
+    toastState.persistent = false;
+    toastState.hasAction = false;
+    toastState.remainingMs = 0;
+    toastState.startedAt = 0;
+    el.classList.add("hidden");
+    delete el.dataset.persistent;
+    if (restoreFocus && focusWasInside) {
+      const prev = toastState.previousFocusEl;
+      toastState.previousFocusEl = null;
+      if (prev && prev.isConnected && isElementVisibleForFocus(prev)) {
+        focusProgrammatic(prev);
+      } else {
+        focusProgrammatic($("main-content"));
+      }
+    } else if (!focusWasInside) {
+      toastState.previousFocusEl = null;
+    }
+  }
+
+  function startToastCountdown(ms) {
+    const el = $("global-toast");
+    if (!el || toastState.persistent) return;
+    clearTimeout(toastState.timer);
+    toastState.remainingMs = Math.max(0, ms);
+    toastState.startedAt = Date.now();
+    toastState.paused = false;
+    toastState.timer = setTimeout(() => hideToast(), toastState.remainingMs);
+    el._hideTimer = toastState.timer;
+  }
+
+  function pauseToastCountdown() {
+    const el = $("global-toast");
+    if (!el || el.classList.contains("hidden") || toastState.persistent || toastState.paused) return;
+    clearTimeout(toastState.timer);
+    toastState.timer = null;
+    el._hideTimer = null;
+    const elapsed = Date.now() - toastState.startedAt;
+    toastState.remainingMs = Math.max(1000, toastState.remainingMs - elapsed);
+    toastState.paused = true;
+  }
+
+  function resumeToastCountdown() {
+    const el = $("global-toast");
+    if (!el || el.classList.contains("hidden") || toastState.persistent || !toastState.paused) return;
+    if (el.matches(":hover") || el.contains(document.activeElement)) return;
+    startToastCountdown(toastState.remainingMs);
+  }
+
+  function ensureToastListeners() {
+    const el = $("global-toast");
+    if (el && !toastState.interactionBound) {
+      toastState.interactionBound = true;
+      el.addEventListener("mouseenter", pauseToastCountdown);
+      el.addEventListener("mouseleave", resumeToastCountdown);
+      el.addEventListener("focusin", pauseToastCountdown);
+      el.addEventListener("focusout", () => {
+        setTimeout(resumeToastCountdown, 0);
+      });
+    }
+    if (!toastState.escBound) {
+      toastState.escBound = true;
+      document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") return;
+        const toastEl = $("global-toast");
+        if (!toastEl || toastEl.classList.contains("hidden") || !toastState.persistent) return;
+        const focusInToast = Boolean(document.activeElement && toastEl.contains(document.activeElement));
+        if (!focusInToast && document.querySelector("dialog[open]")) return;
+        e.preventDefault();
+        hideToast({ restoreFocus: true });
+      });
+    }
+  }
+
+  function refreshToastOnLangChange() {
+    const el = $("global-toast");
+    if (!el || el.classList.contains("hidden")) return;
+    const dismissBtn = el.querySelector(".toast-dismiss-btn");
+    if (dismissBtn) {
+      dismissBtn.textContent = t("toast.dismiss");
+    }
+  }
+
   function showToast(msg, type = "success", options = null) {
     const el = $("global-toast");
+    if (!el) return;
+    ensureToastListeners();
+    clearTimeout(toastState.timer);
+    toastState.timer = null;
+    el._hideTimer = null;
+
+    if (document.activeElement && !el.contains(document.activeElement) && document.activeElement !== document.body) {
+      toastState.previousFocusEl = document.activeElement;
+    }
+
     el.innerHTML = "";
     const msgSpan = document.createElement("span");
     msgSpan.className = "toast-msg";
     msgSpan.textContent = msg;
     el.appendChild(msgSpan);
+
     const hasAction = Boolean(options && options.actionLabel && typeof options.onAction === "function");
     if (hasAction) {
+      const actionsWrap = document.createElement("div");
+      actionsWrap.className = "toast-actions";
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "toast-action-btn";
       btn.textContent = options.actionLabel;
       btn.addEventListener("click", () => {
-        clearTimeout(el._hideTimer);
-        el.classList.add("hidden");
+        hideToast();
         options.onAction();
       });
-      el.appendChild(btn);
+      actionsWrap.appendChild(btn);
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "toast-dismiss-btn";
+      dismissBtn.textContent = t("toast.dismiss");
+      dismissBtn.addEventListener("click", () => {
+        hideToast({ restoreFocus: true });
+      });
+      actionsWrap.appendChild(dismissBtn);
+
+      el.appendChild(actionsWrap);
     }
+
     el.className = `toast ${type}`;
     el.classList.remove("hidden");
-    clearTimeout(el._hideTimer);
-    const duration = Number.isFinite(options?.duration) ? options.duration : (hasAction ? 8000 : 5000);
-    el._hideTimer = setTimeout(() => el.classList.add("hidden"), duration);
-    if (type === "error") {
+    toastState.hasAction = hasAction;
+    if (hasAction) {
+      toastState.persistent = true;
+      toastState.paused = false;
+      toastState.remainingMs = 0;
+      el.dataset.persistent = "true";
+    } else {
+      toastState.persistent = false;
+      el.dataset.persistent = "false";
+      const duration = Number.isFinite(options?.duration) ? options.duration : 5000;
+      startToastCountdown(duration);
+      if (el.matches(":hover") || el.contains(document.activeElement)) {
+        pauseToastCountdown();
+      }
+    }
+
+    if (options?.announceMsg != null) {
+      if (type === "error") {
+        ZAO_ANNOUNCE.alert(options.announceMsg);
+      } else {
+        ZAO_ANNOUNCE.status(options.announceMsg);
+      }
+    } else if (type === "error") {
       ZAO_ANNOUNCE.alert(msg);
     } else {
       ZAO_ANNOUNCE.status(msg);
@@ -2319,7 +2465,7 @@
   ].join(", ");
 
   function isElementVisibleForFocus(el) {
-    if (!el || el.disabled || el.hidden) return false;
+    if (!el || !el.isConnected || el.disabled || el.hidden) return false;
     if (el.closest(".hidden, [hidden], [aria-hidden='true']")) return false;
     const style = window.getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden") return false;
@@ -2378,12 +2524,214 @@
     return Boolean(prevPanel && activeEl && prevPanel !== nextPanel && prevPanel.contains(activeEl));
   }
 
+  function captureFocusIntent(triggerEl, containerEl = null) {
+    const active = document.activeElement;
+    const hadFocus = Boolean(
+      triggerEl &&
+      active &&
+      (active === triggerEl || (typeof triggerEl.contains === "function" && triggerEl.contains(active)))
+    );
+    const container =
+      containerEl ||
+      (triggerEl && typeof triggerEl.closest === "function"
+        ? triggerEl.closest(".rec-card, .card, .tab-panel")
+        : null);
+    const focusablesBefore = container ? getVisibleFocusables(container) : [];
+    const triggerIndex = triggerEl ? focusablesBefore.indexOf(triggerEl) : -1;
+    return {
+      triggerEl: triggerEl || null,
+      container: container || null,
+      hadFocus,
+      triggerIndex: triggerIndex >= 0 ? triggerIndex : 0,
+      consumed: false,
+    };
+  }
+
+  function restoreFocusFromIntent(intent, opts = {}) {
+    if (!intent || intent.consumed) return false;
+    if (!intent.hadFocus && !opts.force) return false;
+
+    const active = document.activeElement;
+    const activeIsBody = !active || active === document.body || active === document.documentElement;
+    const activeIsTrigger = Boolean(
+      intent.triggerEl &&
+      active &&
+      (active === intent.triggerEl || (typeof intent.triggerEl.contains === "function" && intent.triggerEl.contains(active)))
+    );
+    const activeStillValid = !activeIsBody && !activeIsTrigger && isElementVisibleForFocus(active);
+    if (activeStillValid && !opts.force) {
+      intent.consumed = true;
+      return false;
+    }
+
+    intent.consumed = true;
+    const preferred = opts.preferredEl || null;
+    if (preferred && isElementVisibleForFocus(preferred)) {
+      return focusProgrammatic(preferred);
+    }
+    if (intent.triggerEl && isElementVisibleForFocus(intent.triggerEl)) {
+      return focusProgrammatic(intent.triggerEl);
+    }
+    const container = opts.container || intent.container;
+    const fallbackEl = opts.fallbackEl || container;
+    return restoreFocusAfterRemoval(container, intent.triggerIndex, fallbackEl);
+  }
+
   const ZaoFocus = {
     focusProgrammatic,
     restoreFocusAfterRemoval,
     guardPanelHide,
     getVisibleFocusables,
+    captureFocusIntent,
+    restoreFocusFromIntent,
   };
+
+  // ---------------------------------------------------------------------------
+  // Shared inline clean-undo bar across Train, Predict, Encode, and Scaffold
+  // ---------------------------------------------------------------------------
+  const pendingCleanFocusIntents = {
+    train: null,
+    predict: null,
+    encode: null,
+    scaffold: null,
+  };
+
+  const CLEAN_UNDO_PANELS = {
+    train: {
+      barId: "train-clean-undo-bar",
+      undoBtnId: "btn-undo-train-clean",
+      dismissBtnId: "btn-dismiss-train-clean-undo",
+      cleanBtnId: "btn-clean-train-dataset",
+      getContainer: () => $("train-rec-card") || $("panel-train"),
+      getFallback: () => $("train-rec-card") || $("panel-train"),
+      onUndo: () => undoTrainClean(),
+    },
+    predict: {
+      barId: "predict-clean-undo-bar",
+      undoBtnId: "btn-undo-predict-clean",
+      dismissBtnId: "btn-dismiss-predict-clean-undo",
+      cleanBtnId: "btn-exclude-pred-ineligible",
+      getContainer: () => $("predict-rec-card") || $("card-predict"),
+      getFallback: () => $("predict-rec-card") || $("pred-smiles-input") || $("card-predict"),
+      onUndo: () => undoPredictClean(),
+    },
+    encode: {
+      barId: "encode-clean-undo-bar",
+      undoBtnId: "btn-undo-encode-clean",
+      dismissBtnId: "btn-dismiss-encode-clean-undo",
+      cleanBtnId: "btn-clean-encode",
+      getContainer: () => $("encode-clean-undo-bar")?.closest(".card") || $("panel-encode"),
+      getFallback: () => $("encode-clean-undo-bar")?.closest(".card") || $("encode-smiles-input") || $("panel-encode"),
+      onUndo: () => undoEncodeClean(),
+    },
+    scaffold: {
+      barId: "scaffold-clean-undo-bar",
+      undoBtnId: "btn-undo-scaffold-clean",
+      dismissBtnId: "btn-dismiss-scaffold-clean-undo",
+      cleanBtnId: "btn-clean-scaffold",
+      getContainer: () => $("scaffold-clean-undo-bar")?.closest(".card-toolbar") || $("panel-scaffold"),
+      getFallback: () => $("btn-clean-scaffold") || $("scaffold-smiles-input") || $("panel-scaffold"),
+      onUndo: () => undoScaffoldClean(),
+    },
+  };
+
+  function hasCleanUndo(panel) {
+    return Boolean(state.cleanSnapshots && state.cleanSnapshots[panel]);
+  }
+
+  function getCleanUndoButton(panel) {
+    const cfg = CLEAN_UNDO_PANELS[panel];
+    return cfg ? $(cfg.undoBtnId) : null;
+  }
+
+  function renderCleanUndoBar(panel) {
+    const cfg = CLEAN_UNDO_PANELS[panel];
+    if (!cfg) return;
+    const bar = $(cfg.barId);
+    if (!bar) return;
+    const snap = state.cleanSnapshots[panel];
+    if (!snap) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+
+    const summaryText = snap.summaryKey
+      ? t(snap.summaryKey, snap.summaryVars || {})
+      : (snap.summaryText || t("clean.undo_bar_label"));
+
+    const focusedId =
+      document.activeElement && bar.contains(document.activeElement)
+        ? document.activeElement.id
+        : null;
+
+    bar.innerHTML = "";
+    const summaryEl = document.createElement("span");
+    summaryEl.className = "clean-undo-summary";
+    summaryEl.textContent = summaryText;
+
+    const actionsEl = document.createElement("div");
+    actionsEl.className = "clean-undo-actions";
+
+    const undoBtn = document.createElement("button");
+    undoBtn.type = "button";
+    undoBtn.id = cfg.undoBtnId;
+    undoBtn.className = "btn btn-primary btn-sm";
+    undoBtn.textContent = t("clean.undo");
+    undoBtn.addEventListener("click", () => {
+      const intent = captureFocusIntent(undoBtn, cfg.getContainer());
+      cfg.onUndo();
+      restoreFocusFromIntent(intent, {
+        preferredEl: $(cfg.cleanBtnId),
+        container: cfg.getContainer(),
+        fallbackEl: cfg.getFallback(),
+      });
+    });
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.id = cfg.dismissBtnId;
+    dismissBtn.className = "btn btn-secondary btn-sm";
+    dismissBtn.textContent = t("clean.dismiss");
+    dismissBtn.addEventListener("click", () => {
+      const intent = captureFocusIntent(dismissBtn, cfg.getContainer());
+      clearCleanUndo(panel);
+      restoreFocusFromIntent(intent, {
+        preferredEl: $(cfg.cleanBtnId),
+        container: cfg.getContainer(),
+        fallbackEl: cfg.getFallback(),
+      });
+    });
+
+    actionsEl.appendChild(undoBtn);
+    actionsEl.appendChild(dismissBtn);
+    bar.appendChild(summaryEl);
+    bar.appendChild(actionsEl);
+    bar.classList.remove("hidden");
+
+    if (focusedId) {
+      const restored = $(focusedId);
+      if (restored && bar.contains(restored)) {
+        focusProgrammatic(restored);
+      }
+    }
+  }
+
+  function clearCleanUndo(panel) {
+    if (!Object.prototype.hasOwnProperty.call(state.cleanSnapshots, panel)) return;
+    const hadSnap = Boolean(state.cleanSnapshots[panel]);
+    state.cleanSnapshots[panel] = null;
+    if (hadSnap || !$(CLEAN_UNDO_PANELS[panel]?.barId)?.classList.contains("hidden")) {
+      renderCleanUndoBar(panel);
+    }
+  }
+
+  function clearAllCleanUndos() {
+    Object.keys(state.cleanSnapshots).forEach((k) => {
+      state.cleanSnapshots[k] = null;
+      renderCleanUndoBar(k);
+    });
+  }
 
   function activateTab(tabBtnId, options = {}) {
     const btn = $(tabBtnId);
@@ -2956,7 +3304,7 @@
       });
     }
 
-    if (!bullets.length && !libRec) {
+    if (!bullets.length && !libRec && !hasCleanUndo("train")) {
       card.classList.add("hidden");
       return;
     }
@@ -2999,10 +3347,28 @@
         }
         cleanBtn.disabled = false;
         cleanBar.classList.remove("hidden");
+        renderCleanUndoBar("train");
       } else {
+        let hideIntent = pendingCleanFocusIntents.train;
+        if (!hideIntent || hideIntent.consumed) {
+          const syncIntent = ZaoFocus.captureFocusIntent(cleanBtn, card);
+          if (syncIntent.hadFocus) hideIntent = syncIntent;
+        }
         cleanBtn.disabled = true;
         cleanBar.classList.add("hidden");
+        renderCleanUndoBar("train");
+        if (hideIntent && !hideIntent.consumed) {
+          pendingCleanFocusIntents.train = null;
+          card.classList.remove("hidden");
+          ZaoFocus.restoreFocusFromIntent(hideIntent, {
+            preferredEl: getCleanUndoButton("train"),
+            container: card,
+            fallbackEl: card || $("panel-train"),
+          });
+        }
       }
+    } else {
+      renderCleanUndoBar("train");
     }
     const libBar = $("train-lib-rec-bar");
     const libSummary = $("train-lib-rec-summary");
@@ -3117,6 +3483,7 @@
     state.trainTargetProfile = snap.targetProfile;
     state.trainPreflight = snap.preflight;
     state.cleanSnapshots.train = null;
+    renderCleanUndoBar("train");
     renderTrainDatasetStatus();
     renderTrainRecommendations();
     saveWorkbenchState();
@@ -3129,6 +3496,8 @@
     btnCleanTrain.addEventListener("click", async () => {
       const ds = state.trainDataset;
       if (!ds || !ds.smiles || !ds.smiles.length) return;
+      const focusIntent = ZaoFocus.captureFocusIntent(btnCleanTrain, $("train-rec-card"));
+      pendingCleanFocusIntents.train = focusIntent;
       let shouldRerenderRecs = false;
       await runPendingAction(
         btnCleanTrain,
@@ -3162,6 +3531,11 @@
               ? res.ineligible_indices.length
               : Math.max(0, ds.smiles.length - (res.eligible_count ?? dedup.length));
             const dupCount = Math.max(0, ds.smiles.length - dedup.length - ineligibleCount);
+            const summaryVars = {
+              invalid: ineligibleCount,
+              dup: dupCount,
+              remain: dedup.length,
+            };
             state.cleanSnapshots.train = {
               dataset: {
                 smiles: ds.smiles.slice(),
@@ -3171,6 +3545,8 @@
               datasetInfo: state.lastTrainDatasetInfo ? { ...state.lastTrainDatasetInfo } : null,
               targetProfile: state.trainTargetProfile,
               preflight: state.trainPreflight,
+              summaryKey: "clean.train_done",
+              summaryVars,
             };
             state.trainDataset = {
               smiles: dedup.map((i) => ds.smiles[i]),
@@ -3214,20 +3590,13 @@
             }
             shouldRerenderRecs = true;
             renderTrainDatasetStatus();
+            renderCleanUndoBar("train");
             saveWorkbenchState();
             saveTrainDatasetSnapshot();
-            showToast(
-              t("clean.train_done", {
-                invalid: ineligibleCount,
-                dup: dupCount,
-                remain: state.trainDataset.smiles.length,
-              }),
-              "success",
-              {
-                actionLabel: t("clean.undo"),
-                onAction: undoTrainClean,
-              }
-            );
+            const doneMsg = t("clean.train_done", summaryVars);
+            showToast(doneMsg, "success", {
+              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+            });
           } catch (err) {
             showToast(err.message, "error");
           }
@@ -3236,6 +3605,14 @@
       );
       if (shouldRerenderRecs) {
         renderTrainRecommendations();
+      }
+      if (pendingCleanFocusIntents.train === focusIntent && !focusIntent.consumed) {
+        pendingCleanFocusIntents.train = null;
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: getCleanUndoButton("train"),
+          container: $("train-rec-card"),
+          fallbackEl: $("train-rec-card") || $("panel-train"),
+        });
       }
     });
   }
@@ -3340,7 +3717,7 @@
         : null;
     if (
       state.dismissedRecs.predict ||
-      (!pf && !libRec && !state.predictPreflightLoading && !state.predictPreflightError)
+      (!pf && !libRec && !state.predictPreflightLoading && !state.predictPreflightError && !hasCleanUndo("predict"))
     ) {
       card.classList.add("hidden");
       return;
@@ -3399,13 +3776,36 @@
       }
     }
 
-    if (!bullets.length && !libRec) {
+    if (!bullets.length && !libRec && !hasCleanUndo("predict")) {
       card.classList.add("hidden");
       return;
     }
     setRecBullets("predict-rec-bullets", bullets);
     if (excludeBtn) {
+      let hideIntent = null;
+      if (!showExclude) {
+        if (pendingCleanFocusIntents.predict && !pendingCleanFocusIntents.predict.consumed) {
+          hideIntent = pendingCleanFocusIntents.predict;
+        } else {
+          const syncIntent = ZaoFocus.captureFocusIntent(excludeBtn, card);
+          if (syncIntent.hadFocus) hideIntent = syncIntent;
+        }
+      }
       excludeBtn.classList.toggle("hidden", !showExclude);
+      renderCleanUndoBar("predict");
+      if (!showExclude && hideIntent && !hideIntent.consumed) {
+        if (pendingCleanFocusIntents.predict === hideIntent) {
+          pendingCleanFocusIntents.predict = null;
+        }
+        card.classList.remove("hidden");
+        ZaoFocus.restoreFocusFromIntent(hideIntent, {
+          preferredEl: getCleanUndoButton("predict"),
+          container: card,
+          fallbackEl: card || $("pred-smiles-input"),
+        });
+      }
+    } else {
+      renderCleanUndoBar("predict");
     }
     const libBar = $("predict-lib-rec-bar");
     const libSummary = $("predict-lib-rec-summary");
@@ -3508,18 +3908,31 @@
     savePredictHoldoutSnapshot();
     updatePredictLibraryMatch();
     state.cleanSnapshots.predict = null;
+    renderCleanUndoBar("predict");
     saveWorkbenchState();
-    schedulePredictPreflight(0);
+    if (snap.preflight) {
+      clearTimeout(state.predictPreflightTimer);
+      state.predictPreflightTimer = null;
+      state.predictPreflightSeq += 1;
+      state.predictPreflightLoading = false;
+      state.predictPreflightError = null;
+      state.predictPreflight = snap.preflight;
+      renderPredictRecommendations();
+    } else {
+      schedulePredictPreflight(0);
+    }
     showToast(t("clean.undo_done"), "info");
   }
 
   const btnExcludePredEl = $("btn-exclude-pred-ineligible");
   if (btnExcludePredEl) {
-    btnExcludePredEl.addEventListener("click", () => {
+    btnExcludePredEl.addEventListener("click", async () => {
       const rawText = $("pred-smiles-input").value;
       const { smiles, names } = parseSmilesLines(rawText);
       if (!smiles.length) return;
-      return runPendingAction(
+      const focusIntent = ZaoFocus.captureFocusIntent(btnExcludePredEl, $("predict-rec-card"));
+      pendingCleanFocusIntents.predict = focusIntent;
+      await runPendingAction(
         btnExcludePredEl,
         async () => {
           try {
@@ -3546,26 +3959,39 @@
               showToast(t("clean.toast_none_eligible"), "info");
               return;
             }
+            const prevPreflight = state.predictPreflight;
             if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) return;
+            const summaryVars = {
+              removed: ineligible.length,
+              remain: smiles.length - ineligible.length,
+            };
+            state.cleanSnapshots.predict.summaryKey = "rec.predict_excluded_toast";
+            state.cleanSnapshots.predict.summaryVars = summaryVars;
+            state.cleanSnapshots.predict.preflight = prevPreflight;
             renderPredictHoldoutBadge();
             savePredictHoldoutSnapshot();
             updatePredictLibraryMatch();
+            renderCleanUndoBar("predict");
             saveWorkbenchState();
             schedulePredictPreflight(0);
-            showToast(
-              t("rec.predict_excluded_toast", {
-                removed: ineligible.length,
-                remain: smiles.length - ineligible.length,
-              }),
-              "success",
-              { actionLabel: t("clean.undo"), onAction: undoPredictClean }
-            );
+            const doneMsg = t("rec.predict_excluded_toast", summaryVars);
+            showToast(doneMsg, "success", {
+              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+            });
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
+      if (pendingCleanFocusIntents.predict === focusIntent && !focusIntent.consumed) {
+        pendingCleanFocusIntents.predict = null;
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: getCleanUndoButton("predict"),
+          container: $("predict-rec-card"),
+          fallbackEl: $("predict-rec-card") || $("pred-smiles-input"),
+        });
+      }
     });
   }
 
@@ -4301,9 +4727,7 @@
     state.scaffoldPreflightError = null;
     state.scaffoldPreflightSeq += 1;
     state.searchQueryValidation = null;
-    Object.keys(state.cleanSnapshots).forEach((k) => {
-      state.cleanSnapshots[k] = null;
-    });
+    clearAllCleanUndos();
     Object.keys(state.dismissedRecs).forEach((k) => {
       state.dismissedRecs[k] = false;
     });
@@ -4748,7 +5172,27 @@
     const cleanEncodeBtn = $("btn-clean-encode");
     if (cleanEncodeBtn) {
       const hasIneligible = res.items.some((x) => !x.eligible) || res.total_received > res.inspected;
+      const encodeCard = cleanEncodeBtn.closest(".card") || $("panel-encode");
+      let hideIntent = null;
+      if (!hasIneligible) {
+        if (pendingCleanFocusIntents.encode && !pendingCleanFocusIntents.encode.consumed) {
+          hideIntent = pendingCleanFocusIntents.encode;
+        } else {
+          const syncIntent = ZaoFocus.captureFocusIntent(cleanEncodeBtn, encodeCard);
+          if (syncIntent.hadFocus) hideIntent = syncIntent;
+        }
+      }
       cleanEncodeBtn.classList.toggle("hidden", !hasIneligible);
+      if (!hasIneligible && hideIntent && !hideIntent.consumed) {
+        if (pendingCleanFocusIntents.encode === hideIntent) {
+          pendingCleanFocusIntents.encode = null;
+        }
+        ZaoFocus.restoreFocusFromIntent(hideIntent, {
+          preferredEl: getCleanUndoButton("encode"),
+          container: encodeCard,
+          fallbackEl: encodeCard || $("encode-smiles-input"),
+        });
+      }
     }
     $("inspect-grid").innerHTML = res.items
       .map((item) => {
@@ -4815,6 +5259,7 @@
   }
 
   $("encode-smiles-input").addEventListener("input", () => {
+    clearCleanUndo("encode");
     clearTimeout(state.inspectTimer);
     state.inspectTimer = setTimeout(runInspect, 450);
   });
@@ -4824,6 +5269,9 @@
     if (!snap) return;
     $("encode-smiles-input").value = snap.text;
     state.cleanSnapshots.encode = null;
+    renderCleanUndoBar("encode");
+    const cleanEncodeBtn = $("btn-clean-encode");
+    if (cleanEncodeBtn) cleanEncodeBtn.classList.remove("hidden");
     saveWorkbenchState();
     runInspect();
     showToast(t("clean.undo_done"), "info");
@@ -4831,7 +5279,7 @@
 
   const btnCleanEncode = $("btn-clean-encode");
   if (btnCleanEncode) {
-    btnCleanEncode.addEventListener("click", () => {
+    btnCleanEncode.addEventListener("click", async () => {
       const rawText = $("encode-smiles-input").value;
       const { smiles, names } = parseSmilesLines(rawText);
       if (!smiles.length) {
@@ -4841,7 +5289,10 @@
         return;
       }
       clearFieldError($("encode-smiles-input"));
-      return runPendingAction(
+      const encodeCard = btnCleanEncode.closest(".card") || $("panel-encode");
+      const focusIntent = ZaoFocus.captureFocusIntent(btnCleanEncode, encodeCard);
+      pendingCleanFocusIntents.encode = focusIntent;
+      await runPendingAction(
         btnCleanEncode,
         async () => {
           try {
@@ -4869,27 +5320,37 @@
               showToast(t("clean.toast_none_eligible"), "info");
               return;
             }
-            state.cleanSnapshots.encode = { text: rawText };
+            const summaryVars = {
+              removed: ineligible.length,
+              remain: smiles.length - ineligible.length,
+            };
+            state.cleanSnapshots.encode = {
+              text: rawText,
+              summaryKey: "clean.encode_done",
+              summaryVars,
+            };
             $("encode-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
+            renderCleanUndoBar("encode");
             saveWorkbenchState();
             runInspect();
-            showToast(
-              t("clean.encode_done", {
-                removed: ineligible.length,
-                remain: smiles.length - ineligible.length,
-              }),
-              "success",
-              {
-                actionLabel: t("clean.undo"),
-                onAction: undoEncodeClean,
-              }
-            );
+            const doneMsg = t("clean.encode_done", summaryVars);
+            showToast(doneMsg, "success", {
+              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+            });
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
+      if (pendingCleanFocusIntents.encode === focusIntent && !focusIntent.consumed) {
+        pendingCleanFocusIntents.encode = null;
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: getCleanUndoButton("encode"),
+          container: encodeCard,
+          fallbackEl: encodeCard || $("encode-smiles-input"),
+        });
+      }
     });
   }
 
@@ -5223,7 +5684,10 @@
     textareaId: "encode-smiles-input",
     infoKey: "encode.csv_loaded",
     alwaysShowMapper: true,
-    onApplied: runInspect,
+    onApplied: () => {
+      clearCleanUndo("encode");
+      runInspect();
+    },
   });
 
   $("btn-load-encode-preset").addEventListener("click", () => {
@@ -5231,6 +5695,7 @@
     const key = $("encode-preset-select").value;
     const preset = state.presets.encode_presets[key];
     if (!preset) return;
+    clearCleanUndo("encode");
     $("encode-smiles-input").value = formatMoleculeLines(preset.items);
     clearFieldError($("encode-smiles-input"));
     encodeImporter.reset();
@@ -6479,7 +6944,7 @@
       }
     });
 
-    state.cleanSnapshots.train = null;
+    clearCleanUndo("train");
     state.trainDataset = { smiles, y, names: smiles.map((_, i) => `Row_${i + 1}`) };
     if (smiles.length) clearFieldError($("train-file-input"));
     state.lastTrainDatasetInfo = { mode: "ready", count: smiles.length, skipped, sCol, tCol };
@@ -6518,7 +6983,7 @@
     state.trainCsvFileName = "esol_demo_24.csv";
     state.trainTargetProfile = null;
     state.trainPreflight = null;
-    state.cleanSnapshots.train = null;
+    clearCleanUndo("train");
     state.trainDataset = {
       smiles: rows.map((r) => r.smiles),
       y: rows.map((r) => r.logS),
@@ -7493,13 +7958,17 @@
     alwaysShowMapper: false,
     reconcileBySmiles: true,
     onApplied: () => {
+      clearCleanUndo("predict");
       schedulePredictPreflight(100);
       renderPredictHoldoutBadge();
       savePredictHoldoutSnapshot();
       updatePredictLibraryMatch();
     },
   });
-  $("pred-smiles-input").addEventListener("input", () => renderPredictHoldoutBadge());
+  $("pred-smiles-input").addEventListener("input", () => {
+    clearCleanUndo("predict");
+    renderPredictHoldoutBadge();
+  });
   $("btn-pred-clear-holdout")?.addEventListener("click", () => {
     predictImporter.reset();
     renderPredictHoldoutBadge();
@@ -7520,7 +7989,10 @@
     textareaId: "scaffold-smiles-input",
     infoKey: "scaffold.file_loaded",
     alwaysShowMapper: false,
-    onApplied: () => scheduleScaffoldPreflight(100),
+    onApplied: () => {
+      clearCleanUndo("scaffold");
+      scheduleScaffoldPreflight(100);
+    },
   });
 
   // Reviewed imports preserve manual edits and existing per-row scaffold targets.
@@ -7771,11 +8243,13 @@
   });
 
   $("scaffold-smiles-input").addEventListener("input", () => {
+    clearCleanUndo("scaffold");
     scheduleScaffoldPreflight(450);
   });
 
   $("btn-load-scaffold-preset").addEventListener("click", () => {
     if (!state.presets) return;
+    clearCleanUndo("scaffold");
     $("scaffold-smiles-input").value = formatMoleculeLines(state.presets.scaffold_preset);
     clearFieldError($("scaffold-smiles-input"));
     scaffoldImporter.reset();
@@ -8133,11 +8607,12 @@
     restoreLabeledRows($("scaffold-smiles-input"), scaffoldImporter, snap);
     scheduleScaffoldPreflight(0);
     state.cleanSnapshots.scaffold = null;
+    renderCleanUndoBar("scaffold");
     saveWorkbenchState();
     showToast(t("clean.undo_done"), "info");
   }
 
-  function cleanScaffoldInvalidSmiles() {
+  async function cleanScaffoldInvalidSmiles({ fromActionToast = false } = {}) {
     const btnCleanScaffold = $("btn-clean-scaffold");
     const rawText = $("scaffold-smiles-input").value;
     const { smiles, names } = parseSmilesLines(rawText);
@@ -8148,6 +8623,12 @@
       return;
     }
     clearFieldError($("scaffold-smiles-input"));
+    const toolbar = btnCleanScaffold?.closest(".card-toolbar") || $("panel-scaffold");
+    const focusIntent = ZaoFocus.captureFocusIntent(btnCleanScaffold, toolbar);
+    if (fromActionToast) {
+      focusIntent.hadFocus = true;
+    }
+    pendingCleanFocusIntents.scaffold = focusIntent;
     const doClean = async () => {
       try {
         const res = await apiJson("/api/preflight", {
@@ -8172,27 +8653,36 @@
           return;
         }
         if (!cleanLabeledRows("scaffold", $("scaffold-smiles-input"), scaffoldImporter, rawText, ineligible)) return;
+        const summaryVars = {
+          removed: ineligible.length,
+          remain: smiles.length - ineligible.length,
+        };
+        state.cleanSnapshots.scaffold.summaryKey = "clean.scaffold_done";
+        state.cleanSnapshots.scaffold.summaryVars = summaryVars;
+        renderCleanUndoBar("scaffold");
         saveWorkbenchState();
         scheduleScaffoldPreflight(0);
-        showToast(
-          t("clean.scaffold_done", {
-            removed: ineligible.length,
-            remain: smiles.length - ineligible.length,
-          }),
-          "success",
-          {
-            actionLabel: t("clean.undo"),
-            onAction: undoScaffoldClean,
-          }
-        );
+        const doneMsg = t("clean.scaffold_done", summaryVars);
+        showToast(doneMsg, "success", {
+          announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+        });
       } catch (err) {
         showToast(err.message, "error");
       }
     };
     if (btnCleanScaffold) {
-      return runPendingAction(btnCleanScaffold, doClean, { busyKey: "pending.cleaning" });
+      await runPendingAction(btnCleanScaffold, doClean, { busyKey: "pending.cleaning" });
+    } else {
+      await doClean();
     }
-    return doClean();
+    if (pendingCleanFocusIntents.scaffold === focusIntent && !focusIntent.consumed) {
+      pendingCleanFocusIntents.scaffold = null;
+      ZaoFocus.restoreFocusFromIntent(focusIntent, {
+        preferredEl: getCleanUndoButton("scaffold"),
+        container: toolbar,
+        fallbackEl: btnCleanScaffold || $("scaffold-smiles-input"),
+      });
+    }
   }
 
   const btnCleanScaffoldEl = $("btn-clean-scaffold");
@@ -8241,7 +8731,7 @@
           if (err && err.status === 400) {
             showToast(err.message, "error", {
               actionLabel: t("scaffold.clean_btn"),
-              onAction: () => cleanScaffoldInvalidSmiles(),
+              onAction: () => cleanScaffoldInvalidSmiles({ fromActionToast: true }),
             });
           } else {
             showToast(err.message, "error");
@@ -9213,6 +9703,7 @@
         showToast(t("chain.slot_busy", { slot: chainStepLabel("encode") }), "error");
         return false;
       }
+      clearCleanUndo("encode");
       $("encode-smiles-input").value = lines;
       encodeImporter.reset();
       if (payload.prefix) $("enc-prefix").value = payload.prefix;
@@ -9249,6 +9740,7 @@
         return false;
       }
       if (lines.trim()) {
+        clearCleanUndo("predict");
         $("pred-smiles-input").value = lines;
         predictImporter.reset();
         if (payload.targetCol && Array.isArray(payload.targets) && payload.targets.length === molecules.length) {
@@ -9342,6 +9834,7 @@
         showToast(t("handoff.toast_empty"), "error");
         return false;
       }
+      clearCleanUndo("scaffold");
       $("scaffold-smiles-input").value = lines;
       scaffoldImporter.reset();
       if (payload.targetCol && Array.isArray(payload.targets) && payload.targets.length === molecules.length) {
@@ -9394,6 +9887,7 @@
       state.trainCsvFileName = source;
       state.trainTargetProfile = profile;
       state.trainPreflight = null;
+      clearCleanUndo("train");
       state.trainDataset = { smiles, y, names };
       $("train-csv-mapper")?.classList.add("hidden");
       state.lastTrainDatasetInfo = { mode: "handoff", count: smiles.length, tCol, source };
@@ -13153,6 +13647,7 @@
   function rerenderPanelForLang(panelId) {
     if (panelId === "panel-encode") {
       renderEncodeRecommendations();
+      renderCleanUndoBar("encode");
       if (state.lastInspect) {
         renderInspectResult(state.lastInspect);
       } else {
@@ -13186,6 +13681,7 @@
     } else if (panelId === "panel-scaffold") {
       updateScaffoldParamLabel();
       renderScaffoldRecommendations();
+      renderCleanUndoBar("scaffold");
       if (state.lastScaffoldResult) renderScaffoldResults(state.lastScaffoldResult, { preserveSelection: true, resetPage: false, persist: false });
     } else if (panelId === "panel-egmof") {
       renderEgmofRecommendations();
@@ -14042,6 +14538,7 @@
         }
       }
       refreshBusyControlsOnLangChange();
+      refreshToastOnLangChange();
       renderWorkflowChainBanner();
       if (commandPalette.dialog?.open) {
         renderCommandPaletteList();
