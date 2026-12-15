@@ -284,6 +284,85 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
             self.server.get_history_record("train_big_1", restore_inputs=True)
         self.assertEqual(ctx.exception.status_code, 404)
 
+    def test_restore_large_predict_inputs_and_security_checks(self):
+        from fastapi import HTTPException
+
+        n_rows = 520
+        csv_name = "pred_demo_big_1.csv"
+        csv_path = self.server.OUTPUTS_DIR / csv_name
+        with csv_path.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "smiles", "prediction", "actual", "residual"])
+            for i in range(n_rows):
+                nm = "'=Mol_0" if i == 0 else f"Mol_{i + 1}"
+                actual = "'+ACTIVE" if i == 1 else f"{i * 0.25:.2f}"
+                w.writerow([nm, f"C{'C' * (i % 5)}O", f"{i * 0.2:.2f}", actual, "0.05"])
+
+        replay = {
+            "model_name": "demo_esol",
+            "smiles": [f"C{'C' * (i % 5)}O" for i in range(n_rows)],
+            "names": [f"Mol_{i + 1}" for i in range(n_rows)],
+            "targets": [f"{i * 0.25:.2f}" for i in range(n_rows)],
+            "target_col": "logS",
+            "source_csv": csv_name,
+        }
+        rec = history.build_record("pred_big_1", "predict", "done", replay=replay)
+        self.assertTrue(rec["replay"]["truncated"])
+        self.assertEqual(rec["replay"]["total_rows"], n_rows)
+        self.assertNotIn("smiles", rec["replay"])
+        self.assertNotIn("targets", rec["replay"])
+        self.assertEqual(rec["replay"]["target_col"], "logS")
+        history.save_record(self.server.JOBS_DIR, rec)
+
+        restored = self.server.get_history_record("pred_big_1", restore_inputs=True)
+        self.assertEqual(len(restored["replay"]["smiles"]), n_rows)
+        self.assertEqual(len(restored["replay"]["names"]), n_rows)
+        self.assertEqual(len(restored["replay"]["targets"]), n_rows)
+        self.assertEqual(restored["replay"]["target_col"], "logS")
+        self.assertEqual(restored["replay"]["names"][0], "=Mol_0")
+        self.assertEqual(restored["replay"]["targets"][1], "+ACTIVE")
+        self.assertEqual(restored["replay"]["targets"][4], "1.00")
+
+        # Unlabeled 3-column predict CSV restores names and smiles without targets
+        unlabeled_csv = "pred_demo_unlabeled.csv"
+        unlabeled_path = self.server.OUTPUTS_DIR / unlabeled_csv
+        with unlabeled_path.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "smiles", "prediction"])
+            for i in range(n_rows):
+                w.writerow([f"U_{i + 1}", "CCO", "0.5"])
+        rec_unlabeled = history.build_record(
+            "pred_big_unlabeled",
+            "predict",
+            "done",
+            replay={
+                "model_name": "demo_esol",
+                "smiles": ["CCO"] * n_rows,
+                "names": [f"U_{i + 1}" for i in range(n_rows)],
+                "source_csv": unlabeled_csv,
+            },
+        )
+        history.save_record(self.server.JOBS_DIR, rec_unlabeled)
+        restored_u = self.server.get_history_record("pred_big_unlabeled", restore_inputs=True)
+        self.assertEqual(len(restored_u["replay"]["smiles"]), n_rows)
+        self.assertNotIn("targets", restored_u["replay"])
+
+        # Row-count mismatch is rejected with 400
+        with self.assertRaises(HTTPException) as ctx:
+            self.server._restore_predict_inputs({"source_csv": csv_name, "total_rows": n_rows + 1})
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # Path traversal is rejected with 404
+        with self.assertRaises(HTTPException) as ctx:
+            self.server._restore_predict_inputs({"source_csv": "../outside.csv", "total_rows": 1})
+        self.assertEqual(ctx.exception.status_code, 404)
+
+        # Missing CSV returns 404
+        csv_path.unlink()
+        with self.assertRaises(HTTPException) as ctx:
+            self.server.get_history_record("pred_big_1", restore_inputs=True)
+        self.assertEqual(ctx.exception.status_code, 404)
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class HistoryFeaturesBrowserTests(unittest.TestCase):

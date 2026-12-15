@@ -1963,6 +1963,17 @@
     });
   }
 
+  function savePredictHoldoutSnapshot() {
+    const snap = typeof predictImporter?.exportTargetSnapshot === "function"
+      ? predictImporter.exportTargetSnapshot()
+      : null;
+    if (!snap) {
+      saveSnapshot("predictHoldout", null);
+      return;
+    }
+    saveSnapshot("predictHoldout", snap);
+  }
+
   function saveEgmofSnapshot() {
     if (!state.egmofExtracted && (!state.egmofMofs || !state.egmofMofs.length)) {
       saveSnapshot("egmofResult", null);
@@ -3349,6 +3360,7 @@
     if (!snap) return;
     restoreLabeledRows($("pred-smiles-input"), predictImporter, snap);
     renderPredictHoldoutBadge();
+    savePredictHoldoutSnapshot();
     updatePredictLibraryMatch();
     state.cleanSnapshots.predict = null;
     saveWorkbenchState();
@@ -3391,6 +3403,7 @@
             }
             if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) return;
             renderPredictHoldoutBadge();
+            savePredictHoldoutSnapshot();
             updatePredictLibraryMatch();
             saveWorkbenchState();
             schedulePredictPreflight(0);
@@ -4709,6 +4722,7 @@
     textareaId,
     infoKey,
     alwaysShowMapper = false,
+    reconcileBySmiles = false,
     onApplied = null,
   }) {
     const fileInput = $(fileInputId);
@@ -4719,10 +4733,23 @@
     const targetSel = targetColId ? $(targetColId) : null;
     const textarea = $(textareaId);
     if (!fileInput || !mapper || !smilesSel || !nameSel || !textarea) {
-      return { reset() {}, getTargetPayload() { return null; } };
+      return {
+        reset() {},
+        getTargetPayload() { return null; },
+        restoreTargets() {},
+        exportTargetSnapshot() { return null; },
+      };
     }
 
-    const ctx = { data: null, fileName: "", appliedCount: 0, targetCol: "", targets: null, lastText: "" };
+    const ctx = {
+      data: null,
+      fileName: "",
+      appliedCount: 0,
+      targetCol: "",
+      targets: null,
+      labelEntries: null,
+      lastText: "",
+    };
 
     function renderInfo() {
       if (!ctx.data || !infoEl) return;
@@ -4756,6 +4783,7 @@
       ctx.appliedCount = molecules.length;
       ctx.targetCol = tCol;
       ctx.targets = tCol ? molecules.map((m) => String(m.target ?? "").trim()) : null;
+      ctx.labelEntries = tCol ? molecules.map((m, i) => [m.smiles, ctx.targets[i]]) : null;
       textarea.value = formatMoleculeLines(molecules);
       if (molecules.length) clearFieldError(textarea);
       ctx.lastText = textarea.value;
@@ -4839,20 +4867,84 @@
         ctx.appliedCount = 0;
         ctx.targetCol = "";
         ctx.targets = null;
+        ctx.labelEntries = null;
         ctx.lastText = "";
         if (targetSel) targetSel.innerHTML = "";
         mapper.classList.add("hidden");
         if (infoEl) infoEl.textContent = "";
       },
       getTargetPayload(currentText) {
-        if (!ctx.targetCol || !Array.isArray(ctx.targets)) return null;
+        if (!ctx.targetCol) return null;
+        if (reconcileBySmiles) {
+          if (!Array.isArray(ctx.labelEntries) || !ctx.labelEntries.length) return null;
+          const text = typeof currentText === "string" ? currentText : textarea.value;
+          const { smiles } = parseSmilesLines(text);
+          if (!smiles.length) return null;
+          const buckets = new Map();
+          for (let i = 0; i < ctx.labelEntries.length; i++) {
+            const entry = ctx.labelEntries[i];
+            if (!Array.isArray(entry) || entry.length < 2) continue;
+            const smi = String(entry[0] ?? "").trim();
+            if (!smi) continue;
+            const val = String(entry[1] ?? "").trim();
+            let list = buckets.get(smi);
+            if (!list) {
+              list = [];
+              buckets.set(smi, list);
+            }
+            list.push(val);
+          }
+          const cursors = new Map();
+          const reconciled = [];
+          let matchedCount = 0;
+          for (let i = 0; i < smiles.length; i++) {
+            const smi = smiles[i];
+            const list = buckets.get(smi);
+            const idx = cursors.get(smi) || 0;
+            if (list && idx < list.length) {
+              const val = list[idx];
+              cursors.set(smi, idx + 1);
+              reconciled.push(val);
+              if (val !== "") matchedCount++;
+            } else {
+              reconciled.push("");
+            }
+          }
+          if (matchedCount === 0) return null;
+          const totalCount = smiles.length;
+          return {
+            targets: reconciled,
+            target_col: ctx.targetCol,
+            matchedCount,
+            totalCount,
+            unlabeledCount: totalCount - matchedCount,
+          };
+        }
+        if (!Array.isArray(ctx.targets)) return null;
         if (typeof currentText === "string" && currentText !== ctx.lastText) return null;
         return { targets: ctx.targets.slice(), target_col: ctx.targetCol };
       },
-      restoreTargets(column, values) {
-        ctx.targetCol = column;
-        ctx.targets = values;
+      restoreTargets(column, values, entries = null) {
+        ctx.targetCol = column ? String(column) : "";
+        ctx.targets = Array.isArray(values) ? values.map((v) => String(v ?? "").trim()) : null;
         ctx.lastText = textarea.value;
+        if (Array.isArray(entries)) {
+          ctx.labelEntries = entries
+            .filter((e) => Array.isArray(e) && e.length >= 2 && typeof e[0] === "string" && e[0].trim())
+            .map(([smi, val]) => [smi.trim(), String(val ?? "").trim()]);
+        } else if (ctx.targetCol && Array.isArray(ctx.targets)) {
+          const { smiles } = parseSmilesLines(textarea.value);
+          ctx.labelEntries = smiles.map((smi, i) => [smi, ctx.targets[i] ?? ""]);
+        } else {
+          ctx.labelEntries = null;
+        }
+      },
+      exportTargetSnapshot() {
+        if (!ctx.targetCol || !Array.isArray(ctx.labelEntries) || !ctx.labelEntries.length) return null;
+        return {
+          targetCol: ctx.targetCol,
+          entries: ctx.labelEntries.map(([smi, val]) => [smi, val]),
+        };
       },
     };
   }
@@ -6144,11 +6236,29 @@
     const textEl = $("pred-holdout-badge-text");
     if (!wrap || !textEl) return;
     const tp = predictImporter.getTargetPayload($("pred-smiles-input").value);
-    if (tp && tp.targets.length) {
-      textEl.textContent = t("predict.holdout_badge", { col: tp.target_col, n: tp.targets.length });
+    const matched = tp ? (tp.matchedCount ?? tp.targets.length) : 0;
+    const total = tp ? (tp.totalCount ?? tp.targets.length) : 0;
+    const unlabeled = tp ? (tp.unlabeledCount ?? Math.max(0, total - matched)) : 0;
+    if (tp && matched > 0) {
+      if (unlabeled > 0) {
+        textEl.textContent = t("predict.holdout_badge_partial", {
+          col: tp.target_col,
+          matched,
+          total,
+          unlabeled,
+        });
+        textEl.classList.remove("badge-info");
+        textEl.classList.add("badge-warn");
+      } else {
+        textEl.textContent = t("predict.holdout_badge", { col: tp.target_col, n: matched });
+        textEl.classList.remove("badge-warn");
+        textEl.classList.add("badge-info");
+      }
       wrap.classList.remove("hidden");
     } else {
       textEl.textContent = "";
+      textEl.classList.remove("badge-warn");
+      textEl.classList.add("badge-info");
       wrap.classList.add("hidden");
     }
   }
@@ -6390,16 +6500,27 @@
 
   $("btn-pred-export-csv")?.addEventListener("click", () => {
     const selected = getVisiblePredictRows().filter((r) => state.predictSelected.has(r.index));
-    const baseName = (state.lastPredictResult?.output_csv_name || "predict.csv").replace(/\.csv$/i, "");
+    const res = state.lastPredictResult;
+    const baseName = (res?.output_csv_name || "predict.csv").replace(/\.csv$/i, "");
+    const hasHoldout = Boolean(res?.target_col || (res?.rows || []).some((r) => r.actual !== undefined));
+    const headers = hasHoldout
+      ? ["index", "name", "smiles", "prediction", "actual", "residual"]
+      : ["index", "name", "smiles", "prediction"];
     exportRowsToCsv({
       filename: `${baseName}_selected.csv`,
-      headers: ["index", "name", "smiles", "prediction"],
-      rows: selected.map((r) => [
-        r.index + 1,
-        r.name ?? "",
-        r.smiles ?? "",
-        isPredictNaN(r.prediction) ? "NaN" : r.prediction,
-      ]),
+      headers,
+      rows: selected.map((r) => {
+        const base = [
+          r.index + 1,
+          r.name ?? "",
+          r.smiles ?? "",
+          isPredictNaN(r.prediction) ? "NaN" : r.prediction,
+        ];
+        if (hasHoldout) {
+          base.push(r.actual ?? "", r.residual ?? "");
+        }
+        return base;
+      }),
     });
   });
 
@@ -6528,18 +6649,22 @@
     infoId: "pred-file-status",
     smilesColId: "pred-csv-smiles-col",
     nameColId: "pred-csv-name-col",
+    targetColId: "pred-csv-target-col",
     textareaId: "pred-smiles-input",
     infoKey: "predict.file_loaded",
     alwaysShowMapper: false,
+    reconcileBySmiles: true,
     onApplied: () => {
       schedulePredictPreflight(100);
       renderPredictHoldoutBadge();
+      savePredictHoldoutSnapshot();
     },
   });
   $("pred-smiles-input").addEventListener("input", () => renderPredictHoldoutBadge());
   $("btn-pred-clear-holdout")?.addEventListener("click", () => {
     predictImporter.reset();
     renderPredictHoldoutBadge();
+    savePredictHoldoutSnapshot();
   });
 
   // ---------------------------------------------------------------------------
@@ -6580,6 +6705,10 @@
       importer.restoreTargets(targets.target_col, targets.targets.concat(additions.map(() => "")));
     }
     if (target === "encode") runInspect();
+    if (target === "pred") {
+      renderPredictHoldoutBadge();
+      savePredictHoldoutSnapshot();
+    }
     saveWorkbenchState();
     showToast(t("decimer.appended", { n: additions.length }));
   }
@@ -8011,6 +8140,8 @@
           predictImporter.restoreTargets(payload.targetCol, payload.targets);
         }
         renderPredictHoldoutBadge();
+        savePredictHoldoutSnapshot();
+        saveWorkbenchState();
         schedulePredictPreflight(100);
       } else if (!payload.modelName) {
         showToast(t("handoff.toast_empty"), "error");
@@ -10652,6 +10783,17 @@
     }
 
     if (kind === "predict") {
+      if (replay.truncated && replay.source_csv) {
+        try {
+          const detail = await apiJson(`/api/history/${encodeURIComponent(rec.job_id)}?restore_inputs=true`);
+          if (detail?.replay) {
+            replay = detail.replay;
+          }
+        } catch (err) {
+          showToast(t("history.toast_csv_fallback_err", { file: replay.source_csv, msg: err.message }), "error");
+          return;
+        }
+      }
       const { molecules, error } = await resolveReplayMolecules(replay);
       const loaded = await handoffToPanel("predict", {
         molecules,
@@ -11563,6 +11705,7 @@
         renderQueueHeader(state.lastQueue);
       }
       state.smilesImporters.forEach((imp) => imp.rerender());
+      renderPredictHoldoutBadge();
 
       const current = activePanelId();
       for (const panelId of ALL_APP_PANELS) {
@@ -11695,6 +11838,19 @@
     }
     if (snapshots.predictResult && !activeJobIds.predict && !state.lastPredictResult) {
       renderPredictResults(snapshots.predictResult, { persist: false });
+    }
+    const ph = snapshots.predictHoldout;
+    if (
+      ph &&
+      typeof ph === "object" &&
+      typeof ph.targetCol === "string" &&
+      ph.targetCol &&
+      Array.isArray(ph.entries) &&
+      ph.entries.length &&
+      !predictImporter.exportTargetSnapshot()
+    ) {
+      predictImporter.restoreTargets(ph.targetCol, null, ph.entries);
+      renderPredictHoldoutBadge();
     }
     if (snapshots.scaffoldResult && !activeJobIds.scaffold && !state.lastScaffoldResult) {
       renderScaffoldResults(snapshots.scaffoldResult, { persist: false });
