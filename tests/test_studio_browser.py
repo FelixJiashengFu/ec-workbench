@@ -539,3 +539,105 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
         expect(self.studio.locator("#picture .picture-loading")).to_have_count(0)
         expect(self.studio.locator("#picture")).to_have_attribute("aria-busy", "false")
+
+    def test_keyboard_focus_is_never_obscured_by_studio_footer(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        batch = "\n".join(
+            f"Mol_{i},{'CCO' if i % 3 == 0 else 'CCN' if i % 3 == 1 else 'c1ccccc1'}"
+            for i in range(1, 16)
+        )
+        self.draft.fill(batch)
+        self.page.locator("#btn-studio-encode").click()
+        expect(self.rows).to_have_count(15)
+        expect(self.studio.locator("#picture img")).to_have_count(1)
+
+        studio_frame = self.page.frame(url=re.compile(r"/static/studio\.html"))
+        self.assertIsNotNone(studio_frame, "Expected #studio-frame iframe to be loaded")
+
+        inspect_focus_js = """() => {
+            const footer = document.querySelector('#studio footer');
+            const el = document.activeElement;
+            if (!footer || !el || el === document.body || el === document.documentElement) {
+                return null;
+            }
+            const inFooter = Boolean(el.closest('footer'));
+            const fRect = footer.getBoundingClientRect();
+            const eRect = el.getBoundingClientRect();
+            const overlapW = Math.max(0, Math.min(eRect.right, fRect.right) - Math.max(eRect.left, fRect.left));
+            const overlapH = Math.max(0, Math.min(eRect.bottom, fRect.bottom) - Math.max(eRect.top, fRect.top));
+            return {
+                tag: el.tagName,
+                id: el.id || '',
+                inFooter,
+                inRows: Boolean(el.closest('#rows')),
+                inDetail: Boolean(el.closest('.detail')),
+                footerPosition: getComputedStyle(footer).position,
+                overlapArea: overlapW * overlapH,
+                eRect: { top: eRect.top, bottom: eRect.bottom, left: eRect.left, right: eRect.right },
+                fRect: { top: fRect.top, bottom: fRect.bottom, left: fRect.left, right: fRect.right },
+            };
+        }"""
+
+        for width, height in ((1440, 900), (1280, 720), (840, 720), (801, 720)):
+            self.page.set_viewport_size({"width": width, "height": height})
+            footer_pos = studio_frame.evaluate(
+                "() => getComputedStyle(document.querySelector('#studio footer')).position"
+            )
+            self.assertEqual(footer_pos, "static", f"{width}x{height}: #studio footer must be position:static")
+            if width == 840:
+                frame_width = studio_frame.evaluate("() => window.innerWidth")
+                self.assertGreater(frame_width, 800, "840x720 should keep #studio-frame above the 800px breakpoint")
+                self.assertLessEqual(frame_width, 1060, "840x720 should exercise the 801-1060px wrapped-footer layout")
+
+            studio_frame.locator("#draw").focus()
+            seen_rows = False
+            seen_detail = False
+            reached_footer = False
+
+            # Tab forward from #draw through explore, table rows, detail panel, and into footer.
+            for _ in range(120):
+                info = studio_frame.evaluate(inspect_focus_js)
+                if info is None:
+                    break
+                if info["inFooter"]:
+                    reached_footer = True
+                    break
+                seen_rows = seen_rows or info["inRows"]
+                seen_detail = seen_detail or info["inDetail"]
+                self.assertEqual(
+                    info["overlapArea"],
+                    0,
+                    f"{width}x{height} forward Tab obscured {info['tag']}#{info['id']}: "
+                    f"el={info['eRect']} footer={info['fRect']}",
+                )
+                self.page.keyboard.press("Tab")
+
+            self.assertTrue(seen_rows, f"{width}x{height}: forward Tab should visit #rows controls")
+            self.assertTrue(seen_detail, f"{width}x{height}: forward Tab should visit .detail controls")
+            self.assertTrue(reached_footer, f"{width}x{height}: forward Tab should reach #studio footer")
+
+            # Shift+Tab backward from the footer back to #draw.
+            seen_rows_back = False
+            seen_detail_back = False
+            for _ in range(120):
+                self.page.keyboard.press("Shift+Tab")
+                info = studio_frame.evaluate(inspect_focus_js)
+                if info is None:
+                    break
+                if info["inFooter"]:
+                    continue
+                seen_rows_back = seen_rows_back or info["inRows"]
+                seen_detail_back = seen_detail_back or info["inDetail"]
+                self.assertEqual(
+                    info["overlapArea"],
+                    0,
+                    f"{width}x{height} Shift+Tab obscured {info['tag']}#{info['id']}: "
+                    f"el={info['eRect']} footer={info['fRect']}",
+                )
+                if info["id"] == "draw":
+                    break
+
+            self.assertTrue(seen_detail_back, f"{width}x{height}: Shift+Tab should visit .detail controls")
+            self.assertTrue(seen_rows_back, f"{width}x{height}: Shift+Tab should visit #rows controls")
+
