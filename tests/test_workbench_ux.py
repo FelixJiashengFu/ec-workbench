@@ -125,6 +125,24 @@ class WorkbenchUxWiringTests(unittest.TestCase):
         self.assertIn("#command-palette", self.styles_css)
         self.assertIn("#command-palette", self.glass_css)
 
+    def test_workspace_aware_command_palette_wiring(self):
+        self.assertIn("function getActivePrimaryRunButton(focusEl)", self.app_js)
+        self.assertIn("primaryRunButton: null", self.app_js)
+        self.assertIn("CMD_ASSET_GROUP_LIMIT =", self.app_js)
+        for cmd_id in (
+            "cmd-wf-train",
+            "cmd-wf-predict",
+            "cmd-wf-egmof-gen",
+            "cmd-wf-egmof-cif",
+            "cmd-wf-egmof-linkers",
+            "cmd-wf-apply-advisor",
+            "cmd-wf-studio",
+            "cmd-wf-decimer",
+            "cmd-wf-cancel-job-",
+            "cmd-wf-cancel-chain",
+        ):
+            self.assertIn(cmd_id, self.app_js, f"missing command id {cmd_id} in app.js")
+
     def test_egmof_focus_aware_ctrl_enter_routing(self):
         self.assertIn('id="card-egmof-linkers"', self.index)
         self.assertIn('case "panel-egmof":', self.app_js)
@@ -401,6 +419,301 @@ class WorkbenchUxBrowserTests(unittest.TestCase):
         }""")
         expect(self.page.locator("#encode-smiles-input")).to_have_value("DroppedMol,CCO")
         self.assertEqual(self.parse_csv_calls, 1)
+
+    def test_command_palette_preserves_subpanel_focus_for_predict_and_egmof(self):
+        # 1) panel-train: focus inside #card-predict -> Ctrl+K runs #btn-run-predict, never #btn-run-train
+        self.page.locator("#tab-btn-train").click()
+        self.page.evaluate("""() => {
+          window.__clicked = [];
+          for (const id of ['btn-run-train', 'btn-run-predict']) {
+            const btn = document.getElementById(id);
+            btn.disabled = false;
+            btn.addEventListener('click', (e) => {
+              e.stopImmediatePropagation();
+              window.__clicked.push(id);
+            }, true);
+          }
+        }""")
+
+        self.page.locator("#pred-smiles-input").focus()
+        self.page.keyboard.press("Control+k")
+        expect(self.page.locator("#cmd-act-run")).to_contain_text("Run Prediction")
+        self.page.locator("#cmd-act-run").click()
+        expect(self.page.locator("#command-palette")).not_to_have_attribute("open", "")
+        self.assertEqual(self.page.evaluate("() => window.__clicked"), ["btn-run-predict"])
+
+        # Focus outside #card-predict -> Ctrl+K runs #btn-run-train
+        self.page.locator("#tr-model-name").focus()
+        self.page.keyboard.press("Control+k")
+        expect(self.page.locator("#cmd-act-run")).to_contain_text("Start Training")
+        self.page.locator("#cmd-act-run").click()
+        self.assertEqual(self.page.evaluate("() => window.__clicked"), ["btn-run-predict", "btn-run-train"])
+
+        # Backdrop click restores focus to pre-open element
+        self.page.locator("#pred-smiles-input").focus()
+        self.page.keyboard.press("Control+k")
+        expect(self.page.locator("#command-palette")).to_have_attribute("open", "")
+        self.page.evaluate("""() => {
+          const dlg = document.getElementById('command-palette');
+          dlg.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        }""")
+        expect(self.page.locator("#command-palette")).not_to_have_attribute("open", "")
+        expect(self.page.locator("#pred-smiles-input")).to_be_focused()
+
+        # 2) panel-egmof: focus inside #egmof-mof-results, #egmof-mof-input, #card-egmof-linkers
+        with self.page.expect_response(lambda r: urlsplit(r.url).path == "/api/egmof/status"):
+            self.page.locator("#tab-btn-egmof").click()
+        self.page.evaluate("""() => {
+          window.__egClicked = [];
+          for (const id of ['btn-run-egmof-gen', 'btn-extract-linkers', 'btn-egmof-build-cif']) {
+            const btn = document.getElementById(id);
+            btn.disabled = false;
+            btn.addEventListener('click', (e) => {
+              e.stopImmediatePropagation();
+              window.__egClicked.push(id);
+            }, true);
+          }
+          document.getElementById('egmof-mof-results').classList.remove('hidden');
+        }""")
+
+        for focus_sel, expected_label in (
+            ("#egmof-cif-opt", "Build Selected MOFs"),
+            ("#egmof-mof-input", "Extract & Validate Linkers"),
+            ("#egmof-cap-mode", "Extract & Validate Linkers"),
+            ("#egmof-target", "Generate MOFs"),
+        ):
+            self.page.locator(focus_sel).focus()
+            self.page.keyboard.press("Control+k")
+            expect(self.page.locator("#cmd-act-run")).to_contain_text(expected_label)
+            self.page.locator("#cmd-act-run").click()
+
+        self.assertEqual(
+            self.page.evaluate("() => window.__egClicked"),
+            [
+                "btn-egmof-build-cif",
+                "btn-extract-linkers",
+                "btn-extract-linkers",
+                "btn-run-egmof-gen",
+            ],
+        )
+
+    def test_command_palette_workflow_actions_and_cancel_en_zh(self):
+        # When idle, Cancel Active Job and hidden Advisor card are omitted
+        self.page.keyboard.press("Control+k")
+        self.assertEqual(self.page.locator("#cmd-wf-apply-advisor").count(), 0)
+        self.assertEqual(self.page.locator("#cmd-wf-cancel-chain").count(), 0)
+        self.assertEqual(self.page.locator('[id^="cmd-wf-cancel-job-"]').count(), 0)
+        expect(self.page.locator("#cmd-wf-train")).to_be_visible()
+        expect(self.page.locator("#cmd-wf-predict")).to_be_visible()
+        expect(self.page.locator("#cmd-wf-studio")).to_be_visible()
+        expect(self.page.locator("#cmd-wf-decimer")).to_be_visible()
+        self.page.keyboard.press("Escape")
+
+        # Show Advisor card and Workflow Chain banner, intercept clicks
+        self.page.evaluate("""() => {
+          window.__wfClicked = [];
+          document.getElementById('encode-rec-card').classList.remove('hidden');
+          document.getElementById('workflow-chain-banner').classList.remove('hidden');
+          for (const id of ['btn-apply-encode-rec', 'btn-cancel-chain', 'btn-studio-encode', 'btn-decimer-encode']) {
+            const btn = document.getElementById(id);
+            btn.addEventListener('click', (e) => {
+              e.stopImmediatePropagation();
+              window.__wfClicked.push(id);
+            }, true);
+          }
+        }""")
+
+        for query, cmd_id in (
+            ("Advisor", "#cmd-wf-apply-advisor"),
+            ("Cancel", "#cmd-wf-cancel-chain"),
+            ("Studio", "#cmd-wf-studio"),
+            ("DECIMER", "#cmd-wf-decimer"),
+        ):
+            self.page.keyboard.press("Control+k")
+            self.page.locator("#command-palette-input").fill(query)
+            expect(self.page.locator(cmd_id)).to_be_visible()
+            self.page.locator(cmd_id).click()
+
+        self.assertEqual(
+            self.page.evaluate("() => window.__wfClicked"),
+            ["btn-apply-encode-rec", "btn-cancel-chain", "btn-studio-encode", "btn-decimer-encode"],
+        )
+
+        # Switch to Chinese UI and verify Chinese search terms surface actions
+        self.page.locator("#btn-lang-toggle").click()
+        self.page.evaluate("() => document.getElementById('encode-rec-card').classList.remove('hidden')")
+        self.page.keyboard.press("Control+k")
+        for zh_query, cmd_id in (
+            ("预测", "#cmd-wf-predict"),
+            ("训练", "#cmd-wf-train"),
+            ("智能推荐", "#cmd-wf-apply-advisor"),
+            ("分子工作室", "#cmd-wf-studio"),
+            ("识别", "#cmd-wf-decimer"),
+        ):
+            self.page.locator("#command-palette-input").fill(zh_query)
+            expect(self.page.locator(cmd_id)).to_be_visible()
+        self.page.keyboard.press("Escape")
+
+    def test_command_palette_dynamic_workspace_assets_and_capping(self):
+        # Set up a page with rich cached models (8), libraries, presets, and history
+        page = self.context.new_page()
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        api_requests = []
+        cancelled_jobs = []
+
+        models = [
+            {
+                "name": f"model_{i:02d}",
+                "filename": f"model_{i:02d}.joblib",
+                "task_type": "regression",
+                "engine": "windows",
+                "metrics": {"R2": 0.8 + i * 0.01},
+            }
+            for i in range(1, 9)
+        ]
+
+        def rich_route(route):
+            path = urlsplit(route.request.url).path
+            if path.startswith("/api/"):
+                api_requests.append(path)
+            if path == "/":
+                return route.fulfill(path=STATIC / "index.html")
+            if path.startswith("/static/"):
+                return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+            if path == "/api/system":
+                return route.fulfill(json={
+                    "workbench_version": "0.6.0",
+                    "windows": {"zao": "0.1.0", "torch": "2.4.0", "cuda": False, "model_loaded": False},
+                    "ram": {"avail_gb": 8, "total_gb": 16, "pct": 50},
+                    "models": models,
+                    "outputs": [],
+                })
+            if path == "/api/libraries":
+                return route.fulfill(json={
+                    "libraries": [
+                        {"stem": "drugs_lib", "usable": True, "rows": 12, "dim": 2048, "shape": [12, 2048]},
+                        {"stem": "broken_lib", "usable": False, "rows": 0, "dim": 0, "shape": [0, 0]},
+                    ],
+                    "usable_count": 1,
+                })
+            if path == "/api/libraries/drugs_lib/molecules":
+                return route.fulfill(json={
+                    "molecules": [{"index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "ok": True}],
+                    "total": 1,
+                    "offset": 0,
+                    "limit": 200,
+                })
+            if path == "/api/presets":
+                return route.fulfill(json={
+                    "encode_presets": {
+                        "classic_drugs": {
+                            "label": "Classic Drugs",
+                            "items": [{"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"}],
+                        }
+                    },
+                    "train_demo_esol": [
+                        {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "logS": -1.66},
+                    ],
+                    "scaffold_preset": [
+                        {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"},
+                    ],
+                })
+            if path == "/api/history":
+                return route.fulfill(json={
+                    "stats": {"total": 1, "by_status": {"done": 1}, "by_kind": {"encode": 1}, "total_runtime_sec": 2.5},
+                    "records": [
+                        {
+                            "job_id": "hist_encode_01",
+                            "kind": "encode",
+                            "status": "done",
+                            "finished_text": "2026-12-14 10:00",
+                            "duration_sec": 2.5,
+                            "replay": {
+                                "engine": "windows",
+                                "save_prefix": "replayed_prefix",
+                                "num_conformers": 10,
+                                "smiles": ["CC(=O)Oc1ccccc1C(=O)O"],
+                                "names": ["Aspirin"],
+                            },
+                        }
+                    ],
+                })
+            if path == "/api/queue":
+                return route.fulfill(json={"running": None, "queued": [], "background": [], "total": 0, "active_total": 0})
+            if path == "/api/encode":
+                return route.fulfill(json={"job_id": "job_enc_99", "status": "running"})
+            if path == "/api/jobs/job_enc_99":
+                return route.fulfill(json={"job_id": "job_enc_99", "kind": "encode", "status": "running", "logs": [], "progress": {"percent": 25}})
+            if path == "/api/jobs/job_enc_99/cancel":
+                cancelled_jobs.append("job_enc_99")
+                return route.fulfill(json={"ok": True, "status": "cancelling"})
+            if path in ("/api/inspect", "/api/preflight"):
+                return route.fulfill(json={"summary": {"total": 1, "eligible": 1}, "items": [], "warnings": []})
+            return route.fulfill(json={})
+
+        page.route("http://workbench.test/**", rich_route)
+        page.goto("http://workbench.test/")
+        expect(page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # Populate libraries & history caches via tabs once
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/libraries"):
+            page.locator("#tab-btn-search").click()
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/history"):
+            page.locator("#tab-btn-history").click()
+
+        # Typing in Ctrl+K must not trigger any network requests
+        api_requests.clear()
+        page.keyboard.press("Control+k")
+        # 8 models cached -> capped at 6 in default view
+        self.assertEqual(page.locator('[id^="cmd-model-"]').count(), 6)
+        # Unusable library omitted, usable library shown
+        expect(page.locator("#command-palette-list")).to_contain_text("drugs_lib")
+        expect(page.locator("#command-palette-list")).not_to_contain_text("broken_lib")
+        # Searching for 8th model finds it beyond the cap
+        page.locator("#command-palette-input").fill("model_08")
+        expect(page.locator("#command-palette-list")).to_contain_text("model_08")
+        self.assertEqual(api_requests, [])
+
+        # Select model_08 -> switches to panel-train and selects model_08 in Predict
+        page.locator('#command-palette-list .command-palette-item', has_text="model_08").click()
+        expect(page.locator("#panel-train")).to_have_class(re.compile(r"\bactive\b"))
+        expect(page.locator("#pred-model-select")).to_have_value("model_08")
+
+        # Select drugs_lib -> switches to panel-search and selects drugs_lib
+        page.keyboard.press("Control+k")
+        page.locator("#command-palette-input").fill("drugs_lib")
+        page.locator('#command-palette-list .command-palette-item', has_text="drugs_lib").click()
+        expect(page.locator("#panel-search")).to_have_class(re.compile(r"\bactive\b"))
+        expect(page.locator("#search-library")).to_have_value("drugs_lib")
+
+        # Select ESOL preset -> switches to panel-train and loads ESOL demo
+        page.keyboard.press("Control+k")
+        page.locator("#command-palette-input").fill("ESOL")
+        page.locator('#command-palette-list .command-palette-item', has_text="ESOL").click()
+        expect(page.locator("#panel-train")).to_have_class(re.compile(r"\bactive\b"))
+        expect(page.locator("#tr-model-name")).to_have_value("esol_solubility_model")
+
+        # Select recent history run -> replays without autoRun into panel-encode
+        page.keyboard.press("Control+k")
+        page.locator("#command-palette-input").fill("replayed_prefix")
+        page.locator('#command-palette-list .command-palette-item', has_text="replayed_prefix").click()
+        expect(page.locator("#panel-encode")).to_have_class(re.compile(r"\bactive\b"))
+        expect(page.locator("#enc-prefix")).to_have_value("replayed_prefix")
+
+        # Start an active encode job -> Cancel Active Job appears in Ctrl+K and cancels the job
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/encode"):
+            page.locator("#btn-run-encode").click()
+        page.keyboard.press("Control+k")
+        page.locator("#command-palette-input").fill("Cancel active job")
+        expect(page.locator("#cmd-wf-cancel-job-0")).to_be_visible()
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/jobs/job_enc_99/cancel"):
+            page.locator("#cmd-wf-cancel-job-0").click()
+        self.assertEqual(cancelled_jobs, ["job_enc_99"])
+
+        self.assertEqual(errors, [])
+        page.close()
 
 
 if __name__ == "__main__":
