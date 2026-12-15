@@ -1016,7 +1016,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
         self.assertEqual(self.cluster_payloads, [])
 
-    def test_busy_cluster_slot_aborts_encode_to_cluster_chain(self):
+    def test_busy_cluster_slot_pauses_encode_to_cluster_chain_and_allows_retry(self):
         self.hold_cluster_running = True
         self.page.locator("#tab-btn-cluster").click()
         expect(self.page.locator("#cluster-library")).to_have_value("demo_lib")
@@ -1030,7 +1030,12 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
 
         self.page.locator("#btn-pred-to-cluster").click()
         expect(self.page.locator("#encode-results")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("busy")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+        expect(self.page.locator("#btn-cancel-chain")).to_be_hidden()
         expect(self.page.locator("#global-toast")).to_contain_text("busy")
         self.assertEqual(len(self.encode_payloads), 1)
         self.assertEqual(len(self.cluster_payloads), 1)
@@ -1040,6 +1045,13 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-cluster").click()
         expect(self.page.locator("#cluster-results")).to_be_visible()
         self.assertEqual(len(self.cluster_payloads), 1)
+
+        # Once slot clears, Retry Step runs the chained Cluster job with the encoded library
+        self.page.locator("#btn-retry-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        self.assertEqual(len(self.cluster_payloads), 2)
+        self.assertEqual(self.cluster_payloads[-1]["library"], "predict_cluster_20261212")
 
     def test_cancel_chain_during_in_flight_submission_cancels_returned_job(self):
         gate = {"release": False}
@@ -1244,6 +1256,246 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
         self.assertEqual(self.cluster_payloads, [])
+
+    def test_reload_during_active_encode_to_cluster_chain_restores_and_completes(self):
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#encode-status-badge")).to_have_text("Running")
+        self.page.wait_for_timeout(150)
+
+        # Reload while encode job is still running
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Cluster")
+
+        # Complete step 1 -> step 2 (Cluster) should launch automatically
+        self.hold_encode_running = False
+        expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(len(self.cluster_payloads), 1)
+        self.assertEqual(self.cluster_payloads[0]["library"], "predict_cluster_20261212")
+
+    def test_reload_after_train_completed_advances_to_holdout_predict_with_targets(self):
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.hold_train_running = True
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#train-status-badge")).to_have_text("Training")
+        self.page.wait_for_timeout(150)
+
+        # Step 1 finishes on the server before the reloaded page initializes
+        self.hold_train_running = False
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+        self.assertEqual(len(self.predict_payloads), 1)
+        self.assertEqual(self.predict_payloads[0]["model_name"], self.train_payloads[0]["model_name"])
+        self.assertEqual(self.predict_payloads[0]["smiles"], ["CCO", "CCCO"])
+        self.assertEqual(self.predict_payloads[0]["target_col"], "logS")
+        self.assertEqual(self.predict_payloads[0]["targets"], ["0.10", "-0.30"])
+
+    def test_train_chain_syncs_selected_library_and_clears_when_zao_unchecked(self):
+        # Load libraries on Train tab and select demo_lib with ZAO enabled
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-select option[value='demo_lib']")).to_be_attached()
+        self.page.locator("#tr-use-zao").check()
+        self.page.locator("#tr-library-select").select_option("demo_lib")
+        self.page.locator("#pred-library-select").select_option("")
+
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#pred-library-select")).to_have_value("demo_lib")
+        self.assertEqual(self.train_payloads[-1]["library"], "demo_lib")
+        self.assertEqual(self.predict_payloads[-1]["library"], "demo_lib")
+
+        # Now uncheck ZAO on Train (pred-library-select still holds demo_lib) -> Holdout Predict must clear it
+        self.page.locator("#tr-use-zao").uncheck()
+        self.page.locator("#tab-btn-scaffold").click()
+        self.hold_train_running = True
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#train-status-badge")).to_have_text("Training")
+        self.hold_train_running = False
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#pred-library-select")).to_have_value("")
+        self.assertEqual(len(self.train_payloads), 2)
+        self.assertEqual(len(self.predict_payloads), 2)
+        self.assertIsNone(self.train_payloads[-1]["library"])
+        self.assertIsNone(self.predict_payloads[-1]["library"])
+
+    def test_scaffold_train_chain_awaits_preflight_applies_recommended_cv_and_pauses_on_block(self):
+        preflight_mode = {"mode": "cv3"}
+
+        def custom_preflight(route):
+            body = route.request.post_data_json
+            count = len(body["smiles"])
+            if preflight_mode["mode"] == "cv3":
+                self.page.wait_for_timeout(120)
+                return route.fulfill(json={
+                    "evaluated_rows": count,
+                    "eligible_count": count,
+                    "ineligible_count": 0,
+                    "ineligible_indices": [],
+                    "cv_feasible": True,
+                    "recommended_cv": 3,
+                    "generic_scaffolds": 3,
+                })
+            if preflight_mode["mode"] == "blocked":
+                return route.fulfill(json={
+                    "evaluated_rows": count,
+                    "eligible_count": count,
+                    "ineligible_count": 0,
+                    "ineligible_indices": [],
+                    "cv_feasible": False,
+                    "recommended_cv": 0,
+                    "generic_scaffolds": 1,
+                })
+            return route.fulfill(json={
+                "evaluated_rows": count,
+                "eligible_count": count,
+                "ineligible_count": 0,
+                "ineligible_indices": [],
+            })
+
+        self.page.route("**/api/preflight", custom_preflight)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        # Clean tr-cv -> awaits preflight and submits recommended_cv=3
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(self.train_payloads[-1]["cv"], 3)
+
+        # Manual override of tr-cv (dirty) -> must be preserved instead of overwritten by recommended_cv=3
+        self.page.locator("#tr-cv").fill("4")
+        self.page.locator("#tr-cv").dispatch_event("change")
+        self.page.locator("#tab-btn-scaffold").click()
+        self.hold_train_running = True
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#train-status-badge")).to_have_text("Training")
+        self.hold_train_running = False
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(len(self.train_payloads), 2)
+        self.assertEqual(self.train_payloads[-1]["cv"], 4)
+
+        # Blocking preflight (cv_feasible: False) -> pauses chain without submitting Train
+        preflight_mode["mode"] = "blocked"
+        prev_train_count = len(self.train_payloads)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+        self.assertEqual(len(self.train_payloads), prev_train_count)
+
+        # Dismiss clears paused chain
+        self.page.locator("#btn-dismiss-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+    def test_step2_predict_submission_error_pauses_preserves_holdout_across_reload_and_retries(self):
+        fail_predict = {"active": True}
+
+        def flaky_predict(route):
+            if fail_predict["active"]:
+                return route.fulfill(status=500, json={"detail": "Temporary GPU OOM"})
+            body = route.request.post_data_json
+            self.predict_payloads.append(body)
+            return route.fulfill(json={"job_id": "pred_job"})
+
+        self.page.route("**/api/predict", flaky_predict)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Temporary GPU OOM")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        self.assertEqual(len(self.predict_payloads), 0)
+        self.page.wait_for_timeout(150)
+
+        # Reload page while paused -> paused banner and holdout payload must persist
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Temporary GPU OOM")
+
+        # Clear error and click Retry Step -> Holdout Predict succeeds with intact targets
+        fail_predict["active"] = False
+        self.page.locator("#btn-retry-chain").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(len(self.predict_payloads), 1)
+        self.assertEqual(self.predict_payloads[0]["smiles"], ["CCO", "CCCO"])
+        self.assertEqual(self.predict_payloads[0]["target_col"], "logS")
+        self.assertEqual(self.predict_payloads[0]["targets"], ["0.10", "-0.30"])
+
+    def test_reload_with_missing_active_job_pauses_chain_and_dismiss_clears_snapshot(self):
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#encode-status-badge")).to_have_text("Running")
+        self.page.wait_for_timeout(150)
+
+        # Simulate server losing the job (404) before reload
+        self.page.route("**/api/jobs/enc_job", lambda route: route.fulfill(status=404, json={"detail": "Job not found"}))
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+
+        # Dismiss clears persisted chain snapshot so a subsequent reload stays clean
+        self.page.locator("#btn-dismiss-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.page.wait_for_timeout(150)
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
 
 
 if __name__ == "__main__":
