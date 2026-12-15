@@ -555,6 +555,130 @@ def assess_predict_applicability(
     }
 
 
+def has_applicability_domain_meta(model_meta: dict[str, Any] | None) -> bool:
+    """Return True when ``model_meta`` carries training scaffolds or MW bounds."""
+    if not isinstance(model_meta, dict):
+        return False
+    raw_scaffolds = model_meta.get("training_scaffolds")
+    if isinstance(raw_scaffolds, (list, tuple, set)) and any(
+        s is not None and str(s) != "" for s in raw_scaffolds
+    ):
+        return True
+    if _parse_finite_float(model_meta.get("mw_min")) is not None:
+        return True
+    if _parse_finite_float(model_meta.get("mw_max")) is not None:
+        return True
+    return False
+
+
+def _default_mol_wt(smi: str) -> float | None:
+    if not smi:
+        return None
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import Descriptors
+
+        mol = Chem.MolFromSmiles(smi)
+        if mol is None:
+            return None
+        return float(Descriptors.MolWt(mol))
+    except Exception:
+        return None
+
+
+def evaluate_predict_applicability(
+    smiles: Sequence[str],
+    model_meta: dict[str, Any] | None = None,
+    *,
+    mw_fn: Callable[[str], float | None] | None = None,
+    scaffold_fn: Callable[[Sequence[str], str], Sequence[Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate per-molecule applicability against a model's ``.meta.json`` domain metadata.
+
+    Returns one dict per input SMILES with keys:
+    - ``applicability``: ``"in_domain"``, ``"novel_scaffold"``, ``"mw_out_of_range"``, or ``"unknown"``
+    - ``novel_scaffold``: ``bool``
+    """
+    n = len(smiles)
+    if n == 0:
+        return []
+
+    meta = model_meta if isinstance(model_meta, dict) else {}
+    raw_train_scaffolds = meta.get("training_scaffolds")
+    train_scaffold_set = (
+        {str(s) for s in raw_train_scaffolds if s is not None and str(s) != ""}
+        if isinstance(raw_train_scaffolds, (list, tuple, set))
+        else set()
+    )
+    mw_min = _parse_finite_float(meta.get("mw_min"))
+    mw_max = _parse_finite_float(meta.get("mw_max"))
+
+    if not train_scaffold_set and mw_min is None and mw_max is None:
+        return [{"applicability": "unknown", "novel_scaffold": False} for _ in range(n)]
+
+    cleaned = [(s or "").strip() if isinstance(s, str) else "" for s in smiles]
+
+    mws: list[float | None] = [None] * n
+    if mw_min is not None or mw_max is not None:
+        mw_calc = mw_fn or _default_mol_wt
+        for idx, smi in enumerate(cleaned):
+            if not smi:
+                continue
+            try:
+                val = mw_calc(smi)
+                mws[idx] = _parse_finite_float(val)
+            except Exception:
+                mws[idx] = None
+
+    query_scaffolds: list[str] = [""] * n
+    if train_scaffold_set:
+        scaf_runner = scaffold_fn or _default_scaffold_groups
+        non_empty_indices = [idx for idx, smi in enumerate(cleaned) if smi]
+        if non_empty_indices:
+            non_empty_smiles = [cleaned[idx] for idx in non_empty_indices]
+            try:
+                raw_groups = list(scaf_runner(non_empty_smiles, "generic"))
+                for pos, idx in enumerate(non_empty_indices):
+                    if pos < len(raw_groups) and raw_groups[pos] is not None:
+                        query_scaffolds[idx] = str(raw_groups[pos]).strip()
+            except Exception:
+                pass
+
+    results: list[dict[str, Any]] = []
+    for idx in range(n):
+        scaf = query_scaffolds[idx]
+        mw = mws[idx]
+
+        checked_scaffold = bool(train_scaffold_set and scaf)
+        is_novel_scaffold = bool(checked_scaffold and scaf not in train_scaffold_set)
+
+        checked_mw = bool((mw_min is not None or mw_max is not None) and mw is not None)
+        is_mw_out = bool(
+            checked_mw
+            and (
+                (mw_min is not None and mw < mw_min)  # type: ignore[operator]
+                or (mw_max is not None and mw > mw_max)  # type: ignore[operator]
+            )
+        )
+
+        if is_novel_scaffold:
+            status = "novel_scaffold"
+        elif is_mw_out:
+            status = "mw_out_of_range"
+        elif checked_scaffold or checked_mw:
+            status = "in_domain"
+        else:
+            status = "unknown"
+
+        results.append(
+            {
+                "applicability": status,
+                "novel_scaffold": is_novel_scaffold,
+            }
+        )
+    return results
+
+
 def recommend_scaffold_params(
     generic_scaffolds: int,
     murcko_scaffolds: int,

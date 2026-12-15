@@ -2666,6 +2666,7 @@ def start_predict(req: PredictRequest):
     meta_path = model_path.with_suffix(".meta.json")
     engine = "windows"
     task_type: str | None = None
+    domain_meta: dict[str, Any] | None = None
     if meta_path.exists():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -2673,6 +2674,14 @@ def start_predict(req: PredictRequest):
             raw_task = meta.get("task_type")
             if raw_task in ("regression", "classification"):
                 task_type = raw_task
+            if isinstance(meta, dict):
+                dm = {
+                    k: meta[k]
+                    for k in ("training_scaffolds", "mw_min", "mw_max")
+                    if k in meta and meta[k] is not None
+                }
+                if dm:
+                    domain_meta = dm
         except Exception:
             engine = "windows"
 
@@ -2736,6 +2745,8 @@ def start_predict(req: PredictRequest):
                         wsl_payload["targets"] = req.targets
                         wsl_payload["target_col"] = target_col
                         wsl_payload["task_type"] = task_type
+                    if domain_meta is not None:
+                        wsl_payload["model_meta"] = domain_meta
                     if library_stem and library_paths is not None:
                         wsl_payload["library"] = library_stem
                         wsl_payload["library_npy"] = to_wsl_path(library_paths[0])
@@ -2800,6 +2811,7 @@ def start_predict(req: PredictRequest):
                         targets=req.targets,
                         target_col=target_col,
                         task_type=task_type,
+                        model_meta=domain_meta,
                     )
 
                     res = {

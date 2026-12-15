@@ -859,6 +859,7 @@ fieldset.checkbox-row {
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
+  white-space: nowrap;
 }
 
 .badge-ok { background: var(--success-soft); color: var(--success); }
@@ -866,6 +867,7 @@ fieldset.checkbox-row {
 .badge-err { background: var(--danger-soft); color: var(--danger); }
 .badge-running { background: var(--accent-soft); color: var(--accent); }
 .badge-info { background: var(--info-soft); color: var(--info); }
+.badge-muted { background: var(--surface-subtle, var(--bg-subtle, rgba(127, 127, 127, 0.14))); color: var(--text-muted); }
 
 .log-box {
   background: var(--glass-inset);

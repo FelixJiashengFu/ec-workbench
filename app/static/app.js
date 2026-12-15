@@ -5496,11 +5496,13 @@
     handoffToPanel(target, {
       molecules: selected.map((r) => ({ name: r.name, smiles: r.smiles })),
       library: target === "predict" && encodeStem ? encodeStem : undefined,
+      returnTarget: target === "studio" ? "encode" : undefined,
     });
   }
 
   $("btn-encode-to-predict")?.addEventListener("click", () => sendEncodeSelectedTo("predict"));
   $("btn-encode-to-scaffold")?.addEventListener("click", () => sendEncodeSelectedTo("scaffold"));
+  $("btn-encode-to-studio")?.addEventListener("click", () => sendEncodeSelectedTo("studio"));
 
   function renderEncodeResults(res, { resetPage = true, refreshLibraries = true, preserveSelection = false, persist = true } = {}) {
     $("encode-results").classList.remove("hidden");
@@ -6899,6 +6901,7 @@
     const rows = res?.rows || [];
     const sortMode = $("pred-sort-select")?.value || "raw";
     const excludeNaN = Boolean($("pred-filter-exclude-nan")?.checked);
+    const applicabilityFilter = $("pred-filter-applicability")?.value || "all";
     const rawMin = ($("pred-filter-min")?.value ?? "").trim();
     const rawMax = ($("pred-filter-max")?.value ?? "").trim();
     const rawTopN = ($("pred-filter-top-n")?.value ?? "").trim();
@@ -6908,6 +6911,7 @@
       predictVisibleCache.rowsRef === rows &&
       predictVisibleCache.sortMode === sortMode &&
       predictVisibleCache.excludeNaN === excludeNaN &&
+      predictVisibleCache.applicabilityFilter === applicabilityFilter &&
       predictVisibleCache.rawMin === rawMin &&
       predictVisibleCache.rawMax === rawMax &&
       predictVisibleCache.rawTopN === rawTopN
@@ -6924,12 +6928,17 @@
       : null;
 
     let filtered;
-    if (!excludeNaN && minVal === null && maxVal === null) {
+    if (!excludeNaN && applicabilityFilter === "all" && minVal === null && maxVal === null) {
       filtered = rows;
     } else {
       filtered = rows.filter((r) => {
         const nan = r._isNaN !== undefined ? r._isNaN : isPredictNaN(r.prediction);
         if (excludeNaN && nan) return false;
+        if (applicabilityFilter === "in_domain") {
+          if (r.applicability !== "in_domain") return false;
+        } else if (applicabilityFilter === "novel_only") {
+          if (r.applicability !== "novel_scaffold" && r.novel_scaffold !== true) return false;
+        }
         if (minVal !== null || maxVal !== null) {
           if (nan) return false;
           const isNum = r._isNum !== undefined ? r._isNum : Number.isFinite(Number(r.prediction));
@@ -6969,6 +6978,7 @@
       rowsRef: rows,
       sortMode,
       excludeNaN,
+      applicabilityFilter,
       rawMin,
       rawMax,
       rawTopN,
@@ -7060,6 +7070,20 @@
     predPager.render(options);
   }
 
+  function renderPredictApplicabilityBadge(row) {
+    const status = row?.applicability || (row?.novel_scaffold ? "novel_scaffold" : "unknown");
+    if (status === "in_domain") {
+      return `<span class="badge badge-ok" data-applicability="in_domain">${escapeHtml(t("predict.applicability_badge_in_domain"))}</span>`;
+    }
+    if (status === "novel_scaffold") {
+      return `<span class="badge badge-warn" data-applicability="novel_scaffold">${escapeHtml(t("predict.applicability_badge_novel_scaffold"))}</span>`;
+    }
+    if (status === "mw_out_of_range") {
+      return `<span class="badge badge-err" data-applicability="mw_out_of_range">${escapeHtml(t("predict.applicability_badge_mw_out_of_range"))}</span>`;
+    }
+    return `<span class="badge badge-muted" data-applicability="unknown">${escapeHtml(t("predict.applicability_badge_unknown"))}</span>`;
+  }
+
   function drawPredictTable({ slice, items: visibleRows }, { announce = true, announceSort = false } = {}) {
     const sortMode = $("pred-sort-select")?.value || "raw";
     const sortDir = sortMode === "pred_desc" ? "descending" : sortMode === "pred_asc" ? "ascending" : "none";
@@ -7086,7 +7110,7 @@
     }
     const tbody = $("pred-result-tbody");
     if (!visibleRows.length) {
-      tbody.innerHTML = `<tr><td colspan="${hasHoldout ? 7 : 5}" class="muted-text" style="text-align:center;padding:16px;">${escapeHtml(t("predict.empty_filtered"))}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="${hasHoldout ? 8 : 6}" class="muted-text" style="text-align:center;padding:16px;">${escapeHtml(t("predict.empty_filtered"))}</td></tr>`;
     } else {
       tbody.innerHTML = slice
         .map((r) => {
@@ -7111,6 +7135,7 @@
             <td>${escapeHtml(r.name)}</td>
             ${renderSmilesCell(r.smiles)}
             <td class="mono-cell"><strong>${predTxt}</strong></td>
+            <td>${renderPredictApplicabilityBadge(r)}</td>
             ${holdoutCells}
           </tr>`;
         })
@@ -7131,6 +7156,13 @@
     ensurePredictRowMeta(res);
     if (isNewResult) {
       predictVisibleCache = null;
+      const appFilterEl = $("pred-filter-applicability");
+      const hasKnownApplicability = (res?.rows || []).some(
+        (r) => r.applicability && r.applicability !== "unknown"
+      );
+      if (appFilterEl && !hasKnownApplicability) {
+        appFilterEl.value = "all";
+      }
     }
     if (persist) saveSnapshot("predictResult", res);
     if (!preserveSelection) {
@@ -7199,6 +7231,7 @@
       handoffToPanel(target, {
         molecules,
         prefix: target === "encode" ? "predict_selected" : undefined,
+        returnTarget: target === "studio" ? "pred" : undefined,
       });
     }
   }
@@ -7213,7 +7246,7 @@
     renderPredictTable({ announce: true, announceSort: event?.target.id === "pred-sort-select" });
   }
 
-  ["pred-sort-select", "pred-filter-exclude-nan"].forEach((id) => {
+  ["pred-sort-select", "pred-filter-exclude-nan", "pred-filter-applicability"].forEach((id) => {
     $(id)?.addEventListener("change", applyPredictFilterNow);
   });
   ["pred-filter-min", "pred-filter-max", "pred-filter-top-n"].forEach((id) => {
@@ -7287,9 +7320,13 @@
     const res = state.lastPredictResult;
     const baseName = (res?.output_csv_name || "predict.csv").replace(/\.csv$/i, "");
     const hasHoldout = Boolean(res?.target_col || (res?.rows || []).some((r) => r.actual !== undefined));
+    const hasApplicability = Boolean((res?.rows || []).some((r) => r.applicability !== undefined));
     const headers = hasHoldout
       ? ["index", "name", "smiles", "prediction", "actual", "residual"]
       : ["index", "name", "smiles", "prediction"];
+    if (hasApplicability) {
+      headers.push("applicability");
+    }
     exportRowsToCsv({
       filename: `${baseName}_selected.csv`,
       headers,
@@ -7302,6 +7339,9 @@
         ];
         if (hasHoldout) {
           base.push(r.actual ?? "", r.residual ?? "");
+        }
+        if (hasApplicability) {
+          base.push(r.applicability ?? "unknown");
         }
         return base;
       }),
@@ -7317,6 +7357,7 @@
   $("btn-pred-to-scaffold").addEventListener("click", () => sendPredictTo("scaffold"));
   $("btn-pred-to-cluster").addEventListener("click", () => sendPredictTo("cluster"));
   $("btn-pred-to-search").addEventListener("click", () => sendPredictTo("search"));
+  $("btn-pred-to-studio")?.addEventListener("click", () => sendPredictTo("studio"));
 
   function attachPredictJob(jobId, initialJob = null) {
     const btn = $("btn-run-predict");
@@ -8017,6 +8058,7 @@
       handoffToPanel(target, {
         molecules: selected.map((r) => ({ name: r.name, smiles: r.smiles })),
         prefix: target === "encode" ? `scaffold_${(splitVal || "selected").toLowerCase().replace(/\s+/g, "_")}` : undefined,
+        returnTarget: target === "studio" ? "scaffold" : undefined,
       });
     }
   }
@@ -8126,6 +8168,7 @@
   $("btn-scaffold-to-train").addEventListener("click", () => sendScaffoldTo("train"));
   $("btn-scaffold-to-predict").addEventListener("click", () => sendScaffoldTo("predict"));
   $("btn-scaffold-to-encode").addEventListener("click", () => sendScaffoldTo("encode"));
+  $("btn-scaffold-to-studio")?.addEventListener("click", () => sendScaffoldTo("studio"));
 
   function undoScaffoldClean() {
     const snap = state.cleanSnapshots.scaffold;
@@ -9517,6 +9560,29 @@
       return true;
     }
 
+    if (target === "studio") {
+      if (!molecules.length) {
+        showToast(t("handoff.toast_none_selected"), "error");
+        return false;
+      }
+      if (molecules.length > STUDIO_BATCH_LIMIT) {
+        showToast(
+          t("handoff.toast_studio_limit", { n: molecules.length, limit: STUDIO_BATCH_LIMIT }),
+          "error"
+        );
+        return false;
+      }
+      const returnTarget = studioPanels.includes(payload.returnTarget) ? payload.returnTarget : "encode";
+      openStudioModal({
+        target: returnTarget,
+        molecules: molecules.map((m, i) => ({
+          name: (m.name && String(m.name).trim()) || `Mol_${i + 1}`,
+          smiles: String(m.smiles).trim(),
+        })),
+      });
+      return true;
+    }
+
     return false;
   }
 
@@ -9540,6 +9606,10 @@
       return;
     }
     const molecules = filtered.map((item) => ({ name: item.linker_id, smiles: item.capped_smiles }));
+    if (targetMode === "studio") {
+      handoffToPanel("studio", { molecules, returnTarget: "encode" });
+      return;
+    }
     const toastKey =
       targetMode === "encode"
         ? "egmof.toast_sent_encode"
@@ -9622,6 +9692,7 @@
   $("btn-send-zao-encode").addEventListener("click", () => sendLinkersToZao("encode"));
   $("btn-send-zao-predict").addEventListener("click", () => sendLinkersToZao("predict"));
   $("btn-send-zao-scaffold").addEventListener("click", () => sendLinkersToZao("scaffold"));
+  $("btn-send-zao-studio")?.addEventListener("click", () => sendLinkersToZao("studio"));
 
   $("btn-encode-to-search").addEventListener("click", () => {
     const stem = (state.lastEncodeResult?.output_npy_name || "").replace(/\.npy$/i, "");
@@ -10295,6 +10366,7 @@
       molecules,
       library: target === "predict" ? (state.lastSearchResult?.library || undefined) : undefined,
       prefix: target === "encode" ? `${state.lastSearchResult?.library || "search"}_hits` : undefined,
+      returnTarget: target === "studio" ? "encode" : undefined,
     });
   }
 
@@ -10318,6 +10390,7 @@
   $("btn-search-to-predict").addEventListener("click", () => sendSearchHitsTo("predict"));
   $("btn-search-to-encode").addEventListener("click", () => sendSearchHitsTo("encode"));
   $("btn-search-to-scaffold").addEventListener("click", () => sendSearchHitsTo("scaffold"));
+  $("btn-search-to-studio")?.addEventListener("click", () => sendSearchHitsTo("studio"));
 
   function attachSearchJob(jobId, initialJob = null) {
     const btn = $("btn-run-search");
@@ -11189,6 +11262,7 @@
         target === "encode"
           ? `${state.lastClusterResult?.library || "cluster"}_${src === "reps" ? "reps" : "picks"}`
           : undefined,
+      returnTarget: target === "studio" ? "encode" : undefined,
     });
   }
 
@@ -11229,6 +11303,7 @@
   $("btn-cluster-to-predict").addEventListener("click", () => sendClusterMoleculesTo("predict"));
   $("btn-cluster-to-encode").addEventListener("click", () => sendClusterMoleculesTo("encode"));
   $("btn-cluster-to-scaffold").addEventListener("click", () => sendClusterMoleculesTo("scaffold"));
+  $("btn-cluster-to-studio")?.addEventListener("click", () => sendClusterMoleculesTo("studio"));
 
   function renderClusterResults(res, { preserveSelection = false, persist = true } = {}) {
     state.lastClusterResult = res;
@@ -11559,6 +11634,14 @@
         showToast(t("handoff.toast_none_selected"), "error");
         return;
       }
+      if (target === "studio") {
+        const opened = await handoffToPanel("studio", {
+          molecules,
+          returnTarget: "encode",
+        });
+        if (opened) closeClusterMemberDrawer();
+        return;
+      }
       closeClusterMemberDrawer();
       handoffToPanel(target, {
         molecules,
@@ -11699,6 +11782,7 @@
   $("btn-cluster-member-to-predict")?.addEventListener("click", () => sendClusterDrawerMembersTo("predict"));
   $("btn-cluster-member-to-encode")?.addEventListener("click", () => sendClusterDrawerMembersTo("encode"));
   $("btn-cluster-member-to-scaffold")?.addEventListener("click", () => sendClusterDrawerMembersTo("scaffold"));
+  $("btn-cluster-member-to-studio")?.addEventListener("click", () => sendClusterDrawerMembersTo("studio"));
 
   $("btn-cluster-member-close")?.addEventListener("click", closeClusterMemberDrawer);
   $("cluster-member-drawer")?.addEventListener("click", (e) => {
