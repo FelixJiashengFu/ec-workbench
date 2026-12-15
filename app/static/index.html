@@ -858,7 +858,15 @@
               <div class="table-wrap" tabindex="0">
                 <table class="data-table compact" id="scaffold-split-stats-table">
                   <caption class="sr-only" data-i18n="scaffold.diag_caption">各数据集划分的目标分布统计与告警摘要</caption>
-                  <thead id="scaffold-split-stats-thead"></thead>
+                  <thead id="scaffold-split-stats-thead">
+                    <tr>
+                      <th scope="col" data-i18n="scaffold.diag_col_split">划分</th>
+                      <th scope="col" data-i18n="scaffold.diag_col_count">分子数 (有标签)</th>
+                      <th scope="col" data-i18n="scaffold.diag_col_classes">类别分布</th>
+                      <th scope="col" data-i18n="scaffold.diag_col_ratio">最小/最大比</th>
+                      <th scope="col" data-i18n="scaffold.diag_col_status">状态</th>
+                    </tr>
+                  </thead>
                   <tbody id="scaffold-split-stats-tbody"></tbody>
                 </table>
               </div>
