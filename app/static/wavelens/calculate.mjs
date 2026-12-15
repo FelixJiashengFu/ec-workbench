@@ -1,4 +1,20 @@
-import { $, node, add, button, t, api, choose, modal, notice, local, emit, download } from "./ui.mjs";
+import {
+    $,
+    node,
+    add,
+    button,
+    t,
+    api,
+    choose,
+    modal,
+    notice,
+    local,
+    emit,
+    download,
+    disableWithFallback,
+    setBusy,
+    isBusy,
+} from "./ui.mjs";
 import { check, BOHR, symbols, xyz } from "./model.mjs";
 import { readXYZ } from "./formats.mjs";
 import { title } from "./inspect.mjs";
@@ -67,8 +83,9 @@ export function calculation({ active, load, entries }) {
         progress = $("job").querySelector("progress");
     const setJob = (job) => {
         jobID = job;
+        setBusy($("cancel-job"), false);
+        disableWithFallback($("cancel-job"), !job, $("compute"));
         $("job").hidden = !job;
-        $("cancel-job").disabled = !job;
         if (job !== "browser") emit({ kind: "wl-queue" });
     };
     async function restore(result, job) {
@@ -156,7 +173,7 @@ export function calculation({ active, load, entries }) {
         $("dialog").close();
     }
     $("cancel-job").onclick = async () => {
-        if (!jobID) return;
+        if (isBusy($("cancel-job")) || !jobID) return;
         if (jobID === "batch") return batch.cancel();
         if (solver) {
             solver.terminate();
@@ -166,11 +183,11 @@ export function calculation({ active, load, entries }) {
             return;
         }
         try {
-            $("cancel-job").disabled = true;
+            setBusy($("cancel-job"), true);
             await api("jobs/" + encodeURIComponent(jobID) + "/cancel", {});
         } catch (e) {
             notice(e.message);
-            $("cancel-job").disabled = false;
+            setBusy($("cancel-job"), false);
         }
     };
     async function open(source = null) {
@@ -322,7 +339,10 @@ export function calculation({ active, load, entries }) {
         const embed = button(t("生成构象", "Build conformers"), async () => {
             error.textContent = "";
             try {
-                embed.disabled = smiles.disabled = xyzField.disabled = true;
+                setBusy(embed, true);
+                setBusy(smiles, true);
+                setBusy(xyzField, true);
+                smiles.readOnly = xyzField.readOnly = true;
                 const input = smiles.value.trim();
                 check(input, t("请输入 SMILES。", "Enter a SMILES string."));
                 const data = await api("studio/conformers", { smiles: input, count: 8 });
@@ -331,7 +351,10 @@ export function calculation({ active, load, entries }) {
             } catch (e) {
                 error.textContent = e.message;
             } finally {
-                embed.disabled = smiles.disabled = xyzField.disabled = false;
+                setBusy(embed, false);
+                setBusy(smiles, false);
+                setBusy(xyzField, false);
+                smiles.readOnly = xyzField.readOnly = false;
                 preview();
             }
         });
@@ -355,7 +378,7 @@ export function calculation({ active, load, entries }) {
             details.textContent = t("请重新生成构象，或直接粘贴 XYZ。", "Rebuild conformers or paste XYZ below.");
         };
         function request() {
-            check(!embed.disabled, t("请等待构象生成。", "Wait for conformers."));
+            check(!isBusy(embed), t("请等待构象生成。", "Wait for conformers."));
             const data = readXYZ(xyzField.value, name.value);
             const electrons = data.atoms.reduce((n, a) => n + a.z, 0) - Number(charge.value);
             const spin = Number(mult.value) - 1;
@@ -407,16 +430,17 @@ export function calculation({ active, load, entries }) {
                     browserPoint(p);
                     return;
                 }
-                run.disabled = true;
+                setBusy(run, true);
                 const { job_id } = await api("quantum/calculate", {
                     ...p,
                     esp: esp.checked,
                     atoms: p.atoms.map((a) => [symbols[a.z], ...a.r.map((x) => x * BOHR)]),
                 });
+                setBusy(run, false);
                 if (run.isConnected) $("dialog").close();
                 watch(job_id);
             } catch (e) {
-                run.disabled = false;
+                setBusy(run, false);
                 error.textContent = e.message;
             }
         }

@@ -1,4 +1,4 @@
-import { $, t, node, add, button, choose, fmt, notice, download } from "./ui.mjs";
+import { $, t, node, add, button, choose, fmt, notice, download, preserveFocus } from "./ui.mjs";
 import { BOHR, symbols, xyz, norm, difference, cross, dot } from "./model.mjs";
 
 export const PLUS = "#29d6cb",
@@ -78,50 +78,55 @@ export function measurement(coords) {
 }
 function showPicks() {
     const root = $("measurements");
-    root.hidden = !measuring;
-    root.replaceChildren();
-    const viewer = models[0],
-        atoms = prevScene?.items[0]?.atoms;
-    if (!viewer || !atoms) return;
-    viewer.removeAllLabels();
-    if (measuring) {
-        const options = [["", "—"], ...atoms.map((a, i) => [i, symbols[a.z] + (i + 1)])];
-        for (let i = 0; i < 4; i++) {
-            const el = node("select");
-            el.setAttribute("aria-label", t("测量原子 ", "Atom ") + (i + 1));
-            choose(el, options, picks[i] ?? "");
-            el.disabled = i > picks.length;
-            el.onchange = () => {
-                picks = picks.slice(0, i);
-                if (el.value !== "" && !picks.includes(+el.value)) picks.push(+el.value);
-                showPicks();
-                root.querySelectorAll("select")[i]?.focus();
-            };
-            root.append(el);
-        }
-        for (const idx of picks) {
-            const a = atoms[idx],
-                [x, y, z] = a.r.map((v) => v * BOHR);
-            viewer.addLabel(symbols[a.z] + (idx + 1), {
-                position: { x, y, z },
-                backgroundColor: "#132638",
-                fontColor: "white",
-                fontSize: 12,
-            });
-        }
-        root.append(
-            node("output", measurement(picks.map((i) => atoms[i].r))),
-            button(
-                t("清空", "Clear"),
-                () => {
-                    picks = [];
-                    showPicks();
-                },
-                "quiet",
-            ),
-        );
-    }
-    viewer.render();
+    preserveFocus(
+        root,
+        () => {
+            root.hidden = !measuring;
+            root.replaceChildren();
+            const viewer = models[0],
+                atoms = prevScene?.items[0]?.atoms;
+            if (!viewer || !atoms) return;
+            viewer.removeAllLabels();
+            if (measuring) {
+                const options = [["", "—"], ...atoms.map((a, i) => [i, symbols[a.z] + (i + 1)])];
+                for (let i = 0; i < 4; i++) {
+                    const el = node("select");
+                    el.dataset.focusKey = "pick:" + i;
+                    el.setAttribute("aria-label", t("测量原子 ", "Atom ") + (i + 1));
+                    choose(el, options, picks[i] ?? "");
+                    el.disabled = i > picks.length;
+                    el.onchange = () => {
+                        picks = picks.slice(0, i);
+                        if (el.value !== "" && !picks.includes(+el.value)) picks.push(+el.value);
+                        showPicks();
+                    };
+                    root.append(el);
+                }
+                for (const idx of picks) {
+                    const a = atoms[idx],
+                        [x, y, z] = a.r.map((v) => v * BOHR);
+                    viewer.addLabel(symbols[a.z] + (idx + 1), {
+                        position: { x, y, z },
+                        backgroundColor: "#132638",
+                        fontColor: "white",
+                        fontSize: 12,
+                    });
+                }
+                const clearBtn = button(
+                    t("清空", "Clear"),
+                    () => {
+                        picks = [];
+                        showPicks();
+                    },
+                    "quiet",
+                );
+                clearBtn.dataset.focusKey = "clear";
+                root.append(node("output", measurement(picks.map((i) => atoms[i].r))), clearBtn);
+            }
+            viewer.render();
+        },
+        () => root.querySelector("select:not([disabled])") || $("measure"),
+    );
 }
 
 function paint(viewer, item, surfaces, index, fresh) {

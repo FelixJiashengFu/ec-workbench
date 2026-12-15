@@ -1,4 +1,4 @@
-import { $, t, node, button, add, choose, notice, modal, emit, fmt, download, csv } from "./ui.mjs";
+import { $, t, node, button, add, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
@@ -16,7 +16,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                 add(
                     button(label, async (e) => {
                         const b = e.currentTarget;
-                        b.disabled = true;
+                        setBusy(b, true);
                         try {
                             await callback();
                             $("dialog").close();
@@ -24,7 +24,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                             notice(e.message);
                             $("dialog").close();
                         } finally {
-                            b.disabled = false;
+                            setBusy(b, false);
                         }
                     }),
                     node("small", desc),

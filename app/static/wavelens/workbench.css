@@ -62,12 +62,12 @@ button {
 .actions button.primary { box-shadow: var(--primary-shadow); }
 input::placeholder, textarea::placeholder { color: var(--text-placeholder); opacity: 1; }
 option { background: var(--surface-solid); color: var(--text-primary); }
-button:hover:not(:disabled),
-select:hover:not(:disabled) {
+button:hover:not(:disabled):not([aria-disabled="true"]),
+select:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--glass-hover);
   border-color: var(--control-border);
 }
-button:active:not(:disabled) {
+button:active:not(:disabled):not([aria-disabled="true"]) {
   transform: translateY(1px);
 }
 input:not([type="range"], [type="checkbox"]),
@@ -92,7 +92,7 @@ input[type="checkbox"] {
   width: 15px;
   height: 15px;
 }
-:is(button, select, input):disabled {
+:is(button, select, input, textarea):is(:disabled, [aria-disabled="true"]) {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -129,13 +129,13 @@ svg {
   flex-shrink: 0;
 }
 .primary,
-.primary:hover:not(:disabled) {
+.primary:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-grad);
   color: var(--text-on-accent);
   border-color: transparent;
   box-shadow: var(--primary-shadow);
 }
-.primary:hover:not(:disabled) {
+.primary:hover:not(:disabled):not([aria-disabled="true"]) {
   filter: brightness(1.06);
 }
 .quiet {
@@ -305,8 +305,8 @@ main {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.modes button:hover:not(:disabled),
-.tabs button:hover:not(:disabled) {
+.modes button:hover:not(:disabled):not([aria-disabled="true"]),
+.tabs button:hover:not(:disabled):not([aria-disabled="true"]) {
   border-color: transparent;
 }
 .stage {
@@ -427,7 +427,7 @@ main {
   color: inherit;
   padding: 7px;
 }
-.viewtools button:is(:hover:not(:disabled), [aria-pressed="true"]) {
+.viewtools button:is(:hover:not(:disabled):not([aria-disabled="true"]), [aria-pressed="true"]) {
   background: var(--edge);
   border-color: transparent;
 }
@@ -661,7 +661,7 @@ label > span {
   background: transparent;
   min-height: 38px;
 }
-.level:hover:not(:disabled) {
+.level:hover:not(:disabled):not([aria-disabled="true"]) {
   border-color: transparent;
 }
 .level .bar {
