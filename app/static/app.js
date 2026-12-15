@@ -763,6 +763,7 @@
     const onDeactivate = typeof options.onDeactivate === "function" ? options.onDeactivate : null;
     const onMouseMove = typeof options.onMouseMove === "function" ? options.onMouseMove : null;
     const onEscape = typeof options.onEscape === "function" ? options.onEscape : null;
+    const onSelect = typeof options.onSelect === "function" ? options.onSelect : null;
 
     const markIndex = new WeakMap();
     let activeIndex = 0;
@@ -860,6 +861,16 @@
       }
     });
 
+    if (onSelect) {
+      svg.addEventListener("click", (evt) => {
+        const mark = resolveMark(evt.target);
+        if (!mark) return;
+        const idx = markIndex.get(mark);
+        setActive(idx, false);
+        onSelect(mark, idx, evt);
+      });
+    }
+
     svg.addEventListener("keydown", (evt) => {
       const mark = resolveMark(evt.target);
       if (!mark) return;
@@ -877,6 +888,10 @@
         next = 0;
       } else if (evt.key === "End") {
         next = items.length - 1;
+      } else if ((evt.key === "Enter" || evt.key === " ") && onSelect) {
+        evt.preventDefault();
+        onSelect(mark, idx, evt);
+        return;
       } else if (evt.key === "Escape") {
         if (onEscape) {
           evt.preventDefault();
@@ -1111,6 +1126,7 @@
       onActivate,
       onDeactivate,
       onEscape,
+      onSelect,
     } = config;
 
     wrap.innerHTML = `
@@ -1215,6 +1231,12 @@
         next = 0;
       } else if (evt.key === "End") {
         next = count - 1;
+      } else if ((evt.key === "Enter" || evt.key === " ") && typeof onSelect === "function") {
+        evt.preventDefault();
+        if (activeIndex >= 0 && activeIndex < count) {
+          onSelect(activeIndex, evt);
+        }
+        return;
       } else if (evt.key === "Escape") {
         evt.preventDefault();
         ring.classList.add("hidden");
@@ -1261,6 +1283,22 @@
         });
       }
     });
+
+    if (typeof onSelect === "function") {
+      canvas.addEventListener("click", (evt) => {
+        if (!count || typeof hitTest !== "function") return;
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const lx = ((evt.clientX - rect.left) / rect.width) * width;
+        const ly = ((evt.clientY - rect.top) / rect.height) * height;
+        const hit = hitTest(lx, ly);
+        if (hit >= 0 && hit < count) {
+          hoveredIndex = hit;
+          activateIndex(hit, { clientX: evt.clientX, clientY: evt.clientY }, true);
+          onSelect(hit, evt);
+        }
+      });
+    }
 
     canvas.addEventListener("mouseleave", (evt) => {
       pendingEvent = null;
@@ -10101,6 +10139,95 @@
     ctx.stroke();
   }
 
+  function drawClusterSpecialOverlayCanvas(ctx, p, cx, cy, r, palette, isSelected = false) {
+    if (p.pick) {
+      const d = Math.max(r * 1.95, r + 4);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - d);
+      ctx.lineTo(cx + d, cy);
+      ctx.lineTo(cx, cy + d);
+      ctx.lineTo(cx - d, cy);
+      ctx.closePath();
+      ctx.strokeStyle = "#d97706";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    if (p.rep) {
+      const ringR = Math.max(r * 1.85, r + 3.5);
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      ctx.strokeStyle = palette.dotRing;
+      ctx.lineWidth = 3.2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      ctx.strokeStyle = palette.labelStrong;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+    if (isSelected) {
+      const selR = Math.max(r * 2.4, r + 6.5);
+      ctx.beginPath();
+      ctx.arc(cx, cy, selR, 0, Math.PI * 2);
+      ctx.strokeStyle = palette.accent;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
+  }
+
+  function clusterPointRoleBadgesHtml(p) {
+    const badges = [];
+    if (p.rep || p.is_representative) {
+      badges.push(`<span class="member-role-badge is-rep">${escapeHtml(t("cluster.role_rep"))}</span>`);
+    }
+    if (p.pick || p.is_maxmin_pick) {
+      badges.push(`<span class="member-role-badge is-pick">${escapeHtml(t("cluster.role_pick"))}</span>`);
+    }
+    return badges.join("");
+  }
+
+  function hideClusterPointDetail() {
+    const detail = $("cluster-point-detail");
+    if (!detail) return;
+    detail.classList.add("hidden");
+    detail.innerHTML = "";
+    state.clusterSelectedPointIdx = null;
+  }
+
+  function renderClusterPointDetail(p, res) {
+    const detail = $("cluster-point-detail");
+    if (!detail || !p) return;
+    const cLabel = clusterName(p.c);
+    const hasCsv = Boolean(res?.output_csv_name);
+    const hasSmiles = Boolean(p.smiles);
+    const idxAttr = p.index !== undefined && p.index !== null ? ` data-index="${escapeHtml(p.index)}"` : "";
+    const smilesHtml = hasSmiles
+      ? `<div class="cluster-point-detail-smiles" title="${escapeHtml(p.smiles)}">${escapeHtml(p.smiles)}</div>`
+      : `<div class="muted-text" style="font-size:11.5px;">${escapeHtml(t("cluster.point_no_smiles"))}</div>`;
+    const openClusterDisabled = hasCsv ? "" : ` disabled aria-disabled="true" title="${escapeHtml(t("cluster.inspect_no_csv_hint"))}"`;
+    detail.innerHTML = `
+      <div class="cluster-point-detail-head">
+        <div class="cluster-point-detail-title">
+          ${catSwatchHtml(p.c)}
+          <span>${escapeHtml(p.name || "")}</span>
+          <span class="muted-text" style="font-weight:400;">· ${escapeHtml(cLabel)}</span>
+          ${clusterPointRoleBadgesHtml(p)}
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-point-close" aria-label="${escapeHtml(t("cluster.point_close_aria"))}">×</button>
+      </div>
+      ${smilesHtml}
+      <div class="cluster-point-detail-actions">
+        ${
+          hasSmiles
+            ? `<button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" data-library="${escapeHtml(res?.library || "")}"${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
+               <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`
+            : ""
+        }
+        <button type="button" class="hit-card-action cluster-inspect-btn" data-inspect-cluster="${p.c}"${openClusterDisabled}>${escapeHtml(t("cluster.point_open_cluster"))}</button>
+      </div>`;
+    detail.classList.remove("hidden");
+  }
+
   function renderClusterScatter(res, { preserveLegend = false } = {}) {
     const wrap = $("cluster-svg-wrap");
     const pts = res.pca.points || [];
@@ -10119,16 +10246,64 @@
     const r0 = ((res.pca.explained_ratio?.[0] || 0) * 100).toFixed(1);
     const r1 = ((res.pca.explained_ratio?.[1] || 0) * 100).toFixed(1);
 
-    // Draw "其他" first so the eight named slots sit on top.
+    // Draw regular points first (other -> named), then MaxMin picks, then cluster representatives on top.
+    const roleTier = (i) => (pts[i].rep ? 2 : pts[i].pick ? 1 : 0);
     const isOther = (i) => (pts[i].c >= CAT_SLOTS ? 0 : 1);
-    const order = pts.map((p, i) => i).sort((a, b) => isOther(a) - isOther(b));
+    const order = pts
+      .map((_p, i) => i)
+      .sort((a, b) => roleTier(a) - roleTier(b) || isOther(a) - isOther(b));
 
     let focused = preserveLegend ? state.clusterFocusedLegend : null;
     state.clusterFocusedLegend = focused;
+    let selectedPointIdx = null;
+    state.clusterSelectedPointIdx = null;
     const matchesLegend = (cid, key) => (key === "other" ? cid >= CAT_SLOTS : String(cid) === key);
 
     let onLegendChange = null;
+    let onSelectionChange = null;
     hideTip(true);
+    hideClusterPointDetail();
+
+    const scatterKeyEl = $("cluster-scatter-key");
+    if (scatterKeyEl) {
+      const hasRep = pts.some((p) => p.rep);
+      const hasPick = pts.some((p) => p.pick);
+      if (hasRep || hasPick) {
+        const items = [];
+        if (hasRep) {
+          items.push(
+            `<span class="cluster-scatter-key-item"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.2" fill="none" stroke="currentColor" stroke-width="1.8"></circle><circle cx="7" cy="7" r="2.6" fill="var(--accent)"></circle></svg>${escapeHtml(t("cluster.key_rep"))}</span>`
+          );
+        }
+        if (hasPick) {
+          items.push(
+            `<span class="cluster-scatter-key-item"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><polygon points="7,1.2 12.8,7 7,12.8 1.2,7" fill="none" stroke="#d97706" stroke-width="1.8"></polygon><circle cx="7" cy="7" r="2.2" fill="#d97706"></circle></svg>${escapeHtml(t("cluster.key_pick"))}</span>`
+          );
+        }
+        scatterKeyEl.innerHTML = items.join("");
+        scatterKeyEl.classList.remove("hidden");
+      } else {
+        scatterKeyEl.classList.add("hidden");
+        scatterKeyEl.innerHTML = "";
+      }
+    }
+
+    const formatPointTooltip = (p, cLabel) => {
+      const tags = [];
+      if (p.rep) tags.push(escapeHtml(t("cluster.role_rep")));
+      if (p.pick) tags.push(escapeHtml(t("cluster.role_pick")));
+      const roleSuffix = tags.length ? ` · ${tags.join(" / ")}` : "";
+      return `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(cLabel)}${roleSuffix}</small>`;
+    };
+
+    const selectPoint = (idx) => {
+      const p = pts[idx];
+      if (!p) return;
+      selectedPointIdx = idx;
+      state.clusterSelectedPointIdx = idx;
+      renderClusterPointDetail(p, res);
+      if (onSelectionChange) onSelectionChange();
+    };
 
     if (pts.length > CANVAS_MARK_THRESHOLD) {
       const palette = getCanvasChartPalette();
@@ -10159,12 +10334,11 @@
           const p = pts[idx];
           if (!p) return;
           const cLabel = clusterName(p.c);
-          showTip(
-            anchor,
-            `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(cLabel)}</small>`,
-            `${idx}:${cLabel}`
-          );
+          showTip(anchor, formatPointTooltip(p, cLabel), `${idx}:${cLabel}`);
           $("cluster-hover-info").textContent = label;
+        },
+        onSelect: (idx) => {
+          selectPoint(idx);
         },
         onDeactivate: () => {
           hideTip(false);
@@ -10195,25 +10369,33 @@
         ctx.fillText(`PC2 (${r1}%)`, 0, 0);
         ctx.restore();
 
+        const drawPoint = (idx, scale) => {
+          const p = pts[idx];
+          const ptR = r * scale * (p.rep ? 1.35 : p.pick ? 1.2 : 1);
+          drawCatShapeCanvas(ctx, p.c, coords[idx].x, coords[idx].y, ptR, palette);
+          if (p.rep || p.pick || idx === selectedPointIdx) {
+            drawClusterSpecialOverlayCanvas(ctx, p, coords[idx].x, coords[idx].y, ptR, palette, idx === selectedPointIdx);
+          }
+        };
+
         if (focused === null) {
           ctx.globalAlpha = 0.92;
           for (let k = 0; k < order.length; k++) {
-            const idx = order[k];
-            drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r, palette);
+            drawPoint(order[k], 1);
           }
         } else {
           ctx.globalAlpha = 0.14;
           for (let k = 0; k < order.length; k++) {
             const idx = order[k];
             if (!matchesLegend(pts[idx].c, focused)) {
-              drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r, palette);
+              drawPoint(idx, 1);
             }
           }
           ctx.globalAlpha = 1;
           for (let k = 0; k < order.length; k++) {
             const idx = order[k];
             if (matchesLegend(pts[idx].c, focused)) {
-              drawCatShapeCanvas(ctx, pts[idx].c, coords[idx].x, coords[idx].y, r * 1.12, palette);
+              drawPoint(idx, 1.12);
             }
           }
         }
@@ -10222,11 +10404,32 @@
 
       drawClusterCanvas();
       onLegendChange = drawClusterCanvas;
+      onSelectionChange = drawClusterCanvas;
     } else {
+      const f = (v) => v.toFixed(1);
       const dots = order
         .map((i) => {
           const p = pts[i];
-          return catShapeSvg(p.c, mx(p.x), my(p.y), r, `class="scatter-mark" data-c="${p.c}" data-i="${i}"`);
+          const cx = mx(p.x);
+          const cy = my(p.y);
+          const extraClasses = `${p.rep ? " is-rep" : ""}${p.pick ? " is-pick" : ""}`;
+          const extraAttrs = `data-c="${p.c}" data-i="${i}"${p.rep ? ' data-rep="1"' : ""}${p.pick ? ' data-pick="1"' : ""}`;
+          if (!p.rep && !p.pick) {
+            return catShapeSvg(p.c, cx, cy, r, `class="scatter-mark" ${extraAttrs}`);
+          }
+          const ptR = r * (p.rep ? 1.35 : 1.2);
+          let overlay = "";
+          if (p.pick) {
+            const d = Math.max(ptR * 1.9, ptR + 4);
+            const poly = `${f(cx)},${f(cy - d)} ${f(cx + d)},${f(cy)} ${f(cx)},${f(cy + d)} ${f(cx - d)},${f(cy)}`;
+            overlay += `<polygon points="${poly}" fill="none" stroke="#d97706" stroke-width="2" class="scatter-pick-ring"></polygon>`;
+          }
+          if (p.rep) {
+            const ringR = Math.max(ptR * 1.8, ptR + 3.5);
+            overlay += `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(ringR)}" fill="none" stroke="var(--chart-dot-ring)" stroke-width="3.2"></circle>`;
+            overlay += `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(ringR)}" fill="none" stroke="var(--chart-label-strong)" stroke-width="1.8" class="scatter-rep-ring"></circle>`;
+          }
+          return `<g class="scatter-mark${extraClasses}" ${extraAttrs}>${catShapeSvg(p.c, cx, cy, ptR)}${overlay}</g>`;
         })
         .join("");
 
@@ -10247,11 +10450,7 @@
         if (!p) return;
         const label = clusterName(p.c);
         const anchor = evt && typeof evt.clientX === "number" ? evt : c;
-        showTip(
-          anchor,
-          `<b>${escapeHtml(p.name)}</b><br><small>${escapeHtml(label)}</small>`,
-          `${idx}:${label}`
-        );
+        showTip(anchor, formatPointTooltip(p, label), `${idx}:${label}`);
         $("cluster-hover-info").textContent = `${p.name} · ${label}`;
       };
       bindAccessibleChart(svg, svg.querySelectorAll(".scatter-mark"), {
@@ -10260,6 +10459,9 @@
           return `${p.name} · ${clusterName(p.c)}`;
         },
         onActivate: (c, _idx, evt) => activateClusterMark(c, evt),
+        onSelect: (c) => {
+          selectPoint(Number(c.dataset.i));
+        },
         onMouseMove: (c, _idx, evt) => {
           pendingMove = { c, clientX: evt.clientX, clientY: evt.clientY };
           if (!tipRafId) {
@@ -10287,6 +10489,11 @@
           c.classList.toggle("on", focused !== null && matchesLegend(cid, focused));
         });
       };
+      onSelectionChange = () => {
+        svg.querySelectorAll(".scatter-mark").forEach((c) => {
+          c.classList.toggle("is-selected", selectedPointIdx !== null && Number(c.dataset.i) === selectedPointIdx);
+        });
+      };
       if (focused !== null) onLegendChange();
     }
 
@@ -10311,6 +10518,26 @@
         const cid = Number(row.dataset.c);
         row.classList.toggle("hl", focused !== null && matchesLegend(cid, focused));
       });
+      const inspectBar = $("cluster-legend-inspect-bar");
+      const inspectBtn = $("btn-legend-inspect-cluster");
+      const noCsvHint = $("cluster-legend-no-csv-hint");
+      if (inspectBar && inspectBtn) {
+        if (focused !== null && focused !== "other") {
+          const cid = Number(focused);
+          const hasCsv = Boolean(res.output_csv_name);
+          inspectBtn.dataset.inspectCluster = String(cid);
+          inspectBtn.textContent = t("cluster.inspect_legend_btn", {
+            cluster: clusterName(cid),
+            n: sizes[cid] ?? 0,
+          });
+          inspectBtn.disabled = !hasCsv;
+          inspectBtn.setAttribute("aria-disabled", hasCsv ? "false" : "true");
+          if (noCsvHint) noCsvHint.classList.toggle("hidden", hasCsv);
+          inspectBar.classList.remove("hidden");
+        } else {
+          inspectBar.classList.add("hidden");
+        }
+      }
     };
     syncLegendUi();
     legendEl.querySelectorAll("button").forEach((b) => {
@@ -10348,6 +10575,10 @@
     const totalMols = getClusterBridgeMolecules(src, { onlySelected: false });
     $("cluster-bridge-src-picked").classList.toggle("active", src === "picked");
     $("cluster-bridge-src-reps").classList.toggle("active", src === "reps");
+    $("cluster-picks-card")?.classList.toggle("is-bridge-source", src === "picked");
+    $("cluster-reps-card")?.classList.toggle("is-bridge-source", src === "reps");
+    $("cluster-picks-source-badge")?.classList.toggle("hidden", src !== "picked");
+    $("cluster-reps-source-badge")?.classList.toggle("hidden", src !== "reps");
     syncToggleGroupPressed(
       $("cluster-bridge-src-picked").closest(".segmented"),
       "button",
@@ -10375,6 +10606,7 @@
     const idx = Number(cb.dataset.selIdx);
     if (cb.checked) state.clusterPickedSelected.add(idx);
     else state.clusterPickedSelected.delete(idx);
+    state.clusterBridgeSource = "picked";
     updateClusterBridgeBar();
   });
 
@@ -10384,6 +10616,7 @@
     const idx = Number(cb.dataset.selIdx);
     if (cb.checked) state.clusterRepsSelected.add(idx);
     else state.clusterRepsSelected.delete(idx);
+    state.clusterBridgeSource = "reps";
     updateClusterBridgeBar();
   });
 
@@ -10484,6 +10717,8 @@
     state.lastClusterResult = res;
     if (persist) saveSnapshot("clusterResult", res);
     if (!preserveSelection) {
+      closeClusterMemberDrawer();
+      hideClusterPointDetail();
       state.clusterPickedSelected = new Set(
         (res.picked || []).map((p, idx) => (p?.smiles ? idx : -1)).filter((i) => i >= 0)
       );
@@ -10501,6 +10736,9 @@
     updateClusterBridgeBar({ announce: false });
     renderClusterScatter(res);
 
+    const hasCsv = Boolean(res.output_csv_name);
+    $("cluster-no-csv-hint")?.classList.toggle("hidden", hasCsv);
+
     $("cluster-list").innerHTML = res.clusters
       .map((c, idx) => {
         const rep = c.representative;
@@ -10509,12 +10747,13 @@
         const repCheckHtml = rep?.smiles
           ? `<div class="cluster-row-select"><input type="checkbox" class="cluster-rep-check" data-sel-idx="${idx}" aria-label="${escapeHtml(t("cluster.select_rep_aria", { name: rep.name || clusterName(c.id) }))}"${repChecked} /></div>`
           : `<div class="cluster-row-select"></div>`;
-        const repActions = rep?.smiles
-          ? `<div class="cluster-row-actions">
-              <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}"${repIdxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-              <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
-            </div>`
+        const inspectDisabled = hasCsv ? "" : ` disabled aria-disabled="true" title="${escapeHtml(t("cluster.inspect_no_csv_hint"))}"`;
+        const inspectBtnHtml = `<button type="button" class="hit-card-action cluster-inspect-btn" data-inspect-cluster="${c.id}" aria-label="${escapeHtml(t("cluster.inspect_members_aria", { cluster: clusterName(c.id), n: c.size }))}"${inspectDisabled}>${escapeHtml(t("cluster.inspect_members_btn", { n: c.size }))}</button>`;
+        const repBtnsHtml = rep?.smiles
+          ? `<button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}"${repIdxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
+             <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`
           : "";
+        const repActions = `<div class="cluster-row-actions">${inspectBtnHtml}${repBtnsHtml}</div>`;
         return `
           <div class="cluster-row has-select" data-c="${c.id}">
             ${repCheckHtml}
@@ -10557,6 +10796,394 @@
       dl.classList.add("hidden");
     }
   }
+
+  // -------------------------------------------------------------------------
+  // Cluster Member Drawer (lazy paginated fetch from outputs/cluster_*.csv)
+  // -------------------------------------------------------------------------
+  const clusterMemberDrawer = {
+    open: false,
+    csvName: null,
+    library: "",
+    clusterId: null,
+    q: "",
+    offset: 0,
+    limit: 24,
+    renderSvg: true,
+    total: 0,
+    clusterTotal: 0,
+    items: [],
+    selectAllMode: true,
+    selectedKeys: new Set(),
+    excludedKeys: new Set(),
+    itemsByKey: new Map(),
+    reqSeq: 0,
+    searchTimer: null,
+    returnFocus: null,
+  };
+
+  function clusterMemberKey(item) {
+    return `${item.index}:${item.smiles || ""}`;
+  }
+
+  function isClusterMemberSelected(item) {
+    const key = clusterMemberKey(item);
+    return clusterMemberDrawer.selectAllMode
+      ? !clusterMemberDrawer.excludedKeys.has(key)
+      : clusterMemberDrawer.selectedKeys.has(key);
+  }
+
+  function getClusterMemberSelectedCount() {
+    if (clusterMemberDrawer.selectAllMode) {
+      return Math.max(0, clusterMemberDrawer.total - clusterMemberDrawer.excludedKeys.size);
+    }
+    return clusterMemberDrawer.selectedKeys.size;
+  }
+
+  function updateClusterMemberDrawerBar({ announce = true } = {}) {
+    const sel = getClusterMemberSelectedCount();
+    const total = clusterMemberDrawer.total;
+    updateBridgeStatus(
+      $("cluster-member-sel-meta"),
+      t("cluster.drawer_sel_meta", { sel, total }),
+      { announce }
+    );
+  }
+
+  function renderClusterMemberDrawerRows() {
+    const body = $("cluster-member-drawer-body");
+    if (!body) return;
+    const { items, renderSvg, library, offset, limit, total } = clusterMemberDrawer;
+    if (!items.length) {
+      body.innerHTML = `<div class="cluster-member-empty">${escapeHtml(t("cluster.drawer_empty"))}</div>`;
+    } else {
+      body.innerHTML = items
+        .map((item) => {
+          const key = clusterMemberKey(item);
+          const checked = isClusterMemberSelected(item) ? " checked" : "";
+          const svgCol = renderSvg
+            ? `<div class="paper-plate">${renderMoleculeSvg(item.svg, t("a11y.mol_structure", { name: item.name }), "")}</div>`
+            : "";
+          const idxAttr = item.index !== undefined && item.index !== null ? ` data-index="${escapeHtml(item.index)}"` : "";
+          const idxTag =
+            item.index !== undefined && item.index !== null
+              ? `<span class="muted-text" style="font-weight:400;font-size:11px;">${escapeHtml(t("cluster.drawer_mol_index", { idx: item.index + 1 }))}</span>`
+              : "";
+          return `
+            <div class="cluster-member-row${renderSvg ? " has-svg" : ""}">
+              <input type="checkbox" class="cluster-member-check" data-member-key="${escapeHtml(key)}" aria-label="${escapeHtml(t("cluster.drawer_select_member_aria", { name: item.name }))}"${checked} />
+              ${svgCol}
+              <div class="cluster-member-info">
+                <div class="cluster-member-head">
+                  <span>${escapeHtml(item.name)}</span>
+                  ${clusterPointRoleBadgesHtml(item)}
+                  ${idxTag}
+                </div>
+                <div class="cluster-member-smiles" title="${escapeHtml(item.smiles || "")}">${escapeHtml(item.smiles || "")}</div>
+              </div>
+              <div class="cluster-member-actions">
+                <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" data-library="${escapeHtml(library || "")}"${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
+                <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
+              </div>
+            </div>`;
+        })
+        .join("");
+    }
+
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const currentPage = Math.min(totalPages, Math.floor(offset / limit) + 1);
+    const pageInfo = $("cluster-member-page-info");
+    if (pageInfo) {
+      pageInfo.textContent = t("cluster.drawer_page_info", {
+        page: currentPage,
+        pages: totalPages,
+        total,
+      });
+    }
+    const prevBtn = $("btn-cluster-member-prev");
+    const nextBtn = $("btn-cluster-member-next");
+    if (prevBtn) prevBtn.disabled = offset <= 0;
+    if (nextBtn) nextBtn.disabled = offset + items.length >= total;
+  }
+
+  async function fetchClusterMembersPage({ resetSelection = false } = {}) {
+    const body = $("cluster-member-drawer-body");
+    if (!body || !clusterMemberDrawer.csvName || clusterMemberDrawer.clusterId === null) return;
+    const seq = ++clusterMemberDrawer.reqSeq;
+    body.innerHTML = `<div class="cluster-member-empty">${escapeHtml(t("cluster.drawer_loading"))}</div>`;
+
+    const params = new URLSearchParams({
+      csv_name: clusterMemberDrawer.csvName,
+      cluster_id: String(clusterMemberDrawer.clusterId),
+      q: clusterMemberDrawer.q,
+      offset: String(clusterMemberDrawer.offset),
+      limit: String(clusterMemberDrawer.limit),
+      render_svg: clusterMemberDrawer.renderSvg ? "true" : "false",
+    });
+
+    try {
+      const data = await apiJson(`/api/cluster/members?${params.toString()}`);
+      if (seq !== clusterMemberDrawer.reqSeq) return;
+      clusterMemberDrawer.items = data.items || [];
+      clusterMemberDrawer.total = Number(data.total ?? clusterMemberDrawer.items.length);
+      clusterMemberDrawer.clusterTotal = Number(data.cluster_total ?? clusterMemberDrawer.total);
+      clusterMemberDrawer.items.forEach((item) => {
+        clusterMemberDrawer.itemsByKey.set(clusterMemberKey(item), item);
+      });
+      if (resetSelection) {
+        clusterMemberDrawer.selectAllMode = true;
+        clusterMemberDrawer.selectedKeys.clear();
+        clusterMemberDrawer.excludedKeys.clear();
+      }
+      const titleEl = $("cluster-member-drawer-title");
+      if (titleEl) {
+        titleEl.innerHTML = `${catSwatchHtml(clusterMemberDrawer.clusterId)} ${escapeHtml(
+          t("cluster.drawer_title", {
+            cluster: clusterName(clusterMemberDrawer.clusterId),
+            total: clusterMemberDrawer.clusterTotal,
+          })
+        )}`;
+      }
+      renderClusterMemberDrawerRows();
+      updateClusterMemberDrawerBar({ announce: false });
+    } catch (err) {
+      if (seq !== clusterMemberDrawer.reqSeq) return;
+      body.innerHTML = `<div class="cluster-member-empty">${escapeHtml(
+        t("cluster.drawer_error", { msg: err?.message || String(err) })
+      )}</div>`;
+    }
+  }
+
+  function openClusterMemberDrawer(clusterId) {
+    const res = state.lastClusterResult;
+    const drawer = $("cluster-member-drawer");
+    if (!drawer || !res || !res.output_csv_name) return;
+    clusterMemberDrawer.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    clusterMemberDrawer.open = true;
+    clusterMemberDrawer.csvName = res.output_csv_name;
+    clusterMemberDrawer.library = res.library || "";
+    clusterMemberDrawer.clusterId = Number(clusterId);
+    clusterMemberDrawer.q = "";
+    clusterMemberDrawer.offset = 0;
+    clusterMemberDrawer.renderSvg = Boolean($("cluster-member-svg-toggle")?.checked ?? true);
+    clusterMemberDrawer.items = [];
+    clusterMemberDrawer.total = 0;
+    clusterMemberDrawer.clusterTotal = 0;
+    clusterMemberDrawer.selectAllMode = true;
+    clusterMemberDrawer.selectedKeys.clear();
+    clusterMemberDrawer.excludedKeys.clear();
+    clusterMemberDrawer.itemsByKey.clear();
+
+    const searchInput = $("cluster-member-search");
+    if (searchInput) searchInput.value = "";
+    drawer.classList.remove("hidden");
+    $("btn-cluster-member-close")?.focus();
+    fetchClusterMembersPage({ resetSelection: true });
+  }
+
+  function closeClusterMemberDrawer() {
+    const drawer = $("cluster-member-drawer");
+    if (!drawer || drawer.classList.contains("hidden")) return;
+    clusterMemberDrawer.open = false;
+    drawer.classList.add("hidden");
+    if (clusterMemberDrawer.returnFocus && document.contains(clusterMemberDrawer.returnFocus)) {
+      clusterMemberDrawer.returnFocus.focus();
+    }
+    clusterMemberDrawer.returnFocus = null;
+  }
+
+  async function resolveSelectedClusterMembers() {
+    const selectedCount = getClusterMemberSelectedCount();
+    if (selectedCount <= 0) return [];
+    if (!clusterMemberDrawer.selectAllMode) {
+      const cached = [];
+      let allCached = true;
+      clusterMemberDrawer.selectedKeys.forEach((key) => {
+        const item = clusterMemberDrawer.itemsByKey.get(key);
+        if (item) cached.push(item);
+        else allCached = false;
+      });
+      if (allCached) return cached;
+    } else if (clusterMemberDrawer.offset === 0 && clusterMemberDrawer.items.length >= clusterMemberDrawer.total) {
+      return clusterMemberDrawer.items.filter((item) => !clusterMemberDrawer.excludedKeys.has(clusterMemberKey(item)));
+    }
+
+    const allItems = [];
+    let nextOffset = 0;
+    const batchLimit = 5000;
+    while (true) {
+      const params = new URLSearchParams({
+        csv_name: clusterMemberDrawer.csvName,
+        cluster_id: String(clusterMemberDrawer.clusterId),
+        q: clusterMemberDrawer.q,
+        offset: String(nextOffset),
+        limit: String(batchLimit),
+        render_svg: "false",
+      });
+      const data = await apiJson(`/api/cluster/members?${params.toString()}`);
+      const pageItems = data.items || [];
+      allItems.push(...pageItems);
+      if (!data.has_more || !pageItems.length) break;
+      nextOffset += pageItems.length;
+    }
+    return allItems.filter((item) => isClusterMemberSelected(item));
+  }
+
+  async function sendClusterDrawerMembersTo(target) {
+    try {
+      const selected = await resolveSelectedClusterMembers();
+      const molecules = selected.filter((m) => m.smiles).map((m) => ({ name: m.name, smiles: m.smiles }));
+      if (!molecules.length) {
+        showToast(t("handoff.toast_none_selected"), "error");
+        return;
+      }
+      closeClusterMemberDrawer();
+      handoffToPanel(target, {
+        molecules,
+        prefix:
+          target === "encode"
+            ? `${clusterMemberDrawer.library || "cluster"}_c${clusterMemberDrawer.clusterId + 1}`
+            : undefined,
+      });
+    } catch (err) {
+      showToast(err?.message || String(err), "error");
+    }
+  }
+
+  function handleInspectClusterClick(e) {
+    const btn = e.target.closest("[data-inspect-cluster]");
+    if (!btn || btn.disabled) return;
+    openClusterMemberDrawer(Number(btn.dataset.inspectCluster));
+  }
+
+  $("cluster-list")?.addEventListener("click", handleInspectClusterClick);
+  $("cluster-legend-inspect-bar")?.addEventListener("click", handleInspectClusterClick);
+  $("cluster-point-detail")?.addEventListener("click", (e) => {
+    if (e.target.closest("#btn-cluster-point-close")) {
+      hideClusterPointDetail();
+      return;
+    }
+    handleInspectClusterClick(e);
+    handleMoleculeCardAction(e);
+  });
+
+  $("cluster-member-drawer-body")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-card-action]");
+    if (!btn) return;
+    closeClusterMemberDrawer();
+    handleMoleculeCardAction(e);
+  });
+
+  $("cluster-member-drawer-body")?.addEventListener("change", (e) => {
+    const cb = e.target.closest(".cluster-member-check");
+    if (!cb) return;
+    const key = cb.dataset.memberKey;
+    if (!key) return;
+    if (clusterMemberDrawer.selectAllMode) {
+      if (cb.checked) clusterMemberDrawer.excludedKeys.delete(key);
+      else clusterMemberDrawer.excludedKeys.add(key);
+    } else {
+      if (cb.checked) clusterMemberDrawer.selectedKeys.add(key);
+      else clusterMemberDrawer.selectedKeys.delete(key);
+    }
+    updateClusterMemberDrawerBar();
+  });
+
+  $("btn-cluster-member-select-all")?.addEventListener("click", () => {
+    clusterMemberDrawer.selectAllMode = true;
+    clusterMemberDrawer.selectedKeys.clear();
+    clusterMemberDrawer.excludedKeys.clear();
+    $("cluster-member-drawer-body")?.querySelectorAll(".cluster-member-check").forEach((cb) => {
+      cb.checked = true;
+    });
+    updateClusterMemberDrawerBar();
+  });
+
+  $("btn-cluster-member-clear")?.addEventListener("click", () => {
+    clusterMemberDrawer.selectAllMode = false;
+    clusterMemberDrawer.selectedKeys.clear();
+    clusterMemberDrawer.excludedKeys.clear();
+    $("cluster-member-drawer-body")?.querySelectorAll(".cluster-member-check").forEach((cb) => {
+      cb.checked = false;
+    });
+    updateClusterMemberDrawerBar();
+  });
+
+  $("cluster-member-search")?.addEventListener("input", (e) => {
+    const nextQ = e.target.value || "";
+    if (clusterMemberDrawer.searchTimer) clearTimeout(clusterMemberDrawer.searchTimer);
+    clusterMemberDrawer.searchTimer = setTimeout(() => {
+      clusterMemberDrawer.q = nextQ;
+      clusterMemberDrawer.offset = 0;
+      fetchClusterMembersPage({ resetSelection: true });
+    }, 220);
+  });
+
+  $("cluster-member-svg-toggle")?.addEventListener("change", (e) => {
+    clusterMemberDrawer.renderSvg = Boolean(e.target.checked);
+    fetchClusterMembersPage({ resetSelection: false });
+  });
+
+  $("btn-cluster-member-prev")?.addEventListener("click", () => {
+    if (clusterMemberDrawer.offset <= 0) return;
+    clusterMemberDrawer.offset = Math.max(0, clusterMemberDrawer.offset - clusterMemberDrawer.limit);
+    fetchClusterMembersPage({ resetSelection: false });
+  });
+
+  $("btn-cluster-member-next")?.addEventListener("click", () => {
+    if (clusterMemberDrawer.offset + clusterMemberDrawer.items.length >= clusterMemberDrawer.total) return;
+    clusterMemberDrawer.offset += clusterMemberDrawer.limit;
+    fetchClusterMembersPage({ resetSelection: false });
+  });
+
+  $("btn-cluster-member-export-csv")?.addEventListener("click", async () => {
+    try {
+      const selected = await resolveSelectedClusterMembers();
+      if (!selected.length) {
+        showToast(t("handoff.toast_none_selected"), "error");
+        return;
+      }
+      const baseName = (clusterMemberDrawer.csvName || "cluster.csv").replace(/\.csv$/i, "");
+      exportRowsToCsv({
+        filename: `${baseName}_c${clusterMemberDrawer.clusterId + 1}_members.csv`,
+        headers: ["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"],
+        rows: selected.map((m) => [
+          m.name ?? "",
+          m.smiles ?? "",
+          m.cluster ?? clusterMemberDrawer.clusterId,
+          m.is_representative ? 1 : 0,
+          m.is_maxmin_pick ? 1 : 0,
+          m.index ?? "",
+        ]),
+      });
+    } catch (err) {
+      showToast(err?.message || String(err), "error");
+    }
+  });
+
+  $("btn-cluster-member-copy-smiles")?.addEventListener("click", async () => {
+    try {
+      const selected = await resolveSelectedClusterMembers();
+      const smilesList = selected.map((m) => m.smiles).filter(Boolean);
+      copySmilesList(smilesList);
+    } catch (err) {
+      showToast(err?.message || String(err), "error");
+    }
+  });
+
+  $("btn-cluster-member-to-predict")?.addEventListener("click", () => sendClusterDrawerMembersTo("predict"));
+  $("btn-cluster-member-to-encode")?.addEventListener("click", () => sendClusterDrawerMembersTo("encode"));
+  $("btn-cluster-member-to-scaffold")?.addEventListener("click", () => sendClusterDrawerMembersTo("scaffold"));
+
+  $("btn-cluster-member-close")?.addEventListener("click", closeClusterMemberDrawer);
+  $("cluster-member-drawer")?.addEventListener("click", (e) => {
+    if (e.target === $("cluster-member-drawer")) closeClusterMemberDrawer();
+  });
+  $("cluster-member-drawer")?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeClusterMemberDrawer();
+    }
+  });
 
   function attachClusterJob(jobId, initialJob = null) {
     const btn = $("btn-run-cluster");
