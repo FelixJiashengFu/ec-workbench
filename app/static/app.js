@@ -11336,7 +11336,25 @@
     reqSeq: 0,
     searchTimer: null,
     returnFocus: null,
+    bulkActionBusy: false,
+    bulkAbortController: null,
   };
+
+  const CLUSTER_DRAWER_BULK_BUTTON_IDS = [
+    "btn-cluster-member-export-csv",
+    "btn-cluster-member-copy-smiles",
+    "btn-cluster-member-to-predict",
+    "btn-cluster-member-to-encode",
+    "btn-cluster-member-to-scaffold",
+  ];
+
+  function abortClusterDrawerBulkAction() {
+    const controller = clusterMemberDrawer.bulkAbortController;
+    clusterMemberDrawer.bulkAbortController = null;
+    if (controller) {
+      controller.abort();
+    }
+  }
 
   function clusterMemberKey(item) {
     return `${item.index}:${item.smiles || ""}`;
@@ -11426,6 +11444,7 @@
     const body = $("cluster-member-drawer-body");
     if (!body || !clusterMemberDrawer.csvName || clusterMemberDrawer.clusterId === null) return;
     const seq = ++clusterMemberDrawer.reqSeq;
+    abortClusterDrawerBulkAction();
     body.innerHTML = `<div class="cluster-member-empty">${escapeHtml(t("cluster.drawer_loading"))}</div>`;
 
     const params = new URLSearchParams({
@@ -11503,6 +11522,7 @@
     clusterMemberDrawer.open = false;
     clearTimeout(clusterMemberDrawer.searchTimer);
     clusterMemberDrawer.reqSeq += 1;
+    abortClusterDrawerBulkAction();
     drawer.classList.add("hidden");
     if (clusterMemberDrawer.returnFocus && document.contains(clusterMemberDrawer.returnFocus)) {
       clusterMemberDrawer.returnFocus.focus();
@@ -11510,7 +11530,7 @@
     clusterMemberDrawer.returnFocus = null;
   }
 
-  async function resolveSelectedClusterMembers() {
+  async function resolveSelectedClusterMembers({ signal } = {}) {
     const selectedCount = getClusterMemberSelectedCount();
     if (selectedCount <= 0) return [];
     if (!clusterMemberDrawer.selectAllMode) {
@@ -11532,6 +11552,7 @@
     let nextOffset = 0;
     const batchLimit = 5000;
     while (true) {
+      if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) return null;
       const params = new URLSearchParams({
         csv_name: clusterMemberDrawer.csvName,
         cluster_id: String(clusterMemberDrawer.clusterId),
@@ -11540,8 +11561,8 @@
         limit: String(batchLimit),
         render_svg: "false",
       });
-      const data = await apiJson(`/api/cluster/members?${params.toString()}`);
-      if (seq !== clusterMemberDrawer.reqSeq) return null;
+      const data = await apiJson(`/api/cluster/members?${params.toString()}`, signal ? { signal } : undefined);
+      if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) return null;
       const pageItems = data.items || [];
       allItems.push(...pageItems);
       if (!data.has_more || !pageItems.length) break;
@@ -11550,10 +11571,51 @@
     return allItems.filter((item) => isClusterMemberSelected(item));
   }
 
-  async function sendClusterDrawerMembersTo(target) {
+  async function runClusterDrawerBulkAction(controlEl, actionFn, options = {}) {
+    if (clusterMemberDrawer.bulkActionBusy) return undefined;
+    clusterMemberDrawer.bulkActionBusy = true;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    clusterMemberDrawer.bulkAbortController = controller;
+    if (controlEl) {
+      setControlBusy(controlEl, true, options);
+    }
+    const siblingStates = [];
+    CLUSTER_DRAWER_BULK_BUTTON_IDS.forEach((id) => {
+      const btn = $(id);
+      if (!btn || btn === controlEl) return;
+      siblingStates.push({ btn, prevDisabled: Boolean(btn.disabled) });
+      btn.disabled = true;
+    });
     try {
-      const selected = await resolveSelectedClusterMembers();
-      if (!selected) return;
+      return await actionFn({ signal: controller ? controller.signal : undefined });
+    } catch (err) {
+      if (isAbortError(err)) {
+        showToast(t("cluster.drawer_bulk_aborted"), "info");
+        return undefined;
+      }
+      showToast(err?.message || String(err), "error");
+      return undefined;
+    } finally {
+      if (clusterMemberDrawer.bulkAbortController === controller) {
+        clusterMemberDrawer.bulkAbortController = null;
+      }
+      clusterMemberDrawer.bulkActionBusy = false;
+      if (controlEl) {
+        setControlBusy(controlEl, false);
+      }
+      siblingStates.forEach(({ btn, prevDisabled }) => {
+        btn.disabled = prevDisabled;
+      });
+    }
+  }
+
+  async function sendClusterDrawerMembersTo(target, controlEl = null) {
+    return runClusterDrawerBulkAction(controlEl, async ({ signal }) => {
+      const selected = await resolveSelectedClusterMembers({ signal });
+      if (!selected) {
+        showToast(t("cluster.drawer_bulk_aborted"), "info");
+        return;
+      }
       const molecules = selected.filter((m) => m.smiles).map((m) => ({ name: m.name, smiles: m.smiles }));
       if (!molecules.length) {
         showToast(t("handoff.toast_none_selected"), "error");
@@ -11568,9 +11630,7 @@
             ? `${clusterMemberDrawer.library || "cluster"}_c${clusterMemberDrawer.clusterId + 1}`
             : undefined,
       });
-    } catch (err) {
-      showToast(err?.message || String(err), "error");
-    }
+    });
   }
 
   function handleInspectClusterClick(e) {
@@ -11659,10 +11719,13 @@
     fetchClusterMembersPage({ resetSelection: false });
   });
 
-  $("btn-cluster-member-export-csv")?.addEventListener("click", async () => {
-    try {
-      const selected = await resolveSelectedClusterMembers();
-      if (!selected) return;
+  $("btn-cluster-member-export-csv")?.addEventListener("click", (e) =>
+    runClusterDrawerBulkAction(e.currentTarget, async ({ signal }) => {
+      const selected = await resolveSelectedClusterMembers({ signal });
+      if (!selected) {
+        showToast(t("cluster.drawer_bulk_aborted"), "info");
+        return;
+      }
       if (!selected.length) {
         showToast(t("handoff.toast_none_selected"), "error");
         return;
@@ -11680,25 +11743,42 @@
           m.index ?? "",
         ]),
       });
-    } catch (err) {
-      showToast(err?.message || String(err), "error");
-    }
-  });
+    })
+  );
 
-  $("btn-cluster-member-copy-smiles")?.addEventListener("click", async () => {
-    try {
-      const selected = await resolveSelectedClusterMembers();
-      if (!selected) return;
+  $("btn-cluster-member-copy-smiles")?.addEventListener("click", (e) =>
+    runClusterDrawerBulkAction(e.currentTarget, async ({ signal }) => {
+      const selected = await resolveSelectedClusterMembers({ signal });
+      if (!selected) {
+        showToast(t("cluster.drawer_bulk_aborted"), "info");
+        return;
+      }
       const smilesList = selected.map((m) => m.smiles).filter(Boolean);
-      copySmilesList(smilesList);
-    } catch (err) {
-      showToast(err?.message || String(err), "error");
-    }
-  });
+      if (!smilesList.length) {
+        showToast(t("handoff.toast_none_selected"), "error");
+        return;
+      }
+      const copied = await copySmilesList(smilesList);
+      if (!copied) {
+        showToast(t("cluster.drawer_copy_retry_notice", { n: smilesList.length }), "error", {
+          actionLabel: t("cluster.drawer_copy_retry_btn"),
+          onAction: () => {
+            copySmilesList(smilesList);
+          },
+        });
+      }
+    })
+  );
 
-  $("btn-cluster-member-to-predict")?.addEventListener("click", () => sendClusterDrawerMembersTo("predict"));
-  $("btn-cluster-member-to-encode")?.addEventListener("click", () => sendClusterDrawerMembersTo("encode"));
-  $("btn-cluster-member-to-scaffold")?.addEventListener("click", () => sendClusterDrawerMembersTo("scaffold"));
+  $("btn-cluster-member-to-predict")?.addEventListener("click", (e) =>
+    sendClusterDrawerMembersTo("predict", e.currentTarget)
+  );
+  $("btn-cluster-member-to-encode")?.addEventListener("click", (e) =>
+    sendClusterDrawerMembersTo("encode", e.currentTarget)
+  );
+  $("btn-cluster-member-to-scaffold")?.addEventListener("click", (e) =>
+    sendClusterDrawerMembersTo("scaffold", e.currentTarget)
+  );
 
   $("btn-cluster-member-close")?.addEventListener("click", closeClusterMemberDrawer);
   $("cluster-member-drawer")?.addEventListener("click", (e) => {

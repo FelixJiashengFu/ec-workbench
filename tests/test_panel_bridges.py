@@ -1538,6 +1538,272 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(self.page.locator("#cluster-no-csv-hint")).to_be_visible()
         expect(self.page.locator("#cluster-list .cluster-inspect-btn").first).to_be_disabled()
 
+    def test_cluster_drawer_bulk_busy_guard_abort_feedback_and_clipboard_retry(self):
+        bulk_btn_ids = [
+            "btn-cluster-member-export-csv",
+            "btn-cluster-member-copy-smiles",
+            "btn-cluster-member-to-predict",
+            "btn-cluster-member-to-encode",
+            "btn-cluster-member-to-scaffold",
+        ]
+        cluster_members = [
+            {
+                "index": i,
+                "name": f"C0_Mol_{i + 1}",
+                "smiles": "c1ccccc1" if i % 2 == 0 else "CCO",
+                "cluster": 0,
+                "is_representative": i == 0,
+                "is_maxmin_pick": i in (0, 2),
+                "svg": "<svg role='img' aria-label='mol'></svg>",
+            }
+            for i in range(30)
+        ]
+
+        def handle_cluster_members(route):
+            qs = parse_qs(urlsplit(route.request.url).query)
+            offset = int(qs.get("offset", ["0"])[0])
+            limit = int(qs.get("limit", ["24"])[0])
+            page_rows = cluster_members[offset : offset + limit]
+            return route.fulfill(
+                status=200,
+                json={
+                    "csv_name": "cluster_out.csv",
+                    "cluster_id": 0,
+                    "q": "",
+                    "offset": offset,
+                    "limit": limit,
+                    "total": len(cluster_members),
+                    "cluster_total": len(cluster_members),
+                    "has_more": offset + len(page_rows) < len(cluster_members),
+                    "items": page_rows,
+                },
+            )
+
+        self.page.route("**/api/cluster/members*", handle_cluster_members)
+
+        cluster_payload = {
+            "ok": True,
+            "library": "demo_lib",
+            "n_molecules": 30,
+            "library_size": 30,
+            "k": 1,
+            "inertia": 1.0,
+            "silhouette": 0.7,
+            "pick_spread": {"min_distance": 0.4, "mean_distance": 0.5},
+            "clusters": [
+                {
+                    "id": 0,
+                    "size": 30,
+                    "share": 1.0,
+                    "mean_similarity": 0.9,
+                    "representative": {"index": 0, "name": "C0_Mol_1", "smiles": "c1ccccc1"},
+                }
+            ],
+            "picked": [
+                {"rank": 1, "index": 0, "cluster": 0, "name": "C0_Mol_1", "smiles": "c1ccccc1"},
+            ],
+            "n_picked": 1,
+            "pca": {
+                "explained_ratio": [0.6, 0.3],
+                "points": [
+                    {"x": 0.1, "y": 0.2, "c": 0, "name": "C0_Mol_1", "smiles": "c1ccccc1", "index": 0, "rep": True, "pick": True},
+                ],
+            },
+            "output_csv_name": "cluster_out.csv",
+        }
+        self.page.route(
+            "**/api/jobs/job-cluster-bulk-guard",
+            lambda route: route.fulfill(
+                status=200,
+                json={"job_id": "job-cluster-bulk-guard", "status": "done", "result": cluster_payload, "logs": []},
+            ),
+        )
+        self.page.route(
+            "**/api/cluster",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-cluster-bulk-guard"}),
+        )
+
+        # Wrap window.fetch so limit=5000 bulk fetches can be held in-flight, aborted via AbortSignal,
+        # rejected, or resolved deterministically without blocking Playwright's route handler.
+        self.page.evaluate(
+            """(allRows) => {
+                const origFetch = window.fetch.bind(window);
+                window.__bulkFetchCount = 0;
+                window.__bulkAbortedCount = 0;
+                window.__pendingBulk = [];
+                window.fetch = (url, opts = {}) => {
+                    const urlStr = String(url);
+                    if (urlStr.includes("/api/cluster/members") && urlStr.includes("limit=5000")) {
+                        window.__bulkFetchCount += 1;
+                        return new Promise((resolve, reject) => {
+                            const entry = {
+                                settled: false,
+                                resolveSuccess() {
+                                    if (this.settled) return;
+                                    this.settled = true;
+                                    resolve(new Response(JSON.stringify({
+                                        csv_name: "cluster_out.csv",
+                                        cluster_id: 0,
+                                        q: "",
+                                        offset: 0,
+                                        limit: 5000,
+                                        total: allRows.length,
+                                        cluster_total: allRows.length,
+                                        has_more: false,
+                                        items: allRows,
+                                    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+                                },
+                                rejectError(msg) {
+                                    if (this.settled) return;
+                                    this.settled = true;
+                                    reject(new Error(msg));
+                                },
+                            };
+                            const signal = opts && opts.signal;
+                            if (signal) {
+                                const onAbort = () => {
+                                    if (entry.settled) return;
+                                    entry.settled = true;
+                                    window.__bulkAbortedCount += 1;
+                                    reject(new DOMException("Aborted", "AbortError"));
+                                };
+                                if (signal.aborted) {
+                                    onAbort();
+                                    return;
+                                }
+                                signal.addEventListener("abort", onAbort, { once: true });
+                            }
+                            window.__pendingBulk.push(entry);
+                        });
+                    }
+                    return origFetch(url, opts);
+                };
+            }""",
+            cluster_members,
+        )
+
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+
+        def open_drawer():
+            self.page.locator('#cluster-list .cluster-inspect-btn[data-inspect-cluster="0"]').click()
+            expect(self.page.locator("#cluster-member-drawer")).to_be_visible()
+            expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(24)
+
+        def assert_all_bulk_buttons_idle():
+            for bid in bulk_btn_ids:
+                btn = self.page.locator(f"#{bid}")
+                expect(btn).to_be_enabled()
+                self.assertIsNone(btn.get_attribute("aria-busy"))
+
+        # 1. Duplicate-click blocking, busy state, sibling disable, and error restoration
+        open_drawer()
+        self.page.locator("#btn-cluster-member-export-csv").click()
+        expect(self.page.locator("#btn-cluster-member-export-csv")).to_have_attribute("aria-busy", "true")
+        expect(self.page.locator("#btn-cluster-member-export-csv")).to_be_disabled()
+        for bid in bulk_btn_ids[1:]:
+            expect(self.page.locator(f"#{bid}")).to_be_disabled()
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 1)
+
+        # Programmatically dispatch duplicate clicks while busy; lock must block extra fetches
+        self.page.evaluate(
+            """() => {
+                document.getElementById("btn-cluster-member-export-csv").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+                document.getElementById("btn-cluster-member-to-predict").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            }"""
+        )
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 1)
+
+        # Reject fetch with a network error -> toast shown and all 5 buttons restored cleanly
+        self.page.evaluate("() => window.__pendingBulk.shift().rejectError('Simulated network error')")
+        expect(self.page.locator("#global-toast")).to_be_visible()
+        expect(self.page.locator("#global-toast")).to_contain_text("Simulated network error")
+        assert_all_bulk_buttons_idle()
+
+        # 2. Pagination aborts in-flight bulk action and shows localized cancellation toast
+        self.page.locator("#btn-cluster-member-to-predict").click()
+        expect(self.page.locator("#btn-cluster-member-to-predict")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 2)
+
+        self.page.locator("#btn-cluster-member-next").click()
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(6)
+        self.assertEqual(self.page.evaluate("() => window.__bulkAbortedCount"), 1)
+        expect(self.page.locator("#global-toast")).to_contain_text("Cluster member bulk action cancelled")
+        assert_all_bulk_buttons_idle()
+
+        # 3. Closing drawer aborts in-flight bulk action with toast; closing idle drawer shows no toast
+        self.page.locator("#btn-cluster-member-to-encode").click()
+        expect(self.page.locator("#btn-cluster-member-to-encode")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 3)
+
+        self.page.locator("#btn-cluster-member-close").click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("() => window.__bulkAbortedCount"), 2)
+        expect(self.page.locator("#global-toast")).to_contain_text("Cluster member bulk action cancelled")
+
+        # Reopen drawer: all buttons must be enabled; closing while idle must not trigger a toast
+        open_drawer()
+        assert_all_bulk_buttons_idle()
+        self.page.evaluate("() => { document.getElementById('global-toast').classList.add('hidden'); }")
+        self.page.locator("#btn-cluster-member-close").click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        expect(self.page.locator("#global-toast")).to_be_hidden()
+
+        # 4. Clipboard copy failure after async fetch offers fresh-gesture retry without extra /api/cluster/members call
+        open_drawer()
+        self.page.evaluate(
+            """() => {
+                window.__clipCalls = 0;
+                window.__retriedCopyText = null;
+                Object.defineProperty(navigator, "clipboard", {
+                    configurable: true,
+                    value: {
+                        writeText: (text) => {
+                            window.__clipCalls += 1;
+                            if (window.__clipCalls === 1) {
+                                return Promise.reject(new DOMException("NotAllowedError", "NotAllowedError"));
+                            }
+                            window.__retriedCopyText = text;
+                            return Promise.resolve();
+                        },
+                    },
+                });
+                document.execCommand = () => false;
+            }"""
+        )
+        self.page.locator("#btn-cluster-member-copy-smiles").click()
+        expect(self.page.locator("#btn-cluster-member-copy-smiles")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 4)
+
+        self.page.evaluate("() => window.__pendingBulk.pop().resolveSuccess()")
+        expect(self.page.locator("#global-toast")).to_be_visible()
+        expect(self.page.locator("#global-toast")).to_contain_text("Clipboard copy failed; click retry to copy 30 SMILES")
+        retry_btn = self.page.locator("#global-toast .toast-action-btn")
+        expect(retry_btn).to_be_visible()
+        expect(retry_btn).to_have_text("Retry Copy")
+        assert_all_bulk_buttons_idle()
+
+        retry_btn.click()
+        expect(self.page.locator("#global-toast")).to_contain_text("Copied 30 SMILES to clipboard")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 4)
+        copied_lines = self.page.evaluate("() => (window.__retriedCopyText || '').split('\\n').filter(Boolean)")
+        self.assertEqual(len(copied_lines), 30)
+
+        # 5. Successful handoff closes drawer without abort toast and restores all buttons for next open
+        self.page.locator("#btn-cluster-member-to-predict").click()
+        expect(self.page.locator("#btn-cluster-member-to-predict")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 5)
+        self.page.evaluate("() => window.__pendingBulk.pop().resolveSuccess()")
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        pred_lines = [ln for ln in self.page.locator("#pred-smiles-input").input_value().splitlines() if ln.strip()]
+        self.assertEqual(len(pred_lines), 30)
+        self.assertNotIn("cancelled", self.page.locator("#global-toast").inner_text().lower())
+
+        self.page.locator("#tab-btn-cluster").click()
+        open_drawer()
+        assert_all_bulk_buttons_idle()
+
 
 if __name__ == "__main__":
     unittest.main()

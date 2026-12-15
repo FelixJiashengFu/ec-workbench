@@ -118,6 +118,35 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
         bare = re.findall(r'addEventListener\("click",\s*\(\)\s*=>\s*apiJson\("/api/open-folder"', self.app_js)
         self.assertEqual(bare, [])
 
+    def test_cluster_drawer_bulk_actions_share_busy_guard_and_abort_feedback(self):
+        i18n_js = I18N_JS.read_text(encoding="utf-8")
+        for symbol in (
+            "bulkActionBusy: false",
+            "bulkAbortController: null",
+            "CLUSTER_DRAWER_BULK_BUTTON_IDS",
+            "function abortClusterDrawerBulkAction(",
+            "function runClusterDrawerBulkAction(",
+            "async function resolveSelectedClusterMembers({ signal } = {})",
+            "cluster.drawer_bulk_aborted",
+            "cluster.drawer_copy_retry_notice",
+            "cluster.drawer_copy_retry_btn",
+        ):
+            self.assertIn(symbol, self.app_js)
+        for btn_id in (
+            "btn-cluster-member-export-csv",
+            "btn-cluster-member-copy-smiles",
+            "btn-cluster-member-to-predict",
+            "btn-cluster-member-to-encode",
+            "btn-cluster-member-to-scaffold",
+        ):
+            self.assertIn(f'"{btn_id}"', self.app_js)
+        for key in (
+            "cluster.drawer_bulk_aborted",
+            "cluster.drawer_copy_retry_notice",
+            "cluster.drawer_copy_retry_btn",
+        ):
+            self.assertEqual(i18n_js.count(f'"{key}"'), 2, f"expected zh+en definitions for {key}")
+
 
 if __name__ == "__main__":
     unittest.main()

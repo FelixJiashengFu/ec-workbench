@@ -1024,6 +1024,16 @@ fieldset.checkbox-row {
   background: var(--bg-surface);
 }
 
+body:has(.compare-drawer-backdrop:not(.hidden)) #global-toast {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1050;
+  margin-bottom: 0;
+  max-width: min(640px, calc(100vw - 32px));
+}
+
 .toast-msg {
   min-width: 0;
   flex: 1 1 auto;
