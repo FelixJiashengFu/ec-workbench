@@ -672,6 +672,13 @@ class FrontendBrowserTests(unittest.TestCase):
     def test_scaffold_clean_recovery_undo_and_zero_eligible_guard(self):
         self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
 
+        def is_cleanup_audit(response):
+            # Distinguish the explicit cleanup from the debounced preview that
+            # also posts to /api/preflight after typing or restoring a draft.
+            return (response.url.endswith("/api/preflight")
+                    and response.request.method == "POST"
+                    and response.request.post_data_json.get("full_audit") is True)
+
         def handle_scaffold(route, payload):
             if any(s.startswith("BAD") for s in payload["smiles"]):
                 return route.fulfill(status=400, json={"detail": "SMILES parse failed"})
@@ -698,13 +705,15 @@ class FrontendBrowserTests(unittest.TestCase):
         # Error toast offers one-click recovery
         recovery_btn = self.page.locator("#global-toast .toast-action-btn")
         expect(recovery_btn).to_be_visible()
-        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+        with self.page.expect_response(is_cleanup_audit) as audit:
             recovery_btn.click()
 
-        self.assertTrue(self.preflight_inputs[-1].get("full_audit"))
-        self.assertTrue(self.preflight_inputs[-1].get("include_indices"))
-        self.assertFalse(self.preflight_inputs[-1].get("include_groups"))
-        self.assertEqual(self.preflight_inputs[-1].get("scaffolds"), [])
+        request = audit.value.request.post_data_json
+        self.assertTrue(request.get("full_audit"))
+        self.assertTrue(request.get("include_indices"))
+        self.assertFalse(request.get("include_groups"))
+        self.assertEqual(request.get("scaffolds"), [])
+        self.assertEqual(request["smiles"], ["CCO", "BAD_1", "CCC"])
         expect(textarea).to_have_value("Good1,CCO\nGood2,CCC")
 
         # Now split succeeds
@@ -714,7 +723,7 @@ class FrontendBrowserTests(unittest.TestCase):
 
         # Undo restores original textarea when triggered right after clean
         textarea.fill(original)
-        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+        with self.page.expect_response(is_cleanup_audit):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value("Good1,CCO\nGood2,CCC")
         self.page.locator("#global-toast .toast-action-btn").click()
@@ -723,7 +732,7 @@ class FrontendBrowserTests(unittest.TestCase):
         # Guardrail: zero eligible molecules blocks cleaning
         all_bad = "Bad1,BAD_1\nBad2,BAD_2"
         textarea.fill(all_bad)
-        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+        with self.page.expect_response(is_cleanup_audit):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
