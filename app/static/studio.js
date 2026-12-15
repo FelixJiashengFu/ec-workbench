@@ -46,6 +46,11 @@
   let drawController = null;
   let drawKey = "";
   let drawSeq = 0;
+  const plotCircles = new Map();
+  let lastPlotWidth = 0;
+  let lastPlotHeight = 0;
+  let plotResizeFrame = 0;
+  let filterRenderTimer = null;
   function node(tag, text, className) {
     const el = document.createElement(tag);
     if (text != null) el.textContent = text;
@@ -151,6 +156,17 @@
     if (!wasm || !wasm.reset(rows.length)) return;
     rows.forEach((r, i) => { if (r.valid) r.bits.forEach(b => wasm.mark(i,b)); });
   }
+  function competitionRanks(candidates, key) {
+    const ranks = new Map();
+    if (!candidates.length) return ranks;
+    const sorted = candidates.slice().sort((a, b) => b[key] - a[key]);
+    let rank = 1;
+    for (let i = 0; i < sorted.length; i++) {
+      if (i > 0 && sorted[i][key] < sorted[i - 1][key]) rank = i + 1;
+      ranks.set(sorted[i], rank);
+    }
+    return ranks;
+  }
   function reference(index) {
     state.ref = index;
     setPool(state.rows);
@@ -161,13 +177,28 @@
     if (state.library) {
       const candidates = state.rows.filter(r => r.valid && r.index !== index && Number.isFinite(r.similarity));
       // Shared ranks for ties. Restrict both rankings to the same eligible candidates.
+      const cosineRanks = competitionRanks(candidates, "cosine");
+      const similarityRanks = competitionRanks(candidates, "similarity");
       for (const r of candidates) {
-        const rank = key => 1 + candidates.filter(x => x[key] > r[key]).length;
-        r.gap = Math.abs(rank("cosine") - rank("similarity"));
+        r.gap = Math.abs(cosineRanks.get(r) - similarityRanks.get(r));
       }
     }
   }
+  function cancelFilterRender() {
+    if (filterRenderTimer != null) {
+      clearTimeout(filterRenderTimer);
+      filterRenderTimer = null;
+    }
+  }
+  function scheduleFilterRender() {
+    cancelFilterRender();
+    filterRenderTimer = setTimeout(() => {
+      filterRenderTimer = null;
+      render();
+    }, 120);
+  }
   function resetFilters() {
+    cancelFilterRender();
     ["unique","passes","clean","matches"].forEach(id => $(id).checked = false);
     $("find").value = "";
     $("qed").value = 0;
@@ -302,7 +333,17 @@
     });
   }
   function selected() { return state.visible.filter(r => r.valid && state.picked.has(r.index)); }
-  function updateSelection() {
+  function syncPlotState() {
+    if (!plotCircles.size || !$("plot").firstElementChild) return;
+    for (const [i, circle] of plotCircles) {
+      const active = i === state.active;
+      circle.classList.toggle("chosen", state.picked.has(i));
+      circle.classList.toggle("ref", i === state.ref);
+      circle.classList.toggle("active", active);
+      circle.setAttribute("r", active ? "7" : "5.5");
+    }
+  }
+  function updateSelection(syncPlot = true) {
     const count = selected().length;
     const total = state.visible.filter(r => r.valid).length;
     $("all").disabled = !total;
@@ -314,16 +355,17 @@
     $("quantum-batch").title = t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
     $("pick").disabled = !wasm || !total;
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
-    plot();
+    if (syncPlot) syncPlotState();
   }
   function focus(index, scroll = false) {
     state.active = index;
     for (const el of $("rows").children) el.classList.toggle("active",+el.dataset.index === index);
     if (scroll) $("entry-" + index)?.scrollIntoView({block:"nearest"});
     renderDetail();
-    plot();
+    syncPlotState();
   }
   function render() {
+    cancelFilterRender();
     state.visible = visibleRows();
     const showing = new Set(state.visible.map(r => r.index));
     for (const i of state.picked) if (!showing.has(i)) state.picked.delete(i);
@@ -367,7 +409,8 @@
     }
     $("rows").replaceChildren(fragment);
     renderDetail();
-    updateSelection();
+    updateSelection(false);
+    plot();
   }
   function clearDrawLoading() {
     const pic = $("picture");
@@ -500,8 +543,15 @@
     if (r.source) identifier(t("数据来源","Source"), r.source + " · " + r.id);
   }
   function plot() {
+    if (plotResizeFrame) {
+      cancelAnimationFrame(plotResizeFrame);
+      plotResizeFrame = 0;
+    }
     const host = $("plot");
     const w = host.clientWidth, h = host.clientHeight;
+    lastPlotWidth = w;
+    lastPlotHeight = h;
+    plotCircles.clear();
     const x = $("axis-x").value, y = $("axis-y").value;
     const valid = state.visible.filter(r => Number.isFinite(r[x]) && Number.isFinite(r[y]));
     host.replaceChildren();
@@ -541,10 +591,12 @@
       label.textContent = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3);
       circle.append(label);
       svg.append(circle);
+      plotCircles.set(i, circle);
     }
     const point = e => new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
     svg.onpointerdown = e => {
       if (e.button !== 0) return;
+      e.preventDefault();
       const start = point(e), index = e.target.dataset.index;
       const rect = svgNode("rect",{});
       svg.append(rect);
@@ -957,7 +1009,8 @@
     status(t("选出 ","Picked ") + n + t(" 个不同指纹 · Rust / WebAssembly"," distinct fingerprints · Rust / WebAssembly"));
     updateSelection();
   };
-  for (const id of ["find","qed","unique","clean","passes","matches"]) $(id).oninput = render;
+  for (const id of ["unique","clean","passes","matches"]) $(id).oninput = render;
+  for (const id of ["find","qed"]) $(id).oninput = scheduleFilterRender;
   function clearSmarts() {
     state.smarts = "";
     for (const r of state.rows) { r.match = null; r.matched_atoms = []; }
@@ -974,11 +1027,17 @@
   };
   for (const id of ["axis-x","axis-y"]) $(id).onchange = plot;
   // The initial notification can arrive after plot() has already rendered.
-  // Keep the SVG (and its pointer capture) when its drawing size has not changed.
+  // Keep the SVG (and its pointer capture) when its drawing size has not changed,
+  // and coalesce rapid resize notifications into a single animation frame.
   new ResizeObserver(([{ target }]) => {
-    const view = target.querySelector("svg")?.viewBox.baseVal;
-    if (view && view.width === target.clientWidth && view.height === target.clientHeight) return;
-    plot();
+    if (target.clientWidth === lastPlotWidth && target.clientHeight === lastPlotHeight) return;
+    if (plotResizeFrame) return;
+    plotResizeFrame = requestAnimationFrame(() => {
+      plotResizeFrame = 0;
+      const host = $("plot");
+      if (host.clientWidth === lastPlotWidth && host.clientHeight === lastPlotHeight) return;
+      plot();
+    });
   }).observe($("plot"));
   function rescan(pattern) {
     if (!pattern) {

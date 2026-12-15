@@ -94,6 +94,7 @@ class StudioBrowserTests(unittest.TestCase):
         self.wasm_requests = 0
         self.ocl_requests = 0
         self.draw_hook = None
+        self.neighbors_override = None
         self.page = self.browser.new_page(viewport={"width": 1400, "height": 1000})
         self.addCleanup(self.page.close)
         self.page.set_default_timeout(6000)
@@ -191,6 +192,8 @@ class StudioBrowserTests(unittest.TestCase):
             idx = int(qs.get("index", ["0"])[0])
             limit = int(qs.get("limit", ["30"])[0])
             self.neighbors_calls.append({"library": lib, "index": idx, "limit": limit})
+            if self.neighbors_override is not None:
+                return route.fulfill(json={"library": lib, "valid_count": 59, "molecules": self.neighbors_override})
             if idx == 2:
                 mols = [
                     {"index": 2, "name": "Aspirin", "smiles": "CCO", "cosine": 1.0},
@@ -539,3 +542,158 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
         expect(self.studio.locator("#picture .picture-loading")).to_have_count(0)
         expect(self.studio.locator("#picture")).to_have_attribute("aria-busy", "false")
+
+    def test_selection_and_focus_update_plot_circles_in_place(self):
+        plot = self.studio.locator("#plot")
+        expect(plot.locator("circle")).to_have_count(4)
+        plot.evaluate("host => { host.__origSvg = host.querySelector('svg'); }")
+
+        # Toggle individual row checkbox -> updates .chosen in place without replacing <svg>
+        self.rows.filter(has_text="Near").get_by_role("checkbox").check()
+        state_after_check = plot.evaluate("""host => {
+            const c = host.querySelector('circle[data-index="2"]');
+            return {
+                sameSvg: host.querySelector('svg') === host.__origSvg,
+                chosen: c.classList.contains('chosen'),
+            };
+        }""")
+        self.assertTrue(state_after_check["sameSvg"])
+        self.assertTrue(state_after_check["chosen"])
+
+        # Select all / deselect all -> still keeps the exact same <svg>
+        self.studio.locator("#all").check()
+        self.assertTrue(plot.evaluate("host => host.querySelector('svg') === host.__origSvg"))
+        self.assertEqual(plot.locator("circle.chosen").count(), 4)
+        self.studio.locator("#none").click()
+        self.assertTrue(plot.evaluate("host => host.querySelector('svg') === host.__origSvg"))
+        self.assertEqual(plot.locator("circle.chosen").count(), 0)
+
+        # Row focus click -> updates .active and radius (7 vs 5.5) in place without replacing <svg>
+        self.rows.filter(has_text="Ring").click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Ring · c1ccccc1")
+        state_after_focus = plot.evaluate("""host => {
+            const prev = host.querySelector('circle[data-index="0"]');
+            const curr = host.querySelector('circle[data-index="3"]');
+            return {
+                sameSvg: host.querySelector('svg') === host.__origSvg,
+                prevActive: prev.classList.contains('active'),
+                prevR: prev.getAttribute('r'),
+                currActive: curr.classList.contains('active'),
+                currR: curr.getAttribute('r'),
+            };
+        }""")
+        self.assertTrue(state_after_focus["sameSvg"])
+        self.assertFalse(state_after_focus["prevActive"])
+        self.assertEqual(state_after_focus["prevR"], "5.5")
+        self.assertTrue(state_after_focus["currActive"])
+        self.assertEqual(state_after_focus["currR"], "7")
+
+    def test_debounced_find_and_qed_inputs_and_clear_cancellation(self):
+        # Burst of #find input events coalesces into a single #rows rebuild
+        find_burst = self.studio.locator("#rows").evaluate("""async tbody => {
+            let mutations = 0;
+            const obs = new MutationObserver(() => { mutations += 1; });
+            obs.observe(tbody, { childList: true });
+            const input = document.getElementById("find");
+            for (const val of ["n", "ne", "nea", "near"]) {
+                input.value = val;
+                input.dispatchEvent(new Event("input"));
+            }
+            const immediateMutations = mutations;
+            await new Promise(r => setTimeout(r, 220));
+            obs.disconnect();
+            return { immediateMutations, finalMutations: mutations, rowCount: tbody.children.length };
+        }""")
+        self.assertEqual(find_burst["immediateMutations"], 0)
+        self.assertEqual(find_burst["finalMutations"], 1)
+        self.assertEqual(find_burst["rowCount"], 1)
+        expect(self.rows).to_contain_text("Near")
+
+        # Burst of #qed input events coalesces into a single #rows rebuild
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        qed_burst = self.studio.locator("#rows").evaluate("""async tbody => {
+            let mutations = 0;
+            const obs = new MutationObserver(() => { mutations += 1; });
+            obs.observe(tbody, { childList: true });
+            const input = document.getElementById("qed");
+            for (const val of ["0.1", "0.2", "0.4", "0.8"]) {
+                input.value = val;
+                input.dispatchEvent(new Event("input"));
+            }
+            const immediateMutations = mutations;
+            await new Promise(r => setTimeout(r, 220));
+            obs.disconnect();
+            return { immediateMutations, finalMutations: mutations, rowCount: tbody.children.length };
+        }""")
+        self.assertEqual(qed_burst["immediateMutations"], 0)
+        self.assertEqual(qed_burst["finalMutations"], 1)
+        self.assertEqual(qed_burst["rowCount"], 0)
+
+        # Clicking #clear while a #find debounce timer is pending cancels the stale render
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        cancelled = self.studio.locator("#rows").evaluate("""async tbody => {
+            const input = document.getElementById("find");
+            input.value = "ring";
+            input.dispatchEvent(new Event("input"));
+            document.getElementById("clear").click();
+            await new Promise(r => setTimeout(r, 220));
+            return { value: input.value, rowCount: tbody.children.length };
+        }""")
+        self.assertEqual(cancelled["value"], "")
+        self.assertEqual(cancelled["rowCount"], 5)
+
+    def test_resize_observer_coalesces_burst_into_single_frame(self):
+        plot = self.studio.locator("#plot")
+        expect(plot.locator("circle")).to_have_count(4)
+        result = plot.evaluate("""async host => {
+            const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+            const baseWidth = host.clientWidth;
+            let svgAdds = 0;
+            const obs = new MutationObserver(records => {
+                for (const rec of records) {
+                    for (const node of rec.addedNodes) {
+                        if (node.tagName && node.tagName.toLowerCase() === "svg") svgAdds += 1;
+                    }
+                }
+            });
+            obs.observe(host, { childList: true });
+            for (const delta of [20, 40, 60, 80]) {
+                host.style.width = (baseWidth - delta) + "px";
+                void host.clientWidth;
+            }
+            await frame();
+            await frame();
+            await frame();
+            obs.disconnect();
+            const svg = host.querySelector("svg");
+            return { svgAdds, finalWidth: svg ? svg.viewBox.baseVal.width : 0, expectedWidth: baseWidth - 80 };
+        }""")
+        self.assertEqual(result["svgAdds"], 1)
+        self.assertEqual(result["finalWidth"], result["expectedWidth"])
+
+    def test_library_comparison_tied_rank_gaps(self):
+        self.page.on("dialog", lambda d: d.accept())
+        self.neighbors_override = [
+            {"index": 2, "name": "RefMol", "smiles": "CCO", "cosine": 1.0},
+            {"index": 10, "name": "TieA", "smiles": "CCO", "cosine": 0.80},
+            {"index": 11, "name": "TieB", "smiles": "CCN", "cosine": 0.90},
+            {"index": 12, "name": "TieC", "smiles": "CCN", "cosine": 0.80},
+            {"index": 13, "name": "TieD", "smiles": "c1ccccc1", "cosine": 0.50},
+        ]
+        self.studio.locator("#library").click()
+        rows = self.studio.locator("#library-molecules .library-mol-row")
+        expect(rows).to_have_count(50)
+        rows.filter(has_text="Aspirin").click()
+        self.studio.locator("#compare").click()
+        expect(self.rows).to_have_count(5)
+        # Expected competition ranks (excluding RefMol):
+        # cosine:     TieB=1 (0.90), TieA=2 (0.80), TieC=2 (0.80), TieD=4 (0.50)
+        # similarity: TieA=1 (1.00), TieB=2 (0.50), TieC=2 (0.50), TieD=4 (0.00)
+        # gap = |cosineRank - similarityRank|: TieA=1, TieB=1, TieC=0, TieD=0
+        expect(self.rows.filter(has_text="RefMol").locator("td").nth(4)).to_have_text("—")
+        expect(self.rows.filter(has_text="TieA").locator("td").nth(4)).to_have_text("1")
+        expect(self.rows.filter(has_text="TieB").locator("td").nth(4)).to_have_text("1")
+        expect(self.rows.filter(has_text="TieC").locator("td").nth(4)).to_have_text("0")
+        expect(self.rows.filter(has_text="TieD").locator("td").nth(4)).to_have_text("0")
