@@ -1363,6 +1363,8 @@ class LibraryHandoffAndAutoMatchBrowserTests(unittest.TestCase):
         expect(self.page.locator("#predict-lib-rec-bar")).to_be_hidden()
         expect(self.page.locator("#pred-library-match-status")).to_contain_text("1/1 SMILES matched")
 
+        saved = self.page.evaluate("JSON.parse(localStorage.getItem('zao-workbench-state')).fields")
+        self.assertEqual(saved["pred-library-select"], "search_lib_1")
         # Manually clearing #pred-library-select locks choice until input changes
         calls_before = len(self.best_match_calls)
         self.page.select_option("#pred-library-select", "")

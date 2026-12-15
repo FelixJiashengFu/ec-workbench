@@ -456,6 +456,14 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
             return route.fulfill(json={"stats": {"total": 0, "by_status": {}, "by_kind": {}, "total_runtime_sec": 0}, "records": []})
         if path == "/api/inspect":
             return route.fulfill(json={"summary": {"total": 0, "eligible": 0}, "items": []})
+        if path == "/api/preflight":
+            # Successful preflight is now required before any prediction,
+            # including an automatic holdout step after training.
+            count = len(route.request.post_data_json["smiles"])
+            return route.fulfill(json={
+                "evaluated_rows": count, "eligible_count": count,
+                "ineligible_count": 0, "ineligible_indices": [],
+            })
         if path == "/api/parse-csv":
             if self.csv_fixture is not None:
                 return route.fulfill(json=self.csv_fixture)
@@ -773,6 +781,24 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
         self.assertEqual(self.predict_payloads[-1]["smiles"], ["CCCO"])
         self.assertEqual(self.predict_payloads[-1]["targets"], ["-0.30"])
+
+    def test_reset_drops_labels_even_when_the_same_smiles_are_entered_again(self):
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        self.page.locator("#scaffold-split-filter").select_option("Test")
+        self.page.locator("#btn-scaffold-to-predict").click()
+        badge = self.page.locator("#pred-holdout-badge")
+        expect(badge).to_be_visible()
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        self.page.locator("#btn-reset-session").click()
+        field = self.page.locator("#pred-smiles-input")
+        expect(field).to_have_value("")
+        field.fill("New sample,CCO")
+        expect(badge).to_be_hidden(timeout=1000)
+        expect(self.page.locator("#scaffold-csv-mapper")).to_be_hidden()
 
     def test_predict_direct_csv_target_import_edit_safe_reconciliation_reload_and_export(self):
         self.page.route(

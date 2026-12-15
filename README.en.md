@@ -13,6 +13,13 @@ A local browser and desktop-window interface for SyntheticGestalt ZAO, a model t
 
 **[Illustrated user manual (中文)](docs/USER_MANUAL.md)** · [Quick start](#quick-start) · [Screenshots from a live run](#screenshots-from-a-live-run) · [Features and data flow](#features-and-data-flow) · [Installation and platforms](#installation-and-platforms) · [Troubleshooting and checks](#troubleshooting-and-checks) · [Documentation](#documentation)
 
+## Workflows on main
+
+- Press **Ctrl+K** to find a panel, model, library or past job. Switch the baseline, reopen results or load parameters from a history comparison.
+- Drop or paste an image into DECIMER, confirm the upload, then review and send selected molecules to Studio. For over 200 entries, choose batches, a uniform sample or an empty canvas.
+- Save the cluster CSV to browse members from the scatterplot or cluster list. Sending selections to Predict carries the source library. Train and Predict also suggest matching libraries for you to apply.
+- Predict can import measured values and tracks repeated SMILES in occurrence order. After splitting by scaffold, train and predict the holdout in one action. Resetting the session clears local drafts and snapshots while retaining jobs and saved files.
+
 ## WaveLens wavefunction analysis
 
 **[Open the interactive workbench](https://felixjiashengfu.github.io/zao-workbench/?lang=en)** · [Local tab](http://127.0.0.1:8765/?lang=en#wavelens) · [Methods, setup and numerical tests](docs/WAVELENS.md#english-guide)

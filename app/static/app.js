@@ -4218,6 +4218,14 @@
     } catch (_) {
       state.storageAvailable = false;
     }
+    inspectRunner.abort();
+    trainPreflightRunner.abort();
+    trainBestMatchSeq += 1;
+    predBestMatchSeq += 1;
+    predictHandoffSeq += 1;
+    state.trainLibrarySuggestion = state.predictLibrarySuggestion = null;
+    state.manualLibraryLock = { train: null, predict: null };
+    state.dismissedLibrarySuggestions = { train: null, predict: null };
     await clearAllSnapshots();
 
     state.hasSavedSession = false;
@@ -4249,6 +4257,10 @@
       if (el) el.checked = Boolean(el.defaultChecked);
     });
 
+    // Drop in-memory column mappings too. Otherwise retyping a SMILES after
+    // clearing the session can silently reattach its previous holdout label.
+    for (const importer of [encodeImporter, predictImporter, scaffoldImporter]) importer.reset();
+    renderPredictHoldoutBadge();
     state.trainCsvData = null;
     state.trainDataset = null;
     state.trainCsvFileName = null;
@@ -5786,6 +5798,7 @@
   let predLibMatchSeq = 0;
   let trainBestMatchSeq = 0;
   let predBestMatchSeq = 0;
+  let predictHandoffSeq = 0;
   let predLibMatchTimer = null;
 
   function computeSmilesInputSig(smiles) {
@@ -5955,7 +5968,11 @@
       await loadLibraries(undefined, { loadMolecules: false });
     }
     if (!Array.from(sel.options).some((o) => o.value === stem)) return;
+    const inputs = isTrain ? state.trainDataset?.smiles : parseSmilesLines($("pred-smiles-input").value).smiles;
+    if (sel.value || suggestion.inputSig !== computeSmilesInputSig(inputs) ||
+        suggestion !== (isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion)) return;
     sel.value = stem;
+    saveWorkbenchState();
     if (isTrain) {
       trainBestMatchSeq += 1;
       state.trainLibrarySuggestion = null;
@@ -6198,6 +6215,7 @@
   });
   $("tr-use-zao")?.addEventListener("change", () => updateTrainLibraryMatch());
   $("pred-library-select")?.addEventListener("change", () => {
+    predictHandoffSeq += 1;
     state.savedPredictLibrary = null;
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     state.manualLibraryLock.predict = computeSmilesInputSig(smiles);
@@ -6207,6 +6225,7 @@
     updatePredictLibraryMatch();
   });
   $("pred-smiles-input")?.addEventListener("input", () => {
+    predictHandoffSeq += 1;
     clearTimeout(predLibMatchTimer);
     predLibMatchTimer = setTimeout(() => updatePredictLibraryMatch(), 250);
   });
@@ -7515,6 +7534,8 @@
     if (target === "pred") {
       renderPredictHoldoutBadge();
       savePredictHoldoutSnapshot();
+      updatePredictLibraryMatch();
+      schedulePredictPreflight(100);
     }
     saveWorkbenchState();
     showToast(t("decimer.appended", { n: additions.length }));
@@ -9229,6 +9250,7 @@
         showToast(t("handoff.toast_empty"), "error");
         return false;
       }
+      const handoffSeq = ++predictHandoffSeq;
       const hasExplicitLibrary = payload.library !== undefined;
       activateTab("tab-btn-train", {
         focusTarget: payload.focusInput ? "none" : "panel",
@@ -9241,6 +9263,8 @@
         if (desiredLib && !Array.from(libSel.options).some((o) => o.value === desiredLib)) {
           await loadLibraries(undefined, { loadMolecules: false });
         }
+        if (handoffSeq !== predictHandoffSeq || (payload.fromChain && !isChainActive(payload.chainId))) return false;
+        state.savedPredictLibrary = null;
         if (desiredLib && Array.from(libSel.options).some((o) => o.value === desiredLib)) {
           libSel.value = desiredLib;
         } else {
@@ -9254,6 +9278,7 @@
         predBestMatchSeq += 1;
         renderPredictRecommendations();
         updatePredictLibraryMatch();
+        saveWorkbenchState();
       } else if (lines.trim()) {
         updatePredictLibraryMatch();
       }
@@ -10700,7 +10725,7 @@
         ${
           hasSmiles
             ? `<button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" data-library="${escapeHtml(res?.library || "")}"${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-               <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`
+               <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" data-library="${escapeHtml(res?.library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`
             : ""
         }
         <button type="button" class="hit-card-action cluster-inspect-btn" data-inspect-cluster="${p.c}"${openClusterDisabled}>${escapeHtml(t("cluster.point_open_cluster"))}</button>
@@ -11362,7 +11387,7 @@
               </div>
               <div class="cluster-member-actions">
                 <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" data-library="${escapeHtml(library || "")}"${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-                <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
+                <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" data-library="${escapeHtml(library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
               </div>
             </div>`;
         })
@@ -11464,6 +11489,8 @@
     const drawer = $("cluster-member-drawer");
     if (!drawer || drawer.classList.contains("hidden")) return;
     clusterMemberDrawer.open = false;
+    clearTimeout(clusterMemberDrawer.searchTimer);
+    clusterMemberDrawer.reqSeq += 1;
     drawer.classList.add("hidden");
     if (clusterMemberDrawer.returnFocus && document.contains(clusterMemberDrawer.returnFocus)) {
       clusterMemberDrawer.returnFocus.focus();
@@ -11487,6 +11514,8 @@
       return clusterMemberDrawer.items.filter((item) => !clusterMemberDrawer.excludedKeys.has(clusterMemberKey(item)));
     }
 
+    // A close, page change or new query invalidates pending multi-page actions.
+    const seq = clusterMemberDrawer.reqSeq;
     const allItems = [];
     let nextOffset = 0;
     const batchLimit = 5000;
@@ -11500,6 +11529,7 @@
         render_svg: "false",
       });
       const data = await apiJson(`/api/cluster/members?${params.toString()}`);
+      if (seq !== clusterMemberDrawer.reqSeq) return null;
       const pageItems = data.items || [];
       allItems.push(...pageItems);
       if (!data.has_more || !pageItems.length) break;
@@ -11511,6 +11541,7 @@
   async function sendClusterDrawerMembersTo(target) {
     try {
       const selected = await resolveSelectedClusterMembers();
+      if (!selected) return;
       const molecules = selected.filter((m) => m.smiles).map((m) => ({ name: m.name, smiles: m.smiles }));
       if (!molecules.length) {
         showToast(t("handoff.toast_none_selected"), "error");
@@ -11519,6 +11550,7 @@
       closeClusterMemberDrawer();
       handoffToPanel(target, {
         molecules,
+        library: target === "predict" ? clusterMemberDrawer.library || undefined : undefined,
         prefix:
           target === "encode"
             ? `${clusterMemberDrawer.library || "cluster"}_c${clusterMemberDrawer.clusterId + 1}`
@@ -11618,6 +11650,7 @@
   $("btn-cluster-member-export-csv")?.addEventListener("click", async () => {
     try {
       const selected = await resolveSelectedClusterMembers();
+      if (!selected) return;
       if (!selected.length) {
         showToast(t("handoff.toast_none_selected"), "error");
         return;
@@ -11643,6 +11676,7 @@
   $("btn-cluster-member-copy-smiles")?.addEventListener("click", async () => {
     try {
       const selected = await resolveSelectedClusterMembers();
+      if (!selected) return;
       const smilesList = selected.map((m) => m.smiles).filter(Boolean);
       copySmilesList(smilesList);
     } catch (err) {

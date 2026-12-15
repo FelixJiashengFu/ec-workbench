@@ -1487,6 +1487,9 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(self.page.locator("#cluster-point-detail")).to_contain_text("C0_Mol_1")
         expect(self.page.locator("#cluster-point-detail")).to_contain_text("c1ccccc1")
 
+        expect(self.page.locator('#cluster-point-detail [data-card-action="predict"]')).to_have_attribute(
+            "data-library", "demo_lib", timeout=1000
+        )
         # Press Enter on another mark via keyboard
         other_mark = self.page.locator('#cluster-svg-wrap .scatter-mark[data-i="2"]')
         other_mark.focus()
@@ -1503,6 +1506,10 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(self.page.locator("#cluster-member-sel-meta")).to_have_text("30 of 30 cluster member(s) selected")
         expect(self.page.locator("#cluster-member-page-info")).to_contain_text("Page 1 of 2")
 
+        expect(self.page.locator('#cluster-member-drawer-body [data-card-action="predict"]').first).to_have_attribute(
+            "data-library", "demo_lib"
+        )
+        self.page.locator("#pred-library-select").evaluate("el => el.value = ''")
         # Uncheck 1 item on page 1, paginate to page 2 (6 rows), then hand off to Predict -> 29 molecules
         self.page.locator("#cluster-member-drawer-body .cluster-member-check").nth(0).uncheck()
         expect(self.page.locator("#cluster-member-sel-meta")).to_have_text("29 of 30 cluster member(s) selected")
@@ -1512,6 +1519,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.locator("#btn-cluster-member-to-predict").click()
         expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
         pred_lines = [ln for ln in self.page.locator("#pred-smiles-input").input_value().splitlines() if ln.strip()]
+        expect(self.page.locator("#pred-library-select")).to_have_value("demo_lib")
         self.assertEqual(len(pred_lines), 29)
         self.assertFalse(any(ln.startswith("C0_Mol_1,") for ln in pred_lines))
 
