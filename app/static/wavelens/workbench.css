@@ -846,6 +846,9 @@ dialog h2 {
   background: var(--surface-solid);
   margin-top: 8px;
 }
+#dialog-body .scroll {
+  max-height: 220px;
+}
 #dialog-body .actions.end {
   position: sticky;
   bottom: -21px;
@@ -900,6 +903,50 @@ dialog .inline input {
 .error {
   color: var(--danger);
   overflow-wrap: anywhere;
+}
+.advisor {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#dialog-body .advisor p {
+  color: inherit;
+  line-height: 1.5;
+}
+.advisor.warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+.advisor.error {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border-strong));
+}
+.advisor .actions {
+  margin-top: 2px;
+}
+.pf-ready {
+  color: var(--success);
+  font-weight: 600;
+}
+.pf-skip {
+  color: var(--danger);
+  font-weight: 500;
+}
+.pf-pending {
+  color: var(--text-secondary);
+}
+td button.row-remove {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+td button.row-remove:hover:not(:disabled) {
+  color: var(--danger);
 }
 .drag:after {
   content: "Cube  /  Molden  /  FCHK  /  XYZ  /  JSON";

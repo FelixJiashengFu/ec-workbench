@@ -232,8 +232,8 @@ export function inspect(m, selectOrbital, changed = false) {
         }
     }
 }
-export function ledger(molecules, m, activate) {
-    const headers = [
+export function ledger(molecules, m, activate, remove = null) {
+    const csvHeaders = [
         t("体系", "System"),
         t("方法 / 基组", "Method / basis"),
         t("自旋", "Spin"),
@@ -243,10 +243,14 @@ export function ledger(molecules, m, activate) {
         "E / Eh",
         "|μ| / D",
     ];
+    const headers = remove ? [...csvHeaders, t("操作", "Action")] : csvHeaders;
     const rows = [],
+        rowMeta = [],
         source = [];
     for (const x of molecules) {
-        for (const spin of x.unrestricted ? ["α", "β"] : ["α"]) {
+        const spins = x.unrestricted ? ["α", "β"] : ["α"];
+        for (let si = 0; si < spins.length; si++) {
+            const spin = spins[si];
             const { h, l, gap } = frontier(x.mos, spin);
             const values = [
                 title(x),
@@ -258,19 +262,35 @@ export function ledger(molecules, m, activate) {
                 x.meta.energy,
                 x.meta.dipole ? norm(x.meta.dipole) : null,
             ];
-            rows.push([
+            const cells = [
                 button(title(x), () => activate(x, spin)),
                 ...values.slice(1, 3),
                 ...values.slice(3).map((v, i) => fmt(v, i === 3 ? 7 : 4)),
-            ]);
+            ];
+            if (remove) {
+                if (si === 0) {
+                    const rm = button(t("移除", "Remove"), () => remove(x.id), "row-remove");
+                    rm.disabled = molecules.length < 2;
+                    rm.setAttribute("aria-label", t("移除 ", "Remove ") + title(x));
+                    cells.push(rm);
+                } else {
+                    cells.push("");
+                }
+            }
+            rows.push(cells);
+            rowMeta.push(x.id === m.id);
             source.push([...values, x.meta.smiles, x.meta.charge, x.meta.multiplicity, x.digest]);
         }
     }
     $("total").textContent = "· " + molecules.length;
     const result = table(headers, rows);
+    const bodyRows = result.querySelectorAll("tbody tr");
+    rowMeta.forEach((isActive, idx) => {
+        if (isActive && bodyRows[idx]) bodyRows[idx].classList.add("active");
+    });
     $("ledger").replaceChildren(...result.children);
     $("csv").onclick = () =>
-        csv("WaveLens-systems.csv", [[...headers, "SMILES", "charge", "multiplicity", "sha256"], ...source]);
+        csv("WaveLens-systems.csv", [[...csvHeaders, "SMILES", "charge", "multiplicity", "sha256"], ...source]);
     $("send").hidden = !(local && embedded && m.meta.smiles);
     $("batch-send").hidden = !(local && embedded && molecules.some((x) => x.meta.smiles && x.mos.length));
 }

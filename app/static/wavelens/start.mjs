@@ -141,6 +141,8 @@ function setControls() {
     for (const key of ["measure", "rotate", "style", "fit", "background"]) $(key).hidden = planar;
     if (planar) $("measurements").hidden = true;
     $("remove").disabled = items.size < 2;
+    $("clear-inactive").disabled = items.size < 2;
+    $("clear-inactive").hidden = items.size < 2;
     $("style").querySelector('[value="hidden"]').disabled = !grid;
     if (!grid && $("style").value === "hidden") $("style").value = "ball";
     inspect(m, selectOrbital);
@@ -152,6 +154,56 @@ function selectOrbital(mo, where) {
         choose($("field-b"), fieldOptions(active()), mo.index);
     } else $("field-a").value = String(mo.index);
     schedule(true);
+}
+function refreshLedger(m = active()) {
+    if (m) ledger(entries(), m, activate, removeDataset);
+}
+async function removeDataset(id) {
+    if (items.size < 2 || !items.has(id)) return false;
+    const cur = active();
+    const wasActive = cur?.id === id;
+    const wasOther = other()?.id === id;
+    items.delete(id);
+    try {
+        await rpc("remove", { key: id });
+    } catch (e) {
+        notice(e.message);
+    }
+    if (wasActive) {
+        activate(entries()[0]);
+    } else if (cur) {
+        choose(
+            $("system"),
+            entries().map((x) => [x.id, title(x)]),
+            cur.id,
+        );
+        fillFields(wasOther);
+        setControls();
+        refreshLedger(cur);
+        if (wasOther && multi()) schedule(true);
+    }
+    return true;
+}
+async function clearInactive() {
+    const cur = active();
+    if (!cur || items.size < 2) return 0;
+    const toRemove = entries()
+        .filter((x) => x.id !== cur.id)
+        .map((x) => x.id);
+    if (!toRemove.length) return 0;
+    const wasOtherRemoved = toRemove.includes(other()?.id);
+    for (const id of toRemove) items.delete(id);
+    await Promise.all(toRemove.map((id) => rpc("remove", { key: id }).catch((e) => notice(e.message))));
+    choose(
+        $("system"),
+        entries().map((x) => [x.id, title(x)]),
+        cur.id,
+    );
+    fillFields(wasOtherRemoved);
+    setControls();
+    refreshLedger(cur);
+    if (wasOtherRemoved && multi()) schedule(true);
+    return toRemove.length;
 }
 function activate(m, spin = "α", keepMode = false) {
     choose(
@@ -170,7 +222,7 @@ function activate(m, spin = "α", keepMode = false) {
         $("field-a").value = String(defaultKey(m, 0, spin));
         $("field-b").value = String(defaultKey(m, 1, spin));
     }
-    ledger(entries(), m, activate);
+    refreshLedger(m);
     schedule(true);
 }
 async function load(blob, name, sample = null, select = true) {
@@ -538,7 +590,7 @@ function setLanguage(lang) {
     );
     fillFields();
     setControls();
-    ledger(entries(), active(), activate);
+    refreshLedger();
     if (!rendering) repaint();
 }
 function bind() {
@@ -569,12 +621,9 @@ function bind() {
         schedule(true);
     };
     $("remove").onclick = async () => {
-        if (!active() || items.size < 2) return;
-        const m = active();
-        items.delete(m.id);
-        rpc("remove", { key: m.id }).catch((e) => notice(e.message));
-        activate(entries()[0]);
+        if (active()) await removeDataset(active().id);
     };
+    $("clear-inactive").onclick = () => clearInactive();
     $("swap").onclick = () => {
         const a = active(),
             b = other(),
@@ -585,7 +634,7 @@ function bind() {
         choose($("field-a"), fieldOptions(b), kb);
         choose($("field-b"), fieldOptions(a), ka);
         inspect(b, selectOrbital, true);
-        ledger(entries(), b, activate);
+        refreshLedger(b);
         schedule(true);
     };
     for (const el of all("[data-mode]"))
@@ -636,7 +685,7 @@ function bind() {
             if (!rendering) repaint();
         };
     $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
-    const calc = calculation({ active, load, entries });
+    const calc = calculation({ active, load, entries, clearInactive });
     $("compute").onclick = () => calc.open();
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
@@ -671,7 +720,7 @@ sample("butadiene", false)
         if (!active()) activate(m);
         else {
             fillFields();
-            ledger(entries(), active(), activate);
+            refreshLedger();
         }
     })
     .catch((e) => {
