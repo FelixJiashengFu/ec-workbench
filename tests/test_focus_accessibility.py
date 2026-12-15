@@ -187,13 +187,33 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         )
 
     def test_zao_focus_helpers_and_wiring_exist(self) -> None:
-        self.assertIn("window.ZaoFocus = ZaoFocus;", self.app_js)
-        for fn in ("focusProgrammatic", "restoreFocusAfterRemoval", "guardPanelHide"):
-            self.assertIn(f"function {fn}(", self.app_js)
+        focus_js = (STATIC / "focus.js").read_text(encoding="utf-8")
+        studio_html = (STATIC / "studio.html").read_text(encoding="utf-8")
+        studio_js = (STATIC / "studio.js").read_text(encoding="utf-8")
+        studio_viewer_js = (STATIC / "studio-viewer.js").read_text(encoding="utf-8")
+
+        self.assertIn("window.ZaoFocus = ZaoFocus;", focus_js)
+        for fn in (
+            "isElementVisibleForFocus",
+            "getVisibleFocusables",
+            "focusProgrammatic",
+            "restoreFocusAfterRemoval",
+            "guardPanelHide",
+            "setControlDisabled",
+        ):
+            self.assertIn(f"function {fn}(", focus_js)
+
+        self.assertLess(self.html.index('src="/static/focus.js"'), self.html.index('src="/static/app.js"'))
+        self.assertLess(studio_html.index('src="/static/focus.js"'), studio_html.index('src="/static/studio-viewer.js"'))
+        self.assertLess(studio_html.index('src="/static/focus.js"'), studio_html.index('src="/static/studio.js"'))
+
+        self.assertIn("const ZaoFocus = window.ZaoFocus;", self.app_js)
         self.assertIn('id="shutdown-heading" tabindex="-1"', self.app_js)
         self.assertIn('ZaoFocus.focusProgrammatic($("shutdown-heading"))', self.app_js)
         self.assertIn('<article class="theory-section" id="th-${sec.id}" tabindex="-1">', self.theory_js)
         self.assertIn("window.ZaoFocus.focusProgrammatic(el, { preventScroll: true })", self.theory_js)
+        self.assertIn("window.ZaoFocus.setControlDisabled", studio_js)
+        self.assertIn("window.ZaoFocus.setControlDisabled", studio_viewer_js)
 
     def test_shortcut_uses_alt_slash_instead_of_bare_question_mark(self) -> None:
         self.assertNotIn('!e.altKey && e.key === "?"', self.app_js)

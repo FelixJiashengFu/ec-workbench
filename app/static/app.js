@@ -2308,82 +2308,8 @@
     });
   }
 
-  const FOCUSABLE_SELECTOR = [
-    "button:not([disabled])",
-    "a[href]",
-    'input:not([disabled]):not([type="hidden"])',
-    "select:not([disabled])",
-    "textarea:not([disabled])",
-    "summary",
-    '[tabindex]:not([tabindex="-1"])',
-  ].join(", ");
-
-  function isElementVisibleForFocus(el) {
-    if (!el || el.disabled || el.hidden) return false;
-    if (el.closest(".hidden, [hidden], [aria-hidden='true']")) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden") return false;
-    return true;
-  }
-
-  function getVisibleFocusables(container) {
-    if (!container || typeof container.querySelectorAll !== "function") return [];
-    return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isElementVisibleForFocus);
-  }
-
-  function focusProgrammatic(el, opts = {}) {
-    if (!el || typeof el.focus !== "function") return false;
-    if (!el.hasAttribute("tabindex") && el.tabIndex < 0) {
-      el.setAttribute("tabindex", "-1");
-    }
-    try {
-      el.focus(opts);
-    } catch {
-      el.focus();
-    }
-    return document.activeElement === el;
-  }
-
-  function restoreFocusAfterRemoval(container, index, fallbackEl, opts = {}) {
-    const safeIndex = typeof index === "number" && Number.isFinite(index) && index >= 0 ? index : 0;
-    if (container && opts.itemSelector) {
-      const rows = Array.from(container.querySelectorAll(opts.itemSelector)).filter(isElementVisibleForFocus);
-      if (rows.length > 0) {
-        const targetRow = rows[Math.min(safeIndex, rows.length - 1)];
-        if (targetRow.tagName === "DETAILS" && opts.openDetails !== false) {
-          targetRow.open = true;
-        }
-        const selectors = Array.isArray(opts.controlSelectors)
-          ? opts.controlSelectors
-          : opts.controlSelector
-            ? [opts.controlSelector]
-            : [FOCUSABLE_SELECTOR];
-        for (const sel of selectors) {
-          const match = Array.from(targetRow.querySelectorAll(sel)).find(isElementVisibleForFocus);
-          if (match) return focusProgrammatic(match);
-        }
-        return focusProgrammatic(targetRow);
-      }
-      return focusProgrammatic(fallbackEl);
-    }
-    const items = getVisibleFocusables(container);
-    if (items.length > 0) {
-      return focusProgrammatic(items[Math.min(safeIndex, items.length - 1)]);
-    }
-    return focusProgrammatic(fallbackEl);
-  }
-
-  function guardPanelHide(prevPanel, nextPanel) {
-    const activeEl = document.activeElement;
-    return Boolean(prevPanel && activeEl && prevPanel !== nextPanel && prevPanel.contains(activeEl));
-  }
-
-  const ZaoFocus = {
-    focusProgrammatic,
-    restoreFocusAfterRemoval,
-    guardPanelHide,
-    getVisibleFocusables,
-  };
+  const ZaoFocus = window.ZaoFocus;
+  const { focusProgrammatic, guardPanelHide } = ZaoFocus;
 
   function activateTab(tabBtnId, options = {}) {
     const btn = $(tabBtnId);
@@ -2459,7 +2385,6 @@
   }
 
   window.ZaoNav = { activateTab };
-  window.ZaoFocus = ZaoFocus;
 
   const navList = document.querySelector(".nav-list");
   document.querySelectorAll(".nav-item").forEach((btn) => {

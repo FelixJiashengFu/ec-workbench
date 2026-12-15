@@ -301,6 +301,13 @@
       return diff * state.direction || a.index - b.index;
     });
   }
+  function setDisabled(el, disabled, opts) {
+    if (window.ZaoFocus && typeof window.ZaoFocus.setControlDisabled === "function") {
+      return window.ZaoFocus.setControlDisabled(el, disabled, opts);
+    }
+    if (el) el.disabled = Boolean(disabled);
+    return false;
+  }
   function selected() { return state.visible.filter(r => r.valid && state.picked.has(r.index)); }
   function updateSelection() {
     const count = selected().length;
@@ -309,10 +316,14 @@
     $("all").checked = total > 0 && total === count;
     $("all").indeterminate = count > 0 && count < total;
     $("selected").textContent = t("已选 ","Selected ") + count + " / " + total;
-    $("download").disabled = $("send").disabled = $("none").disabled = !count;
-    $("quantum-batch").disabled = !count || count>12;
-    $("quantum-batch").title = t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
+    const footer = $("none").closest("footer");
+    const footerOpts = { fallbacks: [$("pick"), $("k")], container: footer };
     $("pick").disabled = !wasm || !total;
+    setDisabled($("download"), !count, footerOpts);
+    setDisabled($("send"), !count, footerOpts);
+    setDisabled($("none"), !count, footerOpts);
+    setDisabled($("quantum-batch"), !count || count>12, footerOpts);
+    $("quantum-batch").title = t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
     plot();
   }
@@ -411,7 +422,10 @@
     $("quantum").disabled = !r?.valid;
     const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
     const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
-    $("reference").disabled = !(canPivotLibrary || canSetLocalRef);
+    setDisabled($("reference"), !(canPivotLibrary || canSetLocalRef), {
+      fallbacks: [$("view"), $("edit")],
+      container: $("reference").closest(".tools"),
+    });
     if (!r) { abortDraw(); return; }
     function identifier(label, value) {
       if (!value) return;

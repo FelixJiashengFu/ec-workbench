@@ -84,20 +84,30 @@
       }
     }, true);
 
+    function setDisabled(el, disabled, opts) {
+      if (window.ZaoFocus && typeof window.ZaoFocus.setControlDisabled === "function") {
+        return window.ZaoFocus.setControlDisabled(el, disabled, opts);
+      }
+      if (el) el.disabled = Boolean(disabled);
+      return false;
+    }
+
     let dirty = false;
-    function pending(value) {
+    function pending(value, { deferLoad = false } = {}) {
       dirty = value;
       // Do not apply a previous drawing when the typed SMILES has changed.
       panel.inert = value;
       panel.classList.toggle("sv-pending", value);
-      load.disabled = !value;
-      apply.disabled = true;
+      setDisabled(apply, true, { fallbacks: [draft], container: dialog });
+      if (!deferLoad) {
+        setDisabled(load, !value, { fallbacks: [apply, draft], container: dialog });
+      }
     }
 
     function syncDrawing(original) {
       if (dirty || !dialog.open) return;
       const mol = editor.getMolecule();
-      apply.disabled = true;
+      setDisabled(apply, true, { fallbacks: [draft], container: dialog });
       if (!mol.getAllAtoms()) {
         draft.value = "";
         status.textContent = "";
@@ -123,8 +133,9 @@
         const mol = text ? Molecule.fromSmiles(text) : new Molecule(0, 0);
         if (text && !mol.getAllAtoms()) throw new Error();
         editor.setMolecule(mol);
-        pending(false);
+        pending(false, { deferLoad: true });
         syncDrawing(text);
+        setDisabled(load, true, { fallbacks: [apply, draft], container: dialog });
       } catch {
         pending(true);
         status.textContent = t("无法绘制该 SMILES。请检查或清空后重新载入。", "Cannot draw this SMILES. Correct or clear it, then load again.");
