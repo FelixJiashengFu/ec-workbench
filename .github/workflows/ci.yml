@@ -78,6 +78,25 @@ jobs:
           rustup target add wasm32-unknown-unknown
           native/space/build.sh
 
+  wavefunction-tests:
+    name: WaveLens · PySCF and browser calculations
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      ZAO_CHECK_PYSCF: '1'
+      ZAO_REQUIRE_WAVELENS_BROWSER: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install the isolated solver and headless Chromium
+        run: |
+          python -m pip install --only-binary=:all: -r requirements-wavelens.txt playwright
+          python -m playwright install --with-deps --only-shell chromium
+      - name: Verify the solver and public artifact without model weights
+        run: python -m unittest tests.test_wavelens.QuantumContractTests tests.test_wavelens_browser -v
+
   chemistry-tests:
     # The static job above deliberately has no RDKit, so the EGMOF capping
     # chemistry tests skip there. This job installs only RDKit + SELFIES (no

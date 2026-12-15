@@ -11,6 +11,25 @@
   };
   const axes = {mw:"MW",logp:"cLogP",qed:"QED",tpsa:"TPSA",fsp3:"Fsp³",rotors:t("可旋转键","Rotors"),
     heavy_atoms:t("重原子","Heavy atoms"),similarity:"Tanimoto",cosine:"ZAO cos"};
+  const quantumAxes = {qm_gap:"Δε / eV",qm_homo:"HOMO / eV",qm_lumo:"LUMO / eV"};
+  function syncQuantumAxes() {
+    const available = state.rows.some(row=>Number.isFinite(row.qm_gap));
+    for (const [key,label] of Object.entries(quantumAxes)) {
+      if (available) axes[key]=label;
+      else delete axes[key];
+    }
+    for(const id of ["axis-x","axis-y"]) {
+      const el=$(id);
+      for(const key of Object.keys(quantumAxes)) {
+        const opt=el.querySelector('option[value="'+key+'"]');
+        if(available && !opt) el.add(new Option(axes[key],key));
+        if(!available && opt) {
+          if (el.value===key) el.value=id==="axis-x"?"mw":"logp";
+          opt.remove();
+        }
+      }
+    }
+  }
   const fp = fetch("/static/space.wasm").then(r => r.arrayBuffer()).then(b => WebAssembly.instantiate(b))
     .then(({instance}) => instance.exports).catch(() => null);
   let wasm;
@@ -124,6 +143,7 @@
     state.rows = rows.map((r,i) => ({...r,cosine:library ? items[i].cosine : null,source:items[i].source || "",
       id:items[i].id || "",library_index:library ? items[i].index : null}));
     Object.assign(state,{library,demo,active,smarts:pattern});
+    syncQuantumAxes();
     if (!rescanOnly) { state.picked.clear(); resetFilters(); }
     $("smarts").value = pattern;
     $("matches").disabled = !pattern;
@@ -210,6 +230,8 @@
     $("all").indeterminate = count > 0 && count < total;
     $("selected").textContent = t("已选 ","Selected ") + count + " / " + total;
     $("download").disabled = $("send").disabled = $("none").disabled = !count;
+    $("quantum-batch").disabled = !count || count>12;
+    $("quantum-batch").title = t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
     $("pick").disabled = !wasm || !total;
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
     plot();
@@ -286,6 +308,7 @@
     for (const id of ["strings","picture","stats","notice"]) $(id).replaceChildren();
     $("edit").disabled = !r;
     $("view").disabled = !r?.valid;
+    $("quantum").disabled = !r?.valid;
     $("reference").disabled = !r?.valid || !!state.library || !wasm || r.index === state.ref;
     if (!r) { abortDraw(); return; }
     function identifier(label, value) {
@@ -352,6 +375,12 @@
       const pair = node("div"); pair.append(node("dt",key),node("dd",val)); $("stats").append(pair);
     }
     identifier("SMILES", r.canonical);
+    if (Number.isFinite(r.qm_gap)) {
+      for (const [key,label] of Object.entries(quantumAxes)) {
+        const pair=node("div");pair.append(node("dt",label),node("dd",num(r[key],4)));$("stats").append(pair);
+      }
+      identifier("WaveLens",r.qm_source);
+    }
     identifier("InChIKey",r.inchikey);
     identifier("InChI",r.inchi);
     identifier(t("Murcko 骨架","Murcko scaffold"),r.scaffold);
@@ -548,6 +577,7 @@
       sourceTask?.signal.throwIfAborted();
       state.items[current.index] = {name:current.name, smiles:molecules[0].smiles};
       state.rows[current.index] = {...rows[0], cosine:null, source:"", id:"", library_index:null};
+      syncQuantumAxes();
       reindexAndDedupe(state.rows);
       state.active = current.index;
       state.picked.clear();
@@ -559,7 +589,47 @@
       render();
     })});
   }
-  $("view").onclick = () => StudioViewer.open3D(state.rows[state.active]);
+  function toWaveLens(row, data = {}) {
+    if (!row?.valid || state.busy) return;
+    const message = {...data,kind:"studio-quantum",name:row.name,smiles:row.canonical || row.smiles};
+    if (embedded) parent.postMessage(message, location.origin);
+    else {
+      try {
+        sessionStorage.setItem("zao-wavelens-transfer",JSON.stringify(message));
+        location.assign("/#wavelens-import");
+      } catch {
+        status(t("无法访问会话存储，请从工作台打开分子工作室。","Session storage unavailable. Open Studio from the workbench."),true);
+      }
+    }
+  }
+  $("quantum").onclick = () => toWaveLens(state.rows[state.active]);
+  $("quantum-batch").onclick = () => {
+    const batch=selected().map(r=>({name:r.name,smiles:r.canonical}));
+    if (batch.length>0 && batch.length<=12) toWaveLens(selected()[0],{batch});
+  };
+  if (embedded) window.addEventListener("message",event=>{
+    if (event.source!==parent || event.origin!==location.origin || event.data?.kind!=="studio-properties") return;
+    const rows=event.data.rows;
+    if(!Array.isArray(rows) || rows.length>12 || !rows.length || !rows.every(r=>r && typeof r.smiles==="string" &&
+        typeof r.qm_source==="string" && Object.keys(quantumAxes).every(k=>Number.isFinite(r[k])))) return;
+    const byStructure=new Map(rows.map(r=>[r.smiles,r]));
+    const hits=state.rows.filter(r=>r.valid&&byStructure.has(r.canonical));
+    if(!hits.length) return status(t("无匹配结构。","No matching structures."),true);
+    for(const r of state.rows) {
+      for(const key of [...Object.keys(quantumAxes),"qm_source"]) delete r[key];
+      const data=r.valid && byStructure.get(r.canonical);
+      if(data) for(const key of [...Object.keys(quantumAxes),"qm_source"])r[key]=data[key];
+    }
+    syncQuantumAxes();
+    $("axis-y").value="qm_gap";
+    state.active=hits[0].index;
+    status("WaveLens · "+hits.length+" / "+state.rows.length+" · "+rows[0].qm_source);
+    render();
+  });
+  $("view").onclick = () => {
+    const row = state.rows[state.active];
+    StudioViewer.open3D({...row,onQuantum:data=>toWaveLens(row,data)});
+  };
   $("draw").onclick = () => sketch(false);
   $("edit").onclick = () => sketch(true);
   $("reference").onclick = () => { reference(state.active); render(); };
@@ -654,6 +724,7 @@
       const keys = ["name","smiles","canonical","formula","mw","exact_mass","logp","tpsa","hbd","hba","rotors","qed",
         "fsp3","charge","heavy_atoms","unspecified_stereo","scaffold","alerts","lipinski_violations","inchikey","inchi",
         "source","id","match","similarity","cosine","gap","library_index"];
+      if (rows.some(r=>Number.isFinite(r.qm_gap))) keys.push("qm_homo","qm_lumo","qm_gap","qm_source");
       const csv = [keys.join(","), ...rows.map(r => keys.map(k=>csvCell(r[k])).join(","))].join("\r\n");
       blob = new Blob(["\uFEFF",csv,"\r\n"],{type:"text/csv;charset=utf-8"});
     } else if (format === "SMI") {

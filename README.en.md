@@ -13,6 +13,17 @@ A local browser and desktop-window interface for SyntheticGestalt ZAO, a model t
 
 **[Illustrated user manual (中文)](docs/USER_MANUAL.md)** · [Quick start](#quick-start) · [Screenshots from a live run](#screenshots-from-a-live-run) · [Features and data flow](#features-and-data-flow) · [Installation and platforms](#installation-and-platforms) · [Troubleshooting and checks](#troubleshooting-and-checks) · [Documentation](#documentation)
 
+## WaveLens wavefunction analysis
+
+**[Open the interactive workbench](https://felixjiashengfu.github.io/zao-workbench/?lang=en)** · [Local tab](http://127.0.0.1:8765/?lang=en#wavelens) · [Methods, setup and numerical tests](docs/WAVELENS.md#english-guide)
+
+On the current main branch, use **Alt+0** or send a selected 3D conformer from Molecular Studio. Compare butadiene's frontier orbitals, examine the α and β channels of triplet oxygen, or map the potential of water on an electron density surface.
+
+![Dual orbital view in WaveLens](docs/screenshots/wavelens-split-en.png)
+
+- **Browser** — Open Cube, Molden, FCHK, WFN/WFX, XYZ and conventional ORCA / Gaussian outputs. Solve a small closed-shell RHF/STO-3G problem, explore signed surfaces, differences, slices, DOS and populations, and export data locally. Input files stay in the browser.
+- **Desktop** — An optional isolated PySCF engine adds queued HF and DFT single points. Return batch orbital gaps to the Studio scatterplot or send matched results into regression preflight. Quantum analysis works without ZAO weights.
+
 ## Quick start
 
 ### Start the server and open the UI

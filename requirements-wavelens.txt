@@ -1,0 +1,3 @@
+# Optional isolated PySCF worker. No model or Python dependency is needed on GitHub Pages.
+# Reference computations use Python 3.12 and this PySCF release.
+pyscf==2.15.0

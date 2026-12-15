@@ -1,0 +1,274 @@
+import { $, t, node, button, add, choose, notice, modal, emit, fmt, download, csv } from "./ui.mjs";
+import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
+import { title, method, table } from "./inspect.mjs";
+import { savePicture } from "./viewer.mjs";
+
+export function dialogs({ active, other, entries, renderFile, nameStem, frame }) {
+    function exportMenu() {
+        const m = active(),
+            current = frame();
+        if (!m) return;
+        const name = nameStem(),
+            body = modal(t("导出分析", "Export analysis"));
+        const choices = add(node("div", null, "rows"));
+        const action = (label, desc, callback) => {
+            choices.append(
+                add(
+                    button(label, async (e) => {
+                        const b = e.currentTarget;
+                        b.disabled = true;
+                        try {
+                            await callback();
+                            $("dialog").close();
+                        } catch (e) {
+                            notice(e.message);
+                            $("dialog").close();
+                        } finally {
+                            b.disabled = false;
+                        }
+                    }),
+                    node("small", desc),
+                ),
+            );
+        };
+        if (current) action(t("当前视图", "Current view"), "PNG", () => savePicture(name));
+        if (current?.grids.length) {
+            action(t("当前场 · 双窗时为 A", "Current field · A in split view"), "Gaussian CUBE", async () =>
+                download(name + ".cube", await renderFile("cube")),
+            );
+            if (current.meshes[0].length)
+                action(t("等值面 · 双窗时为 A", "Surface · A in split view"), "OBJ / Å", async () =>
+                    download(name + ".obj", await renderFile("obj")),
+                );
+        }
+        if (m.format === "WaveLens") {
+            action(t("波函数 · 可用 Multiwfn 读取", "Wavefunction for Multiwfn"), "Molden", async () => {
+                download(name + ".molden", JSON.parse(await m.blob.text()).molden);
+            });
+            action(t("完整单点结果 · 可重新导入", "Reopenable single point"), "WaveLens JSON", () =>
+                download(name + ".json", m.blob),
+            );
+        } else action(t("原始输入", "Original input"), m.format, () => download(m.name, m.blob));
+        if (m.atoms.length)
+            action(t("分子坐标", "Coordinates"), "XYZ / Å", () => download(name + ".xyz", xyz(m.atoms, title(m))));
+        if (m.mos.length)
+            action(t("全部轨道与占据数", "Orbital energies & occupations"), "CSV", () =>
+                csv(name + "-orbitals.csv", [
+                    ["MO", "label", "spin", "occupation", "E_Eh", "E_eV"],
+                    ...m.mos.map((o) => [
+                        o.number,
+                        o.label,
+                        m.unrestricted ? o.spin : "shared",
+                        o.occ,
+                        o.energy,
+                        o.energy * EV,
+                    ]),
+                ]),
+            );
+        const label = (i) => symbols[m.atoms[i].z] + (i + 1);
+        if (m.meta.charges)
+            action(t("原子电荷", "Atomic charges"), "CSV / e", () =>
+                csv(name + "-charges.csv", [
+                    ["atom", "Mulliken", "Lowdin"],
+                    ...m.meta.charges.map((q, i) => [label(i), ...q]),
+                ]),
+            );
+        if (m.meta.bonds)
+            action(t("全部原子对键级", "All atom pairs"), "CSV", () =>
+                csv(name + "-mayer.csv", [
+                    ["atom_A", "atom_B", "Mayer"],
+                    ...m.meta.bonds.map(([a, b, v]) => [label(a), label(b), v]),
+                ]),
+            );
+        if (current)
+            action(t("分析记录 · 参数与来源校验值", "Analysis record · settings & source hashes"), "JSON", () => {
+                const source = (x) => ({ name: x.name, sha256: x.digest, metadata: x.meta });
+                const { req, iso, grids, summaries, comparison, meshes } = current;
+                const report = {
+                    schema: "zao.wavelens.analysis/1",
+                    systemA: source(m),
+                    systemB: ["diff", "split", "map"].includes(req.mode) ? source(other()) : null,
+                    fieldA: $("field-a").selectedOptions[0]?.textContent,
+                    fieldB: $("field-b").selectedOptions[0]?.textContent,
+                    parameters: {
+                        ...req,
+                        iso,
+                        opacity: +$("opacity").value / 100,
+                        mapLimit: +$("map-limit").value,
+                        plane: $("plane").value,
+                        layer1based: +$("layer").value + 1,
+                    },
+                    quadrature: "full-grid trapezoid, coordinates in bohr, centroids in angstrom",
+                    grids: grids.map(({ dims, origin, axes, kind }) => ({ dims, origin, axes, kind })),
+                    summaries,
+                    comparison,
+                    surfaces: meshes.map((group) =>
+                        group.map(({ level, area, volume, clipped, faces }) => ({
+                            level,
+                            area_A2: area,
+                            volume_A3: volume,
+                            clipped,
+                            triangles: faces.length / 3,
+                        })),
+                    ),
+                    caveats: $("analysis-note").textContent,
+                };
+                download(name + "-analysis.json", JSON.stringify(report, null, 2), "application/json");
+            });
+        body.append(choices);
+    }
+
+    function send() {
+        const m = active();
+        if (!m?.meta.smiles) return;
+        const body = modal(t("追加到 ZAO", "Append to ZAO"));
+        body.append(
+            node("strong", title(m) + " · " + m.meta.smiles),
+            node(
+                "p",
+                t(
+                    "只追加名称和 SMILES，不传轨道系数。请核对结构与电荷。",
+                    "Append name and SMILES only. Review the molecular identity and charge.",
+                ),
+            ),
+        );
+        for (const [key, txt] of [
+            ["encode", t("分子编码", "Encode")],
+            ["pred", t("性质预测", "Predict")],
+            ["scaffold", t("骨架划分", "Scaffold split")],
+        ]) {
+            body.append(
+                button(txt, () => {
+                    emit({ kind: "wl-append", target: key, molecules: [{ name: title(m), smiles: m.meta.smiles }] });
+                    $("dialog").close();
+                }),
+            );
+        }
+    }
+
+    function targets() {
+        const body = modal(t("用量化结果作为回归目标", "Use calculated regression targets"));
+        const property = node("select"),
+            group = node("select");
+        property.setAttribute("aria-label", "Target");
+        group.setAttribute("aria-label", "Method");
+        const options = [
+            ["gap_eV", t("轨道能隙 / eV", "Orbital gap / eV")],
+            ["HOMO_eV", "HOMO / eV"],
+            ["LUMO_eV", "LUMO / eV"],
+            ["dipole_D", "|μ| / D"],
+        ];
+        choose(property, options);
+        const input = entries().filter((x) => x.meta.smiles && x.mos.length);
+        const key = (m) => [method(m), "q=" + m.meta.charge, "M=" + m.meta.multiplicity].join(" · ");
+        choose(
+            group,
+            [...new Set(input.map(key))].map((s) => [s, s]),
+            key(active()),
+        );
+        const preview = node("div", null, "scroll"),
+            info = node("p");
+        let molecules = [];
+        const apply = button(
+            t("载入建模面板", "Load regression data"),
+            () => {
+                emit({ kind: "wl-targets", targetCol: property.value, method: group.value, molecules });
+                $("dialog").close();
+            },
+            "primary",
+        );
+        function update() {
+            molecules = [];
+            const seen = new Set();
+            for (const m of input) {
+                if (key(m) !== group.value || seen.has(m.meta.smiles)) continue;
+                const { h, l, gap } = frontier(m.mos);
+                const target = {
+                    gap_eV: gap,
+                    HOMO_eV: h?.energy * EV,
+                    LUMO_eV: l?.energy * EV,
+                    dipole_D: m.meta.dipole && m.meta.charge === 0 ? norm(m.meta.dipole) : null,
+                }[property.value];
+                if (!Number.isFinite(target) || (m.unrestricted && property.value !== "dipole_D")) continue;
+                molecules.push({ name: title(m), smiles: m.meta.smiles, target });
+                seen.add(m.meta.smiles);
+            }
+            preview.replaceChildren(
+                table(
+                    [t("分子", "Molecule"), property.value],
+                    molecules.map((x) => [x.name, fmt(x.target, 6)]),
+                ),
+            );
+            apply.disabled = molecules.length < 2;
+            info.textContent =
+                molecules.length +
+                " / " +
+                input.length +
+                t(
+                    " 条可用。仅保留相同设置下每种 SMILES 的首项。轨道目标限闭壳层，偶极矩限中性分子。至少两条才可传入，训练前还要通过 ZAO 预检。",
+                    " usable. First row per SMILES with matching settings. Restricted orbital targets and neutral dipoles only. At least two are required for handoff. ZAO preflight still applies.",
+                );
+        }
+        property.onchange = group.onchange = update;
+        body.append(
+            group,
+            property,
+            preview,
+            info,
+            node(
+                "p",
+                t(
+                    "仅载入数据，不会自动开始训练。示例仅供练习。",
+                    "Loads data without starting training. Examples are for practice only.",
+                ),
+            ),
+            apply,
+        );
+        update();
+    }
+
+    function help() {
+        const body = modal(t("读图与方法", "Reading the results"));
+        const cards = [
+            [
+                "从文件开始",
+                "Files",
+                "拖放 Cube、Molden、FCHK、WFN、WFX、ORCA 或 Gaussian 输出、XYZ 或 WaveLens JSON。每份上限 128 MiB。含多条轨道的 Cube 可在场列表中切换。",
+                "Drop Cube, Molden, FCHK, WFN, WFX, ORCA or Gaussian output, XYZ or WaveLens JSON files, up to 128 MiB each. Choose multi-orbital Cube channels in the field list.",
+            ],
+            [
+                "三维与测量",
+                "3D & measurement",
+                "拖动旋转、滚轮缩放，聚焦视图后可用方向键、加减号和 Home。点选 A 图的 2、3 或 4 个原子，分别测量距离、键角或二面角。",
+                "Drag or use arrow keys to rotate. Zoom with the wheel or +/−. Home resets. Pick 2–4 atoms in A for distance, angle or torsion.",
+            ],
+            [
+                "符号与单位",
+                "Sign & units",
+                "青色为正，橙色为负。轨道的整体符号可反转。原子轨道与系数重建 ψ，ρ = Σ nᵢ |ψᵢ|²。内部网格用 bohr，坐标和面积用 Å、Å²，能级用 eV。Cube 场的单位由原文件决定。",
+                "Teal is positive, orange negative. A global orbital sign is arbitrary. ρ = Σ nᵢ |ψᵢ|². Internal grids use bohr, displayed lengths Å and energies eV. Check scalar units in your Cube source.",
+            ],
+            [
+                "场对照",
+                "Field comparison",
+                "双窗选择 A、B，差分默认计算 |B|² − |A|²。也可选择 B − A。对齐仅在两条轨道重叠为负时翻转 B 的整体符号。两文件须共享物理坐标系。",
+                "Compare A and B, then use |B|² − |A|² or B − A. Sign alignment flips B for negative orbital overlap. Inputs must share a coordinate frame.",
+            ],
+            [
+                "表面与切片",
+                "Surfaces & slices",
+                "映射模式将 B 三线性采样到 A 的表面，蓝负红正。切片按网格基矢展开，颜色使用 asinh 拉伸，点击读出原始值。面积、体积来自网格三角化，积分使用完整网格梯形求积。",
+                "Map samples B on the surface of A, blue negative and red positive. Slice along grid vectors with asinh contrast and click to read raw values. Surface geometry uses triangles, integrals use full-grid trapezoids.",
+            ],
+            [
+                "方法来源",
+                "Provenance",
+                "参考 WaveCraft 的双相轨道与实空间工作流。浏览器独立解析和计算，不执行 Multiwfn 命令。单点结果可导出 Molden。",
+                "Inspired by WaveCraft’s dual-phase and real-space tools. The browser works independently of Multiwfn. Export Molden for further analysis.",
+            ],
+        ];
+        for (const [a, b, c, d] of cards) body.append(node("h3", t(a, b)), node("p", t(c, d)));
+        body.append(button(t("选择示例", "Choose example"), () => $("examples").click(), "primary"));
+    }
+    return { exportMenu, send, targets, help };
+}
