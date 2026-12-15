@@ -2767,6 +2767,54 @@ math {
   #studio-shell { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
 }
 
+#studio-entry-dialog {
+  width: min(520px, 94vw);
+  max-width: none;
+  padding: 22px 24px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(var(--glass-strong), var(--glass-strong)), var(--sky-0);
+  color: var(--text-primary);
+  box-shadow: var(--glass-shadow-lg);
+}
+#studio-entry-dialog::backdrop { background: rgba(6, 17, 35, .52); }
+.studio-entry-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.studio-entry-header h2 { margin: 2px 0 0; font-size: 1.1rem; }
+.studio-entry-summary {
+  margin: 12px 0 14px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.studio-entry-options {
+  display: grid;
+  gap: 10px;
+}
+.studio-entry-option {
+  display: grid;
+  gap: 3px;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--glass);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.studio-entry-option:hover,
+.studio-entry-option:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.studio-entry-option strong { font-size: var(--text-base); font-weight: 650; }
+.studio-entry-option span { font-size: var(--text-sm); color: var(--text-secondary); }
+
 /* Command palette dialog */
 #command-palette {
   width: min(560px, 92vw);

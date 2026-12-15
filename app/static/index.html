@@ -1663,6 +1663,30 @@
   <dialog id="studio-shell" aria-label="分子工作室" data-i18n-aria-label="studio.open">
     <iframe id="studio-frame" title="ZAO Molecular Studio"></iframe>
   </dialog>
+  <dialog id="studio-entry-dialog" aria-labelledby="studio-entry-title">
+    <div class="studio-entry-header">
+      <div>
+        <div class="eyebrow">ZAO · MOLECULAR STUDIO</div>
+        <h2 id="studio-entry-title" data-i18n="studio.entry_title">分子工作室 · 大批量导入选择</h2>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="studio-entry-cancel" data-i18n="common.cancel">取消</button>
+    </div>
+    <p id="studio-entry-summary" class="studio-entry-summary"></p>
+    <div class="studio-entry-options">
+      <button type="button" class="studio-entry-option" id="studio-entry-slice">
+        <strong data-i18n="studio.entry_slice">载入前 200 条（支持分批翻页）</strong>
+        <span data-i18n="studio.entry_slice_desc">先查看第 1–200 条，并在工作室顶部按 200 条分批切换。</span>
+      </button>
+      <button type="button" class="studio-entry-option" id="studio-entry-sample">
+        <strong data-i18n="studio.entry_sample">均匀抽样 200 条</strong>
+        <span id="studio-entry-sample-desc"></span>
+      </button>
+      <button type="button" class="studio-entry-option" id="studio-entry-empty">
+        <strong data-i18n="studio.entry_empty">打开空白画布</strong>
+        <span data-i18n="studio.entry_empty_desc">不载入当前列表，直接在工作室中绘制、粘贴、查库或对照 ZAO 近邻。</span>
+      </button>
+    </div>
+  </dialog>
   <dialog id="decimer-dialog" aria-labelledby="decimer-title">
     <div class="decimer-header">
       <div>
