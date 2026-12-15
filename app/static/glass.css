@@ -2137,6 +2137,10 @@ input[type="range"].slider::-moz-range-thumb {
 }
 
 .history-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  column-gap: 8px;
   border-radius: 16px;
   border: 1px solid var(--glass-border);
   background: var(--bg-subtle);
@@ -2147,20 +2151,26 @@ input[type="range"].slider::-moz-range-thumb {
   border-color: var(--border-strong);
 }
 
-.history-item > summary {
+.history-details {
+  min-width: 0;
+}
+
+.history-details > summary {
   list-style: none;
   display: grid;
-  grid-template-columns: 22px 150px 108px 84px 1fr auto;
+  grid-template-columns: 150px 108px 84px 1fr auto;
   align-items: center;
   gap: 12px;
-  padding: 11px 14px;
+  padding: 11px 14px 11px 4px;
   cursor: pointer;
 }
 
 .history-select-cb {
-  width: 15px;
-  height: 15px;
-  margin: 0;
+  min-width: 24px;
+  min-height: 24px;
+  width: 24px;
+  height: 24px;
+  margin: 10px 0 10px 12px;
   cursor: pointer;
   accent-color: var(--accent);
 }
@@ -2412,12 +2422,19 @@ input[type="range"].slider::-moz-range-thumb {
   background: var(--danger-soft);
 }
 
-.history-item > summary::-webkit-details-marker {
+.history-details > summary::-webkit-details-marker {
   display: none;
 }
 
-.history-item[open] {
+.history-item:has(> .history-details[open]) {
   background: var(--glass-strong);
+}
+
+@supports not selector(:has(*)) {
+  .history-details[open] {
+    background: var(--glass-strong);
+    border-radius: 0 15px 15px 0;
+  }
 }
 
 .h-time {
@@ -2627,12 +2644,12 @@ input[type="range"].slider::-moz-range-thumb {
     grid-template-columns: 1fr;
   }
 
-  .history-item > summary {
+  .history-details > summary {
     grid-template-columns: 1fr auto;
   }
 
-  .history-item > summary .h-summary,
-  .history-item > summary .h-time {
+  .history-details > summary .h-summary,
+  .history-details > summary .h-time {
     grid-column: 1 / -1;
   }
 }

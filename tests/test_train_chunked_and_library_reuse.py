@@ -1308,7 +1308,7 @@ class LibraryHandoffAndAutoMatchBrowserTests(unittest.TestCase):
         # 4. Predict history replay -> restores #pred-library-select via handoffToPanel
         self.page.select_option("#pred-library-select", "")
         self.page.click("#tab-btn-history")
-        history_item = self.page.locator("details.history-item[data-id='hist_pred_1']")
+        history_item = self.page.locator(".history-item[data-id='hist_pred_1']")
         expect(history_item).to_be_visible()
         history_item.locator("summary").click()
         self.page.click("[data-replay-load='hist_pred_1']")

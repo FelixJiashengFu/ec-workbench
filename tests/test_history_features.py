@@ -648,7 +648,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
 
         # View results reopens train results without submitting a new job
-        self.page.click('.history-item[data-id="train_000"] > summary')
+        self.page.click('.history-item[data-id="train_000"] summary')
         self.page.click('[data-view-result="train_000"]')
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
         expect(self.page.locator("#train-results")).to_be_visible()
@@ -657,12 +657,12 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
 
         # Missing artifact shows error toast
         self.page.click("#tab-btn-history")
-        self.page.click('.history-item[data-id="train_001"] > summary')
+        self.page.click('.history-item[data-id="train_001"] summary')
         self.page.click('[data-view-result="train_001"]')
         expect(self.page.locator("#global-toast")).to_contain_text("esol_run_1.joblib")
 
         # Load parameters on >500-row train run restores 520 rows
-        self.page.click('.history-item[data-id="train_000"] > summary')
+        self.page.click('.history-item[data-id="train_000"] summary')
         self.page.click('[data-replay-load="train_000"]')
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
         expect(self.page.locator("#train-dataset-status")).to_contain_text("520")
@@ -1075,7 +1075,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
 
         # Reopen egmof_cif -> unhides #egmof-mof-results and #dl-egmof-cif-zip
         self.page.click("#tab-btn-history")
-        self.page.click('.history-item[data-id="egmof_cif_1"] > summary')
+        self.page.click('.history-item[data-id="egmof_cif_1"] summary')
         self.page.click('[data-view-result="egmof_cif_1"]')
         expect(self.page.locator("#panel-egmof")).to_have_class("tab-panel active")
         expect(self.page.locator("#egmof-mof-results")).to_be_visible()
@@ -1097,13 +1097,92 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
             }"""
         )
         self.page.click("#tab-btn-history")
-        self.page.click('.history-item[data-id="pred_reopen_1"] > summary')
+        self.page.click('.history-item[data-id="pred_reopen_1"] summary')
         self.page.click('[data-view-result="pred_reopen_1"]')
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
         expect(self.page.locator("#pred-results")).to_be_visible()
         expect(self.page.locator("#pred-results")).to_contain_text("Ethanol")
         scroll_calls = self.page.evaluate("window.__predictScrollCalls")
         self.assertEqual(scroll_calls, [{"behavior": "smooth", "block": "nearest"}])
+
+    def test_history_card_checkbox_outside_summary_keyboard_and_target_size(self):
+        self.page.click("#tab-btn-history")
+        card = self.page.locator('#history-list .history-item[data-id="train_000"]')
+        expect(card).to_be_visible()
+
+        cb = card.locator("> input.history-select-cb")
+        details = card.locator("> details.history-details")
+        summary = details.locator("> summary")
+        expect(cb).to_be_visible()
+        expect(summary).to_be_visible()
+
+        # Checkbox is a sibling of <details>, and <summary> contains no interactive descendants
+        structure = card.evaluate(
+            """(el) => {
+                const kids = Array.from(el.children).map((c) => c.tagName.toLowerCase());
+                const sum = el.querySelector("details.history-details > summary");
+                const nestedInteractive = sum
+                    ? sum.querySelectorAll("input, button, a[href], select, textarea, [tabindex]").length
+                    : -1;
+                return { tag: el.tagName.toLowerCase(), kids, nestedInteractive };
+            }"""
+        )
+        self.assertEqual(structure["tag"], "div")
+        self.assertEqual(structure["kids"], ["input", "details"])
+        self.assertEqual(structure["nestedInteractive"], 0)
+
+        # Keyboard Tab order: checkbox -> summary; Space toggles checkbox without opening details
+        cb.focus()
+        self.page.keyboard.press("Space")
+        expect(cb).to_be_checked()
+        self.assertFalse(details.evaluate("el => el.open"))
+
+        self.page.keyboard.press("Tab")
+        focused_is_summary = summary.evaluate("el => document.activeElement === el")
+        self.assertTrue(focused_is_summary, "Tab from checkbox should move focus to <summary>")
+
+        # Space opens <details> and Enter closes <details> without toggling checkbox
+        self.page.keyboard.press("Space")
+        self.assertTrue(details.evaluate("el => el.open"))
+        expect(cb).to_be_checked()
+
+        self.page.keyboard.press("Enter")
+        self.assertFalse(details.evaluate("el => el.open"))
+        expect(cb).to_be_checked()
+
+        # Target size >= 24x24 CSS px and non-overlapping with <summary> on desktop & mobile
+        axe_candidates = [
+            os.environ.get("AXE_CORE_PATH", ""),
+            str(ROOT / "node_modules" / "axe-core" / "axe.min.js"),
+        ]
+        axe_path = next((Path(p) for p in axe_candidates if p and Path(p).is_file()), None)
+        axe_source = axe_path.read_text(encoding="utf-8") if axe_path else None
+
+        for label, viewport in (("desktop", {"width": 1280, "height": 900}), ("mobile", {"width": 390, "height": 844})):
+            self.page.set_viewport_size(viewport)
+            cb_box = cb.bounding_box()
+            sum_box = summary.bounding_box()
+            self.assertIsNotNone(cb_box, f"{label}: checkbox bounding box missing")
+            self.assertIsNotNone(sum_box, f"{label}: summary bounding box missing")
+            self.assertGreaterEqual(cb_box["width"], 24.0, f"{label}: checkbox width < 24px: {cb_box}")
+            self.assertGreaterEqual(cb_box["height"], 24.0, f"{label}: checkbox height < 24px: {cb_box}")
+            self.assertLessEqual(
+                cb_box["x"] + cb_box["width"],
+                sum_box["x"] + 0.5,
+                f"{label}: checkbox overlaps summary horizontally: cb={cb_box}, summary={sum_box}",
+            )
+
+            if axe_source:
+                self.page.add_script_tag(content=axe_source)
+                violations = self.page.evaluate(
+                    """async () => {
+                        const res = await window.axe.run("#history-list", {
+                            runOnly: { type: "rule", values: ["nested-interactive", "target-size"] },
+                        });
+                        return res.violations.map((v) => ({ id: v.id, nodes: v.nodes.length }));
+                    }"""
+                )
+                self.assertEqual(violations, [], f"{label}: axe-core violations: {violations}")
 
 
 if __name__ == "__main__":

@@ -12210,32 +12210,34 @@
       : "";
     const checked = state.historySelected.has(rec.job_id) ? " checked" : "";
     return `
-      <details class="history-item" data-id="${escapeHtml(rec.job_id)}">
-        <summary>
-          <input type="checkbox" class="history-select-cb" data-select-id="${escapeHtml(rec.job_id)}" data-select-kind="${escapeHtml(rec.kind || "")}" aria-label="${escapeHtml(t("history.select_run_aria", { id: rec.job_id }))}"${checked} />
-          <span class="h-time">${escapeHtml(rec.finished_text || "")}</span>
-          <span class="h-kind">${escapeHtml(kindLabel(rec.kind || rec.kind_label))}</span>
-          <span><span class="badge ${cls}">${escapeHtml(label)}</span></span>
-          <span class="h-summary">${summary || '<span class="muted-text">—</span>'}</span>
-          <span class="h-dur">${fmtDuration(rec.duration_sec)}</span>
-        </summary>
-        <div class="history-body">
-          <div>
-            <div class="eyebrow" style="margin-top:12px;">${escapeHtml(t("history.params_hdr"))}</div>
-            <dl class="kv-list">${params || "<dt>—</dt><dd></dd>"}<dt>${escapeHtml(t("history.engine"))}</dt><dd>${escapeHtml(engineLabel(rec.engine || "-"))}</dd><dt>${escapeHtml(t("history.task_id"))}</dt><dd>${escapeHtml(rec.job_id)}</dd></dl>
-          </div>
-          <div>
-            <div class="eyebrow" style="margin-top:12px;">${escapeHtml(t("history.outputs_hdr"))}</div>
-            <div class="file-links">${files || `<span class="muted-text">${escapeHtml(t("history.no_outputs"))}</span>`}</div>
-            <div class="history-actions">
-              ${viewResultBtn}
-              ${replayBtns}
-              <button type="button" class="btn btn-danger-outline btn-sm" data-del="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.delete_one"))}</button>
+      <div class="history-item" data-id="${escapeHtml(rec.job_id)}">
+        <input type="checkbox" class="history-select-cb" data-select-id="${escapeHtml(rec.job_id)}" data-select-kind="${escapeHtml(rec.kind || "")}" aria-label="${escapeHtml(t("history.select_run_aria", { id: rec.job_id }))}"${checked} />
+        <details class="history-details">
+          <summary>
+            <span class="h-time">${escapeHtml(rec.finished_text || "")}</span>
+            <span class="h-kind">${escapeHtml(kindLabel(rec.kind || rec.kind_label))}</span>
+            <span><span class="badge ${cls}">${escapeHtml(label)}</span></span>
+            <span class="h-summary">${summary || '<span class="muted-text">—</span>'}</span>
+            <span class="h-dur">${fmtDuration(rec.duration_sec)}</span>
+          </summary>
+          <div class="history-body">
+            <div>
+              <div class="eyebrow" style="margin-top:12px;">${escapeHtml(t("history.params_hdr"))}</div>
+              <dl class="kv-list">${params || "<dt>—</dt><dd></dd>"}<dt>${escapeHtml(t("history.engine"))}</dt><dd>${escapeHtml(engineLabel(rec.engine || "-"))}</dd><dt>${escapeHtml(t("history.task_id"))}</dt><dd>${escapeHtml(rec.job_id)}</dd></dl>
             </div>
+            <div>
+              <div class="eyebrow" style="margin-top:12px;">${escapeHtml(t("history.outputs_hdr"))}</div>
+              <div class="file-links">${files || `<span class="muted-text">${escapeHtml(t("history.no_outputs"))}</span>`}</div>
+              <div class="history-actions">
+                ${viewResultBtn}
+                ${replayBtns}
+                <button type="button" class="btn btn-danger-outline btn-sm" data-del="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.delete_one"))}</button>
+              </div>
+            </div>
+            ${rec.error ? `<div class="history-err">${escapeHtml(rec.error)}</div>` : ""}
           </div>
-          ${rec.error ? `<div class="history-err">${escapeHtml(rec.error)}</div>` : ""}
-        </div>
-      </details>`;
+        </details>
+      </div>`;
   }
 
   async function reopenHistoryResult(rec) {
@@ -12895,7 +12897,6 @@
       : `<div class="empty-state">${escapeHtml(t("history.empty_list"))}</div>`;
 
     $("history-list").querySelectorAll(".history-select-cb").forEach((cb) => {
-      cb.addEventListener("click", (e) => e.stopPropagation());
       cb.addEventListener("change", () => {
         const id = cb.dataset.selectId;
         const rec = (state.lastHistory?.records || []).find((r) => r.job_id === id);
