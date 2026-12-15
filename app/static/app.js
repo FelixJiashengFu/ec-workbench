@@ -87,6 +87,16 @@
     egmofSamplerRec: null,
     egmofCapRec: null,
     clusterRec: null,
+    trainLibrarySuggestion: null,
+    predictLibrarySuggestion: null,
+    dismissedLibrarySuggestions: {
+      train: null,
+      predict: null,
+    },
+    manualLibraryLock: {
+      train: null,
+      predict: null,
+    },
     dirtyFields: {
       encode: new Set(),
       train: new Set(),
@@ -2716,10 +2726,18 @@
     const hw = state.hardwareProfile;
     const tp = state.trainTargetProfile;
     const pf = state.trainPreflight;
+    const useZao = $("tr-use-zao")?.checked ?? true;
+    const libRec =
+      useZao &&
+      !$("tr-library-select")?.value &&
+      state.trainLibrarySuggestion &&
+      state.trainLibrarySuggestion.matched > 0
+        ? state.trainLibrarySuggestion
+        : null;
     if (
       !card ||
       state.dismissedRecs.train ||
-      (!hw && !tp && !pf && !state.trainPreflightLoading && !state.trainPreflightError)
+      (!hw && !tp && !pf && !libRec && !state.trainPreflightLoading && !state.trainPreflightError)
     ) {
       if (card) card.classList.add("hidden");
       return;
@@ -2830,7 +2848,7 @@
       });
     }
 
-    if (!bullets.length) {
+    if (!bullets.length && !libRec) {
       card.classList.add("hidden");
       return;
     }
@@ -2876,6 +2894,17 @@
       } else {
         cleanBtn.disabled = true;
         cleanBar.classList.add("hidden");
+      }
+    }
+    const libBar = $("train-lib-rec-bar");
+    const libSummary = $("train-lib-rec-summary");
+    if (libBar && libSummary) {
+      if (libRec) {
+        libSummary.textContent = formatLibrarySuggestionText(libRec);
+        libBar.classList.remove("hidden");
+      } else {
+        libSummary.textContent = "";
+        libBar.classList.add("hidden");
       }
     }
     card.classList.remove("hidden");
@@ -3195,9 +3224,15 @@
     const excludeBtn = $("btn-exclude-pred-ineligible");
     if (!card) return;
     const pf = state.predictPreflight;
+    const libRec =
+      !$("pred-library-select")?.value &&
+      state.predictLibrarySuggestion &&
+      state.predictLibrarySuggestion.matched > 0
+        ? state.predictLibrarySuggestion
+        : null;
     if (
       state.dismissedRecs.predict ||
-      (!pf && !state.predictPreflightLoading && !state.predictPreflightError)
+      (!pf && !libRec && !state.predictPreflightLoading && !state.predictPreflightError)
     ) {
       card.classList.add("hidden");
       return;
@@ -3256,13 +3291,24 @@
       }
     }
 
-    if (!bullets.length) {
+    if (!bullets.length && !libRec) {
       card.classList.add("hidden");
       return;
     }
     setRecBullets("predict-rec-bullets", bullets);
     if (excludeBtn) {
       excludeBtn.classList.toggle("hidden", !showExclude);
+    }
+    const libBar = $("predict-lib-rec-bar");
+    const libSummary = $("predict-lib-rec-summary");
+    if (libBar && libSummary) {
+      if (libRec) {
+        libSummary.textContent = formatLibrarySuggestionText(libRec);
+        libBar.classList.remove("hidden");
+      } else {
+        libSummary.textContent = "";
+        libBar.classList.add("hidden");
+      }
     }
     card.classList.remove("hidden");
   }
@@ -5108,8 +5154,11 @@
       showToast(t("handoff.toast_none_selected"), "error");
       return;
     }
+    const npyName = state.lastEncodeResult?.output_npy_name || "";
+    const encodeStem = npyName ? npyName.replace(/\.npy$/i, "") : "";
     handoffToPanel(target, {
       molecules: selected.map((r) => ({ name: r.name, smiles: r.smiles })),
+      library: target === "predict" && encodeStem ? encodeStem : undefined,
     });
   }
 
@@ -5421,7 +5470,209 @@
 
   let trainLibMatchSeq = 0;
   let predLibMatchSeq = 0;
+  let trainBestMatchSeq = 0;
+  let predBestMatchSeq = 0;
   let predLibMatchTimer = null;
+
+  function computeSmilesInputSig(smiles) {
+    if (!Array.isArray(smiles) || !smiles.length) return "";
+    return `${smiles.length}:${smiles.join("\n")}`;
+  }
+
+  function formatLibrarySuggestionText(libRec) {
+    if (!libRec) return "";
+    if (libRec.matched >= libRec.total && libRec.total > 0) {
+      return t("rec.lib_match_all", {
+        library: libRec.library,
+        matched: libRec.matched,
+        total: libRec.total,
+      });
+    }
+    const pct = Math.max(1, Math.round((libRec.coverage || (libRec.total ? libRec.matched / libRec.total : 0)) * 100));
+    return t("rec.lib_match_partial", {
+      library: libRec.library,
+      matched: libRec.matched,
+      total: libRec.total,
+      pct,
+    });
+  }
+
+  async function maybeAutoMatchTrainLibrary() {
+    const useZao = $("tr-use-zao")?.checked ?? true;
+    const sel = $("tr-library-select");
+    const smiles = state.trainDataset?.smiles || [];
+    if (!useZao || !sel || sel.value || !smiles.length) {
+      trainBestMatchSeq += 1;
+      if (state.trainLibrarySuggestion) {
+        state.trainLibrarySuggestion = null;
+        renderTrainRecommendations();
+      }
+      return;
+    }
+    const sig = computeSmilesInputSig(smiles);
+    if (state.dismissedLibrarySuggestions.train === sig || state.manualLibraryLock.train === sig) {
+      trainBestMatchSeq += 1;
+      if (state.trainLibrarySuggestion) {
+        state.trainLibrarySuggestion = null;
+        renderTrainRecommendations();
+      }
+      return;
+    }
+    if (state.trainLibrarySuggestion && state.trainLibrarySuggestion.inputSig === sig) {
+      renderTrainRecommendations();
+      return;
+    }
+    const seq = ++trainBestMatchSeq;
+    try {
+      const res = await apiJson("/api/libraries/best-match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ smiles }),
+      });
+      if (seq !== trainBestMatchSeq) return;
+      if (!($("tr-use-zao")?.checked ?? true)) return;
+      if ($("tr-library-select")?.value) return;
+      const currentSig = computeSmilesInputSig(state.trainDataset?.smiles || []);
+      if (
+        currentSig !== sig ||
+        state.dismissedLibrarySuggestions.train === sig ||
+        state.manualLibraryLock.train === sig
+      ) {
+        return;
+      }
+      if (res && res.library && Number(res.matched || 0) > 0) {
+        state.trainLibrarySuggestion = {
+          library: res.library,
+          matched: Number(res.matched),
+          total: Number(res.total || smiles.length),
+          unmatched: Number(res.unmatched || 0),
+          coverage: Number(res.coverage || 0),
+          dim: res.dim || 2048,
+          inputSig: sig,
+        };
+        state.dismissedRecs.train = false;
+      } else {
+        state.trainLibrarySuggestion = null;
+      }
+      renderTrainRecommendations();
+    } catch {
+      if (seq !== trainBestMatchSeq) return;
+      if (state.trainLibrarySuggestion) {
+        state.trainLibrarySuggestion = null;
+        renderTrainRecommendations();
+      }
+    }
+  }
+
+  async function maybeAutoMatchPredictLibrary() {
+    const sel = $("pred-library-select");
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    if (!sel || sel.value || !smiles.length) {
+      predBestMatchSeq += 1;
+      if (state.predictLibrarySuggestion) {
+        state.predictLibrarySuggestion = null;
+        renderPredictRecommendations();
+      }
+      return;
+    }
+    const sig = computeSmilesInputSig(smiles);
+    if (state.dismissedLibrarySuggestions.predict === sig || state.manualLibraryLock.predict === sig) {
+      predBestMatchSeq += 1;
+      if (state.predictLibrarySuggestion) {
+        state.predictLibrarySuggestion = null;
+        renderPredictRecommendations();
+      }
+      return;
+    }
+    if (state.predictLibrarySuggestion && state.predictLibrarySuggestion.inputSig === sig) {
+      renderPredictRecommendations();
+      return;
+    }
+    const seq = ++predBestMatchSeq;
+    try {
+      const res = await apiJson("/api/libraries/best-match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ smiles }),
+      });
+      if (seq !== predBestMatchSeq) return;
+      if ($("pred-library-select")?.value) return;
+      const currentSmiles = parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
+      const currentSig = computeSmilesInputSig(currentSmiles);
+      if (
+        currentSig !== sig ||
+        state.dismissedLibrarySuggestions.predict === sig ||
+        state.manualLibraryLock.predict === sig
+      ) {
+        return;
+      }
+      if (res && res.library && Number(res.matched || 0) > 0) {
+        state.predictLibrarySuggestion = {
+          library: res.library,
+          matched: Number(res.matched),
+          total: Number(res.total || smiles.length),
+          unmatched: Number(res.unmatched || 0),
+          coverage: Number(res.coverage || 0),
+          dim: res.dim || 2048,
+          inputSig: sig,
+        };
+        state.dismissedRecs.predict = false;
+      } else {
+        state.predictLibrarySuggestion = null;
+      }
+      renderPredictRecommendations();
+    } catch {
+      if (seq !== predBestMatchSeq) return;
+      if (state.predictLibrarySuggestion) {
+        state.predictLibrarySuggestion = null;
+        renderPredictRecommendations();
+      }
+    }
+  }
+
+  async function applyLibrarySuggestion(panel) {
+    const isTrain = panel === "train";
+    const suggestion = isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion;
+    const sel = $(isTrain ? "tr-library-select" : "pred-library-select");
+    if (!suggestion || !suggestion.library || !sel) return;
+    const stem = suggestion.library;
+    await ensureLibrariesLoaded({ loadMolecules: false });
+    if (!Array.from(sel.options).some((o) => o.value === stem)) {
+      await loadLibraries(undefined, { loadMolecules: false });
+    }
+    if (!Array.from(sel.options).some((o) => o.value === stem)) return;
+    sel.value = stem;
+    if (isTrain) {
+      trainBestMatchSeq += 1;
+      state.trainLibrarySuggestion = null;
+      renderTrainRecommendations();
+      updateTrainLibraryMatch();
+    } else {
+      predBestMatchSeq += 1;
+      state.predictLibrarySuggestion = null;
+      renderPredictRecommendations();
+      updatePredictLibraryMatch();
+    }
+  }
+
+  function dismissLibrarySuggestion(panel) {
+    const isTrain = panel === "train";
+    const smiles = isTrain
+      ? state.trainDataset?.smiles || []
+      : parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
+    const sig = computeSmilesInputSig(smiles);
+    if (isTrain) {
+      trainBestMatchSeq += 1;
+      state.dismissedLibrarySuggestions.train = sig;
+      state.trainLibrarySuggestion = null;
+      renderTrainRecommendations();
+    } else {
+      predBestMatchSeq += 1;
+      state.dismissedLibrarySuggestions.predict = sig;
+      state.predictLibrarySuggestion = null;
+      renderPredictRecommendations();
+    }
+  }
 
   function renderReuseLibraryDropdowns() {
     const usableLibs = (state.libraries || []).filter((l) => l.usable);
@@ -5460,6 +5711,11 @@
     sel.disabled = !useZao;
     statusEl.classList.remove("is-matched", "is-partial");
     if (!useZao) {
+      trainBestMatchSeq += 1;
+      if (state.trainLibrarySuggestion) {
+        state.trainLibrarySuggestion = null;
+        renderTrainRecommendations();
+      }
       statusEl.textContent = t("train.reuse_library_zao_off");
       return;
     }
@@ -5467,7 +5723,21 @@
     const smiles = state.trainDataset?.smiles || [];
     if (!stem || !smiles.length) {
       statusEl.textContent = t("train.reuse_library_hint");
+      if (!stem && smiles.length) {
+        maybeAutoMatchTrainLibrary();
+      } else {
+        trainBestMatchSeq += 1;
+        if (state.trainLibrarySuggestion) {
+          state.trainLibrarySuggestion = null;
+          renderTrainRecommendations();
+        }
+      }
       return;
+    }
+    trainBestMatchSeq += 1;
+    if (state.trainLibrarySuggestion) {
+      state.trainLibrarySuggestion = null;
+      renderTrainRecommendations();
     }
     const seq = ++trainLibMatchSeq;
     try {
@@ -5505,7 +5775,21 @@
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     if (!stem || !smiles.length) {
       statusEl.textContent = t("predict.reuse_library_hint");
+      if (!stem && smiles.length) {
+        maybeAutoMatchPredictLibrary();
+      } else {
+        predBestMatchSeq += 1;
+        if (state.predictLibrarySuggestion) {
+          state.predictLibrarySuggestion = null;
+          renderPredictRecommendations();
+        }
+      }
       return;
+    }
+    predBestMatchSeq += 1;
+    if (state.predictLibrarySuggestion) {
+      state.predictLibrarySuggestion = null;
+      renderPredictRecommendations();
     }
     const seq = ++predLibMatchSeq;
     try {
@@ -5534,14 +5818,30 @@
     }
   }
 
-  $("tr-library-select")?.addEventListener("change", () => updateTrainLibraryMatch());
+  $("tr-library-select")?.addEventListener("change", () => {
+    state.manualLibraryLock.train = computeSmilesInputSig(state.trainDataset?.smiles || []);
+    state.trainLibrarySuggestion = null;
+    trainBestMatchSeq += 1;
+    renderTrainRecommendations();
+    updateTrainLibraryMatch();
+  });
   $("tr-use-zao")?.addEventListener("change", () => updateTrainLibraryMatch());
-  $("pred-library-select")?.addEventListener("change", () => updatePredictLibraryMatch());
+  $("pred-library-select")?.addEventListener("change", () => {
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    state.manualLibraryLock.predict = computeSmilesInputSig(smiles);
+    state.predictLibrarySuggestion = null;
+    predBestMatchSeq += 1;
+    renderPredictRecommendations();
+    updatePredictLibraryMatch();
+  });
   $("pred-smiles-input")?.addEventListener("input", () => {
-    if (!$("pred-library-select")?.value) return;
     clearTimeout(predLibMatchTimer);
     predLibMatchTimer = setTimeout(() => updatePredictLibraryMatch(), 250);
   });
+  $("btn-apply-train-lib-rec")?.addEventListener("click", () => applyLibrarySuggestion("train"));
+  $("btn-dismiss-train-lib-rec")?.addEventListener("click", () => dismissLibrarySuggestion("train"));
+  $("btn-apply-predict-lib-rec")?.addEventListener("click", () => applyLibrarySuggestion("predict"));
+  $("btn-dismiss-predict-lib-rec")?.addEventListener("click", () => dismissLibrarySuggestion("predict"));
 
   async function runTrainPreflight(smiles, y, names) {
     state.trainPreflight = null;
@@ -6533,6 +6833,7 @@
     onApplied: () => {
       schedulePredictPreflight(100);
       renderPredictHoldoutBadge();
+      updatePredictLibraryMatch();
     },
   });
   $("pred-smiles-input").addEventListener("input", () => renderPredictHoldoutBadge());
@@ -7932,7 +8233,34 @@
         showToast(t("handoff.toast_empty"), "error");
         return false;
       }
-      activateTab("tab-btn-train", { focusTarget: payload.focusInput ? "none" : "panel" });
+      const hasExplicitLibrary = payload.library !== undefined;
+      activateTab("tab-btn-train", {
+        focusTarget: payload.focusInput ? "none" : "panel",
+        skipLazyLoad: hasExplicitLibrary,
+      });
+      if (hasExplicitLibrary && $("pred-library-select")) {
+        const libSel = $("pred-library-select");
+        const desiredLib = payload.library || "";
+        await ensureLibrariesLoaded({ loadMolecules: false });
+        if (desiredLib && !Array.from(libSel.options).some((o) => o.value === desiredLib)) {
+          await loadLibraries(undefined, { loadMolecules: false });
+        }
+        if (desiredLib && Array.from(libSel.options).some((o) => o.value === desiredLib)) {
+          libSel.value = desiredLib;
+        } else {
+          libSel.value = "";
+          if (!desiredLib) {
+            const { smiles: curSmiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+            state.manualLibraryLock.predict = computeSmilesInputSig(curSmiles);
+          }
+        }
+        state.predictLibrarySuggestion = null;
+        predBestMatchSeq += 1;
+        renderPredictRecommendations();
+        updatePredictLibraryMatch();
+      } else if (lines.trim()) {
+        updatePredictLibraryMatch();
+      }
       if (payload.modelName) {
         const sel = $("pred-model-select");
         if (Array.from(sel.options).some((o) => o.value === payload.modelName)) {
@@ -8381,19 +8709,31 @@
     }
   }
 
+  let librariesLoadPromise = null;
+
   async function ensureLibrariesLoaded({ loadMolecules = true } = {}) {
-    if (tabLoaderInFlight.libraries) return;
+    if (librariesLoadPromise) {
+      await librariesLoadPromise;
+      if (loadMolecules && !state.molPending && !state.lastLibraryMolecules && $("search-library").value) {
+        await loadLibraryMolecules();
+      }
+      return;
+    }
     const needsLibs =
       !state.librariesLoaded ||
       state.librariesStale ||
       Date.now() - state.librariesLoadedAt > LIBRARIES_TTL_MS;
     if (needsLibs) {
       tabLoaderInFlight.libraries = true;
-      try {
-        await loadLibraries(undefined, { loadMolecules });
-      } finally {
-        tabLoaderInFlight.libraries = false;
-      }
+      librariesLoadPromise = (async () => {
+        try {
+          await loadLibraries(undefined, { loadMolecules });
+        } finally {
+          tabLoaderInFlight.libraries = false;
+          librariesLoadPromise = null;
+        }
+      })();
+      await librariesLoadPromise;
     } else if (loadMolecules && !state.molPending && !state.lastLibraryMolecules && $("search-library").value) {
       await loadLibraryMolecules();
     }
@@ -8674,7 +9014,7 @@
     const actions = h.smiles
       ? `<div class="hit-card-actions">
           <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}"${libAttr}${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-          <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
+          <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}"${libAttr} title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
         </div>`
       : "";
     const selectHtml = opts.selectable
@@ -8709,6 +9049,7 @@
     } else if (action === "predict") {
       handoffToPanel("predict", {
         molecules: [{ name: name || "Mol_1", smiles }],
+        library: btn.dataset.library || undefined,
         focusInput: false,
       });
     }
@@ -8879,6 +9220,7 @@
     }
     handoffToPanel(target, {
       molecules,
+      library: target === "predict" ? (state.lastSearchResult?.library || undefined) : undefined,
       prefix: target === "encode" ? `${state.lastSearchResult?.library || "search"}_hits` : undefined,
     });
   }
@@ -9565,6 +9907,7 @@
     }
     handoffToPanel(target, {
       molecules,
+      library: target === "predict" ? (state.lastClusterResult?.library || undefined) : undefined,
       prefix:
         target === "encode"
           ? `${state.lastClusterResult?.library || "cluster"}_${src === "reps" ? "reps" : "picks"}`
@@ -9642,7 +9985,7 @@
         const repActions = rep?.smiles
           ? `<div class="cluster-row-actions">
               <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}"${repIdxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-              <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
+              <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
             </div>`
           : "";
         return `
@@ -10569,15 +10912,11 @@
       const loaded = await handoffToPanel("predict", {
         molecules,
         modelName: replay.model_name,
+        library: replay.library,
         targets: replay.targets,
         targetCol: replay.target_col,
         silent: true,
       });
-      if (replay.library !== undefined && $("pred-library-select")) {
-        await ensureLibrariesLoaded({ loadMolecules: false });
-        $("pred-library-select").value = replay.library || "";
-        updatePredictLibraryMatch();
-      }
       if (error) {
         showToast(t("history.toast_csv_fallback_err", { file: replay.source_csv, msg: error }), "error");
         return;

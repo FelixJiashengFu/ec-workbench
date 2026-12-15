@@ -40,6 +40,8 @@
 | `POST` | `/api/unload` | 卸载本机模型并清理显存 | `{ok, was_loaded, gpu}` |
 | `POST` | `/api/shutdown` | 关闭后端服务进程 | `{ok: true}` |
 | `GET` | `/api/libraries` | 列出 `outputs/` 中的表征库（`.npy` + 同名 `.csv`），含分子数、维度与是否可用 | `{libraries, usable_count, outputs_dir}` |
+| `POST` | `/api/libraries/best-match` | 扫描 `outputs/` 中可用的缓存索引，返回覆盖率最高的表征库（同分按最新修改时间排序，受数量与时间预算保护） | `{best, library, matched, total, unmatched, invalid_hits, coverage, dim, scanned, truncated}` |
+| `POST` | `/api/libraries/{stem}/match` | 统计输入 SMILES 在指定表征库有效行中的命中数 | `{library, matched, total, unmatched, invalid_hits, dim}` |
 | `GET` | `/api/libraries/{stem}/molecules` | 分页 / 筛选获取某个库的分子名称（`?q=&offset=0&limit=200&include_smiles=false`），标记编码失败的行 | `{library, molecules, total, filtered_total, offset, limit, has_more}` |
 | `POST` | `/api/search` | 余弦相似度检索（库内分子或新 SMILES 作查询） | `{job_id}` |
 | `POST` | `/api/cluster` | k-means++ 聚类 + MaxMin 多样性挑选 | `{job_id}` |

@@ -3064,6 +3064,10 @@ def split_scaffolds(req: ScaffoldRequest):
 # ---------------------------------------------------------------------------
 
 
+BEST_MATCH_MAX_LIBRARIES = 30
+BEST_MATCH_BUDGET_SEC = 1.5
+
+
 @app.get("/api/libraries")
 def list_libraries():
     """Encoded libraries (``<stem>.npy`` + ``<stem>.csv`` pairs) available in outputs/."""
@@ -3072,6 +3076,95 @@ def list_libraries():
         "libraries": items,
         "usable_count": sum(1 for it in items if it["usable"]),
         "outputs_dir": str(OUTPUTS_DIR),
+    }
+
+
+@app.post("/api/libraries/best-match")
+def best_match_library(req: LibraryMatchRequest):
+    """Scan usable saved libraries using cached SMILES indexes to find the highest-coverage match."""
+    total = len(req.smiles)
+    if total == 0:
+        return {
+            "best": None,
+            "library": None,
+            "matched": 0,
+            "total": 0,
+            "unmatched": 0,
+            "invalid_hits": 0,
+            "coverage": 0.0,
+            "dim": None,
+            "scanned": 0,
+            "truncated": False,
+        }
+
+    discovered = sim.discover_libraries(OUTPUTS_DIR, limit=max(60, BEST_MATCH_MAX_LIBRARIES * 2))
+    usable = [lib for lib in discovered if lib.get("usable")]
+    truncated = len(usable) > BEST_MATCH_MAX_LIBRARIES
+    candidates = usable[:BEST_MATCH_MAX_LIBRARIES]
+
+    deadline = time.monotonic() + BEST_MATCH_BUDGET_SEC
+    best: dict[str, Any] | None = None
+    scanned = 0
+
+    for lib in candidates:
+        if scanned > 0 and time.monotonic() >= deadline:
+            truncated = True
+            break
+        stem = str(lib["stem"])
+        try:
+            entry = get_library_index(stem)
+        except (sim.LibraryError, OSError, ValueError):
+            continue
+        valid_mask = entry.get("valid_mask")
+        if valid_mask is None:
+            ok_set = set(entry["valid_idx"])
+            valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
+        info = sim.match_library_smiles(entry["smiles"], valid_mask, req.smiles)
+        scanned += 1
+        matched = int(info["matched"])
+        if matched <= 0:
+            continue
+        if best is None or matched > best["matched"]:
+            coverage = matched / total if total > 0 else 0.0
+            best = {
+                "library": stem,
+                "matched": matched,
+                "total": total,
+                "unmatched": int(info["unmatched"]),
+                "invalid_hits": int(info["invalid_hits"]),
+                "coverage": round(coverage, 6),
+                "dim": entry.get("dim") or lib.get("dim") or 2048,
+                "n_molecules": lib.get("n_molecules"),
+                "mtime": lib.get("mtime"),
+            }
+            if matched >= total:
+                break
+
+    if best is None:
+        return {
+            "best": None,
+            "library": None,
+            "matched": 0,
+            "total": total,
+            "unmatched": total,
+            "invalid_hits": 0,
+            "coverage": 0.0,
+            "dim": None,
+            "scanned": scanned,
+            "truncated": truncated,
+        }
+
+    return {
+        "best": best,
+        "library": best["library"],
+        "matched": best["matched"],
+        "total": best["total"],
+        "unmatched": best["unmatched"],
+        "invalid_hits": best["invalid_hits"],
+        "coverage": best["coverage"],
+        "dim": best["dim"],
+        "scanned": scanned,
+        "truncated": truncated,
     }
 
 
