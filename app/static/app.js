@@ -11506,9 +11506,10 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
   }
 
-  function getActivePrimaryRunButton() {
+  function getActivePrimaryRunButton(focusEl) {
     const panel = document.querySelector(".tab-panel.active");
     if (!panel) return null;
+    const activeEl = focusEl === undefined ? document.activeElement : focusEl;
     switch (panel.id) {
       case "panel-encode":
         return $("btn-run-encode");
@@ -11518,7 +11519,7 @@
         return $("btn-run-cluster");
       case "panel-train": {
         const predCard = $("card-predict");
-        if (predCard && document.activeElement && predCard.contains(document.activeElement)) {
+        if (predCard && activeEl && predCard.contains(activeEl)) {
           return $("btn-run-predict");
         }
         return $("btn-run-train");
@@ -11526,7 +11527,6 @@
       case "panel-scaffold":
         return $("btn-run-scaffold");
       case "panel-egmof": {
-        const activeEl = document.activeElement;
         const mofResults = $("egmof-mof-results");
         if (mofResults && !mofResults.classList.contains("hidden") && activeEl && mofResults.contains(activeEl)) {
           return $("btn-egmof-build-cif");
@@ -11544,6 +11544,54 @@
   }
 
   // Command Palette (Ctrl+K / Cmd+K)
+  const CMD_ASSET_GROUP_LIMIT = 6;
+  const PRIMARY_RUN_LABEL_KEYS = {
+    "btn-run-encode": "encode.run_btn",
+    "btn-run-search": "search.run_btn",
+    "btn-run-cluster": "cluster.run_btn",
+    "btn-run-train": "train.run_btn",
+    "btn-run-predict": "predict.run_btn",
+    "btn-run-scaffold": "scaffold.run_btn",
+    "btn-run-egmof-gen": "egmof.run_gen",
+    "btn-egmof-build-cif": "egmof.build_cif",
+    "btn-extract-linkers": "egmof.extract_btn",
+  };
+  const PANEL_ADVISOR_BUTTONS = {
+    "panel-encode": "btn-apply-encode-rec",
+    "panel-train": "btn-apply-train-rec",
+    "panel-scaffold": "btn-apply-scaffold-rec",
+    "panel-egmof": "btn-apply-egmof-rec",
+    "panel-search": "btn-apply-search-rec",
+    "panel-cluster": "btn-apply-cluster-rec",
+  };
+  const PANEL_STUDIO_BUTTONS = {
+    "panel-encode": "btn-studio-encode",
+    "panel-train": "btn-studio-pred",
+    "panel-scaffold": "btn-studio-scaffold",
+  };
+  const PANEL_DECIMER_BUTTONS = {
+    "panel-encode": "btn-decimer-encode",
+    "panel-train": "btn-decimer-pred",
+    "panel-scaffold": "btn-decimer-scaffold",
+  };
+  const JOB_SLOT_CANCEL_BUTTONS = {
+    encode: "btn-cancel-encode",
+    train: "btn-cancel-train",
+    predict: "btn-cancel-predict",
+    search: "btn-cancel-search",
+    cluster: "btn-cancel-cluster",
+    egmof_generate: "btn-cancel-egmof-gen",
+    egmof_cif: "btn-cancel-egmof-cif",
+  };
+  const PANEL_JOB_SLOTS = {
+    "panel-encode": ["encode"],
+    "panel-train": ["train", "predict"],
+    "panel-search": ["search"],
+    "panel-cluster": ["cluster"],
+    "panel-scaffold": ["scaffold"],
+    "panel-egmof": ["egmof_generate", "egmof_cif"],
+  };
+
   const commandPalette = {
     dialog: $("command-palette"),
     input: $("command-palette-input"),
@@ -11552,10 +11600,45 @@
     items: [],
     activeIndex: 0,
     prevFocus: null,
+    activePanelId: null,
+    primaryRunButton: null,
     restoreOnClose: true,
   };
 
+  function isCommandButtonAvailable(btn) {
+    if (!btn || btn.disabled) return false;
+    if (btn.classList.contains("hidden")) return false;
+    if (btn.closest(".hidden")) return false;
+    return true;
+  }
+
+  function getPrimaryActionLabel(btn) {
+    if (!btn) return "";
+    const key = PRIMARY_RUN_LABEL_KEYS[btn.id];
+    if (key) return t(key);
+    const clone = btn.cloneNode(true);
+    clone.querySelectorAll("kbd").forEach((k) => k.remove());
+    return (clone.textContent || "").trim();
+  }
+
+  function loadEncodePresetByKey(key, preset) {
+    if (!preset || !Array.isArray(preset.items)) return;
+    activateTab("tab-btn-encode", { focusTarget: "panel" });
+    const sel = $("encode-preset-select");
+    if (sel && Array.from(sel.options).some((opt) => opt.value === key)) {
+      sel.value = key;
+    }
+    $("encode-smiles-input").value = formatMoleculeLines(preset.items);
+    clearFieldError($("encode-smiles-input"));
+    encodeImporter.reset();
+    runInspect();
+    saveWorkbenchState();
+  }
+
   function buildCommandPaletteItems() {
+    const activePanelId = commandPalette.activePanelId || document.querySelector(".tab-panel.active")?.id || null;
+    const primaryBtn = commandPalette.primaryRunButton || getActivePrimaryRunButton(commandPalette.prevFocus);
+
     const tabItems = WORKFLOW_TAB_IDS.map((tabId, idx) => {
       const label = t(WORKFLOW_TAB_KEYS[tabId] || tabId);
       const shortcut = `Alt+${(idx + 1) % 10}`;
@@ -11569,24 +11652,31 @@
       };
     });
 
-    const quickActions = [
-      {
+    const quickActions = [];
+    if (isCommandButtonAvailable(primaryBtn)) {
+      const targetLabel = getPrimaryActionLabel(primaryBtn);
+      const primaryLabel = targetLabel
+        ? t("cmd.act_run_primary_target", { target: targetLabel })
+        : t("cmd.act_run_primary");
+      quickActions.push({
         id: "cmd-act-run",
         group: t("cmd.group_actions"),
-        label: t("cmd.act_run_primary"),
+        label: primaryLabel,
         hint: "Ctrl+Enter",
-        keywords: `${t("cmd.act_run_primary")} run execute primary ctrl+enter`.toLowerCase(),
+        keywords: `${primaryLabel} ${t("cmd.act_run_primary")} ${targetLabel} ${primaryBtn.id} run execute primary ctrl+enter 运行 执行`.toLowerCase(),
         run: () => {
-          const btn = getActivePrimaryRunButton();
-          if (btn && !btn.disabled) btn.click();
+          if (primaryBtn && !primaryBtn.disabled) primaryBtn.click();
         },
-      },
+      });
+    }
+
+    quickActions.push(
       {
         id: "cmd-act-theme",
         group: t("cmd.group_actions"),
         label: t("cmd.act_toggle_theme"),
         hint: "",
-        keywords: `${t("cmd.act_toggle_theme")} theme dark light`.toLowerCase(),
+        keywords: `${t("cmd.act_toggle_theme")} theme dark light 主题 暗 亮`.toLowerCase(),
         run: () => $("btn-theme-toggle")?.click(),
       },
       {
@@ -11594,7 +11684,7 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_toggle_lang"),
         hint: "",
-        keywords: `${t("cmd.act_toggle_lang")} language zh en english chinese`.toLowerCase(),
+        keywords: `${t("cmd.act_toggle_lang")} language zh en english chinese 语言 中 英文`.toLowerCase(),
         run: () => $("btn-lang-toggle")?.click(),
       },
       {
@@ -11602,7 +11692,7 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_unload_vram"),
         hint: "",
-        keywords: `${t("cmd.act_unload_vram")} vram gpu cuda mps memory`.toLowerCase(),
+        keywords: `${t("cmd.act_unload_vram")} vram gpu cuda mps memory 显存 释放`.toLowerCase(),
         run: () => $("btn-unload-vram")?.click(),
       },
       {
@@ -11610,7 +11700,7 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_open_outputs"),
         hint: "",
-        keywords: `${t("cmd.act_open_outputs")} outputs folder directory`.toLowerCase(),
+        keywords: `${t("cmd.act_open_outputs")} outputs folder directory 输出 目录 文件夹`.toLowerCase(),
         run: () => $("btn-open-outputs")?.click(),
       },
       {
@@ -11618,7 +11708,7 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_refresh_system"),
         hint: "",
-        keywords: `${t("cmd.act_refresh_system")} refresh system status`.toLowerCase(),
+        keywords: `${t("cmd.act_refresh_system")} refresh system status 刷新 环境 系统`.toLowerCase(),
         run: () => refreshSystem(true),
       },
       {
@@ -11626,21 +11716,310 @@
         group: t("cmd.group_actions"),
         label: t("cmd.act_shortcuts"),
         hint: "Alt+/",
-        keywords: `${t("cmd.act_shortcuts")} keyboard shortcuts help`.toLowerCase(),
+        keywords: `${t("cmd.act_shortcuts")} keyboard shortcuts help 快捷键 帮助`.toLowerCase(),
         run: () => setShortcutPopoverOpen(true),
+      }
+    );
+
+    const workflowActions = [];
+    const workflowGroup = t("cmd.group_workflow");
+
+    const explicitWorkflowDefs = [
+      {
+        id: "cmd-wf-train",
+        btnId: "btn-run-train",
+        panelId: "panel-train",
+        tabId: "tab-btn-train",
+        label: t("cmd.act_run_train"),
+        hint: t("nav.train"),
+        keywords: "run train model property 训练 建模 开始训练 模型",
+      },
+      {
+        id: "cmd-wf-predict",
+        btnId: "btn-run-predict",
+        panelId: "panel-train",
+        tabId: "tab-btn-train",
+        label: t("cmd.act_run_predict"),
+        hint: t("nav.train"),
+        keywords: "run predict property inference 预测 性质预测 开始预测",
+      },
+      {
+        id: "cmd-wf-egmof-gen",
+        btnId: "btn-run-egmof-gen",
+        panelId: "panel-egmof",
+        tabId: "tab-btn-egmof",
+        label: t("cmd.act_run_egmof_gen"),
+        hint: t("nav.egmof"),
+        keywords: "run egmof generate mof inverse 生成 逆向生成",
+      },
+      {
+        id: "cmd-wf-egmof-cif",
+        btnId: "btn-egmof-build-cif",
+        panelId: "panel-egmof",
+        tabId: "tab-btn-egmof",
+        label: t("cmd.act_egmof_build_cif"),
+        hint: t("nav.egmof"),
+        keywords: "build egmof cif assemble mof 组装 结构",
+      },
+      {
+        id: "cmd-wf-egmof-linkers",
+        btnId: "btn-extract-linkers",
+        panelId: "panel-egmof",
+        tabId: "tab-btn-egmof",
+        label: t("cmd.act_extract_linkers"),
+        hint: t("nav.egmof"),
+        keywords: "extract validate egmof linkers 配体 提取 校验",
       },
     ];
 
-    return tabItems.concat(quickActions);
+    explicitWorkflowDefs.forEach((def) => {
+      const btn = $(def.btnId);
+      if (!isCommandButtonAvailable(btn)) return;
+      workflowActions.push({
+        id: def.id,
+        group: workflowGroup,
+        label: def.label,
+        hint: def.hint,
+        keywords: `${def.label} ${def.hint} ${def.keywords}`.toLowerCase(),
+        run: () => {
+          if (document.querySelector(".tab-panel.active")?.id !== def.panelId) {
+            activateTab(def.tabId, { focusTarget: "none" });
+          }
+          if (!btn.disabled) btn.click();
+        },
+      });
+    });
+
+    // Context-aware Apply Advisor Recommendations
+    const advisorBtnId = activePanelId ? PANEL_ADVISOR_BUTTONS[activePanelId] : null;
+    const advisorBtn = advisorBtnId ? $(advisorBtnId) : null;
+    if (isCommandButtonAvailable(advisorBtn)) {
+      const label = t("cmd.act_apply_advisor");
+      workflowActions.push({
+        id: "cmd-wf-apply-advisor",
+        group: workflowGroup,
+        label,
+        hint: t("rec.apply"),
+        keywords: `${label} apply advisor recommendations 智能推荐 应用推荐 推荐 参数`.toLowerCase(),
+        run: () => {
+          if (!advisorBtn.disabled) advisorBtn.click();
+        },
+      });
+    }
+
+    // Context-aware Open Molecule Studio
+    const studioBtnId = (activePanelId && PANEL_STUDIO_BUTTONS[activePanelId]) || "btn-studio-encode";
+    const studioBtn = $(studioBtnId);
+    if (isCommandButtonAvailable(studioBtn)) {
+      const label = t("cmd.act_open_studio");
+      workflowActions.push({
+        id: "cmd-wf-studio",
+        group: workflowGroup,
+        label,
+        hint: t("studio.open"),
+        keywords: `${label} open molecule studio 2d 3d conformer 分子工作室 工作室 构象`.toLowerCase(),
+        run: () => {
+          if (!studioBtn.disabled) studioBtn.click();
+        },
+      });
+    }
+
+    // Context-aware Open DECIMER OCR
+    const decimerBtnId = (activePanelId && PANEL_DECIMER_BUTTONS[activePanelId]) || "btn-decimer-encode";
+    const decimerBtn = $(decimerBtnId);
+    if (isCommandButtonAvailable(decimerBtn)) {
+      const label = t("cmd.act_open_decimer");
+      workflowActions.push({
+        id: "cmd-wf-decimer",
+        group: workflowGroup,
+        label,
+        hint: "DECIMER",
+        keywords: `${label} open decimer ocr pdf image structure 识别 结构图 图片`.toLowerCase(),
+        run: () => {
+          if (!decimerBtn.disabled) decimerBtn.click();
+        },
+      });
+    }
+
+    // Context-aware Cancel Active Job(s) and Workflow Chain
+    const activeSlots = Object.entries(activeJobIds).filter(
+      ([, jobId]) => Boolean(jobId) && !pendingCancellations.has(jobId)
+    );
+    const panelSlots = (activePanelId && PANEL_JOB_SLOTS[activePanelId]) || [];
+    activeSlots.sort(([slotA], [slotB]) => {
+      const aMatch = panelSlots.includes(slotA) ? 0 : 1;
+      const bMatch = panelSlots.includes(slotB) ? 0 : 1;
+      return aMatch - bMatch;
+    });
+    activeSlots.forEach(([slot, jobId], idx) => {
+      const kind = kindLabel(slot);
+      const label = t("cmd.act_cancel_job", { kind });
+      const cancelBtn = JOB_SLOT_CANCEL_BUTTONS[slot] ? $(JOB_SLOT_CANCEL_BUTTONS[slot]) : null;
+      workflowActions.push({
+        id: `cmd-wf-cancel-job-${idx}`,
+        group: workflowGroup,
+        label,
+        hint: String(jobId).slice(0, 8),
+        keywords: `${label} ${slot} ${jobId} cancel active job stop abort 取消 任务 停止`.toLowerCase(),
+        run: () => cancelJob(jobId, cancelBtn),
+      });
+    });
+
+    const chainCancelBtn = $("btn-cancel-chain");
+    if (isCommandButtonAvailable(chainCancelBtn)) {
+      const label = t("cmd.act_cancel_chain");
+      workflowActions.push({
+        id: "cmd-wf-cancel-chain",
+        group: workflowGroup,
+        label,
+        hint: t("chain.badge"),
+        keywords: `${label} cancel workflow chain active job 取消 工作流 串联 任务`.toLowerCase(),
+        run: () => {
+          if (!chainCancelBtn.disabled) chainCancelBtn.click();
+        },
+      });
+    }
+
+    // Dynamic cached workspace assets (no network calls)
+    const dynamicItems = [];
+
+    // 1. Saved models from state.modelsByName
+    const models = Object.values(state.modelsByName || {}).filter((m) => m && m.name);
+    const modelGroup = t("cmd.group_models");
+    models.forEach((m, idx) => {
+      const score = formatModelPrimaryScore(m);
+      const hintParts = [m.task_type, score].filter(Boolean);
+      const hint = hintParts.join(" · ") || t("nav.train");
+      dynamicItems.push({
+        id: `cmd-model-${idx}`,
+        group: modelGroup,
+        dynamicGroup: "models",
+        label: m.name,
+        hint,
+        keywords: `${m.name} ${m.task_type || ""} ${m.engine || ""} ${score} model predict 模型 预测`.toLowerCase(),
+        run: () => handoffToPanel("predict", { modelName: m.name, focusInput: true }),
+      });
+    });
+
+    // 2. Usable libraries from state.libraries
+    const libraries = (state.libraries || []).filter((lib) => lib && lib.usable && lib.stem);
+    const libGroup = t("cmd.group_libraries");
+    const libTarget = activePanelId === "panel-cluster" ? "cluster" : "search";
+    const libTargetLabel = libTarget === "cluster" ? t("nav.cluster") : t("nav.search");
+    libraries.forEach((lib, idx) => {
+      const rowsMeta = Number.isFinite(lib.rows) ? `${lib.rows}` : "";
+      const hint = rowsMeta ? `${libTargetLabel} · ${rowsMeta}` : libTargetLabel;
+      dynamicItems.push({
+        id: `cmd-lib-${idx}`,
+        group: libGroup,
+        dynamicGroup: "libraries",
+        label: lib.stem,
+        hint,
+        keywords: `${lib.stem} ${libTargetLabel} library embedding search cluster 表征库 向量库 检索 聚类`.toLowerCase(),
+        run: () => handoffToPanel(libTarget, { library: lib.stem }),
+      });
+    });
+
+    // 3. Demo presets from state.presets
+    if (state.presets && typeof state.presets === "object") {
+      const presetGroup = t("cmd.group_presets");
+      let presetIdx = 0;
+      const encodePresets = state.presets.encode_presets;
+      if (encodePresets && typeof encodePresets === "object") {
+        Object.entries(encodePresets).forEach(([key, preset]) => {
+          if (!preset || !Array.isArray(preset.items) || !preset.items.length) return;
+          const label =
+            key === "classic_drugs"
+              ? t("encode.preset_classic")
+              : key === "kinase_inhibitors"
+                ? t("encode.preset_kinase")
+                : preset.label || key;
+          dynamicItems.push({
+            id: `cmd-preset-${presetIdx++}`,
+            group: presetGroup,
+            dynamicGroup: "presets",
+            label,
+            hint: t("nav.encode"),
+            keywords: `${label} ${key} ${preset.label || ""} preset demo encode 示例 编码`.toLowerCase(),
+            run: () => loadEncodePresetByKey(key, preset),
+          });
+        });
+      }
+      if (Array.isArray(state.presets.train_demo_esol) && state.presets.train_demo_esol.length) {
+        const label = t("train.load_esol");
+        dynamicItems.push({
+          id: `cmd-preset-${presetIdx++}`,
+          group: presetGroup,
+          dynamicGroup: "presets",
+          label,
+          hint: t("nav.train"),
+          keywords: `${label} esol solubility train demo preset 水溶性 训练 建模 示例`.toLowerCase(),
+          run: () => {
+            activateTab("tab-btn-train", { focusTarget: "panel" });
+            $("btn-load-esol-demo")?.click();
+          },
+        });
+      }
+      if (Array.isArray(state.presets.scaffold_preset) && state.presets.scaffold_preset.length) {
+        const label = t("scaffold.load_preset");
+        dynamicItems.push({
+          id: `cmd-preset-${presetIdx++}`,
+          group: presetGroup,
+          dynamicGroup: "presets",
+          label,
+          hint: t("nav.scaffold"),
+          keywords: `${label} scaffold murcko generic demo preset 骨架 示例`.toLowerCase(),
+          run: () => {
+            activateTab("tab-btn-scaffold", { focusTarget: "panel" });
+            $("btn-load-scaffold-preset")?.click();
+          },
+        });
+      }
+    }
+
+    // 4. Recent replayable runs from state.lastHistory.records
+    const historyRecords = (state.lastHistory?.records || []).filter(
+      (rec) => rec && rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length
+    );
+    const historyGroup = t("cmd.group_history");
+    historyRecords.forEach((rec, idx) => {
+      const kind = kindLabel(rec.kind || rec.kind_label);
+      const detail =
+        rec.replay.model_name ||
+        rec.replay.save_prefix ||
+        rec.replay.library ||
+        rec.job_id ||
+        "";
+      const label = detail ? `${kind} · ${detail}` : kind;
+      const hint = rec.finished_text || (rec.job_id ? String(rec.job_id).slice(0, 8) : "");
+      dynamicItems.push({
+        id: `cmd-history-${idx}`,
+        group: historyGroup,
+        dynamicGroup: "history",
+        label,
+        hint,
+        keywords: `${label} ${rec.job_id || ""} ${rec.kind || ""} ${rec.status || ""} ${hint} history recent replay 历史 最近 复现`.toLowerCase(),
+        run: () => replayHistoryRecord(rec, { autoRun: false }),
+      });
+    });
+
+    return tabItems.concat(quickActions, workflowActions, dynamicItems);
   }
 
   function renderCommandPaletteList() {
     if (!commandPalette.list || !commandPalette.input) return;
     const query = commandPalette.input.value.trim().toLowerCase();
     const allItems = buildCommandPaletteItems();
-    const filtered = query
+    const matched = query
       ? allItems.filter((item) => item.label.toLowerCase().includes(query) || item.keywords.includes(query))
       : allItems;
+    const dynamicCounts = Object.create(null);
+    const filtered = matched.filter((item) => {
+      if (!item.dynamicGroup) return true;
+      const next = (dynamicCounts[item.dynamicGroup] || 0) + 1;
+      dynamicCounts[item.dynamicGroup] = next;
+      return next <= CMD_ASSET_GROUP_LIMIT;
+    });
     commandPalette.items = filtered;
     if (commandPalette.activeIndex >= filtered.length) {
       commandPalette.activeIndex = 0;
@@ -11683,7 +12062,10 @@
   function openCommandPalette() {
     const dlg = commandPalette.dialog;
     if (!dlg || dlg.open) return;
-    commandPalette.prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    commandPalette.prevFocus = prevFocus;
+    commandPalette.activePanelId = document.querySelector(".tab-panel.active")?.id || null;
+    commandPalette.primaryRunButton = getActivePrimaryRunButton(prevFocus);
     commandPalette.restoreOnClose = true;
     commandPalette.activeIndex = 0;
     if (commandPalette.input) commandPalette.input.value = "";
@@ -11704,8 +12086,13 @@
       dlg.close();
     } else {
       dlg.removeAttribute("open");
-      if (restoreFocus && commandPalette.prevFocus && commandPalette.prevFocus.isConnected) {
-        commandPalette.prevFocus.focus();
+      const prev = commandPalette.prevFocus;
+      commandPalette.prevFocus = null;
+      commandPalette.activePanelId = null;
+      commandPalette.primaryRunButton = null;
+      commandPalette.restoreOnClose = true;
+      if (restoreFocus && prev && prev.isConnected) {
+        prev.focus();
       }
     }
   }
@@ -11721,6 +12108,8 @@
     const prev = commandPalette.prevFocus;
     const shouldRestore = commandPalette.restoreOnClose;
     commandPalette.prevFocus = null;
+    commandPalette.activePanelId = null;
+    commandPalette.primaryRunButton = null;
     commandPalette.restoreOnClose = true;
     if (shouldRestore && prev && prev.isConnected && typeof prev.focus === "function") {
       prev.focus();
