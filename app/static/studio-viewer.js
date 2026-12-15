@@ -243,9 +243,10 @@
     }
     list.onchange = show;
     show();
+    return () => Number(list.value);
   }
 
-  async function open3D({ name, smiles }) {
+  async function open3D({ name, smiles, onQuantum }) {
     const { dialog, body, status, footer, signal } = modal(
       "sv-conformers", "3Dmol.js · ETKDGv3", name || t("三维构象", "3D conformers"),
     );
@@ -284,7 +285,12 @@
         observer.disconnect();
         viewer.destroy();
       }, { once: true });
-      render3D(viewer, body, controls, data, energy);
+      const selected = render3D(viewer, body, controls, data, energy);
+      if (onQuantum) {
+        button(footer, t("用此构象计算波函数", "Use this conformer in WaveLens"), () => {
+          onQuantum({...data,selected:selected()});
+        });
+      }
       stage.tabIndex = 0;
       const hint = node(body, "div", "sv-note", t(
         "拖动或用方向键旋转，滚轮或 + / − 缩放。点击两个原子测距。相对能量仅在本组内比较。",

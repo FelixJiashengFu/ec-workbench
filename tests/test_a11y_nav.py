@@ -43,16 +43,18 @@ class SkipLinkAndTablistMarkupTests(unittest.TestCase):
             r'<nav\s+class="nav-list"\s+role="tablist"\s+aria-orientation="vertical"\s+aria-label="[^"]+"\s+data-i18n-aria-label="nav\.aria">',
         )
         tabs = re.findall(r'<button\b[^>]*class="nav-item[^"]*"[^>]*>', self.index)
-        self.assertEqual(len(tabs), 9, "expected 9 sidebar tab buttons")
+        self.assertEqual(len(tabs), 10, "expected 10 sidebar tab buttons")
+        self.assertEqual(len([t for t in tabs if 'aria-controls="panel-wavelens"' in t]), 1)
         tabindex_zero = [t for t in tabs if 'tabindex="0"' in t]
         tabindex_neg = [t for t in tabs if 'tabindex="-1"' in t]
         self.assertEqual(len(tabindex_zero), 1, "only the initially active tab should have tabindex=0")
         self.assertIn('id="tab-btn-encode"', tabindex_zero[0])
-        self.assertEqual(len(tabindex_neg), 8, "the 8 inactive tabs should have tabindex=-1")
+        self.assertEqual(len(tabindex_neg), 9, "the 9 inactive tabs should have tabindex=-1")
 
-    def test_all_nine_tabpanels_have_negative_tabindex(self):
+    def test_all_ten_tabpanels_have_negative_tabindex(self):
         panels = re.findall(r'<section\b[^>]*role="tabpanel"[^>]*>', self.index)
-        self.assertEqual(len(panels), 9, "expected 9 tabpanel sections")
+        self.assertEqual(len(panels), 10, "expected 10 tabpanel sections")
+        self.assertEqual(len([p for p in panels if 'aria-labelledby="tab-btn-wavelens"' in p]), 1)
         for panel in panels:
             self.assertIn('tabindex="-1"', panel, f"tabpanel missing tabindex=-1: {panel}")
 

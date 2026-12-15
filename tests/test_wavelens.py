@@ -1,0 +1,200 @@
+"""WaveLens contracts. All core checks run without ZAO, PySCF, npm or network access."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from app import quantum
+from scripts.build_wavelens import package
+
+ROOT = Path(__file__).resolve().parents[1]
+WATER = {
+    "name": "Water",
+    "atoms": [["O", 0, 0, 0], ["H", -0.75695, 0.58588, 0], ["H", 0.75695, 0.58588, 0]],
+    "charge": 0,
+    "multiplicity": 1,
+    "basis": "sto-3g",
+    "method": "HF",
+}
+RUNTIME = all(
+    importlib.util.find_spec(p) for p in ("fastapi", "httpx", "multipart", "rdkit", "numpy", "torch", "zao", "sklearn")
+)
+
+
+class QuantumContractTests(unittest.TestCase):
+    def test_geometry_spin_limits_and_enumerated_inputs(self):
+        payload = {k: v for k, v in WATER.items() if k != "name"}
+        self.assertEqual(quantum.validate_geometry(**payload), 10)
+        for changes in (
+            {"atoms": []},
+            {"atoms": [["C", 0, 0, 0]] * 2},
+            {"atoms": [["O", float("nan"), 0, 0]]},
+            {"multiplicity": 2},
+            {"charge": 8},
+            {"multiplicity": True},
+            {"atoms": [["Au", 0, 0, 0]]},
+            {"atoms": [["O", 0, 0, 0]] * 49},
+            {"method": "RHF\nSTOP"},
+            {"basis": "my-basis.gbs"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(quantum.QuantumError):
+                quantum.validate_geometry(**(payload | changes))
+
+    def test_cancel_before_process_and_missing_engine(self):
+        event = threading.Event()
+        event.set()
+        with patch.object(quantum, "interpreter", return_value="python"), patch("subprocess.Popen") as launch:
+            with self.assertRaises(quantum.Cancelled):
+                quantum.run_calculation(WATER, event, lambda *_: None)
+            launch.assert_not_called()
+        with patch.dict(os.environ, {"ZAO_QUANTUM_PYTHON": "untrusted-relative-path"}):
+            self.assertIsNone(quantum.interpreter())
+            self.assertRaises(quantum.QuantumError, quantum.run_calculation, WATER, event, print)
+
+    def test_timeout_reaps_worker_and_does_not_pass_geometry_in_arguments(self):
+        with patch.object(quantum, "interpreter", return_value="python"), patch("subprocess.Popen") as launch:
+            proc = launch.return_value
+            proc.poll.return_value = None
+            with self.assertRaisesRegex(quantum.QuantumError, "time limit"):
+                quantum.run_calculation({**WATER, "smiles": "private-structure"}, threading.Event(), print, timeout=0)
+            proc.kill.assert_called_once()
+            proc.wait.assert_called_once()
+            self.assertNotIn("private-structure", str(launch.call_args.args))
+            self.assertFalse(launch.call_args.kwargs.get("shell"))
+            self.assertIn("-I", launch.call_args.args[0])
+
+    @unittest.skipUnless(os.environ.get("ZAO_CHECK_PYSCF") == "1", "set ZAO_CHECK_PYSCF=1 for live PySCF")
+    def test_real_worker_returns_converged_wavefunction_and_esp(self):
+        result = quantum.run_calculation({**WATER, "esp": True}, threading.Event(), lambda *_: None)
+        self.assertAlmostEqual(result["energy"], -74.96292794775, places=7)
+        self.assertIn("[MO]", result["molden"])
+        self.assertEqual(result["esp"]["size"], 40)
+        self.assertAlmostEqual(sum(x[0] for x in result["charges"]), 0, places=7)
+        self.assertEqual(result["model"], "RHF")
+        self.assertEqual(result["electrons"], 10)
+
+    def test_pages_bundle_is_allowlisted_and_reproducible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site"
+            manifest = package(site)
+            self.assertIn("index.html", manifest)
+            self.assertNotIn("app.js", manifest)
+            self.assertNotIn("studio.js", manifest)
+            self.assertEqual(manifest, package(Path(tmp) / "site2"))
+            self.assertRaises(ValueError, package, site)
+            for path, digest in manifest.items():
+                self.assertEqual(hashlib.sha256((site / path).read_bytes()).hexdigest(), digest)
+                self.assertNotRegex(path, r"(^|/)(jobs|outputs|models|logs|\.git|\.env)(/|$)")
+                if path.endswith(".json"):
+                    sample = json.loads((site / path).read_text(encoding="utf-8"))
+                    self.assertEqual(sample["geometry"], "Illustrative XYZ / Å")
+                    self.assertTrue(sample["converged"])
+            self.assertEqual((site / "index.html").read_bytes(), (ROOT / "app/static/wavelens.html").read_bytes())
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to exercise the browser math modules")
+    def test_browser_numerics(self):
+        suites = sorted((ROOT / "tests/wavelens").glob("*.test.mjs"))
+        self.assertGreaterEqual(len(suites), 2)
+        result = subprocess.run(
+            ["node", "--test", *map(str, suites)],
+            cwd=ROOT,
+            timeout=135,
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+@unittest.skipUnless(RUNTIME, "needs the installed ZAO runtime")
+class QuantumHttpTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import httpx
+
+        from app import server
+
+        self.server = server
+        self.enterContext(patch.dict(os.environ, {"ZAO_ALLOWED_HOSTS": "", "ZAO_ALLOW_REMOTE_HOST_CONTROL": ""}))
+        self.enterContext(patch.object(server, "JOBS_DIR", Path(self.enterContext(tempfile.TemporaryDirectory()))))
+        self.enterContext(patch.object(quantum, "interpreter", return_value="python"))
+        self.client = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app, client=("127.0.0.1", 41123)), base_url="http://127.0.0.1"
+            )
+        )
+
+    async def wait_job(self, job, statuses):
+        for _ in range(300):
+            data = (await self.client.get("/api/jobs/" + job)).json()
+            if data["status"] in statuses:
+                return data
+            await asyncio.sleep(0.02)
+        self.fail(f"Job {job} did not enter {statuses}.")
+
+    async def submit(self):
+        r = await self.client.post("/api/quantum/calculate", json=WATER)
+        self.assertEqual(r.status_code, 202, r.text)
+        return r.json()["job_id"]
+
+    async def test_origin_peer_spin_basis_and_missing_engine(self):
+        import httpx
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.server.app, client=("192.0.2.5", 99)), base_url="http://127.0.0.1"
+        ) as remote:
+            self.assertEqual((await remote.post("/api/quantum/calculate", json=WATER)).status_code, 403)
+        self.assertEqual(
+            (
+                await self.client.post("/api/quantum/calculate", json=WATER, headers={"Origin": "https://example.org"})
+            ).status_code,
+            403,
+        )
+        for changes in [{"multiplicity": 2}, {"basis": "./custom"}, {"method": "RHF;run"}, {"esp": "yes"}]:
+            r = await self.client.post("/api/quantum/calculate", json=WATER | changes)
+            self.assertEqual(r.status_code, 422)
+        with patch.object(quantum, "interpreter", return_value=None):
+            self.assertFalse((await self.client.get("/api/quantum/status")).json()["configured"])
+            self.assertEqual((await self.client.post("/api/quantum/calculate", json=WATER)).status_code, 503)
+
+    async def test_history_round_trip(self):
+        result = {"model": "RHF", "energy": -74.96, "molden": "dummy wavefunction"}
+        with patch.object(quantum, "run_calculation", return_value=result):
+            job = await self.submit()
+            completed = await self.wait_job(job, {"done", "error"})
+            self.assertEqual(completed["status"], "done", completed)
+            self.assertEqual(completed["progress"]["percent"], 100)
+            saved = (await self.client.get(f"/api/history/{job}/result")).json()
+            self.assertEqual(saved["kind"], "quantum")
+            self.assertEqual(saved["result"], result)
+            self.assertNotIn("molden", (await self.client.get("/api/history/" + job)).text)
+
+    async def test_running_and_queued_cancellation(self):
+        def slow(payload, cancelled, phase):
+            phase("scf", 25)
+            if cancelled.wait(8):
+                raise quantum.Cancelled
+            raise AssertionError("Worker not stopped")
+
+        with patch.object(quantum, "run_calculation", side_effect=slow) as worker:
+            first = await self.submit()
+            try:
+                await self.wait_job(first, {"running"})
+                second = await self.submit()
+                self.assertEqual((await self.client.post(f"/api/jobs/{second}/cancel")).json()["status"], "cancelled")
+            finally:
+                await self.client.post(f"/api/jobs/{first}/cancel")
+            for job in (first, second):
+                self.assertIsNone((await self.wait_job(job, {"cancelled"}))["result"])
+            self.assertLessEqual(worker.call_count, 1)

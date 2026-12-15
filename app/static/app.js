@@ -4152,6 +4152,7 @@
       cluster: "tab-btn-cluster",
       egmof_generate: "tab-btn-egmof",
       egmof_cif: "tab-btn-egmof",
+      quantum: "tab-btn-wavelens",
     };
     return map[slot] || "tab-btn-history";
   }
@@ -6649,6 +6650,74 @@
   $("studio-entry-empty").addEventListener("click", () => launchStudioEntry("empty"));
   $("studio-entry-cancel").addEventListener("click", () => studioEntryDialog.close());
   studioEntryDialog.addEventListener("close", () => { studioPendingEntry = null; });
+  let studioParked = false;
+  const lens = $("wavelens-frame");
+  let lensReady = false;
+  const lensMessages = [];
+  function sendLens(message) {
+    if (!lensReady) {
+      if (message) lensMessages.push(message);
+      if (!lens.hasAttribute("src")) {
+        const params = new URLSearchParams({ lang: currentLang(), theme: document.documentElement.dataset.theme });
+        lens.src = "/static/wavelens.html?" + params;
+      }
+      return;
+    }
+    if (message) lens.contentWindow.postMessage(message, location.origin);
+  }
+  function syncLens() {
+    if (lensReady) sendLens({kind:"wl-settings", lang:currentLang(), theme:document.documentElement.dataset.theme, studioParked});
+  }
+  function showLens(message) {
+    activateTab("tab-btn-wavelens", { focusTarget: "panel" });
+    sendLens(message);
+  }
+  function resumeStudio() {
+    if (!studioParked) return;
+    studioParked = false;
+    syncLens();
+    studio.showModal();
+  }
+  window.addEventListener("zao-tab-change", ({detail}) => {
+    if (detail.panelId === "panel-wavelens") sendLens();
+  });
+  new MutationObserver(syncLens).observe(document.documentElement, {
+    attributes: true, attributeFilter: ["data-theme","data-lang"],
+  });
+  window.addEventListener("message", event => {
+    if (!lens.hasAttribute("src") || event.origin !== location.origin || event.source !== lens.contentWindow) return;
+    const msg = event.data;
+    if (msg?.kind === "wl-ready") {
+      lensReady = true;
+      syncLens();
+      lensMessages.splice(0).forEach(sendLens);
+    } else if (msg?.kind === "wl-queue") {
+      refreshQueue();
+    } else if (state.activeTab === "tab-btn-wavelens" && !studio.open) {
+      if (msg?.kind === "wl-back") return resumeStudio();
+      if (msg?.kind === "wl-properties" && studioParked) {
+        studioFrame.contentWindow.postMessage({kind:"studio-properties",rows:msg.rows},location.origin);
+        return resumeStudio();
+      }
+      if (msg?.kind === "wl-jump" && Number.isInteger(msg.digit) && msg.digit >= 0 && msg.digit <= 9) {
+        return activateTab(WORKFLOW_TAB_IDS[(msg.digit+9)%10], { focusTarget: "tab" });
+      }
+      if (!Array.isArray(msg?.molecules) || !msg.molecules.length || msg.molecules.length > 16 ||
+          !msg.molecules.every(m=>m && typeof m.name==="string" && m.name.length<=128 && !/[\r\n\0]/.test(m.name)
+            && typeof m.smiles==="string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles))) return;
+      if (msg.kind === "wl-append" && studioPanels.includes(msg.target)) {
+        appendReviewed(msg.target, msg.molecules);
+        activateTab("tab-btn-"+(msg.target==="pred"?"train":msg.target), {focusTarget:"none"});
+        $(msg.target+"-smiles-input").focus();
+      } else if (msg.kind === "wl-targets" && msg.molecules.length >= 2 &&
+                 ["HOMO_eV","LUMO_eV","gap_eV","dipole_D"].includes(msg.targetCol) &&
+                 msg.molecules.every(m=>Number.isFinite(m.target))) {
+        if ((state.trainCsvData || state.trainDataset) && !confirm(t("wavelens.replace"))) return;
+        handoffToPanel("train", {molecules:msg.molecules, targetCol:msg.targetCol,
+          sourceLabel:"WaveLens · "+String(msg.method).slice(0,120)});
+      }
+    }
+  });
   function receiveStudio({ target, molecules }) {
     if (!studioPanels.includes(target) || !Array.isArray(molecules) || !molecules.length ||
         molecules.length > STUDIO_BATCH_LIMIT || !molecules.every(m => m && typeof m.name === "string" &&
@@ -6660,6 +6729,7 @@
   }
   studioPanels.forEach(target => {
     $("btn-studio-" + target).addEventListener("click", () => {
+      if (studioParked) return resumeStudio();
       const { names, smiles } = parseSmilesLines($(target + "-smiles-input").value);
       const allMolecules = smiles.map((value, i) => ({ name: names[i], smiles: value }));
       if (allMolecules.length > STUDIO_BATCH_LIMIT) {
@@ -6673,6 +6743,7 @@
     });
   });
   studio.addEventListener("close", () => {
+    if (studioParked || studio.open) return;
     studioSource = null;
     studioFullMolecules = null;
     studioFrame.removeAttribute("src");
@@ -6692,6 +6763,11 @@
       const subset = { mode: "slice", offset: requested, limit, total };
       studioSource = { ...studioSource, molecules: chunk, subset };
       event.source.postMessage({ kind: "studio-batch", molecules: chunk, subset }, location.origin);
+    } else if (message?.kind === "studio-quantum") {
+      studioParked = true;
+      studio.close();
+      syncLens();
+      showLens({...message, kind:"wl-geometry"});
     } else if (message?.kind === "studio-close") studio.close();
     else if (message?.kind === "studio-import") receiveStudio(message);
   });
@@ -9846,7 +9922,7 @@
   // Tab: Queue & history
   // ---------------------------------------------------------------------------
 
-  const KIND_KEYS = ["encode", "train", "predict", "search", "cluster", "egmof_generate", "egmof_cif", "scaffold"];
+  const KIND_KEYS = ["encode", "train", "predict", "search", "cluster", "egmof_generate", "egmof_cif", "scaffold", "quantum"];
   function kindLabel(k) {
     return KIND_KEYS.includes(k) ? t(`history.kind_${k}`) : tx(k);
   }
@@ -9868,6 +9944,7 @@
 
   function attachJobByKind(kind, jobId, initialJob = null) {
     const slot = normalizeJobSlot(kind);
+    if (slot === "quantum") return sendLens({kind:"wl-job",job:jobId});
     if (slot === "encode") return attachEncodeJob(jobId, initialJob);
     if (slot === "train") return attachTrainJob(jobId, initialJob);
     if (slot === "predict") return attachPredictJob(jobId, initialJob);
@@ -10281,7 +10358,9 @@
     }
     const tabBtnId = jobKindToTabBtnId(kind);
     activateTab(tabBtnId, { focusTarget: "panel" });
-    if (kind === "encode") {
+    if (kind === "quantum") {
+      sendLens({kind:"wl-result",job:rec.job_id,result:res});
+    } else if (kind === "encode") {
       renderEncodeResults(res, { resetPage: true, refreshLibraries: false });
     } else if (kind === "train") {
       renderTrainResults(res);
@@ -11148,6 +11227,7 @@
     "tab-btn-history",
     "tab-btn-theory",
     "tab-btn-system",
+    "tab-btn-wavelens",
   ];
 
   const WORKFLOW_TAB_KEYS = {
@@ -11160,6 +11240,7 @@
     "tab-btn-history": "nav.history",
     "tab-btn-theory": "nav.theory",
     "tab-btn-system": "nav.system",
+    "tab-btn-wavelens": "nav.wavelens",
   };
 
   function setShortcutPopoverOpen(open) {
@@ -11229,7 +11310,7 @@
   function buildCommandPaletteItems() {
     const tabItems = WORKFLOW_TAB_IDS.map((tabId, idx) => {
       const label = t(WORKFLOW_TAB_KEYS[tabId] || tabId);
-      const shortcut = `Alt+${idx + 1}`;
+      const shortcut = `Alt+${(idx + 1) % 10}`;
       return {
         id: `cmd-tab-${idx + 1}`,
         group: t("cmd.group_tabs"),
@@ -11506,10 +11587,12 @@
     // Ignore remaining shortcuts while focused inside form controls
     if (isTextInputTarget(e.target)) return;
 
-    // Alt+1 through Alt+9 switches all sidebar tabs
+    // Preserve existing shortcuts. WaveLens follows the nine original slots.
     if (e.altKey && !e.ctrlKey && !e.metaKey) {
       let idx = -1;
-      if (/^[1-9]$/.test(e.key)) {
+      if (e.key === "0" || e.code === "Digit0") {
+        idx = 9;
+      } else if (/^[1-9]$/.test(e.key)) {
         idx = Number(e.key) - 1;
       } else if (/^Digit[1-9]$/.test(e.code)) {
         idx = Number(e.code.slice(5)) - 1;
@@ -11704,6 +11787,15 @@
   async function init() {
     restoreWorkbenchState();
     wirePersistenceListeners();
+    if (location.hash === "#wavelens") showLens();
+    if (location.hash === "#wavelens-import") {
+      try {
+        const data = JSON.parse(sessionStorage.getItem("zao-wavelens-transfer"));
+        sessionStorage.removeItem("zao-wavelens-transfer");
+        if (data?.kind === "studio-quantum") showLens({...data, kind:"wl-geometry"});
+      } catch { showLens(); }
+      history.replaceState(null, "", location.pathname + location.search);
+    }
     if (location.hash === "#studio-import") {
       try {
         const message = JSON.parse(sessionStorage.getItem("zao-studio-transfer"));

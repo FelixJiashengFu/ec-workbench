@@ -13,6 +13,17 @@
 
 **[使用说明书 · 六分子实操](docs/USER_MANUAL.md)** · [快速开始](#快速开始) · [实测截图](#实测截图) · [功能与数据流](#功能与数据流) · [安装与平台](#安装与平台) · [排查与自检](#排查与自检) · [文档索引](#文档索引)
 
+## WaveLens 波函数分析
+
+**[打开交互版](https://felixjiashengfu.github.io/zao-workbench/)** · [本机入口](http://127.0.0.1:8765/#wavelens) · [图解、安装和数值验证](docs/WAVELENS.md)
+
+在当前主分支按 **Alt+0**，或从分子工作室把选中的 3D 构象送入 WaveLens。打开丁二烯的 HOMO / LUMO 双窗、检查三重态氧的 α / β 能级，或在水分子电子密度表面查看静电势。
+
+![在 ZAO 主界面打开 WaveLens](docs/screenshots/wavelens-zh.png)
+
+- **浏览器**可直接读取 Cube、Molden、FCHK、WFN/WFX、XYZ 与常规 ORCA / Gaussian 输出。在本标签页计算小分子 RHF/STO-3G，选择等值面、差分、切片、DOS 或电荷表，导出图片与数据。输入文件不上传。
+- **本机 ZAO** 可选安装独立 PySCF 引擎，排队执行 HF 或 DFT 单点。勾选多条结构后可把轨道能隙写回化学空间散点图，或将同一方法的结果作为回归标签送入建模预检。量化分析无需 ZAO 权重。
+
 ## 快速开始
 
 ### 装好服务并打开界面
