@@ -466,7 +466,7 @@ class StudioBrowserTests(unittest.TestCase):
 
     def test_scatter_redraws_only_when_its_pixel_dimensions_change(self):
         plot = self.studio.locator("#plot")
-        expect(plot.locator("circle")).to_have_count(4)
+        expect(plot.locator("[data-index]")).to_have_count(4)
         same_node, resized = plot.evaluate("""async host => {
             const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
             const width = host.clientWidth;
@@ -485,11 +485,11 @@ class StudioBrowserTests(unittest.TestCase):
         self.assertTrue(resized, "A real resize must rescale the chart")
 
     def test_scatter_lasso_replace_shift_union_and_alt_subtract(self):
-        expect(self.studio.locator("#plot circle")).to_have_count(4)
+        expect(self.studio.locator("#plot [data-index]")).to_have_count(4)
 
         def drag_around(index, key=None):
             # Playwright resolves the current mark in top-level mouse coordinates.
-            mark = self.studio.locator(f'#plot circle[data-index="{index}"]')
+            mark = self.studio.locator(f'#plot [data-index="{index}"]')
             expect(mark).to_be_visible()
             box = mark.bounding_box()
             self.assertIsNotNone(box)
@@ -539,3 +539,89 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
         expect(self.studio.locator("#picture .picture-loading")).to_have_count(0)
         expect(self.studio.locator("#picture")).to_have_attribute("aria-busy", "false")
+
+    def test_scatter_plot_aria_semantics_shape_coding_and_keyboard_navigation(self):
+        svg = self.studio.locator("#plot svg")
+        expect(svg).to_have_attribute("role", "group")
+        expect(svg).to_have_attribute("aria-roledescription", "scatter plot")
+        expect(svg).to_have_attribute("aria-describedby", "plot-legend")
+        expect(self.studio.locator("#plot-legend")).to_be_visible()
+
+        # Decorative grid lines and axis labels must be hidden from assistive tech.
+        lines = svg.locator("line")
+        texts = svg.locator("text")
+        self.assertGreater(lines.count(), 0)
+        self.assertGreater(texts.count(), 0)
+        for i in range(lines.count()):
+            expect(lines.nth(i)).to_have_attribute("aria-hidden", "true")
+        for i in range(texts.count()):
+            expect(texts.nth(i)).to_have_attribute("aria-hidden", "true")
+
+        # Legend uses distinct SVG shapes (circle, diamond polygon, square rect) matching the plot.
+        expect(self.studio.locator("#plot-legend svg circle.legend-icon")).to_have_count(1)
+        expect(self.studio.locator("#plot-legend svg polygon.legend-icon.ref")).to_have_count(1)
+        expect(self.studio.locator("#plot-legend svg rect.legend-icon.chosen")).to_have_count(1)
+
+        # Initial plot shapes: Seed (index 0) is Reference -> diamond; Repeat/Near/Ring (1,2,3) -> circles.
+        expect(svg.locator('polygon.plot-point.ref[data-index="0"][data-shape="diamond"]')).to_have_count(1)
+        expect(svg.locator('circle.plot-point[data-index="1"][data-shape="circle"]')).to_have_count(1)
+        expect(svg.locator('circle.plot-point[data-index="2"][data-shape="circle"]')).to_have_count(1)
+        expect(svg.locator('circle.plot-point[data-index="3"][data-shape="circle"]')).to_have_count(1)
+
+        # Roving tabindex: exactly one marker has tabindex="0", others have tabindex="-1".
+        expect(svg.locator('[data-index][tabindex="0"]')).to_have_count(1)
+        expect(svg.locator('[data-index][tabindex="-1"]')).to_have_count(3)
+
+        # Focus the initial roving marker (Seed, index 0, lowest MW=46) and navigate along X-axis order.
+        first = svg.locator('[data-index="0"]')
+        expect(first).to_have_attribute("role", "button")
+        expect(first).to_have_attribute("aria-pressed", "false")
+        expect(first).to_have_attribute("aria-label", re.compile(r"Seed.*Reference"))
+        first.focus()
+
+        # ArrowRight -> index 1 (Repeat, MW=47), ArrowDown -> index 2 (Near, MW=48)
+        self.page.keyboard.press("ArrowRight")
+        expect(svg.locator('[data-index="1"]')).to_be_focused()
+        expect(svg.locator('[data-index="1"]')).to_have_attribute("tabindex", "0")
+        expect(svg.locator('[data-index="0"]')).to_have_attribute("tabindex", "-1")
+
+        self.page.keyboard.press("ArrowDown")
+        expect(svg.locator('[data-index="2"]')).to_be_focused()
+
+        # Enter inspects Near (index 2) and preserves keyboard focus across plot() redraw.
+        self.page.keyboard.press("Enter")
+        expect(self.studio.locator("#name")).to_have_text("Near")
+        expect(svg.locator('[data-index="2"]')).to_be_focused()
+
+        # Space toggles selection on Near -> changes marker to a square <rect> and keeps focus.
+        self.page.keyboard.press("Space")
+        near_selected = svg.locator('rect.plot-point.chosen[data-index="2"][data-shape="square"]')
+        expect(near_selected).to_have_count(1)
+        expect(near_selected).to_be_focused()
+        expect(near_selected).to_have_attribute("aria-pressed", "true")
+        expect(near_selected).to_have_attribute("aria-label", re.compile(r"Near.*Candidate, Selected"))
+        expect(self.rows.filter(has_text="Near").get_by_role("checkbox")).to_be_checked()
+
+        # End jumps to Ring (index 3, MW=49); Home jumps to Seed (index 0, MW=46).
+        self.page.keyboard.press("End")
+        expect(svg.locator('[data-index="3"]')).to_be_focused()
+        self.page.keyboard.press("Home")
+        expect(svg.locator('[data-index="0"]')).to_be_focused()
+
+        # Shift+ArrowRight extends selection across Seed (0) and Repeat (1), preserving focus on Repeat (1).
+        self.page.keyboard.press("Shift+ArrowRight")
+        expect(svg.locator('rect.plot-point.chosen[data-index="1"][data-shape="square"]')).to_be_focused()
+        # Seed (0) is now Reference + Selected -> diamond with .chosen.ref and aria-pressed="true".
+        seed_selected = svg.locator('polygon.plot-point.ref.chosen[data-index="0"][data-shape="diamond"]')
+        expect(seed_selected).to_have_count(1)
+        expect(seed_selected).to_have_attribute("aria-pressed", "true")
+        expect(seed_selected).to_have_attribute("aria-label", re.compile(r"Seed.*Reference, Selected"))
+        # Near (2) remains selected as well (3 total selected).
+        expect(self.studio.locator("#rows input:checked")).to_have_count(3)
+
+        # ArrowLeft / ArrowUp move backward to Seed (0).
+        self.page.keyboard.press("ArrowLeft")
+        expect(svg.locator('[data-index="0"]')).to_be_focused()
+        self.page.keyboard.press("ArrowRight")
+        self.page.keyboard.press("ArrowUp")
+        expect(svg.locator('[data-index="0"]')).to_be_focused()

@@ -335,7 +335,7 @@ class WaveLensStudioTests(BrowserCase):
         wl.locator("#plot-in-studio").click(timeout=60000)
         self.assertEqual(len(self.submitted), 1)
         expect(st.locator("#axis-y")).to_have_value("qm_gap")
-        expect(st.locator("#plot circle")).to_have_count(2)
+        expect(st.locator("#plot [data-index]")).to_have_count(2)
         with self.page.expect_download() as event:
             st.locator("#download").click()
         with event.value.path().open(encoding="utf-8-sig") as stream:

@@ -280,6 +280,11 @@
       if (!dialog.open) return;
       const background = () => getComputedStyle(stage).getPropertyValue("--viewer-bg").trim();
       const viewer = lib.createViewer(stage, { backgroundColor: background() });
+      for (const canvas of stage.querySelectorAll("canvas")) {
+        canvas.setAttribute("aria-hidden", "true");
+        canvas.setAttribute("tabindex", "-1");
+        if (canvas.getAttribute("id") === "undefined") canvas.removeAttribute("id");
+      }
       window.addEventListener("zao-theme-change", () => {
         viewer.setBackgroundColor(background());
         viewer.render();
@@ -297,6 +302,8 @@
         });
       }
       stage.tabIndex = 0;
+      stage.setAttribute("role", "application");
+      stage.setAttribute("aria-roledescription", t("三维分子模型查看器", "3D molecular viewer"));
       const hint = node(body, "div", "sv-note", t(
         "拖动或用方向键旋转，滚轮或 + / − 缩放。点击两个原子测距。相对能量仅在本组内比较。",
         "Drag or use arrow keys to rotate. Scroll or press + / − to zoom. Select two atoms to measure. Compare ΔE within this set only.",

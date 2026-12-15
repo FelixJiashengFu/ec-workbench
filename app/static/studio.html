@@ -48,11 +48,26 @@
           </div>
         </div>
         <div id="plot"></div>
-        <div class="legend">
-          <span><i></i><span data-en="Candidate">候选</span></span>
-          <span><i class="ref"></i><span data-en="Reference">参照</span></span>
-          <span><i class="chosen"></i><span data-en="Selected">已选</span></span>
-          <span data-en="Click to inspect · drag to select · Shift+drag to add · Alt+drag to remove">点选查看 · 拖动框选 · Shift 拖动加选 · Alt 拖动减选</span>
+        <div class="legend" id="plot-legend">
+          <span class="legend-item">
+            <svg class="legend-swatch" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <circle class="legend-icon" cx="8" cy="8" r="5"></circle>
+            </svg>
+            <span data-en="Candidate">候选</span>
+          </span>
+          <span class="legend-item">
+            <svg class="legend-swatch" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <polygon class="legend-icon ref" points="8,2 14,8 8,14 2,8"></polygon>
+            </svg>
+            <span data-en="Reference">参照</span>
+          </span>
+          <span class="legend-item">
+            <svg class="legend-swatch" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <rect class="legend-icon chosen" x="3.5" y="3.5" width="9" height="9" rx="1.2"></rect>
+            </svg>
+            <span data-en="Selected">已选</span>
+          </span>
+          <span data-en="Click or arrows + Enter to inspect · drag or Space / Shift+arrows to select · Shift+drag to add · Alt+drag to remove">点选或方向键 + 回车查看 · 拖动或空格 / Shift + 方向键选择 · Shift 拖动加选 · Alt 拖动减选</span>
         </div>
         <form id="search">
           <input class="field" id="find" aria-label="名称 / SMILES / InChIKey" placeholder="名称 / SMILES / InChIKey" data-ph="Name / SMILES / InChIKey">
