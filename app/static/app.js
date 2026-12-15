@@ -10214,6 +10214,10 @@
       renderTrainResults(res);
     } else if (kind === "predict") {
       renderPredictResults(res);
+      const predCard = $("card-predict");
+      if (predCard && typeof predCard.scrollIntoView === "function") {
+        predCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
     } else if (kind === "scaffold") {
       renderScaffoldResults(res);
     } else if (kind === "search") {
@@ -10227,8 +10231,16 @@
       renderEgmofExtraction(res, res.metrics || null, res.mof_csv_name || null);
     } else if (kind === "egmof_cif") {
       if (res.zip_filename) {
-        $("dl-egmof-cif-zip").href = `/api/download/outputs/${encodeURIComponent(res.zip_filename)}`;
-        $("dl-egmof-cif-zip").classList.remove("hidden");
+        const mofResultsEl = $("egmof-mof-results");
+        if (mofResultsEl) mofResultsEl.classList.remove("hidden");
+        const dlLink = $("dl-egmof-cif-zip");
+        if (dlLink) {
+          dlLink.href = `/api/download/outputs/${encodeURIComponent(res.zip_filename)}`;
+          dlLink.classList.remove("hidden");
+          if (typeof dlLink.scrollIntoView === "function") {
+            dlLink.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+        }
       }
     }
     showToast(t("history.toast_reopened", { panel: kindLabel(kind) }));
@@ -10278,14 +10290,46 @@
     return String(tx(v));
   }
 
-  function formatCompareDelta(baseVal, curVal) {
+  const COMPARE_HIGHER_BETTER = new Set([
+    "r2",
+    "accuracy",
+    "f1_weighted",
+    "最高相似度",
+    "轮廓系数",
+  ]);
+
+  const COMPARE_LOWER_BETTER = new Set([
+    "duration_sec",
+    "耗时",
+    "峰值显存",
+    "rmse",
+    "mae",
+    "loss",
+    "mse",
+  ]);
+
+  function getCompareMetricPolarity(metricKey) {
+    const raw = String(metricKey || "").trim();
+    const lower = raw.toLowerCase();
+    if (COMPARE_HIGHER_BETTER.has(raw) || COMPARE_HIGHER_BETTER.has(lower)) return "higher";
+    if (COMPARE_LOWER_BETTER.has(raw) || COMPARE_LOWER_BETTER.has(lower)) return "lower";
+    return "neutral";
+  }
+
+  function formatCompareDelta(baseVal, curVal, metricKey) {
     const a = parseNumericValue(baseVal);
     const b = parseNumericValue(curVal);
     if (a === null || b === null) return "";
     const diff = b - a;
     if (Math.abs(diff) < 1e-9) return "";
     const sign = diff > 0 ? "+" : "";
-    const cls = diff > 0 ? "pos" : "neg";
+    const polarity = getCompareMetricPolarity(metricKey);
+    let cls = "neutral";
+    if (polarity === "higher") {
+      cls = diff > 0 ? "better" : "worse";
+    } else if (polarity === "lower") {
+      cls = diff < 0 ? "better" : "worse";
+    }
     const text = `${sign}${Number(diff.toFixed(4))}`;
     return `<span class="compare-delta ${cls}">${escapeHtml(text)}</span>`;
   }
@@ -10305,18 +10349,38 @@
     titleEl.textContent = t("history.compare_title", { kind: kindLabel(runs[0].kind) });
 
     const colHeaders = runs
-      .map(
-        (r) => `
+      .map((r, idx) => {
+        const isBaseline = idx === 0;
+        const hasReplay = Boolean(r.replay && typeof r.replay === "object" && Object.keys(r.replay).length);
+        const canViewResult = r.status === "done";
+        const baselineEl = isBaseline
+          ? `<span class="compare-baseline-badge">${escapeHtml(t("history.compare_baseline"))}</span>`
+          : `<button type="button" class="compare-col-btn" data-compare-baseline="${escapeHtml(r.job_id)}">${escapeHtml(t("history.compare_set_baseline"))}</button>`;
+        const viewBtn = canViewResult
+          ? `<button type="button" class="compare-col-btn" data-compare-view-result="${escapeHtml(r.job_id)}">${escapeHtml(t("history.view_results"))}</button>`
+          : "";
+        const loadBtn = hasReplay
+          ? `<button type="button" class="compare-col-btn" data-compare-load-params="${escapeHtml(r.job_id)}">${escapeHtml(t("history.compare_load_params"))}</button>`
+          : "";
+        return `
           <th>
             <div class="compare-col-head">
               <div class="compare-col-head-top">
-                <code>${escapeHtml(r.job_id)}</code>
+                <span class="compare-col-id-wrap">
+                  <code>${escapeHtml(r.job_id)}</code>
+                  ${isBaseline ? baselineEl : ""}
+                </span>
                 <button type="button" class="compare-remove-btn" data-compare-remove="${escapeHtml(r.job_id)}">${escapeHtml(t("history.compare_remove"))}</button>
               </div>
-              <span class="muted-text" style="font-weight:400;font-size:11px;">${escapeHtml(r.finished_text || "")}</span>
+              <span class="muted-text compare-col-time">${escapeHtml(r.finished_text || "")}</span>
+              <div class="compare-col-actions">
+                ${isBaseline ? "" : baselineEl}
+                ${viewBtn}
+                ${loadBtn}
+              </div>
             </div>
-          </th>`
-      )
+          </th>`;
+      })
       .join("");
 
     const buildRows = (sectionTitle, keys, getVal, showDelta = false) => {
@@ -10328,7 +10392,7 @@
         if (diffOnly && !hasDiff) continue;
         const cells = rawVals
           .map((val, idx) => {
-            const deltaHtml = showDelta && idx > 0 ? formatCompareDelta(rawVals[0], val) : "";
+            const deltaHtml = showDelta && idx > 0 ? formatCompareDelta(rawVals[0], val, key) : "";
             return `<td>${escapeHtml(strVals[idx])}${deltaHtml}</td>`;
           })
           .join("");
@@ -10380,6 +10444,39 @@
         renderHistoryCompareDrawer();
       })
     );
+
+    body.querySelectorAll("[data-compare-baseline]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.compareBaseline;
+        const target = state.historySelected.get(id);
+        if (!target) return;
+        const reordered = new Map([[id, target]]);
+        for (const [k, v] of state.historySelected.entries()) {
+          if (k !== id) reordered.set(k, v);
+        }
+        state.historySelected = reordered;
+        renderHistoryCompareDrawer();
+        body.focus();
+      })
+    );
+
+    body.querySelectorAll("[data-compare-view-result]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const rec = state.historySelected.get(btn.dataset.compareViewResult);
+        if (!rec) return;
+        closeHistoryCompareDrawer({ restoreFocus: false });
+        return reopenHistoryResult(rec);
+      })
+    );
+
+    body.querySelectorAll("[data-compare-load-params]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const rec = state.historySelected.get(btn.dataset.compareLoadParams);
+        if (!rec) return;
+        closeHistoryCompareDrawer({ restoreFocus: false });
+        return replayHistoryRecord(rec, { autoRun: false });
+      })
+    );
   }
 
   function openHistoryCompareDrawer() {
@@ -10394,11 +10491,13 @@
     $("btn-history-compare-close")?.focus();
   }
 
-  function closeHistoryCompareDrawer() {
+  function closeHistoryCompareDrawer(opts) {
     const drawer = $("history-compare-drawer");
     if (!drawer || drawer.classList.contains("hidden")) return;
+    const restoreFocus =
+      opts && typeof opts === "object" && "restoreFocus" in opts ? Boolean(opts.restoreFocus) : true;
     drawer.classList.add("hidden");
-    if (historyCompareReturnFocus && document.contains(historyCompareReturnFocus)) {
+    if (restoreFocus && historyCompareReturnFocus && document.contains(historyCompareReturnFocus)) {
       historyCompareReturnFocus.focus();
     }
     historyCompareReturnFocus = null;
