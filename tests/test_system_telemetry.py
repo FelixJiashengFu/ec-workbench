@@ -416,6 +416,68 @@ class SystemTelemetryTests(unittest.TestCase):
             self.assertEqual(models[1]["metrics"], {"f1": 0.91})
             self.assertEqual(stat_counts, {"alpha.joblib": 1, "beta.joblib": 1})
 
+    def test_list_saved_models_omits_training_scaffolds_but_preserves_generic_scaffold_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp)
+            m_with_meta = models_dir / "with_meta.joblib"
+            m_with_meta.write_bytes(b"a" * 1024)
+            os.utime(m_with_meta, (1700000100, 1700000100))
+            (models_dir / "with_meta.meta.json").write_text(
+                json.dumps(
+                    {
+                        "engine": "windows",
+                        "task_type": "regression",
+                        "generic_scaffold_count": 3,
+                        "training_scaffolds": ["C1CCCCC1", "c1ccccc1", "C1CCNCC1"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            m_no_meta = models_dir / "no_meta.joblib"
+            m_no_meta.write_bytes(b"b" * 1024)
+            os.utime(m_no_meta, (1700000200, 1700000200))
+
+            with mock.patch.object(self.server, "MODELS_DIR", models_dir):
+                models = self.server.list_saved_models()
+
+            by_name = {m["name"]: m for m in models}
+            self.assertNotIn("training_scaffolds", by_name["with_meta"])
+            self.assertEqual(by_name["with_meta"]["generic_scaffold_count"], 3)
+            self.assertNotIn("training_scaffolds", by_name["no_meta"])
+            self.assertIsNone(by_name["no_meta"]["generic_scaffold_count"])
+
+    def test_read_model_meta_cached_and_applicability_still_read_training_scaffolds(self):
+        from app.advisor import assess_predict_applicability
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_path = Path(tmp) / "domain_model.meta.json"
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "generic_scaffold_count": 2,
+                        "training_scaffolds": ["S1", "S2"],
+                        "mw_min": 110.0,
+                        "mw_max": 420.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            meta = self.server._read_model_meta_cached(meta_path, meta_path.stat())
+            self.assertEqual(meta.get("training_scaffolds"), ["S1", "S2"])
+            self.assertEqual(meta.get("generic_scaffold_count"), 2)
+
+            applicability = assess_predict_applicability(
+                {"evaluated_rows": 3, "eligible_count": 3},
+                model_meta=meta,
+                query_scaffolds=["S1", "S3", "S4"],
+            )
+            self.assertTrue(applicability["has_domain_meta"])
+            self.assertEqual(applicability["novel_scaffold_molecules"], 2)
+            self.assertEqual(applicability["novel_scaffold_unique"], 2)
+            self.assertIn("novel_scaffolds", applicability["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

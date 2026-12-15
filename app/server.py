@@ -836,7 +836,6 @@ def list_saved_models() -> list[dict[str, Any]]:
                 "mw_max": meta.get("mw_max"),
                 "atom_count_max": meta.get("atom_count_max"),
                 "generic_scaffold_count": meta.get("generic_scaffold_count"),
-                "training_scaffolds": meta.get("training_scaffolds"),
                 "created_at": meta.get(
                     "created_at",
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
