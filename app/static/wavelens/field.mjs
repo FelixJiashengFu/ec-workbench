@@ -31,7 +31,7 @@ export function offset(g, i, j, k) {
     return (i * g.dims[1] + j) * g.dims[2] + k;
 }
 
-export function evaluate(m, key, resolution, report = () => {}) {
+function precomputedGrid(m, key) {
     if (key === "esp" && m.esp) return m.esp;
     if (m.grid) {
         const { axes, origin, dims, channels } = m.grid;
@@ -39,6 +39,12 @@ export function evaluate(m, key, resolution, report = () => {}) {
         check(channel, "Missing grid channel · 缺少网格通道");
         return { axes, origin, dims, values: channel.values, kind: channel.name.startsWith("MO ") ? "mo" : "scalar" };
     }
+    return null;
+}
+
+export function evaluate(m, key, resolution, report = () => {}) {
+    const pre = precomputedGrid(m, key);
+    if (pre) return pre;
     const g = lattice(m.atoms, resolution),
         [nx, ny, nz] = g.dims;
     const fn = evaluator(m, key);
@@ -57,6 +63,96 @@ export function evaluate(m, key, resolution, report = () => {}) {
         }
     }
     return { ...g, values, kind: ["rho", "spin"].includes(key) ? key : "mo" };
+}
+
+function cancelledError() {
+    const err = new Error("Render cancelled · 已取消计算");
+    err.cancelled = true;
+    return err;
+}
+
+export async function evaluateAsync(
+    m,
+    key,
+    resolution,
+    { report = () => {}, cancelled = () => false, yieldTurn = () => new Promise((r) => setTimeout(r, 0)) } = {},
+) {
+    if (cancelled()) throw cancelledError();
+    const pre = precomputedGrid(m, key);
+    if (pre) return pre;
+    const g = lattice(m.atoms, resolution),
+        [nx, ny, nz] = g.dims;
+    const fn = evaluator(m, key);
+    const [ox, oy, oz] = g.origin,
+        step = g.axes[0][0];
+    const values = new Float64Array(nx * ny * nz);
+    let idx = 0;
+    for (let i = 0; i < nx; i++) {
+        if (!(i % 8)) {
+            if (i > 0) await yieldTurn();
+            if (cancelled()) throw cancelledError();
+            report(i / nx);
+        }
+        for (let j = 0; j < ny; j++) {
+            for (let k = 0; k < nz; k++) {
+                const v = fn(ox + i * step, oy + j * step, oz + k * step);
+                check(Number.isFinite(v) && Math.abs(v) <= 1e60, "Numerical overflow · 场数值溢出");
+                values[idx++] = v;
+            }
+        }
+    }
+    if (cancelled()) throw cancelledError();
+    report(1);
+    return { ...g, values, kind: ["rho", "spin"].includes(key) ? key : "mo" };
+}
+
+export class GridCache {
+    constructor({ maxEntries = 12, maxBytes = 128 * 1024 * 1024 } = {}) {
+        this.maxEntries = maxEntries;
+        this.maxBytes = maxBytes;
+        this.map = new Map();
+        this.totalBytes = 0;
+    }
+    get size() {
+        return this.map.size;
+    }
+    has(key) {
+        return this.map.has(key);
+    }
+    get(key) {
+        if (!this.map.has(key)) return undefined;
+        const entry = this.map.get(key);
+        this.map.delete(key);
+        this.map.set(key, entry);
+        return entry.grid;
+    }
+    set(key, moleculeId, grid) {
+        const bytes = grid?.values?.byteLength || 0;
+        if (this.map.has(key)) {
+            this.totalBytes -= this.map.get(key).bytes;
+            this.map.delete(key);
+        }
+        this.map.set(key, { moleculeId, grid, bytes });
+        this.totalBytes += bytes;
+        while ((this.map.size > this.maxEntries || this.totalBytes > this.maxBytes) && this.map.size > 1) {
+            const oldestKey = this.map.keys().next().value;
+            this.totalBytes -= this.map.get(oldestKey).bytes;
+            this.map.delete(oldestKey);
+        }
+        return grid;
+    }
+    deleteMolecule(moleculeId) {
+        for (const [key, entry] of this.map.entries()) {
+            if (entry.moleculeId === moleculeId) {
+                this.totalBytes -= entry.bytes;
+                this.map.delete(key);
+            }
+        }
+    }
+    clear() {
+        this.map.clear();
+        this.totalBytes = 0;
+    }
 }
 
 export function sampler(g) {

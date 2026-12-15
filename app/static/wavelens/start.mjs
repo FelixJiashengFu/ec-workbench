@@ -19,7 +19,7 @@ import {
 } from "./ui.mjs";
 import { frontier, EV, check } from "./model.mjs";
 import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
-import { display, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
+import { display, updateAppearance, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
 import { slice, initSlice } from "./slice.mjs";
 import { dialogs } from "./dialogs.mjs";
 import { calculation } from "./calculate.mjs";
@@ -34,7 +34,12 @@ let worker,
     iso = null,
     rendering = false,
     rerun = false,
+    cancelling = false,
+    activeRenderRpcId = null,
+    isoTimer = null,
+    busyState = null,
     loading = 0;
+const ISO_DEBOUNCE_MS = 120;
 const pending = new Map(),
     items = new Map();
 const entries = () => [...items.values()];
@@ -44,15 +49,67 @@ const multi = () => ["split", "diff", "map"].includes(mode);
 const fieldEl = (suffix) => $(suffix ? "field-b" : "field-a");
 const fieldName = (i) => fieldEl(i).selectedOptions[0]?.textContent || "";
 const nameStem = () => "ZAO-" + title(active()) + "-" + mode + "-" + fieldName(0);
-function rpc(op, payload) {
+function cancelIsoDebounce() {
+    if (isoTimer !== null) {
+        clearTimeout(isoTimer);
+        isoTimer = null;
+    }
+}
+function renderBusy() {
+    const box = $("busy"),
+        text = $("busy-text"),
+        bar = $("busy-progress"),
+        cancelBtn = $("cancel-render");
+    if (!busyState) {
+        box.hidden = true;
+        bar.hidden = true;
+        cancelBtn.hidden = true;
+        return;
+    }
+    box.hidden = false;
+    if (busyState.kind === "loading") {
+        text.textContent = t("正在解析…", "Reading…");
+        bar.hidden = true;
+        cancelBtn.hidden = true;
+        return;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round((busyState.ratio || 0) * 100)));
+    bar.hidden = false;
+    bar.value = pct;
+    cancelBtn.hidden = false;
+    if (busyState.kind === "cancelling") {
+        text.textContent = t("正在取消…", "Cancelling…");
+        cancelBtn.disabled = true;
+    } else {
+        text.textContent = t("计算网格中… ", "Evaluating… ") + pct + "%";
+        cancelBtn.disabled = false;
+    }
+}
+function setBusy(state) {
+    busyState = state;
+    renderBusy();
+}
+function cancelWorkerRender() {
+    if (worker && activeRenderRpcId != null) {
+        worker.postMessage({ op: "cancel", id: activeRenderRpcId });
+    }
+}
+function rpc(op, payload, onProgress) {
     const id = ++seq;
     if (!worker) {
         worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
         worker.onmessage = ({ data }) => {
-            if (data.ratio != null) return;
+            if (data.ratio != null) {
+                pending.get(data.id)?.onProgress?.(data.ratio);
+                return;
+            }
             const ticket = pending.get(data.id);
             pending.delete(data.id);
-            if (data.error) ticket?.reject(new Error(data.error));
+            if (data.cancelled) {
+                const err = new Error("Render cancelled");
+                err.cancelled = true;
+                ticket?.reject(err);
+            } else if (data.error) ticket?.reject(new Error(data.error));
             else ticket?.resolve(data.value);
         };
         worker.onerror = () => {
@@ -63,10 +120,12 @@ function rpc(op, payload) {
             pending.clear();
         };
     }
-    return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+    const promise = new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject, onProgress });
         worker.postMessage({ ...payload, id, op });
     });
+    promise.rpcId = id;
+    return promise;
 }
 
 function available(m) {
@@ -175,8 +234,7 @@ function activate(m, spin = "α", keepMode = false) {
 }
 async function load(blob, name, sample = null, select = true) {
     loading++;
-    $("busy").hidden = false;
-    $("busy").textContent = t("正在解析…", "Reading…");
+    setBusy({ kind: "loading" });
     const key = "m" + ++seq;
     try {
         const info = await rpc("load", { blob, name, key });
@@ -185,7 +243,8 @@ async function load(blob, name, sample = null, select = true) {
         if (select) activate(m);
         return m;
     } finally {
-        if (!--loading && !rendering) $("busy").hidden = true;
+        if (!--loading && !rendering) setBusy(null);
+        else if (!loading && rendering) setBusy({ kind: cancelling ? "cancelling" : "evaluating", ratio: 0 });
     }
 }
 async function openFiles(files) {
@@ -467,6 +526,7 @@ async function render() {
         ticket = turn;
     if (!m) return;
     rendering = true;
+    cancelling = false;
     const req = {
         a: { id: m.id, key: $("field-a").value },
         b: { id: other()?.id, key: $("field-b").value },
@@ -478,7 +538,16 @@ async function render() {
         squared: $("operation").value === "squared",
     };
     try {
-        const output = available(m) ? await rpc("render", req) : { meshes: [[]], summaries: [], grids: [] };
+        let output;
+        if (available(m)) {
+            const call = rpc("render", req, (ratio) => {
+                if (ticket === turn && !cancelling && !loading) setBusy({ kind: "evaluating", ratio });
+            });
+            activeRenderRpcId = call.rpcId;
+            output = await call;
+        } else {
+            output = { meshes: [[]], summaries: [], grids: [] };
+        }
         if (ticket !== turn) return;
         frame = { ...output, req };
         if (frame.iso) {
@@ -488,7 +557,7 @@ async function render() {
         }
         await repaint();
     } catch (e) {
-        if (ticket !== turn) return;
+        if (e?.cancelled || ticket !== turn) return;
         frame = null;
         clearModels();
         $("reads").replaceChildren();
@@ -501,25 +570,44 @@ async function render() {
         $("caption-b").replaceChildren();
     } finally {
         rendering = false;
+        activeRenderRpcId = null;
+        cancelling = false;
         if (rerun) {
             rerun = false;
             render();
         } else {
-            $("busy").hidden = !loading;
+            setBusy(loading ? { kind: "loading" } : null);
             $("snapshot").disabled = !frame;
             $("export").disabled = false;
         }
     }
 }
 function schedule(auto = false) {
+    cancelIsoDebounce();
     if (auto) iso = null;
     turn++;
+    cancelling = false;
+    if (rendering) cancelWorkerRender();
     setControls();
-    $("busy").hidden = false;
-    $("busy").textContent = t("计算网格中…", "Evaluating…");
+    if (!loading) setBusy({ kind: "evaluating", ratio: 0 });
     $("stage-note").hidden = true;
     $("export").disabled = $("snapshot").disabled = true;
     render();
+}
+function cancelRender() {
+    if (!rendering && isoTimer === null) return;
+    cancelIsoDebounce();
+    rerun = false;
+    turn++;
+    if (rendering) {
+        cancelling = true;
+        if (!loading) setBusy({ kind: "cancelling", ratio: busyState?.ratio || 0 });
+        cancelWorkerRender();
+    } else {
+        setBusy(loading ? { kind: "loading" } : null);
+        $("snapshot").disabled = !frame;
+        $("export").disabled = false;
+    }
 }
 
 async function renderFile(type) {
@@ -530,6 +618,7 @@ async function renderFile(type) {
 function setLanguage(lang) {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
     translate();
+    if (busyState) renderBusy();
     if (!active()) return;
     choose(
         $("system"),
@@ -619,10 +708,15 @@ function bind() {
         }
         schedule(true);
     };
+    $("cancel-render").onclick = cancelRender;
     $("iso").oninput = () => {
         iso = Number((10 ** Number($("iso").value)).toPrecision(3));
         $("iso-value").value = iso;
-        schedule();
+        cancelIsoDebounce();
+        isoTimer = setTimeout(() => {
+            isoTimer = null;
+            schedule();
+        }, ISO_DEBOUNCE_MS);
     };
     $("iso-value").onchange = () => {
         iso = +$("iso-value").value;
@@ -631,9 +725,11 @@ function bind() {
     };
     for (const id of ["wire", "style", "map-limit", "opacity"])
         $(id).oninput = () => {
-            if (!(+$("map-limit").value > 0)) return;
+            if (id === "map-limit" && !(+$("map-limit").value > 0)) return;
             $("opacity-value").textContent = $("opacity").value + "%";
-            if (!rendering) repaint();
+            if (!frame || rendering) return;
+            if (id === "style" || id === "map-limit") caption();
+            if (mode !== "slice") updateAppearance({ recolor: id === "map-limit" });
         };
     $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
     const calc = calculation({ active, load, entries });
@@ -676,5 +772,5 @@ sample("butadiene", false)
     })
     .catch((e) => {
         notice(e.message);
-        $("busy").hidden = true;
+        setBusy(null);
     });

@@ -446,15 +446,38 @@ main {
 }
 #busy {
   z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  pointer-events: auto;
 }
 #busy:before {
   display: inline-block;
+  flex-shrink: 0;
   width: 9px;
   height: 9px;
   background: var(--accent);
   border-radius: 50%;
   content: "";
-  margin-right: 8px;
+}
+#busy progress {
+  width: min(26vw, 150px);
+  height: 8px;
+  accent-color: var(--accent);
+}
+#busy button {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: inherit;
+  background: var(--edge);
+  border-color: var(--edge);
+}
+#busy button:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }
 #slice-view {
   display: flex;
