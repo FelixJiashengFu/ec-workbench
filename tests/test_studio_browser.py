@@ -464,22 +464,37 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows.filter(has_text="Caffeine")).to_have_count(1)
         expect(self.rows.filter(has_text="Ibuprofen")).to_have_count(1)
 
+    def test_scatter_redraws_only_when_its_pixel_dimensions_change(self):
+        plot = self.studio.locator("#plot")
+        expect(plot.locator("circle")).to_have_count(4)
+        same_node, resized = plot.evaluate("""async host => {
+            const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+            const width = host.clientWidth;
+            const svg = host.querySelector("svg");
+            // ResizeObserver reports fractional pixels, but plot() rounds to clientWidth.
+            host.style.width = (width + 0.25) + "px";
+            await frame();
+            await frame();
+            const same = svg === host.querySelector("svg");
+            host.style.width = (width - 80) + "px";
+            await frame();
+            await frame();
+            return [same, host.querySelector("svg").viewBox.baseVal.width === width - 80];
+        }""")
+        self.assertTrue(same_node, "A redundant redraw can break pointer capture")
+        self.assertTrue(resized, "A real resize must rescale the chart")
+
     def test_scatter_lasso_replace_shift_union_and_alt_subtract(self):
         expect(self.studio.locator("#plot circle")).to_have_count(4)
-        coords = self.studio.locator("#plot svg").evaluate("""svg => {
-            const box = svg.getBoundingClientRect();
-            const map = {};
-            for (const c of svg.querySelectorAll('circle[data-index]')) {
-                const r = c.getBoundingClientRect();
-                map[c.dataset.index] = {x: r.left + r.width / 2, y: r.top + r.height / 2};
-            }
-            return {box: {left: box.left, top: box.top}, map};
-        }""")
-        frame_box = self.page.locator("#studio-frame").bounding_box()
 
-        def drag_around(pt, key=None):
-            x = frame_box["x"] + pt["x"]
-            y = frame_box["y"] + pt["y"]
+        def drag_around(index, key=None):
+            # Playwright resolves the current mark in top-level mouse coordinates.
+            mark = self.studio.locator(f'#plot circle[data-index="{index}"]')
+            expect(mark).to_be_visible()
+            box = mark.bounding_box()
+            self.assertIsNotNone(box)
+            x = box["x"] + box["width"] / 2
+            y = box["y"] + box["height"] / 2
             if key:
                 self.page.keyboard.down(key)
             self.page.mouse.move(x - 14, y - 14)
@@ -490,17 +505,17 @@ class StudioBrowserTests(unittest.TestCase):
                 self.page.keyboard.up(key)
 
         # Plain drag around Seed (index 0)
-        drag_around(coords["map"]["0"])
+        drag_around(0)
         expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).to_be_checked()
         expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).not_to_be_checked()
 
         # Shift+drag around Ring (index 3) adds Ring without clearing Seed
-        drag_around(coords["map"]["3"], key="Shift")
+        drag_around(3, key="Shift")
         expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).to_be_checked()
         expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
 
         # Alt+drag around Seed (index 0) removes Seed while keeping Ring
-        drag_around(coords["map"]["0"], key="Alt")
+        drag_around(0, key="Alt")
         expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).not_to_be_checked()
         expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
 

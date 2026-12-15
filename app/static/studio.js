@@ -973,7 +973,13 @@
     if (state.smarts) clearSmarts(); else render();
   };
   for (const id of ["axis-x","axis-y"]) $(id).onchange = plot;
-  new ResizeObserver(plot).observe($("plot"));
+  // The initial notification can arrive after plot() has already rendered.
+  // Keep the SVG (and its pointer capture) when its drawing size has not changed.
+  new ResizeObserver(([{ target }]) => {
+    const view = target.querySelector("svg")?.viewBox.baseVal;
+    if (view && view.width === target.clientWidth && view.height === target.clientHeight) return;
+    plot();
+  }).observe($("plot"));
   function rescan(pattern) {
     if (!pattern) {
       if (state.busy) return;
