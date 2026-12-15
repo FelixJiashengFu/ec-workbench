@@ -45,10 +45,15 @@ class FrontendBrowserTests(unittest.TestCase):
         self.preflight_inputs = []
         self.scaffold_inputs = []
         self.search_inputs = []
+        self.predict_inputs = []
+        self.match_inputs = []
         self.inspect_handler = None
         self.parse_csv_handler = None
         self.preflight_handler = None
         self.scaffold_handler = None
+        self.predict_handler = None
+        self.match_handler = None
+        self.system_models = []
         self.presets_response = {}
         self.libraries_response = None
         self.queue = {"running": None, "queued": [], "background": [], "total": 0, "active_total": 0}
@@ -75,7 +80,7 @@ class FrontendBrowserTests(unittest.TestCase):
             return route.fulfill(path=STATIC / path.removeprefix("/static/"))
         if path == "/api/system":
             return route.fulfill(json={"workbench_version": "0.6.0", "windows": {"zao": "0.1.0"},
-                                       "ram": {"avail_gb": 8, "total_gb": 16}})
+                                       "ram": {"avail_gb": 8, "total_gb": 16}, "models": self.system_models})
         if path == "/api/system/telemetry":
             return route.fulfill(json={"windows": {"zao": "0.1.0"}, "ram": {"avail_gb": 8, "total_gb": 16}})
         if path == "/api/presets":
@@ -137,6 +142,20 @@ class FrontendBrowserTests(unittest.TestCase):
                 self.held_molecule_page = (route, response)
                 return
             return route.fulfill(json=response)
+        if path.endswith("/match") and path.startswith("/api/libraries/"):
+            stem = path.split("/")[-2]
+            payload = route.request.post_data_json
+            self.match_inputs.append((stem, payload))
+            if self.match_handler:
+                return self.match_handler(route, stem, payload)
+            smiles = (payload or {}).get("smiles") or []
+            return route.fulfill(json={"matched": len(smiles), "total": len(smiles), "unmatched": 0})
+        if path == "/api/predict":
+            payload = route.request.post_data_json
+            self.predict_inputs.append(payload)
+            if self.predict_handler:
+                return self.predict_handler(route, payload)
+            return route.fulfill(status=409, json={"detail": "Predict submission recorded by test"})
         if path == "/api/search":
             self.search_inputs.append(route.request.post_data_json)
             return route.fulfill(status=409, json={"detail": "Search submission recorded by test"})
@@ -1647,6 +1666,231 @@ class FrontendBrowserTests(unittest.TestCase):
         # Switch to Chinese and verify localized status updates too
         page.locator("#btn-lang-toggle").click()
         expect(page.locator("#session-save-text")).to_contain_text("结果快照存储不可用")
+
+    def test_search_single_query_double_click_guards_inspect_and_releases_on_invalid(self):
+        held = []
+
+        def hold_inspect(route, payload):
+            held.append((route, payload))
+
+        self.inspect_handler = hold_inspect
+        self.page.locator("#tab-btn-search").click()
+        expect(self.page.locator("#search-library")).to_have_value("first")
+        self.page.locator("#search-mode-new").click()
+        self.page.locator("#search-query-smiles").fill("INVALID_SMI")
+
+        btn = self.page.locator("#btn-run-search")
+        btn.click()
+        expect(btn).to_be_disabled()
+        expect(btn).to_have_attribute("aria-busy", "true")
+        expect(btn).to_contain_text("Checking")
+        # Attempt a second programmatic click while inspect is still in flight
+        self.page.evaluate("document.getElementById('btn-run-search').click()")
+        self.assertEqual(len(held), 1)
+        self.assertEqual(len(self.inspect_inputs), 1)
+
+        # Resolve inspect as ineligible -> button re-enables and no /api/search call is made
+        route, _ = held.pop()
+        route.fulfill(json={
+            "inspected": 1,
+            "total_received": 1,
+            "items": [{"smiles": "INVALID_SMI", "canonical_smiles": None, "eligible": False, "reason": "invalid_smiles"}],
+        })
+        expect(btn).to_be_enabled()
+        expect(btn).not_to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.search_inputs, [])
+
+    def test_predict_double_click_guards_preflight_and_blocks_on_null(self):
+        self.system_models = [{"name": "solubility_v1", "task_type": "regression", "size_kb": 12}]
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#pred-model-select")).to_have_value("solubility_v1")
+
+        held = []
+
+        def hold_preflight(route, payload):
+            held.append((route, payload))
+
+        self.preflight_handler = hold_preflight
+        # Set value directly to avoid waiting for the 450ms debounce before clicking Run
+        self.page.evaluate("document.getElementById('pred-smiles-input').value = 'CCO'")
+
+        btn = self.page.locator("#btn-run-predict")
+        btn.click()
+        expect(btn).to_be_disabled()
+        expect(btn).to_have_attribute("aria-busy", "true")
+        expect(btn).to_contain_text("Checking")
+        self.page.evaluate("document.getElementById('btn-run-predict').click()")
+        self.assertEqual(len(held), 1)
+        self.assertEqual(len(self.preflight_inputs), 1)
+
+        # Fail preflight (runPredictPreflight returns null) -> must block submission and release busy
+        route, _ = held.pop()
+        route.fulfill(status=500, json={"detail": "Preflight service unavailable"})
+        expect(btn).to_be_enabled()
+        expect(btn).not_to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.predict_inputs, [])
+        expect(self.page.locator("#global-toast")).to_contain_text("Preflight service unavailable")
+
+    def test_library_match_shows_checking_error_and_switches_language(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "y"],
+            "smiles_col": "smiles",
+            "target_candidates": ["y"],
+            "row_count": 2,
+            "rows": [{"smiles": "CCO", "y": "1.0"}, {"smiles": "CCC", "y": "2.0"}],
+        })
+        self.preflight_handler = lambda route, payload: route.fulfill(json={
+            "evaluated_rows": len(payload["smiles"]),
+            "eligible_count": len(payload["smiles"]),
+            "ineligible_count": 0,
+            "items": [],
+        })
+        held_matches = []
+
+        def hold_match(route, stem, payload):
+            held_matches.append((route, stem, payload))
+
+        self.match_handler = hold_match
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-select option[value='first']")).to_have_count(1)
+
+        self.page.locator("#train-file-input").set_input_files(
+            {"name": "train.csv", "mimeType": "text/csv", "buffer": b"smiles,y\nCCO,1.0\nCCC,2.0\n"}
+        )
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("2")
+        self.page.locator("#tr-library-select").select_option("first")
+
+        tr_status = self.page.locator("#tr-library-match-status")
+        expect(tr_status).to_have_class(re.compile(r"\bis-checking\b"))
+        expect(tr_status).to_contain_text("Checking saved embedding library matches")
+
+        # Switch language while checking -> label updates immediately without resetting
+        self.page.locator("#btn-lang-toggle").click()
+        expect(tr_status).to_contain_text("正在匹配已保存的表征库")
+        self.page.locator("#btn-lang-toggle").click()
+        expect(tr_status).to_contain_text("Checking saved embedding library matches")
+
+        # Fail Train match request -> visible error class & message (not generic hint)
+        route, _, _ = held_matches.pop(0)
+        route.fulfill(status=500, json={"detail": "Disk read error"})
+        expect(tr_status).to_have_class(re.compile(r"\bis-error\b"))
+        expect(tr_status).to_contain_text("Library match check failed: Disk read error")
+
+        # Test Predict match checking + failure + language switch
+        self.page.evaluate("document.getElementById('pred-smiles-input').value = 'CCO'")
+        self.page.locator("#pred-library-select").select_option("second")
+        pred_status = self.page.locator("#pred-library-match-status")
+        expect(pred_status).to_have_class(re.compile(r"\bis-checking\b"))
+        expect(pred_status).to_contain_text("Checking saved embedding library matches")
+
+        route, _, _ = held_matches.pop(0)
+        route.fulfill(status=503, json={"detail": "Library corrupt"})
+        expect(pred_status).to_have_class(re.compile(r"\bis-error\b"))
+        expect(pred_status).to_contain_text("Library match check failed: Library corrupt")
+
+        self.page.locator("#btn-lang-toggle").click()
+        expect(tr_status).to_contain_text("表征库匹配检查失败：Disk read error")
+        expect(pred_status).to_contain_text("表征库匹配检查失败：Library corrupt")
+
+    def test_reload_restores_reuse_libraries_and_runs_advisor_preflights(self):
+        self.system_models = [{"name": "solubility_v1", "task_type": "regression", "size_kb": 12}]
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "solubility"],
+            "smiles_col": "smiles",
+            "target_candidates": ["solubility"],
+            "row_count": 3,
+            "rows": [
+                {"smiles": "CCO", "solubility": "-0.7"},
+                {"smiles": "c1ccccc1", "solubility": "-2.1"},
+                {"smiles": "CC(=O)O", "solubility": "0.1"},
+            ],
+        })
+        self.preflight_handler = lambda route, payload: route.fulfill(json={
+            "evaluated_rows": len(payload["smiles"]),
+            "eligible_count": len(payload["smiles"]),
+            "ineligible_count": 0,
+            "generic_scaffolds": 2,
+            "murcko_scaffolds": 2,
+            "items": [],
+        })
+
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # Populate Train dataset + Train/Predict reuse libraries + Predict & Scaffold SMILES
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-select option[value='second']")).to_have_count(1)
+        self.page.locator("#train-file-input").set_input_files(
+            {"name": "esol.csv", "mimeType": "text/csv", "buffer": b"smiles,solubility\nCCO,-0.7\nc1ccccc1,-2.1\nCC(=O)O,0.1\n"}
+        )
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("3")
+        self.page.locator("#tr-library-select").select_option("second")
+        self.page.locator("#pred-library-select").select_option("first")
+        self.page.locator("#pred-smiles-input").fill("MolP,CCO\nMolQ,CCC")
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("MolS1,CCO\nMolS2,c1ccccc1")
+        # Flush debounced draft save before reloading
+        self.page.wait_for_timeout(350)
+
+        self.preflight_inputs.clear()
+        self.match_inputs.clear()
+
+        # Reload page
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # Wait for restored libraries and automatic preflights + matches
+        expect(self.page.locator("#tr-library-select")).to_have_value("second")
+        expect(self.page.locator("#pred-library-select")).to_have_value("first")
+        expect(self.page.locator("#scaffold-rec-card")).to_be_visible()
+
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-match-status")).to_have_class(re.compile(r"\bis-matched\b"))
+        expect(self.page.locator("#pred-library-match-status")).to_have_class(re.compile(r"\bis-matched\b"))
+        expect(self.page.locator("#train-rec-card")).to_be_visible()
+        # Verify preflights were triggered for Train, Predict, and Scaffold inputs on reload
+        self.assertGreaterEqual(len(self.preflight_inputs), 3)
+        matched_stems = {stem for stem, _ in self.match_inputs}
+        self.assertIn("second", matched_stems)
+        self.assertIn("first", matched_stems)
+
+    def test_reset_session_drafts_requires_confirmation_clears_state_and_preserves_jobs(self):
+        self.queue = {
+            "running": {"job_id": "fifo", "kind": "encode", "status": "running"},
+            "queued": [],
+            "background": [],
+            "total": 1,
+            "active_total": 1,
+        }
+        self.page.locator("#encode-smiles-input").fill("MolA,CCO")
+        self.page.wait_for_timeout(350)
+        self.assertIsNotNone(self.page.evaluate("localStorage.getItem('zao-workbench-state')"))
+
+        # Dismiss confirmation -> draft must stay intact
+        self.page.once("dialog", lambda dialog: dialog.dismiss())
+        self.page.locator("#btn-reset-session").click()
+        expect(self.page.locator("#encode-smiles-input")).to_have_value("MolA,CCO")
+        self.assertIsNotNone(self.page.evaluate("localStorage.getItem('zao-workbench-state')"))
+
+        # Accept confirmation -> clears localStorage, IndexedDB, drafts, updates status, preserves server jobs
+        before_paths = list(self.requested_paths)
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        self.page.locator("#btn-reset-session").click()
+
+        expect(self.page.locator("#encode-smiles-input")).to_have_value("")
+        expect(self.page.locator("#session-save-text")).to_contain_text("Session drafts and snapshots cleared")
+        self.assertIsNone(self.page.evaluate("localStorage.getItem('zao-workbench-state')"))
+
+        # Language switch updates the reset status text cleanly
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#session-save-text")).to_contain_text("会话草稿与快照已重置")
+        expect(self.page.locator("#btn-reset-session")).to_have_text("重置会话草稿")
+
+        # Verify no cancel or delete job API calls were triggered
+        new_paths = self.requested_paths[len(before_paths):]
+        self.assertFalse(any("cancel" in p or "/api/history/" in p for p in new_paths))
 
 
 if __name__ == "__main__":
