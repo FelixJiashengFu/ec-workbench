@@ -6584,8 +6584,6 @@
     showToast(t("decimer.appended", { n: additions.length }));
   }
 
-  window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed });
-
   // Isolate large editors in a lazy, same-origin page, keeping the current
   // training state and active jobs alive. Molecules never go into URLs.
   const studio = $("studio-shell");
@@ -6618,6 +6616,18 @@
     if (!studioParked) return;
     studioParked = false;
     syncLens();
+    studio.showModal();
+  }
+  function openStudio(target, molecules) {
+    if (!studioPanels.includes(target) || !Array.isArray(molecules)) return;
+    if (molecules.length > 200) return showToast(t("studio.limit"), "error");
+    if (studioParked) {
+      studioParked = false;
+      syncLens();
+    }
+    studioSource = { target, molecules };
+    const params = new URLSearchParams({ lang: document.documentElement.dataset.lang, theme: document.documentElement.dataset.theme });
+    studioFrame.src = "/static/studio.html?" + params;
     studio.showModal();
   }
   window.addEventListener("zao-tab-change", ({detail}) => {
@@ -6673,13 +6683,11 @@
     $("btn-studio-" + target).addEventListener("click", () => {
       if (studioParked) return resumeStudio();
       const { names, smiles } = parseSmilesLines($(target + "-smiles-input").value);
-      if (smiles.length > 200) return showToast(t("studio.limit"), "error");
-      studioSource = { target, molecules: smiles.map((value, i) => ({ name: names[i], smiles: value })) };
-      const params = new URLSearchParams({lang: document.documentElement.dataset.lang, theme: document.documentElement.dataset.theme});
-      studioFrame.src = "/static/studio.html?" + params;
-      studio.showModal();
+      openStudio(target, smiles.map((value, i) => ({ name: names[i], smiles: value })));
     });
   });
+
+  window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed, openStudio });
   studio.addEventListener("close", () => {
     if (studioParked || studio.open) return;
     studioSource = null;

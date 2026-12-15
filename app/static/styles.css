@@ -2604,12 +2604,42 @@ math {
 #decimer-dialog p { margin: 8px 0 16px; }
 #decimer-status:not(:empty) { font-weight: 600; margin-bottom: 10px; }
 
-#decimer-file {
-  width: 100%;
+.decimer-dropzone {
   padding: 14px;
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
   border: 1px dashed var(--control-border);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.decimer-dropzone.is-dragover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.decimer-dropzone .field-label {
+  display: block;
+  margin-bottom: 8px;
+}
+
+#decimer-dialog .decimer-drop-hint {
+  margin: 8px 0 0;
+  font-size: var(--text-sm);
+}
+
+#decimer-dialog .decimer-picked {
+  margin: 8px 0 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--accent);
+}
+
+#decimer-file {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
 }
 
 #decimer-file::file-selector-button {
@@ -2620,6 +2650,47 @@ math {
   padding: 6px 14px;
   margin-right: 12px;
   cursor: pointer;
+}
+
+.decimer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+
+.decimer-toolbar-group,
+.decimer-footer-primary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.decimer-btn-high {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.decimer-btn-flagged[aria-pressed="true"] {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+#decimer-dialog .decimer-filter-empty {
+  padding: 14px 12px;
+  margin: 0 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-default);
+  text-align: center;
 }
 
 .decimer-consent { align-items: flex-start; }

@@ -1,15 +1,26 @@
 // One dialog for all SMILES panels. Upload only on an explicit click. Edits
 // and previews always use Workbench's local RDKit service.
 window.ZAO_DECIMER = {
-  init({ apiJson, createLatestRunner, t, tx, append }) {
+  init({ apiJson, createLatestRunner, t, tx, append, openStudio }) {
     const $ = (part) => document.getElementById("decimer-" + part);
     const dialog = $("dialog");
+    const dropzone = $("dropzone");
     const file = $("file");
+    const pickedInfo = $("picked");
     const consent = $("consent");
     const start = $("start");
+    const studioBtn = $("studio");
+    const toolbar = $("toolbar");
+    const filterFlaggedBtn = $("filter-flagged");
+    const filterEmpty = $("filter-empty");
     const runner = createLatestRunner("decimer");
     const panelKeys = { encode: "history.kind_encode", pred: "history.kind_predict", scaffold: "history.kind_scaffold" };
+    const supportedMimes = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"]);
     let target, config, timer;
+    let activeFile = null;
+    let activeFilePasted = false;
+    let uploading = false;
+    let flaggedOnly = false;
     let rows = [];
 
     function status(message, error = false) {
@@ -17,18 +28,95 @@ window.ZAO_DECIMER = {
       $("status").classList.toggle("error", error);
     }
 
+    function formatBytes(bytes) {
+      if (bytes >= 1048576) return (bytes / 1048576).toFixed(2) + " MiB";
+      if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KiB";
+      return `${bytes} B`;
+    }
+
+    function isSupportedFile(picked) {
+      if (!picked || !picked.size || (config && picked.size > config.max_bytes)) return false;
+      const mime = (picked.type || "").split(";", 1)[0].trim().toLowerCase();
+      const hasValidExt = typeof picked.name === "string" && /\.(pdf|png|jpe?g|webp|heic)$/i.test(picked.name);
+      return hasValidExt || supportedMimes.has(mime);
+    }
+
+    function updatePickedLabel() {
+      if (!activeFile) {
+        pickedInfo.textContent = "";
+        pickedInfo.classList.add("hidden");
+        return;
+      }
+      const size = formatBytes(activeFile.size);
+      pickedInfo.textContent = !activeFilePasted && activeFile.name
+        ? t("decimer.picked_file", { name: activeFile.name, size })
+        : t("decimer.pasted_file", { size });
+      pickedInfo.classList.remove("hidden");
+    }
+
+    function setActiveFile(picked, { pasted = false } = {}) {
+      if (!config?.available || file.disabled) {
+        file.value = "";
+        return false;
+      }
+      if (!picked) {
+        activeFile = null;
+        activeFilePasted = false;
+        updatePickedLabel();
+        status("");
+        consent.checked = false;
+        consent.disabled = true;
+        start.disabled = true;
+        return false;
+      }
+      if (!isSupportedFile(picked)) {
+        activeFile = null;
+        activeFilePasted = false;
+        updatePickedLabel();
+        status(t("decimer.bad_file"), true);
+        consent.checked = false;
+        consent.disabled = true;
+        start.disabled = true;
+        return false;
+      }
+      activeFile = picked;
+      activeFilePasted = pasted;
+      updatePickedLabel();
+      status("");
+      consent.checked = false;
+      consent.disabled = false;
+      start.disabled = true;
+      return true;
+    }
+
+    function confirmDiscard() {
+      if (uploading) return window.confirm(t("decimer.confirm_abort_upload"));
+      if (rows.length > 0) return window.confirm(t("decimer.confirm_discard_rows", { n: rows.length }));
+      return true;
+    }
+
     function reset() {
       runner.abort();
       clearTimeout(timer);
+      uploading = false;
+      flaggedOnly = false;
+      activeFile = null;
+      activeFilePasted = false;
       rows = [];
       file.value = "";
       file.disabled = !config?.available;
+      dropzone.classList.remove("is-dragover");
+      updatePickedLabel();
       consent.checked = false;
       consent.disabled = true;
       start.disabled = true;
       start.classList.remove("hidden");
       $("cancel").classList.add("hidden");
       $("apply").disabled = true;
+      studioBtn.disabled = true;
+      toolbar.classList.add("hidden");
+      filterFlaggedBtn.setAttribute("aria-pressed", "false");
+      filterEmpty.classList.add("hidden");
       $("results").replaceChildren();
       $("warnings").textContent = "";
       $("retry").classList.add("hidden");
@@ -73,37 +161,79 @@ window.ZAO_DECIMER = {
     Object.keys(panelKeys).forEach((panel) => {
       document.getElementById("btn-decimer-" + panel).addEventListener("click", () => open(panel));
     });
-    $("close").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("cancel", (e) => {
+      if (!confirmDiscard()) e.preventDefault();
+    });
+    $("close").addEventListener("click", () => {
+      if (confirmDiscard()) dialog.close();
+    });
     dialog.addEventListener("close", () => {
       if (dialog.open) return;
       config = null;
       reset();
     });
     $("reset").addEventListener("click", () => {
+      if (!confirmDiscard()) return;
       reset();
       file.focus();
     });
 
     file.addEventListener("change", () => {
-      if (!config?.available || file.disabled) {
-        file.value = "";
-        return;
-      }
-      const picked = file.files[0];
-      const invalid = picked && (!picked.size || picked.size > config.max_bytes ||
-        !/\.(pdf|png|jpe?g|webp|heic)$/i.test(picked.name));
-      status(invalid ? t("decimer.bad_file") : "", invalid);
-      consent.checked = false;
-      consent.disabled = !picked || invalid;
-      start.disabled = true;
+      setActiveFile(file.files[0] || null, { pasted: false });
     });
-    consent.addEventListener("change", () => { start.disabled = !consent.checked; });
+
+    dropzone.addEventListener("dragenter", (e) => {
+      if (!config?.available || file.disabled) return;
+      e.preventDefault();
+      dropzone.classList.add("is-dragover");
+    });
+    dropzone.addEventListener("dragover", (e) => {
+      if (!config?.available || file.disabled) return;
+      e.preventDefault();
+      dropzone.classList.add("is-dragover");
+    });
+    dropzone.addEventListener("dragleave", (e) => {
+      if (!dropzone.contains(e.relatedTarget)) dropzone.classList.remove("is-dragover");
+    });
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("is-dragover");
+      if (!config?.available || file.disabled || $("upload").classList.contains("hidden")) return;
+      const dropped = e.dataTransfer?.files?.[0];
+      if (!dropped) return;
+      file.value = "";
+      if (setActiveFile(dropped, { pasted: false })) consent.focus();
+    });
+
+    document.addEventListener("paste", (e) => {
+      if (!dialog.open || !config?.available || file.disabled || $("upload").classList.contains("hidden")) return;
+      const dt = e.clipboardData;
+      if (!dt) return;
+      let pasted = dt.files?.[0] || null;
+      if (!pasted && dt.items) {
+        for (const item of dt.items) {
+          if (item.kind === "file") {
+            const candidate = item.getAsFile();
+            if (candidate) {
+              pasted = candidate;
+              break;
+            }
+          }
+        }
+      }
+      if (!pasted) return;
+      e.preventDefault();
+      file.value = "";
+      if (setActiveFile(pasted, { pasted: true })) consent.focus();
+    });
+
+    consent.addEventListener("change", () => { start.disabled = !consent.checked || !activeFile; });
 
     async function recognize({ signal, isCurrent }) {
       const response = await fetch("/api/decimer/recognize", {
         method: "POST",
         headers: { "Content-Type": "application/octet-stream", "X-ZAO-DECIMER-Consent": config.endpoint },
-        body: file.files[0],
+        body: activeFile,
         signal,
       });
       if (!response.ok) {
@@ -140,9 +270,10 @@ window.ZAO_DECIMER = {
     }
 
     function endUpload() {
+      uploading = false;
       file.disabled = false;
-      consent.disabled = false;
-      consent.checked = false;
+      consent.disabled = !activeFile;
+      start.disabled = !consent.checked || !activeFile;
       start.classList.remove("hidden");
       $("cancel").classList.add("hidden");
     }
@@ -151,10 +282,11 @@ window.ZAO_DECIMER = {
       runner.abort();
       endUpload();
       status(t("common.cancelled"));
-      consent.focus();
+      start.disabled ? consent.focus() : start.focus();
     });
     start.addEventListener("click", async () => {
-      if (!consent.checked || consent.disabled || !file.files[0]) return;
+      if (!consent.checked || consent.disabled || !activeFile) return;
+      uploading = true;
       start.disabled = true;
       start.classList.add("hidden");
       file.disabled = consent.disabled = true;
@@ -163,23 +295,90 @@ window.ZAO_DECIMER = {
       status(t("decimer.upload"));
       try {
         const outcome = await runner.run(recognize);
+        uploading = false;
         if (!outcome.stale) review(outcome.result);
       } catch (err) {
         endUpload();
         status(tx(err.message), true);
-        consent.focus();
+        start.disabled ? consent.focus() : start.focus();
       }
     });
 
+    function isSelectable(row) {
+      return !row.box.disabled && row.checkedValue === row.input.value;
+    }
+
+    function isHighConfidence(row) {
+      return isSelectable(row) &&
+        Number.isFinite(row.result.confidence) &&
+        row.result.confidence >= 0.8 &&
+        row.result.is_structure !== false;
+    }
+
+    function isFlagged(row) {
+      return (Number.isFinite(row.result.confidence) && row.result.confidence < 0.8) ||
+        row.result.is_structure === false ||
+        !row.result.valid ||
+        Boolean(row.result.incomplete) ||
+        row.localStatus === "warning" ||
+        row.localStatus === "error";
+    }
+
     function selected() {
-      return rows.filter((row) => row.box.checked && !row.box.disabled && row.checkedValue === row.input.value);
+      return rows.filter((row) => row.box.checked && isSelectable(row));
+    }
+
+    function updateToolbar() {
+      const flaggedCount = rows.filter(isFlagged).length;
+      filterFlaggedBtn.textContent = t("decimer.flagged_only", { n: flaggedCount });
+      filterFlaggedBtn.setAttribute("aria-pressed", String(flaggedOnly));
+      let visibleCount = 0;
+      for (const row of rows) {
+        const hide = flaggedOnly && !isFlagged(row);
+        row.el.classList.toggle("hidden", hide);
+        if (!hide) visibleCount += 1;
+      }
+      filterEmpty.classList.toggle("hidden", !flaggedOnly || visibleCount > 0);
+      $("select-valid").disabled = !rows.some(isSelectable);
+      $("select-high").disabled = !rows.some(isHighConfidence);
+      $("clear-selection").disabled = !rows.some((row) => row.box.checked);
     }
 
     function updateApply() {
       const n = selected().length;
       $("apply").disabled = !n;
       $("apply").textContent = t("decimer.apply", { n, panel: t(panelKeys[target]) });
+      studioBtn.disabled = !n || !openStudio;
+      updateToolbar();
     }
+
+    $("select-valid").addEventListener("click", () => {
+      for (const row of rows) {
+        if (isSelectable(row)) {
+          row.box.checked = true;
+          row.autoCheckOnValid = false;
+        }
+      }
+      updateApply();
+    });
+    $("select-high").addEventListener("click", () => {
+      for (const row of rows) {
+        row.box.checked = isHighConfidence(row);
+        row.autoCheckOnValid = false;
+      }
+      updateApply();
+    });
+    $("clear-selection").addEventListener("click", () => {
+      for (const row of rows) {
+        row.box.checked = false;
+        row.autoCheckOnValid = false;
+      }
+      updateApply();
+    });
+    filterFlaggedBtn.addEventListener("click", () => {
+      flaggedOnly = !flaggedOnly;
+      updateToolbar();
+    });
 
     function picture(container, src, label, className) {
       container.disabled = !src;
@@ -230,12 +429,26 @@ window.ZAO_DECIMER = {
       el.querySelector(".decimer-flags").textContent = flags.join(" · ");
       input.setAttribute("aria-label", label + " · SMILES");
       input.value = result.smiles.replace(/[\r\n]/g, " ");
-      const row = { name, box, input, check, preview, result };
+      const row = {
+        el,
+        name,
+        box,
+        input,
+        check,
+        preview,
+        result,
+        checkedValue: null,
+        localStatus: "pending",
+        autoCheckOnValid: false,
+      };
       input.addEventListener("input", () => {
+        row.autoCheckOnValid = true;
         box.checked = false;
         box.disabled = true;
         row.checkedValue = null;
+        row.localStatus = "pending";
         check.textContent = t("decimer.local");
+        check.className = "decimer-check";
         preview.disabled = true;
         preview.replaceChildren();
         updateApply();
@@ -243,7 +456,10 @@ window.ZAO_DECIMER = {
         clearTimeout(timer);
         timer = setTimeout(validate, 300);
       });
-      box.addEventListener("change", updateApply);
+      box.addEventListener("change", () => {
+        row.autoCheckOnValid = false;
+        updateApply();
+      });
       $("results").append(el);
       return row;
     }
@@ -254,15 +470,22 @@ window.ZAO_DECIMER = {
         const value = row.input.value;
         if (row.checkedValue === value) return false;
         if (!value || value.length > 2048 || /[\s,\x00-\x1f\x7f]/.test(value)) {
+          row.localStatus = "error";
+          row.box.disabled = true;
+          row.box.checked = false;
           row.check.textContent = t("decimer.invalid");
           row.check.className = "decimer-check error";
           return false;
         }
+        row.localStatus = "pending";
         row.check.textContent = t("decimer.local");
         row.check.className = "decimer-check";
         return true;
       });
-      if (!pending.length) return;
+      if (!pending.length) {
+        updateApply();
+        return;
+      }
       const smiles = pending.map((row) => row.input.value);
       try {
         const outcome = await runner.run(({ signal }) => apiJson("/api/inspect", {
@@ -281,19 +504,32 @@ window.ZAO_DECIMER = {
           row.checkedValue = smiles[i];
           row.box.disabled = !valid || incomplete;
           if (row.box.disabled) {
+            row.localStatus = "error";
+            row.box.checked = false;
             row.check.className = "decimer-check error";
             row.check.textContent = incomplete ? t("decimer.incomplete") : t("encode.invalid_smiles");
           } else {
-            row.check.className = "decimer-check " + (item.eligible ? "eligible" : "warning");
+            row.localStatus = item.eligible ? "eligible" : "warning";
+            row.check.className = "decimer-check " + row.localStatus;
             row.check.textContent = item.eligible ? t("decimer.eligible") : t("decimer.ineligible", { reason: tx(item.reason) });
+            if (row.autoCheckOnValid) {
+              row.box.checked = true;
+              row.autoCheckOnValid = false;
+            }
           }
           // Display only the local drawing, in a non-interactive image context.
           const svg = item.svg ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(item.svg) : null;
           picture(row.preview, svg, row.name + " · RDKit", "drawing");
         });
+        updateApply();
       } catch (err) {
-        for (const row of pending) row.check.textContent = t("decimer.check_failed", { msg: tx(err.message) });
+        for (const row of pending) {
+          row.localStatus = "error";
+          row.check.className = "decimer-check error";
+          row.check.textContent = t("decimer.check_failed", { msg: tx(err.message) });
+        }
         $("retry").classList.remove("hidden");
+        updateApply();
       }
     }
 
@@ -304,6 +540,8 @@ window.ZAO_DECIMER = {
       if (job.truncated) warnings.unshift(t("decimer.truncated", { n: job.structures_dropped }));
       $("warnings").textContent = warnings.join("\n");
       $("hint").classList.toggle("hidden", !count);
+      toolbar.classList.toggle("hidden", !count);
+      flaggedOnly = false;
       rows = job.results.map(makeRow);
       $("upload").classList.add("hidden");
       $("review").classList.remove("hidden");
@@ -315,11 +553,19 @@ window.ZAO_DECIMER = {
     }
 
     $("retry").addEventListener("click", validate);
+    studioBtn.addEventListener("click", () => {
+      const molecules = selected().map((row) => ({ name: row.name, smiles: row.checkedValue }));
+      if (!molecules.length || !openStudio) return;
+      const currentTarget = target;
+      dialog.close();
+      openStudio(currentTarget, molecules);
+    });
     $("apply").addEventListener("click", () => {
       const molecules = selected().map((row) => ({ name: row.name, smiles: row.checkedValue }));
       if (!molecules.length) return;
+      const currentTarget = target;
       dialog.close();
-      append(target, molecules);
+      append(currentTarget, molecules);
     });
   },
 };
