@@ -723,12 +723,24 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator("#train-dataset-status").text_content(), initial_train)
 
         self.page.evaluate("window.__testAlertLog.length = 0")
+        # aria-disabled needs a forced click. Force skips Playwright's usual
+        # stability and hit tests, so first wait out focus scrolling and layout
+        # changes from the keyboard-triggered alert.
+        train_btn.scroll_into_view_if_needed()
+        self.page.wait_for_function("""() => {
+          const button = document.getElementById("btn-scaffold-to-train");
+          const box = button.getBoundingClientRect();
+          const target = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+          return target && button.contains(target);
+        }""")
         train_btn.click(force=True)
         expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
         self.assertEqual(
             self.page.evaluate("window.__testAlertLog.slice()"),
             ["No target values in the selected subset; map a target column when importing CSV"],
         )
+        self.assertFalse(any(p.get("y") is not None for p in self.preflight_payloads))
+        self.assertEqual(self.page.locator("#train-dataset-status").text_content(), initial_train)
 
         # Toggling a checkbox announces updated count without moving focus
         cb = self.page.locator("#scaffold-result-tbody .scaffold-row-check").nth(0)
