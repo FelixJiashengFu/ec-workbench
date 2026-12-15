@@ -47,6 +47,12 @@
       </div>
 
       <div class="topbar-right">
+        <div class="studio-parked-pill capsule hidden" id="studio-parked-pill" role="status" aria-live="polite">
+          <span class="q-dot" aria-hidden="true"></span>
+          <span class="studio-parked-label" data-i18n="studio.parked_label">工作室已暂停</span>
+          <button type="button" class="btn btn-primary btn-xs" id="btn-studio-parked-resume" data-i18n="studio.parked_resume">恢复工作室</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-studio-parked-discard" data-i18n="studio.parked_discard">放弃</button>
+        </div>
         <button type="button" class="queue-pill capsule" id="btn-queue-pill" title="查看任务队列与历史" data-i18n-title="queue.pill_title">
           <span class="q-dot" aria-hidden="true"></span>
           <span id="queue-pill-text">队列空闲</span>
@@ -415,6 +421,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
                 </div>
               </div>
               <div class="table-wrap" tabindex="0">
@@ -737,6 +744,7 @@
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-cluster" data-i18n="predict.encode_for_cluster">编码后聚类</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-search" data-i18n="handoff.send_search">送入相似检索</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
                   </div>
                 </div>
                 <div class="pagination-row">
@@ -883,6 +891,7 @@
                   <span id="scaffold-train-hint" class="sr-only" data-i18n="scaffold.send_train_disabled">当前选中子集没有目标值，请先在导入 CSV 时映射目标列</span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
                 </div>
               </div>
               <div class="table-wrap" tabindex="0">
@@ -1148,6 +1157,7 @@
                   <button type="button" class="btn btn-primary btn-sm" id="btn-send-zao-encode" data-i18n="egmof.send_encode">送入「分子编码与分析」(4D PCA / 相似度)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-predict" data-i18n="egmof.send_predict">送入「性质预测建模」(溶解度 / QSAR)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-scaffold" data-i18n="egmof.send_scaffold">送入「骨架划分工具」(Murcko 去重)</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
                 </div>
               </div>
 
@@ -1323,6 +1333,7 @@
                   <button type="button" class="btn btn-primary btn-sm" id="btn-search-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
                 </div>
               </div>
               <div class="hit-grid" id="search-hit-grid" style="margin-top: 16px;"></div>
@@ -1434,6 +1445,7 @@
                 <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
               </div>
             </div>
 
@@ -1507,6 +1519,7 @@
                   <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-member-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
                 </div>
               </div>
               <div id="cluster-member-drawer-body" class="cluster-member-drawer-body" tabindex="0"></div>
@@ -1758,6 +1771,26 @@
       <button type="button" class="studio-entry-option" id="studio-entry-empty">
         <strong data-i18n="studio.entry_empty">打开空白画布</strong>
         <span data-i18n="studio.entry_empty_desc">不载入当前列表，直接在工作室中绘制、粘贴、查库或对照 ZAO 近邻。</span>
+      </button>
+    </div>
+  </dialog>
+  <dialog id="studio-parked-dialog" aria-labelledby="studio-parked-title">
+    <div class="studio-entry-header">
+      <div>
+        <div class="eyebrow">ZAO · MOLECULAR STUDIO</div>
+        <h2 id="studio-parked-title" data-i18n="studio.parked_prompt_title">分子工作室已暂停</h2>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="studio-parked-cancel" data-i18n="common.cancel">取消</button>
+    </div>
+    <p id="studio-parked-summary" class="studio-entry-summary"></p>
+    <div class="studio-entry-options">
+      <button type="button" class="studio-entry-option" id="studio-parked-opt-resume">
+        <strong data-i18n="studio.parked_opt_resume">恢复暂停中的工作室会话</strong>
+        <span data-i18n="studio.parked_opt_resume_desc">继续编辑原有分子并保留 WaveLens 量化写回通道。</span>
+      </button>
+      <button type="button" class="studio-entry-option" id="studio-parked-opt-replace">
+        <strong data-i18n="studio.parked_opt_replace">放弃旧会话，载入当前面板分子</strong>
+        <span id="studio-parked-opt-replace-desc"></span>
       </button>
     </div>
   </dialog>

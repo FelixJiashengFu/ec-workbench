@@ -5501,6 +5501,7 @@
 
   $("btn-encode-to-predict")?.addEventListener("click", () => sendEncodeSelectedTo("predict"));
   $("btn-encode-to-scaffold")?.addEventListener("click", () => sendEncodeSelectedTo("scaffold"));
+  $("btn-encode-to-wavelens")?.addEventListener("click", () => sendEncodeSelectedTo("wavelens"));
 
   function renderEncodeResults(res, { resetPage = true, refreshLibraries = true, preserveSelection = false, persist = true } = {}) {
     $("encode-results").classList.remove("hidden");
@@ -7317,6 +7318,7 @@
   $("btn-pred-to-scaffold").addEventListener("click", () => sendPredictTo("scaffold"));
   $("btn-pred-to-cluster").addEventListener("click", () => sendPredictTo("cluster"));
   $("btn-pred-to-search").addEventListener("click", () => sendPredictTo("search"));
+  $("btn-pred-to-wavelens")?.addEventListener("click", () => sendPredictTo("wavelens"));
 
   function attachPredictJob(jobId, initialJob = null) {
     const btn = $("btn-run-predict");
@@ -7559,11 +7561,14 @@
   const studio = $("studio-shell");
   const studioFrame = $("studio-frame");
   const studioEntryDialog = $("studio-entry-dialog");
+  const studioParkedDialog = $("studio-parked-dialog");
+  const studioParkedPill = $("studio-parked-pill");
   const studioPanels = ["encode", "pred", "scaffold"];
   const STUDIO_BATCH_LIMIT = 200;
   let studioSource = null;
   let studioFullMolecules = null;
   let studioPendingEntry = null;
+  let studioParkedPending = null;
   function uniformSampleMolecules(items, limit = STUDIO_BATCH_LIMIT) {
     if (items.length <= limit) return items.slice();
     const out = [];
@@ -7574,6 +7579,7 @@
   function openStudioModal({ target, molecules, subset = null, fullMolecules = null }) {
     if (studioParked) {
       studioParked = false;
+      syncStudioParkedUi();
       syncLens();
     }
     studioFullMolecules = fullMolecules;
@@ -7622,6 +7628,52 @@
   $("studio-entry-cancel").addEventListener("click", () => studioEntryDialog.close());
   studioEntryDialog.addEventListener("close", () => { studioPendingEntry = null; });
   let studioParked = false;
+  function syncStudioParkedUi() {
+    if (studioParkedPill) studioParkedPill.classList.toggle("hidden", !studioParked);
+  }
+  function discardParkedStudio({ silent = false } = {}) {
+    if (!studioParked) return;
+    studioParked = false;
+    studioSource = null;
+    studioFullMolecules = null;
+    studioFrame.removeAttribute("src");
+    syncStudioParkedUi();
+    syncLens();
+    if (!silent) showToast(t("studio.parked_discarded"));
+  }
+  function getParkedStudioMolecules() {
+    return Array.isArray(studioFullMolecules) && studioFullMolecules.length
+      ? studioFullMolecules
+      : (studioSource?.molecules || []);
+  }
+  function parkedStudioMatchesPanel(target, panelMolecules) {
+    if (studioSource?.target !== target) return false;
+    const parkedMols = getParkedStudioMolecules();
+    if (parkedMols.length !== panelMolecules.length) return false;
+    return parkedMols.every((m, i) => String(m?.smiles || "").trim() === String(panelMolecules[i]?.smiles || "").trim());
+  }
+  function studioPanelLabel(target) {
+    if (target === "encode") return t("nav.encode");
+    if (target === "pred") return t("nav.train");
+    if (target === "scaffold") return t("nav.scaffold");
+    return target;
+  }
+  $("btn-studio-parked-resume")?.addEventListener("click", () => resumeStudio());
+  $("btn-studio-parked-discard")?.addEventListener("click", () => discardParkedStudio());
+  $("studio-parked-opt-resume")?.addEventListener("click", () => {
+    studioParkedPending = null;
+    if (studioParkedDialog?.open) studioParkedDialog.close();
+    resumeStudio();
+  });
+  $("studio-parked-opt-replace")?.addEventListener("click", () => {
+    const pending = studioParkedPending;
+    studioParkedPending = null;
+    if (studioParkedDialog?.open) studioParkedDialog.close();
+    discardParkedStudio({ silent: true });
+    if (pending) openStudio(pending.target, pending.molecules);
+  });
+  $("studio-parked-cancel")?.addEventListener("click", () => studioParkedDialog?.close());
+  studioParkedDialog?.addEventListener("close", () => { studioParkedPending = null; });
   const lens = $("wavelens-frame");
   let lensReady = false;
   const lensMessages = [];
@@ -7646,6 +7698,7 @@
   function resumeStudio() {
     if (!studioParked) return;
     studioParked = false;
+    syncStudioParkedUi();
     syncLens();
     studio.showModal();
   }
@@ -7711,9 +7764,27 @@
   }
   studioPanels.forEach(target => {
     $("btn-studio-" + target).addEventListener("click", () => {
-      if (studioParked) return resumeStudio();
       const { names, smiles } = parseSmilesLines($(target + "-smiles-input").value);
-      openStudio(target, smiles.map((value, i) => ({ name: names[i], smiles: value })));
+      const panelMolecules = smiles.map((value, i) => ({ name: names[i], smiles: value }));
+      if (studioParked) {
+        if (parkedStudioMatchesPanel(target, panelMolecules)) return resumeStudio();
+        if (studioParkedDialog) {
+          studioParkedPending = { target, molecules: panelMolecules };
+          const parkedCount = getParkedStudioMolecules().length;
+          $("studio-parked-summary").textContent = t("studio.parked_prompt_summary", {
+            parked: parkedCount,
+            panel: studioPanelLabel(target),
+            n: panelMolecules.length,
+          });
+          $("studio-parked-opt-replace-desc").textContent = t("studio.parked_opt_replace_desc", {
+            n: panelMolecules.length,
+          });
+          studioParkedDialog.showModal();
+          return;
+        }
+        return resumeStudio();
+      }
+      openStudio(target, panelMolecules);
     });
   });
 
@@ -7742,6 +7813,7 @@
     } else if (message?.kind === "studio-quantum") {
       studioParked = true;
       studio.close();
+      syncStudioParkedUi();
       syncLens();
       showLens({...message, kind:"wl-geometry"});
     } else if (message?.kind === "studio-close") studio.close();
@@ -8126,6 +8198,7 @@
   $("btn-scaffold-to-train").addEventListener("click", () => sendScaffoldTo("train"));
   $("btn-scaffold-to-predict").addEventListener("click", () => sendScaffoldTo("predict"));
   $("btn-scaffold-to-encode").addEventListener("click", () => sendScaffoldTo("encode"));
+  $("btn-scaffold-to-wavelens")?.addEventListener("click", () => sendScaffoldTo("wavelens"));
 
   function undoScaffoldClean() {
     const snap = state.cleanSnapshots.scaffold;
@@ -9517,6 +9590,44 @@
       return true;
     }
 
+    if (target === "wavelens") {
+      const WAVELENS_BATCH_LIMIT = 12;
+      const cleaned = molecules
+        .map((m, i) => ({
+          name: String(m.name || `Mol_${i + 1}`).replace(/[\r\n\0]/g, " ").trim().slice(0, 128) || `Mol_${i + 1}`,
+          smiles: String(m.smiles || "").trim(),
+        }))
+        .filter((m) => m.smiles);
+      if (!cleaned.length) {
+        showToast(t("handoff.toast_empty"), "error");
+        return false;
+      }
+      if (cleaned.length > WAVELENS_BATCH_LIMIT) {
+        showToast(
+          t("handoff.toast_wavelens_limit", { n: cleaned.length, max: WAVELENS_BATCH_LIMIT }),
+          "error",
+          {
+            actionLabel: t("handoff.wavelens_send_first_12", { max: WAVELENS_BATCH_LIMIT }),
+            onAction: () => handoffToPanel("wavelens", { ...payload, molecules: cleaned.slice(0, WAVELENS_BATCH_LIMIT) }),
+            duration: 10000,
+          }
+        );
+        return false;
+      }
+      if (cleaned.length === 1) {
+        showLens({ kind: "wl-geometry", name: cleaned[0].name, smiles: cleaned[0].smiles });
+        if (!payload.silent) {
+          showToast(payload.toast || t("handoff.toast_wavelens_single", { name: cleaned[0].name || cleaned[0].smiles }));
+        }
+        return true;
+      }
+      showLens({ kind: "wl-geometry", name: cleaned[0].name, smiles: cleaned[0].smiles, batch: cleaned });
+      if (!payload.silent) {
+        showToast(payload.toast || t("handoff.toast_wavelens_batch", { n: cleaned.length }));
+      }
+      return true;
+    }
+
     return false;
   }
 
@@ -9545,11 +9656,13 @@
         ? "egmof.toast_sent_encode"
         : targetMode === "predict"
           ? "egmof.toast_sent_predict"
-          : "egmof.toast_sent_scaffold";
+          : targetMode === "scaffold"
+            ? "egmof.toast_sent_scaffold"
+            : null;
     handoffToPanel(targetMode, {
       molecules,
       prefix: targetMode === "encode" ? "egmof_linkers_zao" : undefined,
-      toast: t(toastKey, { n: filtered.length }),
+      toast: toastKey ? t(toastKey, { n: filtered.length }) : undefined,
     });
   }
 
@@ -9622,6 +9735,7 @@
   $("btn-send-zao-encode").addEventListener("click", () => sendLinkersToZao("encode"));
   $("btn-send-zao-predict").addEventListener("click", () => sendLinkersToZao("predict"));
   $("btn-send-zao-scaffold").addEventListener("click", () => sendLinkersToZao("scaffold"));
+  $("btn-send-zao-wavelens")?.addEventListener("click", () => sendLinkersToZao("wavelens"));
 
   $("btn-encode-to-search").addEventListener("click", () => {
     const stem = (state.lastEncodeResult?.output_npy_name || "").replace(/\.npy$/i, "");
@@ -10318,6 +10432,7 @@
   $("btn-search-to-predict").addEventListener("click", () => sendSearchHitsTo("predict"));
   $("btn-search-to-encode").addEventListener("click", () => sendSearchHitsTo("encode"));
   $("btn-search-to-scaffold").addEventListener("click", () => sendSearchHitsTo("scaffold"));
+  $("btn-search-to-wavelens")?.addEventListener("click", () => sendSearchHitsTo("wavelens"));
 
   function attachSearchJob(jobId, initialJob = null) {
     const btn = $("btn-run-search");
@@ -11229,6 +11344,7 @@
   $("btn-cluster-to-predict").addEventListener("click", () => sendClusterMoleculesTo("predict"));
   $("btn-cluster-to-encode").addEventListener("click", () => sendClusterMoleculesTo("encode"));
   $("btn-cluster-to-scaffold").addEventListener("click", () => sendClusterMoleculesTo("scaffold"));
+  $("btn-cluster-to-wavelens")?.addEventListener("click", () => sendClusterMoleculesTo("wavelens"));
 
   function renderClusterResults(res, { preserveSelection = false, persist = true } = {}) {
     state.lastClusterResult = res;
@@ -11699,6 +11815,7 @@
   $("btn-cluster-member-to-predict")?.addEventListener("click", () => sendClusterDrawerMembersTo("predict"));
   $("btn-cluster-member-to-encode")?.addEventListener("click", () => sendClusterDrawerMembersTo("encode"));
   $("btn-cluster-member-to-scaffold")?.addEventListener("click", () => sendClusterDrawerMembersTo("scaffold"));
+  $("btn-cluster-member-to-wavelens")?.addEventListener("click", () => sendClusterDrawerMembersTo("wavelens"));
 
   $("btn-cluster-member-close")?.addEventListener("click", closeClusterMemberDrawer);
   $("cluster-member-drawer")?.addEventListener("click", (e) => {

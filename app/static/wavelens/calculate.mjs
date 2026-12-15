@@ -57,7 +57,7 @@ export function deck(atoms, charge, multiplicity, method, basis, program) {
     );
 }
 
-export function calculation({ active, load, entries }) {
+export function calculation({ active, load, entries, onResult }) {
     let jobID = null,
         timer = null,
         failures = 0,
@@ -75,7 +75,7 @@ export function calculation({ active, load, entries }) {
         if (job && seen.has(job) && document.querySelector('#system option[value="' + seen.get(job) + '"]')) {
             $("system").value = seen.get(job);
             $("system").dispatchEvent(new Event("change"));
-            return;
+            return active();
         }
         const m = await load(new Blob([JSON.stringify(result)], { type: "application/json" }), "WaveLens.json");
         if (job) seen.set(job, m.id);
@@ -105,8 +105,10 @@ export function calculation({ active, load, entries }) {
                 progress.value = status.progress?.percent || 0;
                 if (["done", "cancelled", "error"].includes(status.status)) {
                     setJob(null);
-                    if (status.status === "done") await restore(status.result, id);
-                    else notice(status.error || t("计算已取消", "Calculation cancelled"));
+                    if (status.status === "done") {
+                        const m = await restore(status.result, id);
+                        onResult?.(m);
+                    } else notice(status.error || t("计算已取消", "Calculation cancelled"));
                     return;
                 }
             } catch (e) {
@@ -143,7 +145,8 @@ export function calculation({ active, load, entries }) {
             finish();
             if (data.error) return notice(data.error);
             try {
-                await restore(data.result);
+                const m = await restore(data.result);
+                onResult?.(m);
             } catch (e) {
                 notice(e.message);
             }

@@ -34,7 +34,8 @@ let worker,
     iso = null,
     rendering = false,
     rerun = false,
-    loading = 0;
+    loading = 0,
+    studioParked = false;
 const pending = new Map(),
     items = new Map();
 const entries = () => [...items.values()];
@@ -69,6 +70,29 @@ function rpc(op, payload) {
     });
 }
 
+function singleStudioPayload(m) {
+    if (!m || m.sample || !m?.meta?.smiles || typeof m.meta.smiles !== "string" || !m.meta.smiles.trim()) return null;
+    const spin = $("spin")?.value || "α";
+    const { h, l, gap } = frontier(m.mos || [], spin);
+    if (!h || !l) return null;
+    const qm_homo = h.energy * EV;
+    const qm_lumo = l.energy * EV;
+    if (!Number.isFinite(qm_homo) || !Number.isFinite(qm_lumo) || !Number.isFinite(gap)) return null;
+    const methodPart = [m.meta.method, m.meta.basis].filter(Boolean).join("/") || method(m);
+    const sourceParts = [m.meta.program || "WaveLens", methodPart, m.meta.geometry].filter(Boolean);
+    return {
+        smiles: m.meta.smiles.trim(),
+        qm_source: sourceParts.join(" · ") || "WaveLens",
+        qm_homo,
+        qm_lumo,
+        qm_gap: gap,
+    };
+}
+function syncStudioPlot() {
+    const btn = $("plot-single-studio");
+    if (!btn) return;
+    btn.hidden = !(embedded && local && studioParked && Boolean(singleStudioPayload(active())));
+}
 function available(m) {
     return !!(m?.grid || m?.hasBasis);
 }
@@ -144,6 +168,7 @@ function setControls() {
     $("style").querySelector('[value="hidden"]').disabled = !grid;
     if (!grid && $("style").value === "hidden") $("style").value = "ball";
     inspect(m, selectOrbital);
+    syncStudioPlot();
 }
 
 function selectOrbital(mo, where) {
@@ -636,17 +661,24 @@ function bind() {
             if (!rendering) repaint();
         };
     $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
-    const calc = calculation({ active, load, entries });
+    const calc = calculation({ active, load, entries, onResult: () => syncStudioPlot() });
     $("compute").onclick = () => calc.open();
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
+        $("plot-single-studio").onclick = () => {
+            const payload = singleStudioPayload(active());
+            if (!studioParked || !payload) return;
+            emit({ kind: "wl-properties", rows: [payload] });
+        };
         window.addEventListener("message", async (e) => {
             if (e.origin !== location.origin || e.source !== parent) return;
             const msg = e.data;
             try {
                 if (msg?.kind === "wl-settings") {
-                    $("back-studio").hidden = !msg.studioParked;
-                    if (!msg.studioParked && $("plot-in-studio")) $("plot-in-studio").remove();
+                    studioParked = Boolean(msg.studioParked);
+                    $("back-studio").hidden = !studioParked;
+                    if (!studioParked && $("plot-in-studio")) $("plot-in-studio").remove();
+                    syncStudioPlot();
                     if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
                 }
                 if (msg?.kind === "wl-geometry") await calc.open(msg);

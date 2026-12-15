@@ -12,6 +12,7 @@
   const axes = {mw:"MW",logp:"cLogP",qed:"QED",tpsa:"TPSA",fsp3:"Fsp³",rotors:t("可旋转键","Rotors"),
     heavy_atoms:t("重原子","Heavy atoms"),similarity:"Tanimoto",cosine:"ZAO cos"};
   const quantumAxes = {qm_gap:"Δε / eV",qm_homo:"HOMO / eV",qm_lumo:"LUMO / eV"};
+  const quantumFields = [...Object.keys(quantumAxes), "qm_source"];
   function syncQuantumAxes() {
     const available = state.rows.some(row=>Number.isFinite(row.qm_gap));
     for (const [key,label] of Object.entries(quantumAxes)) {
@@ -27,6 +28,24 @@
           if (el.value===key) el.value=id==="axis-x"?"mw":"logp";
           opt.remove();
         }
+      }
+    }
+    const clearBtn = $("clear-qm");
+    if (clearBtn) clearBtn.hidden = !available;
+    const noticeEl = $("qm-notice");
+    if (noticeEl) {
+      const sources = [...new Set(
+        state.rows.filter(r => Number.isFinite(r.qm_gap) && r.qm_source).map(r => r.qm_source)
+      )];
+      if (sources.length > 1) {
+        noticeEl.hidden = false;
+        noticeEl.textContent = t(
+          `注意：当前列表包含 ${sources.length} 种不同的量化来源（${sources.join("；")}），不同方法或构象的轨道能级不可直接横向比较。`,
+          `Mixed QM sources (${sources.length}): ${sources.join("; ")}. Orbital energies from different methods or geometries are not directly comparable.`
+        );
+      } else {
+        noticeEl.hidden = true;
+        noticeEl.textContent = "";
       }
     }
   }
@@ -909,15 +928,23 @@
     const byStructure=new Map(rows.map(r=>[r.smiles,r]));
     const hits=state.rows.filter(r=>r.valid&&byStructure.has(r.canonical));
     if(!hits.length) return status(t("无匹配结构。","No matching structures."),true);
-    for(const r of state.rows) {
-      for(const key of [...Object.keys(quantumAxes),"qm_source"]) delete r[key];
-      const data=r.valid && byStructure.get(r.canonical);
-      if(data) for(const key of [...Object.keys(quantumAxes),"qm_source"])r[key]=data[key];
+    for(const r of hits) {
+      const data=byStructure.get(r.canonical);
+      for(const key of quantumFields) r[key]=data[key];
     }
     syncQuantumAxes();
     $("axis-y").value="qm_gap";
     state.active=hits[0].index;
-    status("WaveLens · "+hits.length+" / "+state.rows.length+" · "+rows[0].qm_source);
+    const totalQm=state.rows.filter(r=>Number.isFinite(r.qm_gap)).length;
+    status("WaveLens · "+totalQm+" / "+state.rows.length+" · "+rows[0].qm_source);
+    render();
+  });
+  $("clear-qm")?.addEventListener("click", () => {
+    for (const r of state.rows) {
+      for (const key of quantumFields) delete r[key];
+    }
+    syncQuantumAxes();
+    status(t("已清除量化列。", "Cleared QM columns."));
     render();
   });
   $("view").onclick = () => {

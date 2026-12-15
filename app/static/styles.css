@@ -2665,7 +2665,8 @@ math {
   #studio-shell { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
 }
 
-#studio-entry-dialog {
+#studio-entry-dialog,
+#studio-parked-dialog {
   width: min(520px, 94vw);
   max-width: none;
   padding: 22px 24px;
@@ -2674,6 +2675,32 @@ math {
   background: var(--dialog-background);
   color: var(--text-primary);
   box-shadow: var(--glass-shadow-lg);
+}
+.studio-parked-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 4px 12px;
+  font-size: var(--text-sm);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-default));
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--glass-strong));
+}
+.studio-parked-pill .q-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.studio-parked-label {
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.studio-parked-pill .btn-xs {
+  padding: 3px 9px;
+  font-size: var(--text-xs);
+  min-height: 26px;
 }
 .studio-entry-header {
   display: flex;
