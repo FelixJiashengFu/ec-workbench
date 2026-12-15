@@ -14,7 +14,6 @@ import {
     embedded,
     fmt,
     short,
-    theme,
     translate,
     initStatic,
 } from "./ui.mjs";
@@ -544,9 +543,7 @@ function setLanguage(lang) {
 }
 function bind() {
     initSlice();
-    initViewer(() => {
-        if (!rendering) repaint();
-    });
+    initViewer();
     const ui = dialogs({ active, other, entries, renderFile, label, nameStem, frame: () => frame });
     $("export").onclick = ui.exportMenu;
     $("help").onclick = ui.help;
@@ -639,7 +636,6 @@ function bind() {
             if (!rendering) repaint();
         };
     $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
-    $("theme").onclick = () => (document.documentElement.dataset.theme = theme() === "light" ? "dark" : "light");
     const calc = calculation({ active, load, entries });
     $("compute").onclick = () => calc.open();
     if (embedded && local) {
@@ -652,7 +648,6 @@ function bind() {
                     $("back-studio").hidden = !msg.studioParked;
                     if (!msg.studioParked && $("plot-in-studio")) $("plot-in-studio").remove();
                     if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
-                    document.documentElement.dataset.theme = msg.theme === "dark" ? "dark" : "light";
                 }
                 if (msg?.kind === "wl-geometry") await calc.open(msg);
                 if (msg?.kind === "wl-result") await calc.restore(msg.result, msg.job);

@@ -1,61 +1,87 @@
-/*
- * 主题切换（亮 / 暗）：在 <head> 中同步执行，先于首帧写入 data-theme，避免闪白。
- * 偏好保存在 localStorage（键 zao-theme）；未保存时跟随系统 prefers-color-scheme。
- */
+/* Shared by the workbench, Molecular Studio and the standalone WaveLens bundle.
+ * Run synchronously in <head> so the browser paints the chosen palette first. */
 (() => {
   "use strict";
   const KEY = "zao-theme";
   const root = document.documentElement;
+  const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+  const valid = value => value === "dark" || value === "light";
+  const system = () => scheme?.matches ? "dark" : "light";
+  let host = null;
+  try {
+    if (window.parent !== window) host = window.parent.ZAO_THEME;
+  } catch {
+    // A cross-origin embed has its own preferences.
+  }
 
-  function stored() {
+  function readPreference() {
     try {
-      const v = localStorage.getItem(KEY);
-      return v === "dark" || v === "light" ? v : null;
-    } catch (_) {
+      const saved = localStorage.getItem(KEY);
+      return valid(saved) ? saved : null;
+    } catch {
       return null;
     }
   }
 
-  function systemPrefersDark() {
-    return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches;
-  }
+  // Preview links apply to this visit only, until the user explicitly switches.
+  const preview = new URLSearchParams(location.search).get("theme");
+  let previewing = valid(preview);
+  let preference = previewing ? preview : readPreference();
 
-  const tr = (key, fallback) =>
-    window.ZAO_I18N && typeof window.ZAO_I18N.t === "function" ? window.ZAO_I18N.t(key) : fallback;
-
-  function apply(theme) {
-    root.setAttribute("data-theme", theme);
-    const btn = document.getElementById("btn-theme-toggle");
-    if (btn) {
-      btn.setAttribute("aria-pressed", theme === "dark" ? "true" : "false");
-      btn.setAttribute("aria-label", tr("theme.aria", "切换亮 / 暗主题"));
-      btn.title =
-        theme === "dark"
-          ? tr("theme.to_light", "切换到亮色主题")
-          : tr("theme.to_dark", "切换到暗色主题");
-    }
-  }
-
-  // ?theme=dark|light 仅对本次访问生效、不写入 localStorage（便于截图与文档）。
-  const forced = new URLSearchParams(location.search).get("theme");
-  apply(forced === "dark" || forced === "light" ? forced : stored() || (systemPrefersDark() ? "dark" : "light"));
-
-  document.addEventListener("DOMContentLoaded", () => {
-    const btn = document.getElementById("btn-theme-toggle");
+  function updateButton() {
+    const btn = document.querySelector("[data-theme-toggle]");
     if (!btn) return;
-    apply(root.getAttribute("data-theme") || "light");
-    btn.addEventListener("click", () => {
-      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-      apply(next);
-      try {
-        localStorage.setItem(KEY, next);
-      } catch (_) {
-        /* 隐私模式下忽略 */
-      }
-    });
-  });
+    const dark = root.dataset.theme === "dark";
+    const en = root.lang.startsWith("en");
+    const tr = (key, zh, english) => window.ZAO_I18N?.t(key) || (en ? english : zh);
+    btn.setAttribute("aria-pressed", String(dark));
+    btn.setAttribute("aria-label", tr("theme.aria", "切换亮 / 暗主题", "Toggle light / dark theme"));
+    btn.title = dark
+      ? tr("theme.to_light", "切换到亮色主题", "Switch to light theme")
+      : tr("theme.to_dark", "切换到暗色主题", "Switch to dark theme");
+  }
 
-  window.addEventListener("zao-lang-change", () => {
-    apply(root.getAttribute("data-theme") || "light");
+  function apply(value) {
+    if (root.dataset.theme !== value) {
+      root.dataset.theme = value;
+      window.dispatchEvent(new CustomEvent("zao-theme-change", { detail: value }));
+    }
+    updateButton();
+  }
+
+  function toggle() {
+    previewing = false;
+    preference = root.dataset.theme === "dark" ? "light" : "dark";
+    apply(preference);
+    try { localStorage.setItem(KEY, preference); } catch { /* In-memory only. */ }
+  }
+
+  if (host) {
+    // The parent owns the preference even when Studio is parked behind WaveLens.
+    const sync = () => apply(host.current);
+    const observer = new MutationObserver(sync);
+    observer.observe(parent.document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    window.addEventListener("pagehide", event => {
+      if (!event.persisted) observer.disconnect();
+    });
+    sync();
+  } else {
+    apply(preference || system());
+    scheme?.addEventListener("change", () => {
+      if (!preference) apply(system());
+    });
+    window.addEventListener("storage", event => {
+      if (previewing || (event.key !== KEY && event.key !== null)) return;
+      preference = readPreference();
+      apply(preference || system());
+    });
+  }
+
+  window.ZAO_THEME = host || { get current() { return root.dataset.theme; }, toggle };
+  document.addEventListener("DOMContentLoaded", () => {
+    updateButton();
+    document.querySelector("[data-theme-toggle]")?.addEventListener("click", window.ZAO_THEME.toggle);
+    new MutationObserver(updateButton).observe(root, { attributes: true, attributeFilter: ["lang"] });
   });
+  window.addEventListener("zao-lang-change", updateButton);
 })();

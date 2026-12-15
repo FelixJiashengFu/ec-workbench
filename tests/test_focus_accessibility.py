@@ -99,9 +99,10 @@ class FocusTokenAndRuleTests(unittest.TestCase):
             self.assertIn("var(--ring)", body)
 
     def test_focus_color_tokens_defined(self) -> None:
-        self.assertIn("--focus-color:", self.styles)
-        self.assertIn("--focus-color: #c74733;", self.glass)
-        self.assertIn("--focus-color: #f0715c;", self.glass)
+        theme = (STATIC / "theme.css").read_text(encoding="utf-8")
+        self.assertIn("var(--focus-color)", self.styles)
+        self.assertIn("--focus-color: #c74733;", theme)
+        self.assertIn("--focus-color: #f0715c;", theme)
 
     def test_shared_focus_visible_includes_summary_and_file_label_with_fallback(self) -> None:
         for name, css in (("styles.css", self.styles), ("glass.css", self.glass)):

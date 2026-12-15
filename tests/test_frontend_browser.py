@@ -165,6 +165,44 @@ class FrontendBrowserTests(unittest.TestCase):
             return route.fulfill(json={"kind": "cluster", "status": "running", "logs": ["Background log line"]})
         return route.fulfill(status=404, json={"detail": "Absent in browser test"})
 
+    def test_theme_follows_system_until_overridden_and_syncs_same_origin_tabs(self):
+        p = self.page
+        root = p.locator("html")
+        p.emulate_media(color_scheme="dark")
+        expect(root).to_have_attribute("data-theme", "dark")
+        p.emulate_media(color_scheme="light")
+        expect(root).to_have_attribute("data-theme", "light")
+        p.locator("#btn-theme-toggle").click()
+        expect(root).to_have_attribute("data-theme", "dark")
+        other = self.context.new_page()
+        self.addCleanup(other.close)
+        other.route("http://workbench.test/**", self.route)
+        other.goto("http://workbench.test/?theme=light")
+        expect(other.locator("html")).to_have_attribute("data-theme", "light")
+        self.assertEqual(other.evaluate("localStorage.getItem('zao-theme')"), "dark")
+        other.goto("http://workbench.test/")
+        expect(other.locator("html")).to_have_attribute("data-theme", "dark")
+        other.locator("#btn-theme-toggle").press("Enter")
+        expect(root).to_have_attribute("data-theme", "light")
+        p.emulate_media(color_scheme="dark")
+        expect(root).to_have_attribute("data-theme", "light")
+        other.evaluate("localStorage.removeItem('zao-theme')")
+        expect(root).to_have_attribute("data-theme", "dark")
+
+    def test_narrow_tab_strip_supports_horizontal_keyboard_navigation(self):
+        p = self.page
+        p.set_viewport_size({"width": 320, "height": 800})
+        expect(p.locator(".nav-list")).to_have_attribute("aria-orientation", "horizontal")
+        p.locator("#tab-btn-encode").press("ArrowLeft")
+        expect(p.locator("#tab-btn-system")).to_be_focused()
+        expect(p.locator("#tab-btn-system")).to_be_in_viewport()
+        p.locator("#tab-btn-system").press("ArrowRight")
+        expect(p.locator("#tab-btn-encode")).to_be_focused()
+        p.set_viewport_size({"width": 1440, "height": 900})
+        expect(p.locator(".nav-list")).to_have_attribute("aria-orientation", "vertical")
+        p.locator("#tab-btn-encode").press("ArrowDown")
+        expect(p.locator("#tab-btn-search")).to_be_focused()
+
     def test_quoted_import_round_trips_and_draft_flushes_on_reload(self):
         with self.page.expect_response(lambda response: response.url.endswith("/api/inspect")):
             self.page.locator("#encode-file-input").set_input_files({

@@ -5,12 +5,11 @@
   padding: 0;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
-  background: linear-gradient(var(--glass-strong), var(--glass-strong)), var(--sky-0);
+  background: var(--dialog-background);
   color: var(--text-primary);
   box-shadow: var(--glass-shadow-lg);
   overscroll-behavior: contain;
 }
-.sv-dialog::backdrop { background: rgb(5 14 28 / 58%); }
 .sv-bar, .sv-controls { display: flex; align-items: center; gap: 10px; }
 .sv-bar {
   justify-content: space-between;
@@ -35,11 +34,9 @@
   border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
   overflow: hidden;
-  background: white;
-  color-scheme: light;
 }
-.sv-sketch { height: clamp(422px, 54dvh, 560px); }
-.sv-stage { background: #e8eff7; touch-action: none; }
+.sv-sketch { background: var(--structure-paper); color-scheme: light; height: clamp(422px, 54dvh, 560px); }
+.sv-stage { background: var(--viewer-bg); touch-action: none; }
 .sv-stage:focus-visible, .sv-sketch:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .sv-pending { opacity: .45; }
 .sv-distance output, .sv-energy { font: 600 var(--text-md) var(--font-mono); color: var(--accent); }

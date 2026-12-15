@@ -10,13 +10,13 @@
     />
     <title>WaveLens · ZAO 波函数分析</title>
     <link rel="icon" href="./wavelens/mark.svg" />
+    <script src="./theme.js"></script>
+    <link rel="stylesheet" href="./theme.css" />
     <link rel="stylesheet" href="./wavelens/workbench.css" />
     <script>
       const options = new URLSearchParams(location.search);
       const root = document.documentElement;
       root.lang = options.get("lang") === "en" ? "en" : "zh-CN";
-      root.dataset.theme =
-        options.get("theme") || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light");
       if (window !== parent) root.classList.add("embedded");
     </script>
   </head>
@@ -43,8 +43,9 @@
         <button id="compute"><i data-icon="run"></i><span data-en="Calculate">新建计算</span></button>
         <button id="export"><i data-icon="download"></i><span data-en="Export">导出</span></button>
         <button id="help" aria-label="使用说明 / Guide" class="icon"><i data-icon="help"></i></button>
-        <button id="theme" aria-label="明暗主题 / Toggle theme" class="icon standalone">
-          <i data-icon="theme"></i>
+        <button id="theme" data-theme-toggle aria-label="明暗主题 / Toggle theme" class="icon standalone">
+          <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path></svg>
+            <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg>
         </button>
         <button id="lang" class="standalone" aria-label="English / 中文">EN</button>
       </div>

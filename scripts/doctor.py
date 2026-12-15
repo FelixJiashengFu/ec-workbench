@@ -42,7 +42,7 @@ OPTIONAL_PACKAGES = ("scipy", "optuna", "lightgbm", "selfies")
 
 RUNTIME_DIRS = ("outputs", "models", "jobs", "logs")
 STATIC_ASSETS = (
-    "index.html", "app.js", "decimer.js", "styles.css", "glass.css", "i18n.js", "theme.js", "theory.js", "theory_en.js",
+    "index.html", "app.js", "decimer.js", "styles.css", "theme.css", "glass.css", "i18n.js", "theme.js", "theory.js", "theory_en.js",
     "studio.html", "studio.js", "studio.css", "studio-viewer.js", "studio-viewer.css", "space.wasm",
     "wavelens.html", "wavelens/start.mjs", "wavelens/worker.mjs", "wavelens/workbench.css",
     "wavelens/samples/butadiene.json",

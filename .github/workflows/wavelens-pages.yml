@@ -6,6 +6,8 @@ on:
     paths:
       - "app/static/wavelens/**"
       - "app/static/wavelens.html"
+      - "app/static/theme.css"
+      - "app/static/theme.js"
       - "app/static/vendor/3dmol-*.js"
       - "app/static/vendor/LICENSES.txt"
       - "scripts/build_wavelens.py"

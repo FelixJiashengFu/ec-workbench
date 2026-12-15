@@ -158,7 +158,9 @@ The browser run also verified reconnecting to a live training job after a reload
 | Theory & Formulas | Search 17 sections, open formula chapters, and use an interactive demo | Offline text and MathML, with `#theory` and `#th-<section>` deep links |
 | System & Files | Review runtime, memory, weight-cache indicator, EGMOF status, and local files | Helps locate dependencies, outputs, and trained models |
 
-Switch language from the top bar. The theme follows the system by default, and the browser stores both preferences. To override them for a session, use `?lang=en&theme=dark`. Charts and legends provide keyboard focus targets. The top bar's **?** opens keyboard shortcuts.
+The workbench, Molecular Studio and WaveLens share a light and dark theme that follows the system by default. Use the sun or moon button to switch all windows on the same origin. The WaveLens contrast button changes only the 3D background. Structure drawings keep a white background for readable atoms and bonds.
+
+The browser remembers your language and theme. Use `?lang=en&theme=dark` for a temporary preview. In narrow windows, scroll the tab strip horizontally or focus a tab and use the left and right arrow keys. Charts and legends provide keyboard focus targets. The top bar's **?** opens keyboard shortcuts.
 
 ### Inputs, outputs, and replay
 

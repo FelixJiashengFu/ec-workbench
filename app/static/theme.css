@@ -1,0 +1,230 @@
+/* ZAO Workbench · shared design tokens. Keep this file free of desktop layout rules. */
+:root {
+  color-scheme: light;
+  --font-sans: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", "Consolas", ui-monospace, monospace;
+  --text-3xs: 0.5625rem;
+  --text-2xs: 0.65625rem;
+  --text-xs: 0.71875rem;
+  --text-sm: 0.78125rem;
+  --text-md: 0.84375rem;
+  --text-base: 0.875rem;
+  --text-lg: 0.9375rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.625rem;
+
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --font-math: "STIX Two Math", "Latin Modern Math", "Cambria Math", "Noto Sans Math", math;
+  --radius-control: 12px;
+  --app-background:
+    radial-gradient(1200px 700px at 12% -10%, var(--sky-glow), transparent 60%),
+    radial-gradient(900px 600px at 110% 110%, var(--sky-glow), transparent 55%),
+    linear-gradient(180deg, var(--sky-1) 0%, var(--sky-0) 70%);
+  --dialog-background: linear-gradient(var(--glass-strong), var(--glass-strong)), var(--sky-0);
+  --backdrop: rgb(6 17 35 / 52%);
+  --control-shadow: inset 0 1px 0 var(--glass-edge), 0 2px 8px -4px rgb(0 0 0 / 25%);
+  --primary-shadow: inset 0 1px 0 rgb(255 255 255 / 30%), 0 6px 14px -8px rgb(179 54 36 / 64%);
+  --accent-border: color-mix(in srgb, var(--accent) 38%, transparent);
+  --structure-paper: #ffffff;
+
+  /* day · paper glass */
+  --surface-solid: #f4f8fb;
+  --viewer-bg: #e8eff7;
+  --info: #24578c;
+  --info-soft: rgb(36 87 140 / 10%);
+  --positive-phase: #006e69;
+  --positive-phase-soft: #d5f5f0;
+  --sky-0: #e3edf2;
+  --sky-1: #d4e2ea;
+  --sky-glow: rgba(255, 255, 255, 0.85);
+  --star: transparent;
+
+  --glass: rgba(255, 255, 255, 0.66);
+  --glass-strong: rgba(255, 255, 255, 0.86);
+  --glass-hover: rgba(255, 255, 255, 0.8);
+  --glass-inset: rgba(15, 35, 60, 0.04);
+  --glass-border: rgba(20, 40, 70, 0.09);
+  --glass-edge: rgba(255, 255, 255, 0.9);
+  --glass-blur: 22px;
+  --glass-shadow: 0 10px 30px -12px rgba(30, 60, 90, 0.22), 0 2px 6px -2px rgba(30, 60, 90, 0.1);
+  --glass-shadow-lg: 0 24px 60px -20px rgba(30, 60, 90, 0.3);
+
+  --bg-page: var(--sky-0);
+  --bg-surface: var(--glass);
+  --bg-subtle: rgba(15, 35, 60, 0.045);
+  --border-default: var(--glass-border);
+  --border-strong: rgba(20, 40, 70, 0.16);
+  --control-border: #6f7d8f;
+  --control-track: #6b798c;
+  --focus-ring: #b03624;
+  --text-primary: #18212e;
+  --text-secondary: #4a5668;
+  --text-muted: #525e6f;
+  --text-on-accent: #ffffff;
+  --text-placeholder: var(--text-muted);
+  --text-counter: var(--text-muted);
+
+  --accent: #b03624;
+  --accent-hover: #962c1c;
+  --accent-soft: rgba(176, 54, 36, 0.1);
+  --bridge-accent-bg: #f9efed;
+  --accent-grad: linear-gradient(135deg, #bd3d29 0%, #ad3422 55%, #992a1a 100%);
+  --focus-color: #c74733;
+  --focus-halo: #ffffff;
+  --amber: #875009;
+  --amber-soft: rgba(135, 80, 9, 0.11);
+
+  --success: #126334;
+  --success-soft: rgba(18, 99, 52, 0.11);
+  --warn: #8a4f05;
+  --warn-soft: rgba(138, 79, 5, 0.11);
+  --danger: #b32d20;
+  --danger-soft: rgba(179, 45, 32, 0.1);
+
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 999px;
+  --ring: 0 0 0 3px rgba(176, 54, 36, 0.3);
+  --shadow-sm: var(--glass-shadow);
+  --shadow-md: var(--glass-shadow-lg);
+
+  --paper: #fbf8f1;
+  --paper-ink: #2b2118;
+  --heat-lo: #edf2f5;
+  --heat-hi: #d0503c;
+  --chart-frame: rgba(255, 255, 255, 0.55);
+  --chart-frame-stroke: rgba(20, 40, 70, 0.1);
+  --chart-label: #4e5a6b;
+  --chart-label-strong: #2a3443;
+  --chart-guide: rgba(20, 40, 70, 0.25);
+  --chart-dot-ring: #ffffff;
+
+  /* categorical slots (validated >= 3:1: light surface #f4f8fb & chart canvas) */
+  --cat-0: #257de0;
+  --cat-1: #c9510c;
+  --cat-2: #00856a;
+  --cat-3: #9e6b00;
+  --cat-4: #c23a77;
+  --cat-5: #008a17;
+  --cat-6: #6a4ce2;
+  --cat-7: #ec4647;
+  --cat-other: #667385;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  /* night · starfield */
+  --surface-solid: #13213a;
+  --viewer-bg: #101e34;
+  --info: #9ccaff;
+  --info-soft: rgb(156 202 255 / 12%);
+  --positive-phase: #59deca;
+  --positive-phase-soft: #103c40;
+  --sky-0: #0a1526;
+  --sky-1: #0e1d35;
+  --sky-glow: rgba(42, 78, 130, 0.55);
+  --star: rgba(220, 232, 255, 0.85);
+
+  --glass: rgba(19, 33, 58, 0.6);
+  --glass-strong: rgba(22, 37, 64, 0.82);
+  --glass-hover: rgba(34, 52, 84, 0.72);
+  --glass-inset: rgba(0, 0, 0, 0.22);
+  --glass-border: rgba(255, 255, 255, 0.075);
+  --glass-edge: rgba(255, 255, 255, 0.07);
+  --glass-shadow: 0 12px 34px -14px rgba(0, 0, 0, 0.65), 0 2px 6px -2px rgba(0, 0, 0, 0.4);
+  --glass-shadow-lg: 0 28px 70px -24px rgba(0, 0, 0, 0.75);
+
+  --bg-subtle: rgba(255, 255, 255, 0.04);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --control-border: #6c7e98;
+  --control-track: #70829c;
+  --focus-ring: #f67e6a;
+  --text-primary: #e9eef6;
+  --text-secondary: #a9b5c7;
+  --text-muted: #95a4ba;
+  --text-on-accent: #ffffff;
+  --text-placeholder: var(--text-muted);
+  --text-counter: var(--text-muted);
+
+  --accent: #f67e6a;
+  --accent-hover: #ff9684;
+  --accent-soft: rgba(246, 126, 106, 0.14);
+  --accent-grad: linear-gradient(135deg, #c23f2b 0%, #b13623 55%, #9d2c1b 100%);
+  --focus-color: #f0715c;
+  --focus-halo: #0a1526;
+  --amber: #e7a54b;
+  --amber-soft: rgba(231, 165, 75, 0.14);
+
+  --success: #5fd08c;
+  --success-soft: rgba(95, 208, 140, 0.13);
+  --warn: #f0b75a;
+  --warn-soft: rgba(240, 183, 90, 0.13);
+  --danger: #ff8575;
+  --danger-soft: rgba(255, 133, 117, 0.13);
+  --ring: 0 0 0 3px rgba(246, 126, 106, 0.36);
+
+  --paper: #f3eee3;
+  --heat-lo: #14233c;
+  --heat-hi: #f0715c;
+  --chart-frame: rgba(255, 255, 255, 0.025);
+  --chart-frame-stroke: rgba(255, 255, 255, 0.08);
+  --chart-label: #95a4ba;
+  --chart-label-strong: #d7dfeb;
+  --chart-guide: rgba(255, 255, 255, 0.22);
+  --chart-dot-ring: #13213a;
+
+  /* categorical slots (validated >= 3:1: dark surface #13213a & chart canvas) */
+  --cat-0: #338ced;
+  --cat-1: #e76624;
+  --cat-2: #00a888;
+  --cat-3: #d28e05;
+  --cat-4: #e24d8b;
+  --cat-5: #0aac23;
+  --cat-6: #9887ef;
+  --cat-7: #eb6263;
+  --cat-other: #7c8ca3;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root { --glass: rgba(255, 255, 255, 0.94); }
+  :root[data-theme="dark"] { --glass: rgba(19, 33, 58, 0.96); }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --glass: rgba(255, 255, 255, 0.94);
+    --glass-strong: #ffffff;
+    --glass-border: rgba(20, 40, 70, 0.32);
+    --border-strong: rgba(20, 40, 70, 0.45);
+    --control-border: #374354;
+    --control-track: #374354;
+    --text-secondary: #243040;
+    --text-muted: #344154;
+    --focus-ring: #962c1c;
+  }
+
+  :root[data-theme="dark"] {
+    --glass: rgba(15, 28, 50, 0.96);
+    --glass-strong: #13233e;
+    --glass-border: rgba(255, 255, 255, 0.28);
+    --border-strong: rgba(255, 255, 255, 0.42);
+    --control-border: #a8b7cc;
+    --control-track: #a8b7cc;
+    --text-secondary: #d4deec;
+    --text-muted: #bcc9dc;
+    --focus-ring: #ff9684;
+  }
+}
+
+::selection { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+
+[data-theme-toggle] svg { flex: none; }
+[data-theme-toggle] .icon-sun,
+:root[data-theme="dark"] [data-theme-toggle] .icon-moon { display: none; }
+:root[data-theme="dark"] [data-theme-toggle] .icon-sun { display: block; }
+
+dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(4px); }
+@media (forced-colors: active) {
+  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
