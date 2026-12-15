@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 try:
     from playwright.sync_api import Error, expect, sync_playwright
@@ -1338,6 +1338,185 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.assertEqual(len(sent_lines), 218)
         self.assertFalse(any(ln.startswith("L1,") for ln in sent_lines))
         self.assertFalse(any(ln.startswith("L101,") for ln in sent_lines))
+
+    def test_cluster_bridge_auto_sync_scatter_inspection_and_member_drawer(self):
+        self._install_announcer_spy()
+        cluster_members_by_id = {
+            0: [
+                {
+                    "name": f"C0_Mol_{i + 1}",
+                    "smiles": "c1ccccc1" if i == 0 else f"{'C' * ((i % 4) + 2)}O",
+                    "cluster": 0,
+                    "is_representative": i == 0,
+                    "is_maxmin_pick": i in (0, 2),
+                    "index": i,
+                    "svg": "<svg viewBox='0 0 10 10'><circle cx='5' cy='5' r='3'/></svg>",
+                }
+                for i in range(30)
+            ],
+            1: [
+                {
+                    "name": "Rep1",
+                    "smiles": "CCO",
+                    "cluster": 1,
+                    "is_representative": True,
+                    "is_maxmin_pick": False,
+                    "index": 30,
+                    "svg": "<svg viewBox='0 0 10 10'><circle cx='5' cy='5' r='3'/></svg>",
+                },
+            ],
+        }
+        member_requests = []
+
+        def handle_cluster_members(route):
+            req_url = route.request.url
+            parsed = urlsplit(req_url)
+            qs = parse_qs(parsed.query)
+            cid = int(qs.get("cluster_id", ["0"])[0])
+            q = (qs.get("q", [""])[0] or "").strip().lower()
+            offset = int(qs.get("offset", ["0"])[0])
+            limit = int(qs.get("limit", ["24"])[0])
+            member_requests.append({"cid": cid, "q": q, "offset": offset, "limit": limit})
+            all_rows = cluster_members_by_id.get(cid, [])
+            filtered = [r for r in all_rows if not q or q in r["name"].lower() or q in r["smiles"].lower()]
+            page_rows = filtered[offset : offset + limit]
+            return route.fulfill(
+                status=200,
+                json={
+                    "csv_name": qs.get("csv_name", ["cluster_out.csv"])[0],
+                    "cluster_id": cid,
+                    "q": q,
+                    "offset": offset,
+                    "limit": limit,
+                    "total": len(filtered),
+                    "cluster_total": len(all_rows),
+                    "has_more": offset + len(page_rows) < len(filtered),
+                    "items": page_rows,
+                },
+            )
+
+        self.page.route("**/api/cluster/members*", handle_cluster_members)
+
+        # Render cluster results directly with enriched pca.points
+        cluster_payload = {
+            "ok": True,
+            "library": "demo_lib",
+            "n_molecules": 31,
+            "library_size": 31,
+            "k": 2,
+            "inertia": 1.2,
+            "silhouette": 0.65,
+            "pick_spread": {"min_distance": 0.42, "mean_distance": 0.55},
+            "clusters": [
+                {"id": 0, "size": 30, "share": 30 / 31, "mean_similarity": 0.88, "representative": {"index": 0, "name": "C0_Mol_1", "smiles": "c1ccccc1"}},
+                {"id": 1, "size": 1, "share": 1 / 31, "mean_similarity": 0.91, "representative": {"index": 30, "name": "Rep1", "smiles": "CCO"}},
+            ],
+            "picked": [
+                {"rank": 1, "index": 0, "cluster": 0, "name": "Pick1", "smiles": "CCC"},
+                {"rank": 2, "index": 2, "cluster": 0, "name": "Pick2", "smiles": "CCCC"},
+            ],
+            "n_picked": 2,
+            "pca": {
+                "explained_ratio": [0.6, 0.3],
+                "points": [
+                    {"x": 0.1, "y": 0.2, "c": 0, "name": "C0_Mol_1", "smiles": "c1ccccc1", "index": 0, "rep": True, "pick": True},
+                    {"x": 0.4, "y": 0.5, "c": 0, "name": "C0_Mol_2", "smiles": "CCO", "index": 1, "rep": False, "pick": False},
+                    {"x": 0.8, "y": 0.7, "c": 1, "name": "Rep1", "smiles": "CCO", "index": 30, "rep": True, "pick": False},
+                ],
+            },
+            "output_csv_name": "cluster_out.csv",
+        }
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.evaluate(
+            """(res) => {
+                // Trigger cluster UI via existing mock run path
+                window.__overrideClusterResult = res;
+            }""",
+            cluster_payload,
+        )
+        self.page.route(
+            "**/api/jobs/job-cluster-enriched",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-cluster-enriched", "status": "done", "result": cluster_payload, "logs": []}),
+        )
+        self.page.route(
+            "**/api/cluster",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-cluster-enriched"}),
+        )
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+
+        # 1. Auto-sync bridge source when toggling inactive list (.cluster-rep-check while in "picked" mode)
+        expect(self.page.locator("#cluster-bridge-src-picked")).to_have_attribute("aria-pressed", "true")
+        expect(self.page.locator("#cluster-picks-card")).to_have_class(re.compile(r"\bis-bridge-source\b"))
+        self.page.locator("#cluster-list .cluster-rep-check").nth(1).uncheck()
+        expect(self.page.locator("#cluster-bridge-src-reps")).to_have_attribute("aria-pressed", "true")
+        expect(self.page.locator("#cluster-reps-card")).to_have_class(re.compile(r"\bis-bridge-source\b"))
+        expect(self.page.locator("#cluster-bridge-meta")).to_have_text("1 of 2 cluster representative(s) selected")
+        self.page.wait_for_timeout(350)
+        status_log = self.page.evaluate("() => window.__testStatusLog")
+        self.assertTrue(any("1 of 2 cluster representative(s) selected" in msg for msg in status_log))
+        self.page.locator("#btn-cluster-to-predict").click()
+        self.assertEqual(self.page.locator("#pred-smiles-input").input_value(), "C0_Mol_1,c1ccccc1")
+
+        # Return to cluster panel; toggling .cluster-pick-check switches back to "picked"
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#cluster-pick-grid .cluster-pick-check").nth(0).uncheck()
+        expect(self.page.locator("#cluster-bridge-src-picked")).to_have_attribute("aria-pressed", "true")
+        expect(self.page.locator("#cluster-bridge-meta")).to_have_text("1 of 2 MaxMin pick(s) selected")
+
+        # 2. Distinct overlays in SVG scatter + click & Enter-key inspection
+        expect(self.page.locator("#cluster-scatter-key")).to_be_visible()
+        expect(self.page.locator('#cluster-svg-wrap .scatter-mark[data-rep="1"]')).to_have_count(2)
+        expect(self.page.locator('#cluster-svg-wrap .scatter-mark[data-pick="1"]')).to_have_count(1)
+
+        rep_mark = self.page.locator('#cluster-svg-wrap .scatter-mark[data-i="0"]')
+        rep_mark.click()
+        expect(self.page.locator("#cluster-point-detail")).to_be_visible()
+        expect(self.page.locator("#cluster-point-detail")).to_contain_text("C0_Mol_1")
+        expect(self.page.locator("#cluster-point-detail")).to_contain_text("c1ccccc1")
+
+        # Press Enter on another mark via keyboard
+        other_mark = self.page.locator('#cluster-svg-wrap .scatter-mark[data-i="2"]')
+        other_mark.focus()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#cluster-point-detail")).to_contain_text("Rep1")
+        expect(self.page.locator("#cluster-point-detail")).to_contain_text("CCO")
+
+        # 3. Open Cluster Member Drawer from legend focus & from .cluster-row, paginate, filter, and hand off
+        self.page.locator('#cluster-legend button[data-c="0"]').click()
+        expect(self.page.locator("#btn-legend-inspect-cluster")).to_be_visible()
+        self.page.locator("#btn-legend-inspect-cluster").click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_visible()
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(24)
+        expect(self.page.locator("#cluster-member-sel-meta")).to_have_text("30 of 30 cluster member(s) selected")
+        expect(self.page.locator("#cluster-member-page-info")).to_contain_text("Page 1 of 2")
+
+        # Uncheck 1 item on page 1, paginate to page 2 (6 rows), then hand off to Predict -> 29 molecules
+        self.page.locator("#cluster-member-drawer-body .cluster-member-check").nth(0).uncheck()
+        expect(self.page.locator("#cluster-member-sel-meta")).to_have_text("29 of 30 cluster member(s) selected")
+        self.page.locator("#btn-cluster-member-next").click()
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(6)
+        expect(self.page.locator("#cluster-member-page-info")).to_contain_text("Page 2 of 2")
+        self.page.locator("#btn-cluster-member-to-predict").click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        pred_lines = [ln for ln in self.page.locator("#pred-smiles-input").input_value().splitlines() if ln.strip()]
+        self.assertEqual(len(pred_lines), 29)
+        self.assertFalse(any(ln.startswith("C0_Mol_1,") for ln in pred_lines))
+
+        # 4. save_csv=false hides/disables member drawer trigger with inline hint
+        no_csv_payload = {**cluster_payload, "output_csv_name": None}
+        self.page.route(
+            "**/api/jobs/job-cluster-nocsv",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-cluster-nocsv", "status": "done", "result": no_csv_payload, "logs": []}),
+        )
+        self.page.route(
+            "**/api/cluster",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-cluster-nocsv"}),
+        )
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-no-csv-hint")).to_be_visible()
+        expect(self.page.locator("#cluster-list .cluster-inspect-btn").first).to_be_disabled()
 
 
 if __name__ == "__main__":

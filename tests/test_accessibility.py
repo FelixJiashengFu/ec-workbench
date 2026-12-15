@@ -106,9 +106,9 @@ class BackendSvgLabelTests(unittest.TestCase):
             r"def mol_to_svg\([^)]*label\s*:\s*str\s*\|\s*None\s*=\s*None",
         )
         calls = re.findall(r"mol_to_svg\(([^)]*)\)", self.server_src)
-        # 1 definition + 4 callers
+        # 1 definition + 5 callers (including GET /api/cluster/members)
         caller_args = [c for c in calls if "mol:" not in c]
-        self.assertEqual(len(caller_args), 4, f"Expected 4 mol_to_svg callers, found {len(caller_args)}")
+        self.assertEqual(len(caller_args), 5, f"Expected 5 mol_to_svg callers, found {len(caller_args)}")
         for arg_str in caller_args:
             self.assertIn("label=", arg_str, f"mol_to_svg caller missing label=: {arg_str}")
 

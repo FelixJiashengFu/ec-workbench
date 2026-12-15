@@ -390,7 +390,16 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
 
         # 3. Cluster: 450 scatter points across 3 clusters
         cluster_pts = [
-            {"name": f"Cl_{i}", "x": (i % 30) * 0.2, "y": (i // 30) * 0.2, "c": i % 3}
+            {
+                "name": f"Cl_{i}",
+                "x": (i % 30) * 0.2,
+                "y": (i // 30) * 0.2,
+                "c": i % 3,
+                "smiles": "c1ccccc1" if i % 2 == 0 else "CCO",
+                "index": i,
+                "rep": i < 3,
+                "pick": i in (0, 5, 10),
+            }
             for i in range(450)
         ]
         self.jobs["job-cluster"] = {
@@ -427,18 +436,28 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         self.page.keyboard.press("ArrowRight")
         expect(self.page.locator("#cluster-hover-info")).to_contain_text("Cl_1")
 
+        # Pressing Enter on focused Canvas point opens #cluster-point-detail with SMILES & quick actions
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#cluster-point-detail")).to_be_visible()
+        expect(self.page.locator("#cluster-point-detail")).to_contain_text("Cl_1")
+        expect(self.page.locator("#cluster-point-detail")).to_contain_text("CCO")
+        expect(self.page.locator("#cluster-scatter-key")).to_be_visible()
+
         # Click legend button -> filters/highlights cluster without DOM mark loop
         legend_btn = self.page.locator('#cluster-legend button[data-c="0"]')
         legend_btn.click()
         expect(legend_btn).to_have_attribute("aria-pressed", "true")
         expect(self.page.locator('.cluster-row[data-c="0"]')).to_have_class(re.compile(r"\bhl\b"))
 
-        # Pointer hover over cluster canvas triggers hit-test and updates readout
+        # Pointer hover + click over cluster canvas triggers hit-test and updates detail bar
         box = cl_canvas.bounding_box()
         self.assertIsNotNone(box)
         self.page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
         self.page.wait_for_timeout(120)
         expect(self.page.locator("#cluster-hover-info")).to_contain_text("Cl_")
+        self.page.mouse.click(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+        expect(self.page.locator("#cluster-point-detail")).to_be_visible()
+        expect(self.page.locator("#cluster-point-detail")).to_contain_text("Cl_")
 
     def test_large_textarea_skips_textencoder_and_sets_omitted_flag(self):
         self.page.evaluate(

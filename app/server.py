@@ -3645,24 +3645,37 @@ def start_cluster(req: ClusterRequest):
                 for rank, row in enumerate(picked_local, start=1)
             ]
 
+            picked_set = {int(r) for r in picked_local}
+            rep_set = {int(r) for r in reps.values() if r is not None}
+
             point_limit = 3000
             step = max(1, mat.shape[0] // point_limit)
-            points = [
-                {
-                    "x": round(coords[i][0], 4),
-                    "y": round(coords[i][1], 4),
-                    "c": int(labels[i]),
-                    "name": entry["names"][entry["valid_idx"][int(sample_rows[i])]],
-                }
-                for i in range(0, mat.shape[0], step)
-            ]
+            if step == 1:
+                point_indices = range(mat.shape[0])
+            else:
+                base_indices = set(range(0, mat.shape[0], step))
+                point_indices = sorted(base_indices | rep_set | picked_set)
+            points = []
+            for i in point_indices:
+                lib_idx = int(entry["valid_idx"][int(sample_rows[i])])
+                points.append(
+                    {
+                        "x": round(coords[i][0], 4),
+                        "y": round(coords[i][1], 4),
+                        "c": int(labels[i]),
+                        "name": entry["names"][lib_idx],
+                        "smiles": entry["smiles"][lib_idx],
+                        "index": lib_idx,
+                        "rep": i in rep_set,
+                        "pick": i in picked_set,
+                    }
+                )
 
             _check_cancelled(cancel_event)
             _set_job_progress(job_id, "saving", 3, 4, 90.0)
             csv_name = None
             if req.save_csv:
                 out_csv = OUTPUTS_DIR / f"cluster_{safe_filename(req.library)}_{_output_stamp(job_id)}.csv"
-                picked_set = {int(r) for r in picked_local}
                 sim.write_rows_csv(
                     out_csv,
                     ["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"],
@@ -3710,6 +3723,110 @@ def start_cluster(req: ClusterRequest):
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
+
+
+MAX_CLUSTER_MEMBER_SVG = 36
+_CLUSTER_CSV_HEADER = ["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"]
+
+
+@app.get("/api/cluster/members")
+def get_cluster_members(
+    csv_name: str,
+    cluster_id: int,
+    q: str = "",
+    offset: int = 0,
+    limit: int = 24,
+    render_svg: bool = False,
+):
+    """Read paginated molecule rows for one cluster from a saved outputs/cluster_*.csv file."""
+    if cluster_id < 0:
+        raise HTTPException(status_code=400, detail="cluster_id 不能为负数")
+    if offset < 0:
+        raise HTTPException(status_code=400, detail="offset 不能为负数")
+    if limit <= 0:
+        raise HTTPException(status_code=400, detail="limit 必须大于 0")
+    limit = min(limit, MAX_SMILES_PER_REQUEST)
+
+    raw_name = str(csv_name or "").strip()
+    if (
+        not raw_name
+        or "/" in raw_name
+        or "\\" in raw_name
+        or ".." in raw_name
+        or not raw_name.startswith("cluster_")
+        or not raw_name.endswith(".csv")
+    ):
+        raise HTTPException(status_code=400, detail="无效的聚类 CSV 文件名")
+
+    base = OUTPUTS_DIR.resolve()
+    path = (base / raw_name).resolve()
+    if path.parent != base or not path.name.startswith("cluster_") or path.suffix != ".csv":
+        raise HTTPException(status_code=400, detail="聚类 CSV 路径超出输出目录范围")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="找不到指定的聚类输出 CSV")
+
+    q_norm = str(q or "").strip().lower()
+    window_end = offset + limit
+    cluster_total = 0
+    filtered_total = 0
+    items: list[dict[str, Any]] = []
+
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
+            header = next(reader, None)
+            if header != _CLUSTER_CSV_HEADER:
+                raise ValueError("聚类 CSV 表头不符合预期")
+            for row in reader:
+                if len(row) != 6:
+                    raise ValueError("聚类 CSV 列数不符合预期")
+                cid = int(row[2])
+                if cid != cluster_id:
+                    continue
+                cluster_total += 1
+                name = unsanitize_csv_cell(row[0])
+                smi = unsanitize_csv_cell(row[1])
+                lib_idx = int(row[5])
+                display_name = name or f"Mol_{lib_idx + 1}"
+                if q_norm:
+                    if (
+                        q_norm not in display_name.lower()
+                        and q_norm not in smi.lower()
+                        and q_norm not in f"#{lib_idx + 1}"
+                    ):
+                        continue
+                if offset <= filtered_total < window_end:
+                    items.append(
+                        {
+                            "name": display_name,
+                            "smiles": smi,
+                            "cluster": cid,
+                            "is_representative": bool(int(row[3])),
+                            "is_maxmin_pick": bool(int(row[4])),
+                            "index": lib_idx,
+                        }
+                    )
+                filtered_total += 1
+    except (OSError, ValueError, csv.Error) as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取聚类 CSV：{exc}") from exc
+
+    if render_svg and items:
+        for item in items[:MAX_CLUSTER_MEMBER_SVG]:
+            smi = item["smiles"]
+            mol = Chem.MolFromSmiles(smi) if smi else None
+            item["svg"] = mol_to_svg(mol, 170, 110, label=item["name"]) if mol is not None else None
+
+    return {
+        "csv_name": path.name,
+        "cluster_id": cluster_id,
+        "q": q,
+        "offset": offset,
+        "limit": limit,
+        "total": filtered_total,
+        "cluster_total": cluster_total,
+        "has_more": offset + len(items) < filtered_total,
+        "items": items,
+    }
 
 
 # ---------------------------------------------------------------------------

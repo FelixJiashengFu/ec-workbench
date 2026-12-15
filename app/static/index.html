@@ -1413,26 +1413,82 @@
               <div class="card">
                 <div class="card-header-row">
                   <h3 data-i18n="cluster.pca_title">PCA 投影 · 按簇着色</h3>
-                  <span class="muted-text" id="cluster-hover-info" aria-live="polite" aria-atomic="true" data-i18n="cluster.pca_hover">悬停散点查看分子；点击图例聚焦单簇</span>
+                  <span class="muted-text" id="cluster-hover-info" aria-live="polite" aria-atomic="true" data-i18n="cluster.pca_hover">悬停或点击散点查看分子；点击图例聚焦单簇</span>
                 </div>
                 <div id="cluster-svg-wrap" class="viz-wrap"></div>
+                <div id="cluster-scatter-key" class="cluster-scatter-key hidden" aria-label="特殊标记说明" data-i18n-aria-label="cluster.scatter_key_aria"></div>
                 <div class="cluster-legend" id="cluster-legend"></div>
+                <div id="cluster-legend-inspect-bar" class="cluster-legend-inspect-bar hidden">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-legend-inspect-cluster"></button>
+                  <span class="muted-text hidden" id="cluster-legend-no-csv-hint" data-i18n="cluster.inspect_no_csv_hint">本次未保存分簇 CSV，无法展开簇内全部成员</span>
+                </div>
+                <div id="cluster-point-detail" class="cluster-point-detail hidden" aria-live="polite"></div>
               </div>
-              <div class="card">
+              <div class="card cluster-source-card" id="cluster-reps-card">
                 <div class="card-header-row">
-                  <h3 data-i18n="cluster.overview_title">簇概览</h3>
+                  <div class="cluster-card-title-group">
+                    <h3 data-i18n="cluster.overview_title">簇概览</h3>
+                    <span class="bridge-source-badge hidden" id="cluster-reps-source-badge" data-i18n="cluster.bridge_active_badge">当前串联来源</span>
+                  </div>
                   <span class="muted-text" data-i18n="cluster.overview_hint">代表分子 = 离簇中心最近者</span>
                 </div>
+                <p id="cluster-no-csv-hint" class="muted-text cluster-no-csv-hint hidden" data-i18n="cluster.inspect_no_csv_hint">本次未保存分簇 CSV，无法展开簇内全部成员</p>
                 <div class="cluster-list" id="cluster-list"></div>
               </div>
             </div>
 
-            <div class="card">
+            <div class="card cluster-source-card" id="cluster-picks-card">
               <div class="card-header-row">
-                <h3 data-i18n="cluster.pick_title">MaxMin 多样性挑选</h3>
+                <div class="cluster-card-title-group">
+                  <h3 data-i18n="cluster.pick_title">MaxMin 多样性挑选</h3>
+                  <span class="bridge-source-badge hidden" id="cluster-picks-source-badge" data-i18n="cluster.bridge_active_badge">当前串联来源</span>
+                </div>
                 <span class="muted-text" id="cluster-pick-meta"></span>
               </div>
               <div class="hit-grid" id="cluster-pick-grid"></div>
+            </div>
+          </div>
+
+          <div id="cluster-member-drawer" class="compare-drawer-backdrop cluster-member-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-member-drawer-title" tabindex="-1">
+            <div class="compare-drawer-panel cluster-member-drawer-panel">
+              <div class="compare-drawer-header">
+                <h3 id="cluster-member-drawer-title"></h3>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-close" data-i18n="cluster.drawer_close">关闭</button>
+              </div>
+              <div class="cluster-member-drawer-controls">
+                <input type="search" id="cluster-member-search" class="input-text" placeholder="按名称、SMILES 或编号筛选…" data-i18n-placeholder="cluster.drawer_search_placeholder" aria-label="筛选簇内分子" data-i18n-aria-label="cluster.drawer_search_aria" />
+                <label class="compare-diff-toggle">
+                  <input type="checkbox" id="cluster-member-svg-toggle" checked />
+                  <span data-i18n="cluster.drawer_show_svg">显示 2D 结构</span>
+                </label>
+              </div>
+              <div class="bridge-bar bridge-bar-accent cluster-member-bridge-bar" id="cluster-member-bridge-bar">
+                <div class="bridge-bar-left">
+                  <div class="bridge-bar-head">
+                    <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong id="cluster-member-sel-meta"></strong></span>
+                    <span class="bridge-sel-actions">
+                      <button type="button" class="bridge-link-btn" id="btn-cluster-member-select-all" data-i18n="handoff.select_all">全选</button>
+                      <span class="bridge-sep" aria-hidden="true">|</span>
+                      <button type="button" class="bridge-link-btn muted" id="btn-cluster-member-clear" data-i18n="handoff.clear_sel">清空</button>
+                    </span>
+                  </div>
+                </div>
+                <div class="toolbar-group">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-member-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                </div>
+              </div>
+              <div id="cluster-member-drawer-body" class="cluster-member-drawer-body" tabindex="0"></div>
+              <div class="cluster-member-drawer-footer">
+                <span class="muted-text" id="cluster-member-page-info"></span>
+                <div class="control-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-prev" data-i18n="history.prev_page">上一页</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-next" data-i18n="history.next_page">下一页</button>
+                </div>
+              </div>
             </div>
           </div>
         </section>
