@@ -6583,14 +6583,20 @@
     showToast(t("decimer.appended", { n: additions.length }));
   }
 
-  window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed });
-
   // Isolate large editors in a lazy, same-origin page, keeping the current
   // training state and active jobs alive. Molecules never go into URLs.
   const studio = $("studio-shell");
   const studioFrame = $("studio-frame");
   const studioPanels = ["encode", "pred", "scaffold"];
   let studioSource = null;
+  function openStudio(target, molecules) {
+    if (!studioPanels.includes(target) || !Array.isArray(molecules)) return;
+    if (molecules.length > 200) return showToast(t("studio.limit"), "error");
+    studioSource = { target, molecules };
+    const params = new URLSearchParams({ lang: document.documentElement.dataset.lang, theme: document.documentElement.dataset.theme });
+    studioFrame.src = "/static/studio.html?" + params;
+    studio.showModal();
+  }
   function receiveStudio({ target, molecules }) {
     if (!studioPanels.includes(target) || !Array.isArray(molecules) || !molecules.length ||
         molecules.length > 200 || !molecules.every(m => m && typeof m.name === "string" &&
@@ -6603,13 +6609,11 @@
   studioPanels.forEach(target => {
     $("btn-studio-" + target).addEventListener("click", () => {
       const { names, smiles } = parseSmilesLines($(target + "-smiles-input").value);
-      if (smiles.length > 200) return showToast(t("studio.limit"), "error");
-      studioSource = { target, molecules: smiles.map((value, i) => ({ name: names[i], smiles: value })) };
-      const params = new URLSearchParams({lang: document.documentElement.dataset.lang, theme: document.documentElement.dataset.theme});
-      studioFrame.src = "/static/studio.html?" + params;
-      studio.showModal();
+      openStudio(target, smiles.map((value, i) => ({ name: names[i], smiles: value })));
     });
   });
+
+  window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed, openStudio });
   studio.addEventListener("close", () => {
     studioSource = null;
     studioFrame.removeAttribute("src");

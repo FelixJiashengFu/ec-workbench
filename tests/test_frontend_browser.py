@@ -236,7 +236,8 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(self.page.locator("#decimer-apply")).to_be_disabled()
         expect(draft).to_have_value("Existing,CCO")
         editor.fill("CC(=O)Oc1ccccc1C(=O)O")
-        choose.check()
+        expect(choose).to_be_enabled()
+        expect(choose).to_be_checked()
         self.page.locator("#decimer-apply").click()
         expect(draft).to_have_value("Existing,CCO\nDECIMER_p1_1,CC(=O)Oc1ccccc1C(=O)O")
         self.assertEqual(len(self.uploads), 1)  # All edits are local.
@@ -274,7 +275,7 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertEqual(self.scaffold_inputs[-1]["targets"], ["-1.2", ""])
         self.assertEqual(self.scaffold_inputs[-1]["target_col"], "logS")
 
-    def test_decimer_error_leaves_prediction_draft_intact(self):
+    def test_decimer_error_leaves_prediction_draft_intact_and_preserves_consent(self):
         self._mock_decimer()
         self.decimer_event = {"type": "error", "message": "Recognition unavailable"}
         self.page.locator("#tab-btn-train").click()
@@ -283,11 +284,13 @@ class FrontendBrowserTests(unittest.TestCase):
         rows = self._start_decimer("pred")
         expect(self.page.locator("#decimer-status")).to_contain_text("Recognition unavailable")
         expect(rows).to_have_count(0)
+        expect(self.page.locator("#decimer-consent")).to_be_checked()
+        expect(self.page.locator("#decimer-start")).to_be_enabled()
         expect(self.page.locator("#decimer-apply")).to_be_disabled()
         self.page.locator("#decimer-close").click()
         expect(draft).to_have_value("Keep,CCO")
 
-    def test_decimer_cancel_resets_consent_and_aborts_the_request(self):
+    def test_decimer_cancel_preserves_consent_and_aborts_the_request(self):
         self._mock_decimer()
         held = []
         self.page.route("**/api/decimer/recognize", lambda route: held.append(route))
@@ -297,9 +300,152 @@ class FrontendBrowserTests(unittest.TestCase):
             self.page.locator("#decimer-cancel").click()
         held[0].abort()
         expect(self.page.locator("#decimer-dialog")).to_be_visible()
+        expect(self.page.locator("#decimer-consent")).to_be_checked()
+        expect(self.page.locator("#decimer-start")).to_be_enabled()
+        expect(rows).to_have_count(0)
+
+    def test_decimer_drop_and_paste_upload_without_auto_sending(self):
+        self._mock_decimer()
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+
+        # Drop a PDF file onto the dropzone.
+        self.page.evaluate("""() => {
+            const dt = new DataTransfer();
+            dt.items.add(new File(["%PDF-1.4\\n%%EOF"], "dropped.pdf", { type: "application/pdf" }));
+            const ev = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt });
+            document.getElementById("decimer-dropzone").dispatchEvent(ev);
+        }""")
+        expect(self.page.locator("#decimer-picked")).to_contain_text("dropped.pdf")
+        expect(self.page.locator("#decimer-consent")).to_be_enabled()
         expect(self.page.locator("#decimer-consent")).not_to_be_checked()
         expect(self.page.locator("#decimer-start")).to_be_disabled()
-        expect(rows).to_have_count(0)
+        self.assertEqual(self.uploads, [])
+
+        # Check consent, then paste a PNG screenshot: consent must clear for the new file.
+        self.page.locator("#decimer-consent").check()
+        expect(self.page.locator("#decimer-start")).to_be_enabled()
+        self.page.evaluate("""() => {
+            const dt = new DataTransfer();
+            const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+            dt.items.add(new File([png], "", { type: "image/png" }));
+            const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
+            document.dispatchEvent(ev);
+        }""")
+        expect(self.page.locator("#decimer-picked")).to_contain_text("8 B")
+        expect(self.page.locator("#decimer-consent")).not_to_be_checked()
+        expect(self.page.locator("#decimer-start")).to_be_disabled()
+        self.assertEqual(self.uploads, [])
+
+        # Confirm consent and upload the pasted PNG bytes.
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+        expect(self.page.locator("#decimer-results .decimer-row")).to_have_count(2)
+        self.assertEqual(len(self.uploads), 1)
+        self.assertEqual(self.uploads[0].post_data_buffer, bytes([137, 80, 78, 71, 13, 10, 26, 10]))
+
+    def test_decimer_triage_toolbar_and_discard_guards(self):
+        self._mock_decimer()
+        crop = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        self.decimer_event = {
+            "type": "done", "pages": 2, "pages_processed": 2, "truncated": False, "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {"index": 0, "page": 1, "smiles": "CC(=O)Oc1ccccc1C(=O)O", "confidence": 0.96,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": crop},
+                {"index": 1, "page": 1, "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "confidence": 0.62,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": crop},
+                {"index": 0, "page": 2, "smiles": "c1ccccc1", "confidence": 0.91,
+                 "valid": True, "incomplete": False, "is_structure": False, "crop": crop},
+                {"index": 1, "page": 2, "smiles": "OC(=O)c1ccccc1", "confidence": 0.95,
+                 "valid": True, "incomplete": True, "is_structure": True, "crop": None},
+            ],
+        }
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(4)
+        expect(self.page.locator("#decimer-toolbar")).to_be_visible()
+        expect(self.page.locator("#decimer-filter-flagged")).to_contain_text("(3)")
+
+        # Select high-confidence: only row 0 qualifies (conf >= 0.8, valid, complete, is_structure !== false).
+        self.page.locator("#decimer-select-high").click()
+        expect(rows.nth(0).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(2).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(3).get_by_role("checkbox")).to_be_disabled()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(1)")
+
+        # Toggle Flagged only: clean row 0 is hidden, but its checked state and apply count are preserved.
+        flagged_btn = self.page.locator("#decimer-filter-flagged")
+        flagged_btn.click()
+        expect(flagged_btn).to_have_attribute("aria-pressed", "true")
+        expect(rows.nth(0)).to_be_hidden()
+        expect(rows.nth(1)).to_be_visible()
+        expect(rows.nth(2)).to_be_visible()
+        expect(rows.nth(3)).to_be_visible()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(1)")
+
+        # Toggle back and verify Select all valid & Clear selection.
+        flagged_btn.click()
+        expect(flagged_btn).to_have_attribute("aria-pressed", "false")
+        expect(rows.nth(0)).to_be_visible()
+        expect(rows.nth(0).get_by_role("checkbox")).to_be_checked()
+
+        self.page.locator("#decimer-select-valid").click()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(3)")
+        self.page.locator("#decimer-clear-selection").click()
+        expect(self.page.locator("#decimer-apply")).to_be_disabled()
+
+        # Discard confirmation guards: dismissing keeps rows open on Esc, Close, and Choose another file.
+        prompts = []
+        accept_next = [False]
+
+        def handle_dialog(dlg):
+            prompts.append(dlg.message)
+            if accept_next[0]:
+                dlg.accept()
+            else:
+                dlg.dismiss()
+
+        self.page.on("dialog", handle_dialog)
+        self.page.keyboard.press("Escape")
+        self.page.locator("#decimer-close").click()
+        self.page.locator("#decimer-reset").click()
+        self.assertEqual(len(prompts), 3)
+        expect(self.page.locator("#decimer-dialog")).to_be_visible()
+        expect(rows).to_have_count(4)
+
+        accept_next[0] = True
+        self.page.locator("#decimer-close").click()
+        expect(self.page.locator("#decimer-dialog")).to_be_hidden()
+
+    def test_decimer_sends_selected_molecules_to_molecular_studio(self):
+        self._mock_decimer()
+        self.page.route("**/static/studio.html*", lambda route: route.fulfill(
+            content_type="text/html",
+            body="""<!doctype html><html><body><script>
+                window.addEventListener("message", (ev) => {
+                    if (ev.data && ev.data.kind === "studio-start") {
+                        window.__studioStart = ev.data;
+                        parent.postMessage({
+                            kind: "studio-import",
+                            target: ev.data.target,
+                            molecules: ev.data.molecules,
+                        }, location.origin);
+                    }
+                });
+                parent.postMessage({ kind: "studio-ready" }, location.origin);
+            </script></body></html>""",
+        ))
+        self.page.locator("#tab-btn-scaffold").click()
+        rows = self._start_decimer("scaffold")
+        expect(rows).to_have_count(2)
+        expect(self.page.locator("#decimer-studio")).to_be_disabled()
+        self.page.locator("#decimer-select-high").click()
+        expect(self.page.locator("#decimer-studio")).to_be_enabled()
+        self.page.locator("#decimer-studio").click()
+        expect(self.page.locator("#decimer-dialog")).to_be_hidden()
+        expect(self.page.locator("#scaffold-smiles-input")).to_have_value("DECIMER_p1_1,OC(=O)c1ccccc1")
 
     def test_library_switch_blocks_a_stale_query_and_replay_loads_exact_page(self):
         self.page.locator("#tab-btn-search").click()

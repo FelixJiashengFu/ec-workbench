@@ -1666,8 +1666,12 @@
         <code id="decimer-command"></code>
       </div>
       <div id="decimer-upload" class="hidden">
-        <label for="decimer-file" class="field-label" data-i18n="decimer.formats">选择一个 PDF、PNG、JPEG、WebP 或 HEIC 文件</label>
-        <input id="decimer-file" type="file" disabled accept=".pdf,.png,.jpg,.jpeg,.webp,.heic" aria-describedby="decimer-limits" />
+        <div id="decimer-dropzone" class="decimer-dropzone">
+          <label for="decimer-file" class="field-label" data-i18n="decimer.formats">选择一个 PDF、PNG、JPEG、WebP 或 HEIC 文件</label>
+          <input id="decimer-file" type="file" disabled accept=".pdf,.png,.jpg,.jpeg,.webp,.heic" aria-describedby="decimer-drop-hint decimer-limits" />
+          <p id="decimer-drop-hint" class="muted-text decimer-drop-hint" data-i18n="decimer.drop_hint">拖放 PDF / 图片到此处，或按 Ctrl+V 粘贴截图</p>
+          <p id="decimer-picked" class="decimer-picked hidden" aria-live="polite"></p>
+        </div>
         <p id="decimer-limits" class="muted-text"></p>
         <label class="decimer-consent">
           <input type="checkbox" id="decimer-consent" disabled autocomplete="off" />
@@ -1686,6 +1690,15 @@
       <div id="decimer-review" class="hidden">
         <div id="decimer-warnings"></div>
         <p id="decimer-hint" class="muted-text" data-i18n="decimer.hint">点击放大，对照原图与本机 RDKit 绘图，检查键型和立体化学。可直接修改 SMILES，再勾选要追加的分子。</p>
+        <div id="decimer-toolbar" class="decimer-toolbar hidden" role="toolbar" aria-label="批量筛选与选择" data-i18n-aria-label="decimer.toolbar_label">
+          <div class="decimer-toolbar-group">
+            <button type="button" id="decimer-select-valid" class="btn btn-secondary btn-sm" data-i18n="decimer.select_valid">全选有效</button>
+            <button type="button" id="decimer-select-high" class="btn btn-secondary btn-sm decimer-btn-high" data-i18n="decimer.select_high">选择高置信度</button>
+            <button type="button" id="decimer-clear-selection" class="btn btn-secondary btn-sm" data-i18n="decimer.clear_selection">清空选择</button>
+          </div>
+          <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
+        </div>
+        <p id="decimer-filter-empty" class="muted-text decimer-filter-empty hidden" data-i18n="decimer.flagged_empty">当前没有需要人工复核的标记项。</p>
         <div id="decimer-results"></div>
         <button type="button" id="decimer-retry" class="btn btn-secondary hidden" data-i18n="decimer.retry">重试本机检查</button>
       </div>
@@ -1693,7 +1706,10 @@
 
     <div id="decimer-footer" class="decimer-actions hidden">
       <button type="button" id="decimer-reset" class="btn btn-secondary" data-i18n="decimer.reset">换个文件</button>
-      <button type="button" id="decimer-apply" class="btn btn-primary" disabled></button>
+      <div class="decimer-footer-primary">
+        <button type="button" id="decimer-studio" class="btn btn-secondary" disabled data-i18n="decimer.send_studio">发送到分子工作室</button>
+        <button type="button" id="decimer-apply" class="btn btn-primary" disabled></button>
+      </div>
     </div>
   </dialog>
   <template id="decimer-row-template">
