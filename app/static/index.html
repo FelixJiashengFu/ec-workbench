@@ -851,6 +851,8 @@
                 <div class="toolbar-group">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-scaffold-train-holdout" data-i18n="scaffold.train_holdout_btn">一键训练并留出预测</button>
+                  <span id="scaffold-train-holdout-hint" class="sr-only" data-i18n="scaffold.train_holdout_disabled">需要包含带目标值的 Train 与 Test 划分（请使用 Train/Test 划分并映射目标列）</span>
                   <button type="button" class="btn btn-primary btn-sm" id="btn-scaffold-to-train" data-i18n="handoff.send_train">送入模型训练</button>
                   <span id="scaffold-train-hint" class="sr-only" data-i18n="scaffold.send_train_disabled">当前选中子集没有目标值，请先在导入 CSV 时映射目标列</span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
