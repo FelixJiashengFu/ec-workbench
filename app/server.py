@@ -3855,6 +3855,49 @@ def _restore_train_inputs(replay: dict[str, Any]) -> dict[str, Any]:
     return {**replay, "names": names, "smiles": smiles, "y": y_vals}
 
 
+def _restore_predict_inputs(replay: dict[str, Any]) -> dict[str, Any]:
+    """Recover names, smiles, and optional holdout targets from a large predict run's saved CSV."""
+    source_csv = str(replay.get("source_csv") or "")
+    base = OUTPUTS_DIR.resolve()
+    path = (base / source_csv).resolve()
+    if not source_csv or path.parent != base or path.suffix != ".csv" or not path.is_file():
+        raise HTTPException(status_code=404, detail=f"找不到预测导出的 CSV：{source_csv or '未知文件'}")
+    names: list[str] = []
+    smiles: list[str] = []
+    targets: list[str] = []
+    has_targets = False
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            reader = csv.reader(stream, strict=True)
+            header = next(reader, None)
+            if header == ["name", "smiles", "prediction", "actual", "residual"]:
+                has_targets = True
+                expected_cols = 5
+            elif header == ["name", "smiles", "prediction"]:
+                has_targets = False
+                expected_cols = 3
+            else:
+                raise ValueError("表头不符合预期")
+            for row in reader:
+                if len(row) != expected_cols or len(names) >= MAX_SMILES_PER_REQUEST:
+                    raise ValueError("列数或行数不符合预期")
+                names.append(unsanitize_csv_cell(row[0]))
+                smiles.append(unsanitize_csv_cell(row[1]))
+                if has_targets:
+                    targets.append(unsanitize_csv_cell(row[3]))
+            expected_rows = replay.get("total_rows")
+            if expected_rows is not None and len(names) != expected_rows:
+                raise ValueError("行数与历史记录不匹配")
+    except (OSError, ValueError, csv.Error) as exc:
+        raise HTTPException(status_code=400, detail=f"无法恢复预测数据：{exc}") from exc
+    restored = {**replay, "names": names, "smiles": smiles}
+    if has_targets:
+        restored["targets"] = targets
+        if not restored.get("target_col"):
+            restored["target_col"] = "target"
+    return restored
+
+
 def _check_history_outputs_exist(outputs: list[dict[str, Any]]) -> list[str]:
     """Return names of any referenced output/model files that are missing on disk."""
     missing: list[str] = []
@@ -4043,6 +4086,8 @@ def get_history_record(job_id: str, restore_inputs: bool = False):
         record["replay"] = _restore_scaffold_inputs(replay)
     elif restore_inputs and record.get("kind") == "train" and replay.get("truncated") and replay.get("source_csv"):
         record["replay"] = _restore_train_inputs(replay)
+    elif restore_inputs and record.get("kind") == "predict" and replay.get("truncated") and replay.get("source_csv"):
+        record["replay"] = _restore_predict_inputs(replay)
     return record
 
 

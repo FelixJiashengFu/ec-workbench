@@ -497,16 +497,22 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
             for i, smi in enumerate(last["smiles"]):
                 row = {"index": i, "name": last["names"][i], "smiles": smi, "prediction": round(-0.5 - i * 0.4, 2)}
                 if has_targets:
-                    actual = float(last["targets"][i])
-                    row["actual"] = actual
-                    row["residual"] = round(row["prediction"] - actual, 4)
+                    raw_t = last["targets"][i]
+                    if raw_t != "" and raw_t is not None:
+                        actual = float(raw_t)
+                        row["actual"] = actual
+                        row["residual"] = round(row["prediction"] - actual, 4)
+                    else:
+                        row["actual"] = None
+                        row["residual"] = None
                 rows.append(row)
             result = {"elapsed_sec": 0.3, "output_csv_name": "pred_out.csv", "rows": rows}
             if has_targets:
+                n_eval = sum(1 for r in rows if r.get("actual") is not None)
                 result.update({
                     "target_col": last.get("target_col") or "target",
                     "task_type": "regression",
-                    "n_evaluated": len(rows),
+                    "n_evaluated": n_eval,
                     "metrics": {"r2": 0.9123, "rmse": 0.245, "mae": 0.19},
                 })
             return route.fulfill(json={"id": "pred_job", "status": "done", "logs": ["Done"], "result": result})
@@ -700,6 +706,144 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
         self.assertEqual(self.predict_payloads[-1]["smiles"], ["CCCO"])
         self.assertEqual(self.predict_payloads[-1]["targets"], ["-0.30"])
+
+    def test_predict_direct_csv_target_import_edit_safe_reconciliation_reload_and_export(self):
+        self.page.route(
+            "**/api/parse-csv",
+            lambda route: route.fulfill(json={
+                "columns": ["name", "smiles", "logS"],
+                "smiles_col": "smiles",
+                "target_candidates": ["logS"],
+                "row_count": 4,
+                "rows": [
+                    {"name": "EthanolA", "smiles": "CCO", "logS": "0.10"},
+                    {"name": "BadMol", "smiles": "BAD_SMI", "logS": "-9.99"},
+                    {"name": "Propanol", "smiles": "CCCO", "logS": "-0.30"},
+                    {"name": "EthanolB", "smiles": "CCO", "logS": "0.25"},
+                ],
+            }),
+        )
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-file-input").set_input_files({
+            "name": "holdout.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,logS\nEthanolA,CCO,0.10\nBadMol,BAD_SMI,-9.99\nPropanol,CCCO,-0.30\nEthanolB,CCO,0.25\n",
+        })
+        expect(self.page.locator("#pred-csv-mapper")).to_be_visible()
+        expect(self.page.locator("#pred-csv-target-col")).to_be_visible()
+        expect(self.page.locator("#pred-csv-target-col")).to_have_value("logS")
+        expect(self.page.locator("#pred-holdout-badge")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text("Holdout labels: logS (4)")
+
+        # Delete invalid row, reorder remaining rows (preserving duplicate CCO occurrence order), and append an unlabeled row
+        edited = "Propanol,CCCO\nEthanolA,CCO\nNewMol,CCCC\nEthanolB,CCO"
+        self.page.locator("#pred-smiles-input").fill(edited)
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text(
+            "Holdout labels: logS (3/4 matched, 1 unlabeled)"
+        )
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_class("badge badge-warn")
+
+        # Reload browser tab and verify both SMILES input and holdout labels restore
+        self.page.wait_for_timeout(350)
+        self.page.reload()
+        expect(self.page.locator("#pred-smiles-input")).to_have_value(edited)
+        expect(self.page.locator("#pred-holdout-badge")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text(
+            "Holdout labels: logS (3/4 matched, 1 unlabeled)"
+        )
+
+        # Run prediction and verify aligned targets (including "" for the appended row)
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
+        self.assertEqual(self.predict_payloads[-1]["target_col"], "logS")
+        self.assertEqual(self.predict_payloads[-1]["smiles"], ["CCCO", "CCO", "CCCC", "CCO"])
+        self.assertEqual(self.predict_payloads[-1]["targets"], ["-0.30", "0.10", "", "0.25"])
+
+        # Export selected holdout rows -> 6 columns including actual & residual
+        with self.page.expect_download() as dl_info:
+            self.page.locator("#btn-pred-export-csv").click()
+        csv_text = dl_info.value.path().read_text(encoding="utf-8-sig")
+        csv_lines = [line.split(",") for line in csv_text.strip().splitlines()]
+        self.assertEqual(csv_lines[0], ["index", "name", "smiles", "prediction", "actual", "residual"])
+        self.assertEqual(len(csv_lines), 5)
+        self.assertEqual(csv_lines[1][4], "-0.3")
+        self.assertEqual(csv_lines[3][4], "")
+
+        # Clearing holdout labels removes badge, runs unlabeled prediction, and exports 4 columns
+        self.page.locator("#btn-pred-clear-holdout").click()
+        expect(self.page.locator("#pred-holdout-badge")).to_be_hidden()
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_hidden()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.assertNotIn("targets", self.predict_payloads[-1])
+        with self.page.expect_download() as dl_unlabeled:
+            self.page.locator("#btn-pred-export-csv").click()
+        unlabeled_text = dl_unlabeled.value.path().read_text(encoding="utf-8-sig")
+        unlabeled_lines = [line.split(",") for line in unlabeled_text.strip().splitlines()]
+        self.assertEqual(unlabeled_lines[0], ["index", "name", "smiles", "prediction"])
+
+    def test_predict_large_history_replay_restores_holdout_targets(self):
+        n_rows = 505
+        restored_calls = []
+        truncated_record = {
+            "job_id": "pred_big_hist",
+            "kind": "predict",
+            "status": "done",
+            "label": f"Predict {n_rows} molecules",
+            "engine": "windows",
+            "created_at": "2026-12-14T10:00:00Z",
+            "duration_sec": 1.2,
+            "params": {"模型": "demo_esol", "分子数": n_rows, "验证标签": "logS"},
+            "outputs": [{"folder": "outputs", "name": "pred_big_hist.csv"}],
+            "replay": {
+                "model_name": "demo_esol",
+                "target_col": "logS",
+                "source_csv": "pred_big_hist.csv",
+                "truncated": True,
+                "total_rows": n_rows,
+            },
+        }
+        restored_replay = {
+            **truncated_record["replay"],
+            "names": [f"Mol_{i + 1}" for i in range(n_rows)],
+            "smiles": [f"C{'C' * (i % 4)}O" for i in range(n_rows)],
+            "targets": [f"{i * 0.1:.1f}" for i in range(n_rows)],
+        }
+
+        def history_handler(route):
+            url = route.request.url
+            if "/api/history/pred_big_hist" in url:
+                if "restore_inputs=true" in url:
+                    restored_calls.append(url)
+                    return route.fulfill(json={**truncated_record, "replay": restored_replay})
+                return route.fulfill(json=truncated_record)
+            return route.fulfill(json={
+                "stats": {"total": 1, "by_status": {"done": 1}, "by_kind": {"predict": 1}, "total_runtime_sec": 1.2},
+                "records": [truncated_record],
+                "total": 1,
+                "offset": 0,
+                "limit": 100,
+                "has_more": False,
+            })
+
+        self.page.route("**/api/history**", history_handler)
+        self.page.locator("#tab-btn-history").click()
+        expect(self.page.locator('#history-list .history-item[data-id="pred_big_hist"]')).to_be_visible()
+        self.page.click('.history-item[data-id="pred_big_hist"] > summary')
+        self.page.click('[data-replay-load="pred_big_hist"]')
+
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        self.assertEqual(len(restored_calls), 1)
+        expect(self.page.locator("#pred-holdout-badge")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-badge-text")).to_have_text(f"Holdout labels: logS ({n_rows})")
+
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.assertEqual(self.predict_payloads[-1]["target_col"], "logS")
+        self.assertEqual(len(self.predict_payloads[-1]["targets"]), n_rows)
+        self.assertEqual(self.predict_payloads[-1]["targets"][0], "0.0")
+        self.assertEqual(self.predict_payloads[-1]["targets"][-1], f"{(n_rows - 1) * 0.1:.1f}")
 
     def test_predict_five_molecules_to_batch_similarity_search(self):
         self.page.locator("#tab-btn-train").click()
