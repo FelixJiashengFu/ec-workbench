@@ -49,6 +49,7 @@ from .advisor import (
     assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
+    compute_scaffold_split_diagnostics,
     infer_csv_target_profiles,
     infer_target_profile,
 )
@@ -1461,6 +1462,7 @@ class ScaffoldRequest(BaseModel):
     split_mode: str = "kfold"
     n_splits: int = Field(default=5, ge=2, le=20)
     test_size: float = Field(default=0.2, gt=0.05, lt=0.95)
+    seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
 
 
 class SearchRequest(BaseModel):
@@ -2962,7 +2964,8 @@ def split_scaffolds(req: ScaffoldRequest):
     else:
         if n_unique < 2:
             raise HTTPException(status_code=400, detail="独特骨架数少于 2，无法划分训练/测试集")
-        splitter = GroupShuffleSplit(n_splits=1, test_size=req.test_size, random_state=42)
+        split_seed = 42 if req.seed is None else req.seed
+        splitter = GroupShuffleSplit(n_splits=1, test_size=req.test_size, random_state=split_seed)
         try:
             train_idx, test_idx = next(splitter.split(req.smiles, groups=groups))
         except ValueError as exc:
@@ -3030,6 +3033,11 @@ def split_scaffolds(req: ScaffoldRequest):
     }
     if has_targets:
         res["target_col"] = target_col_name
+        diagnostics = compute_scaffold_split_diagnostics(assignments, req.targets, column=target_col_name)
+        res["target_profile"] = diagnostics["target_profile"]
+        res["split_stats"] = diagnostics["split_stats"]
+        res["warnings"] = diagnostics["warnings"]
+    split_seed = 42 if req.seed is None else req.seed
     record_history(
         job_id,
         "scaffold",
@@ -3040,6 +3048,7 @@ def split_scaffolds(req: ScaffoldRequest):
             "骨架类型": req.scaffold_type,
             "划分方式": req.split_mode,
             "参数": req.n_splits if req.split_mode == "kfold" else req.test_size,
+            **({"随机种子": split_seed} if req.split_mode != "kfold" else {}),
         },
         result={
             "total": len(req.smiles),
@@ -3055,6 +3064,7 @@ def split_scaffolds(req: ScaffoldRequest):
             "split_mode": req.split_mode,
             "n_splits": req.n_splits,
             "test_size": req.test_size,
+            **({"seed": split_seed} if req.split_mode != "kfold" else {}),
             "source_csv": out_csv.name,
         },
         started_at=started,

@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 sys.path.insert(0, str(ROOT))
 
+from app.advisor import compute_scaffold_split_diagnostics  # noqa: E402
 from app.holdout import build_predict_outputs  # noqa: E402
 
 NEEDED_API = ("fastapi", "httpx", "rdkit", "numpy", "joblib", "sklearn")
@@ -410,6 +411,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.encode_payloads = []
         self.cluster_payloads = []
         self.train_payloads = []
+        self.scaffold_payloads = []
         self.cancelled_jobs = []
         self.encode_job_status = "done"
         self.cluster_job_status = "done"
@@ -481,29 +483,40 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
             })
         if path == "/api/scaffold":
             body = route.request.post_data_json
+            self.scaffold_payloads.append(body)
             splits = ["Train", "Train", "Test", "Test"]
             rows = []
+            assignments = []
             for i, smi in enumerate(body["smiles"]):
+                sp = splits[i % len(splits)]
+                assignments.append(sp)
                 r = {
                     "index": i,
                     "name": body["names"][i],
                     "smiles": smi,
                     "scaffold": "c1ccccc1" if "c1" in smi else "(Acyclic)",
-                    "split": splits[i % len(splits)],
+                    "split": sp,
                 }
                 if body.get("targets") is not None:
                     r["target"] = body["targets"][i]
                 rows.append(r)
-            return route.fulfill(json={
+            payload = {
                 "total_molecules": len(rows),
                 "unique_scaffolds": 2,
                 "max_cluster_count": 2,
                 "max_cluster_pct": 50.0,
                 "output_csv_name": "scaf_out.csv",
                 "top_scaffolds": [{"scaffold": "c1ccccc1", "label": "c1ccccc1", "count": 2, "svg": None}],
-                "target_col": body.get("target_col"),
                 "rows": rows,
-            })
+            }
+            if body.get("targets") is not None:
+                tcol = body.get("target_col") or "target"
+                payload["target_col"] = tcol
+                diag = compute_scaffold_split_diagnostics(assignments, body["targets"], column=tcol)
+                payload["target_profile"] = diag["target_profile"]
+                payload["split_stats"] = diag["split_stats"]
+                payload["warnings"] = diag["warnings"]
+            return route.fulfill(json=payload)
         if path == "/api/predict":
             body = route.request.post_data_json
             self.predict_payloads.append(body)
@@ -1244,6 +1257,111 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
         self.assertEqual(self.cluster_payloads, [])
+
+    def test_scaffold_diagnostics_seed_and_train_holdout_guards(self):
+        # 1. Unlabeled split omits diagnostics card and seed input appears only in shuffle mode
+        self.page.locator("#tab-btn-scaffold").click()
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_hidden()
+        self.page.locator("#scaf-mode").select_option("shuffle")
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_visible()
+        self.page.locator("#scaf-seed").fill("123")
+        self.page.locator("#scaffold-smiles-input").fill("M1,c1ccccc1\nM2,c1ccccc1C\nM3,CCO\nM4,CCCO")
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaffold-diagnostics-card")).to_be_hidden()
+        self.assertEqual(self.scaffold_payloads[-1]["seed"], 123)
+
+        # 2. Single-class Train split renders diagnostics + warning banner + split filter badge and blocks Train+Holdout
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 4,
+            "rows": [
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "active": "1"},
+                {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "active": "1"},
+                {"name": "Ethanol", "smiles": "CCO", "active": "0"},
+                {"name": "Propanol", "smiles": "CCCO", "active": "1"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "collapsed_train.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-diagnostics-card")).to_be_visible()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_be_visible()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("Train")
+        expect(self.page.locator("#scaffold-split-filter option[value='Train']")).to_contain_text("Single class")
+
+        chain_btn = self.page.locator("#btn-scaffold-train-holdout")
+        expect(chain_btn).to_have_attribute("aria-disabled", "true")
+        expect(chain_btn).to_have_attribute("aria-describedby", "scaffold-train-holdout-hint")
+        expect(self.page.locator("#scaffold-train-holdout-hint")).to_contain_text("one class")
+
+        chain_btn.click(force=True)
+        self.assertEqual(len(self.train_payloads), 0)
+        expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
+
+        # 3. Balanced Train + missing-class Test requires confirmation before launching
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 4,
+            "rows": [
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "active": "1"},
+                {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "active": "0"},
+                {"name": "Ethanol", "smiles": "CCO", "active": "0"},
+                {"name": "Propanol", "smiles": "CCCO", "active": "0"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "missing_test.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-diagnostics-card")).to_be_visible()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("Holdout split 'Test'")
+        self.assertIsNone(chain_btn.get_attribute("aria-disabled"))
+
+        dialogs = []
+        self.page.once("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
+        chain_btn.click()
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("Test", dialogs[0])
+        self.assertEqual(len(self.train_payloads), 0)
+
+        self.page.once("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+        chain_btn.click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.assertEqual(len(self.train_payloads), 1)
+        self.assertEqual(len(self.predict_payloads), 1)
+
+        # 4. Regression split renders summary stats, mean shift warning, and supports zh/en toggle
+        self.page.locator("#tab-btn-scaffold").click()
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "logS"],
+            "smiles_col": "smiles",
+            "target_candidates": ["logS"],
+            "row_count": 4,
+            "rows": [
+                {"name": "A", "smiles": "c1ccccc1", "logS": "1.0"},
+                {"name": "B", "smiles": "c1ccccc1C", "logS": "2.0"},
+                {"name": "C", "smiles": "CCO", "logS": "10.0"},
+                {"name": "D", "smiles": "CCCO", "logS": "12.0"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "reg_shift.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-diagnostics-card")).to_be_visible()
+        expect(self.page.locator("#scaffold-diag-badge")).to_contain_text("Regression")
+        expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("Mean Shift")
+        expect(self.page.locator("#scaffold-split-stats-tbody")).to_contain_text("11 ± 1")
+
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#scaffold-diag-badge")).to_contain_text("回归")
+        expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("均值偏移")
 
 
 if __name__ == "__main__":

@@ -2953,3 +2953,56 @@ math {
 .shutdown-screen .card { max-width: 420px; }
 .shutdown-screen h2 { margin: 0 0 8px; }
 .shutdown-screen p { margin: 0; color: var(--text-secondary); }
+
+/* Scaffold split target diagnostics & warnings */
+.scaffold-diag-header {
+  margin-bottom: 10px;
+}
+.scaffold-warnings-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.scaffold-warnings-banner.has-error {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+.scaffold-warning-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  line-height: 1.45;
+}
+.scaffold-warning-item .badge {
+  flex: 0 0 auto;
+}
+.scaffold-class-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.scaffold-class-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+}
+.scaffold-class-pill.is-missing {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+

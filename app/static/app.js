@@ -175,6 +175,7 @@
     "scaf-type",
     "scaf-mode",
     "scaf-param",
+    "scaf-seed",
     "egmof-target",
     "egmof-num-samples",
     "egmof-sampler",
@@ -2205,6 +2206,10 @@
       $("scaf-param").min = "0.1";
       $("scaf-param").max = "0.8";
       $("scaf-param").step = "0.05";
+    }
+    const seedWrap = $("scaf-seed-wrap");
+    if (seedWrap) {
+      seedWrap.classList.toggle("hidden", isKfold);
     }
   }
 
@@ -7805,22 +7810,477 @@
     return val !== undefined && val !== null && String(val).trim() !== "";
   }
 
+  function cleanScaffoldTargetValue(val) {
+    if (val === undefined || val === null) return null;
+    const s = String(val).trim();
+    if (!s) return null;
+    const lower = s.toLowerCase();
+    if (lower === "nan" || lower === "none" || lower === "null" || lower === "na") return null;
+    return s;
+  }
+
+  const CLIENT_REGRESSION_MEAN_SHIFT_THRESHOLD = 0.5;
+
+  function sortScaffoldClassLabels(labels) {
+    const parsed = [];
+    for (let i = 0; i < labels.length; i++) {
+      const n = Number(labels[i]);
+      if (!Number.isFinite(n)) {
+        return [...labels].sort((a, b) => a.localeCompare(b));
+      }
+      parsed.push({ num: n, label: labels[i] });
+    }
+    parsed.sort((a, b) => a.num - b.num || a.label.localeCompare(b.label));
+    return parsed.map((item) => item.label);
+  }
+
+  function orderScaffoldSplitNames(rows) {
+    const seen = [];
+    const seenSet = new Set();
+    for (let i = 0; i < rows.length; i++) {
+      const s = String(rows[i]?.split || "");
+      if (s && !seenSet.has(s)) {
+        seenSet.add(s);
+        seen.push(s);
+      }
+    }
+    if (seenSet.has("Train") || seenSet.has("Test")) {
+      const ordered = ["Train", "Test"].filter((s) => seenSet.has(s));
+      seen.forEach((s) => {
+        if (s !== "Train" && s !== "Test") ordered.push(s);
+      });
+      return ordered;
+    }
+    if (seen.length && seen.every((s) => /^Fold \d+$/.test(s))) {
+      return [...seen].sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)));
+    }
+    return seen;
+  }
+
+  function getScaffoldDiagnostics(res = state.lastScaffoldResult) {
+    if (!res) return null;
+    if (Array.isArray(res.split_stats) && res.target_profile) {
+      return {
+        target_profile: res.target_profile,
+        split_stats: res.split_stats,
+        warnings: Array.isArray(res.warnings) ? res.warnings : [],
+      };
+    }
+    const rows = res.rows || [];
+    const hasTargets = Boolean(res.target_col) || rows.some((r) => hasNonEmptyTarget(r?.target));
+    if (!hasTargets || !rows.length) return null;
+
+    const allTargets = rows.map((r) => r?.target);
+    const profile = inferClientTargetProfile(allTargets, res.target_col || "target");
+    const splitOrder = orderScaffoldSplitNames(rows);
+    const bySplit = new Map(splitOrder.map((name) => [name, []]));
+    for (let i = 0; i < rows.length; i++) {
+      const splitName = String(rows[i]?.split || "");
+      if (bySplit.has(splitName)) bySplit.get(splitName).push(rows[i]?.target);
+    }
+
+    const splitStats = [];
+    const warnings = [];
+
+    if (profile.inferred_task === "classification") {
+      const allClassesSet = new Set();
+      for (let i = 0; i < allTargets.length; i++) {
+        const c = cleanScaffoldTargetValue(allTargets[i]);
+        if (c !== null) allClassesSet.add(c);
+      }
+      const datasetClasses = sortScaffoldClassLabels([...allClassesSet]);
+      profile.classes = datasetClasses;
+
+      splitOrder.forEach((splitName) => {
+        const rawVals = bySplit.get(splitName) || [];
+        const counts = new Map();
+        let labeledCount = 0;
+        for (let i = 0; i < rawVals.length; i++) {
+          const c = cleanScaffoldTargetValue(rawVals[i]);
+          if (c !== null) {
+            labeledCount++;
+            counts.set(c, (counts.get(c) || 0) + 1);
+          }
+        }
+        const classCounts = {};
+        const classProportions = {};
+        const presentClasses = [];
+        const missingClasses = [];
+        datasetClasses.forEach((cls) => {
+          const cnt = counts.get(cls) || 0;
+          classCounts[cls] = cnt;
+          classProportions[cls] = labeledCount > 0 ? Math.round((cnt / labeledCount) * 10000) / 10000 : 0;
+          if (cnt > 0) presentClasses.push(cls);
+          else missingClasses.push(cls);
+        });
+        const presentClassCount = presentClasses.length;
+        const classCollapse = datasetClasses.length > 0 && presentClassCount < 2;
+        let balanceRatio = null;
+        let imbalanced = false;
+        if (presentClassCount >= 2) {
+          const pCounts = presentClasses.map((cls) => classCounts[cls]);
+          const minC = Math.min(...pCounts);
+          const maxC = Math.max(...pCounts);
+          balanceRatio = maxC > 0 ? Math.round((minC / maxC) * 10000) / 10000 : null;
+          imbalanced = Boolean(balanceRatio !== null && balanceRatio < CLIENT_IMBALANCE_RATIO_THRESHOLD);
+        } else if (missingClasses.length > 0 && labeledCount > 0) {
+          balanceRatio = 0;
+        }
+        splitStats.push({
+          split: splitName,
+          total_count: rawVals.length,
+          labeled_count: labeledCount,
+          class_counts: classCounts,
+          class_proportions: classProportions,
+          present_class_count: presentClassCount,
+          missing_classes: missingClasses,
+          class_collapse: classCollapse,
+          class_balance_ratio: balanceRatio,
+          imbalanced,
+        });
+        const isTest = splitName.trim().toLowerCase() === "test";
+        if (classCollapse) {
+          warnings.push({
+            code: "class_collapse",
+            severity: isTest ? "warning" : "error",
+            split: splitName,
+            labeled_count: labeledCount,
+            present_classes: presentClasses,
+            missing_classes: missingClasses,
+          });
+        }
+        if (isTest && missingClasses.length > 0) {
+          warnings.push({
+            code: "missing_holdout_classes",
+            severity: "warning",
+            split: splitName,
+            labeled_count: labeledCount,
+            present_classes: presentClasses,
+            missing_classes: missingClasses,
+          });
+        } else if (!classCollapse && missingClasses.length > 0) {
+          warnings.push({
+            code: "missing_classes",
+            severity: "warning",
+            split: splitName,
+            labeled_count: labeledCount,
+            present_classes: presentClasses,
+            missing_classes: missingClasses,
+          });
+        }
+        if (imbalanced) {
+          warnings.push({
+            code: "severe_class_imbalance",
+            severity: "warning",
+            split: splitName,
+            labeled_count: labeledCount,
+            class_balance_ratio: balanceRatio,
+          });
+        }
+      });
+    } else {
+      const parseNums = (vals) => {
+        const out = [];
+        for (let i = 0; i < vals.length; i++) {
+          const c = cleanScaffoldTargetValue(vals[i]);
+          if (c === null) continue;
+          const n = Number(c);
+          if (Number.isFinite(n)) out.push(n);
+        }
+        return out;
+      };
+      const calcMean = (arr) => arr.reduce((acc, v) => acc + v, 0) / arr.length;
+      const calcPstdev = (arr, mean) => Math.sqrt(arr.reduce((acc, v) => acc + (v - mean) ** 2, 0) / arr.length);
+      const calcMedian = (arr) => {
+        const s = [...arr].sort((a, b) => a - b);
+        const mid = Math.floor(s.length / 2);
+        return s.length % 2 === 0 ? (s[mid - 1] + s[mid]) / 2 : s[mid];
+      };
+      const round4 = (v) => Math.round(v * 10000) / 10000;
+
+      const datasetNums = parseNums(allTargets);
+      let datasetMean = null;
+      let datasetStd = null;
+      if (datasetNums.length > 0) {
+        datasetMean = calcMean(datasetNums);
+        datasetStd = calcPstdev(datasetNums, datasetMean);
+        profile.mean = round4(datasetMean);
+        profile.std = round4(datasetStd);
+        profile.median = round4(calcMedian(datasetNums));
+        profile.min = round4(Math.min(...datasetNums));
+        profile.max = round4(Math.max(...datasetNums));
+      }
+
+      splitOrder.forEach((splitName) => {
+        const rawVals = bySplit.get(splitName) || [];
+        const nums = parseNums(rawVals);
+        if (nums.length > 0) {
+          const sMean = calcMean(nums);
+          const sStd = calcPstdev(nums, sMean);
+          const sMed = calcMedian(nums);
+          const sMin = Math.min(...nums);
+          const sMax = Math.max(...nums);
+          const meanShiftZ =
+            datasetMean !== null && datasetStd !== null && datasetStd > 0
+              ? round4(Math.abs(sMean - datasetMean) / datasetStd)
+              : datasetMean !== null
+                ? 0
+                : null;
+          const targetShift = Boolean(
+            datasetStd !== null && datasetStd > 0 && meanShiftZ !== null && meanShiftZ >= CLIENT_REGRESSION_MEAN_SHIFT_THRESHOLD
+          );
+          splitStats.push({
+            split: splitName,
+            total_count: rawVals.length,
+            labeled_count: nums.length,
+            mean: round4(sMean),
+            std: round4(sStd),
+            median: round4(sMed),
+            min: round4(sMin),
+            max: round4(sMax),
+            mean_shift_z: meanShiftZ,
+            target_shift: targetShift,
+          });
+          if (targetShift && datasetMean !== null && meanShiftZ !== null) {
+            warnings.push({
+              code: "regression_mean_shift",
+              severity: "warning",
+              split: splitName,
+              labeled_count: nums.length,
+              split_mean: round4(sMean),
+              dataset_mean: round4(datasetMean),
+              mean_shift_z: meanShiftZ,
+            });
+          }
+        } else {
+          splitStats.push({
+            split: splitName,
+            total_count: rawVals.length,
+            labeled_count: 0,
+            mean: null,
+            std: null,
+            median: null,
+            min: null,
+            max: null,
+            mean_shift_z: null,
+            target_shift: false,
+          });
+        }
+      });
+    }
+
+    return {
+      target_profile: profile,
+      split_stats: splitStats,
+      warnings,
+    };
+  }
+
+  function formatScaffoldWarningText(w) {
+    if (!w) return "";
+    const noneLabel = t("scaffold.warn_none_label");
+    const present = Array.isArray(w.present_classes) && w.present_classes.length ? w.present_classes.join(", ") : noneLabel;
+    const missing = Array.isArray(w.missing_classes) && w.missing_classes.length ? w.missing_classes.join(", ") : noneLabel;
+    if (w.code === "class_collapse") {
+      return t("scaffold.warn_class_collapse", { split: w.split, present, missing });
+    }
+    if (w.code === "missing_holdout_classes") {
+      return t("scaffold.warn_missing_holdout_classes", { split: w.split, missing });
+    }
+    if (w.code === "missing_classes") {
+      return t("scaffold.warn_missing_classes", { split: w.split, missing });
+    }
+    if (w.code === "severe_class_imbalance") {
+      const ratio = typeof w.class_balance_ratio === "number" ? w.class_balance_ratio.toFixed(2) : "-";
+      return t("scaffold.warn_severe_imbalance", { split: w.split, ratio });
+    }
+    if (w.code === "regression_mean_shift") {
+      const splitMean = typeof w.split_mean === "number" ? Number(w.split_mean).toPrecision(4) : "-";
+      const datasetMean = typeof w.dataset_mean === "number" ? Number(w.dataset_mean).toPrecision(4) : "-";
+      const z = typeof w.mean_shift_z === "number" ? w.mean_shift_z.toFixed(2) : "-";
+      return t("scaffold.warn_regression_shift", { split: w.split, splitMean, datasetMean, z });
+    }
+    return w.message || "";
+  }
+
+  function renderScaffoldDiagnostics(res) {
+    const card = $("scaffold-diagnostics-card");
+    const badgeEl = $("scaffold-diag-badge");
+    const bannerEl = $("scaffold-warnings-banner");
+    const theadEl = $("scaffold-split-stats-thead");
+    const tbodyEl = $("scaffold-split-stats-tbody");
+    if (!card || !theadEl || !tbodyEl) return null;
+
+    const diag = getScaffoldDiagnostics(res);
+    if (!diag || !diag.split_stats || !diag.split_stats.length) {
+      card.classList.add("hidden");
+      if (bannerEl) {
+        bannerEl.classList.add("hidden");
+        bannerEl.innerHTML = "";
+      }
+      theadEl.innerHTML = "";
+      tbodyEl.innerHTML = "";
+      return null;
+    }
+
+    card.classList.remove("hidden");
+    const profile = diag.target_profile || {};
+    const isClf = profile.inferred_task === "classification";
+    const colName = res.target_col || profile.column || "target";
+    if (badgeEl) {
+      badgeEl.textContent = isClf
+        ? t("scaffold.diag_task_clf", { col: colName })
+        : t("scaffold.diag_task_reg", { col: colName });
+    }
+
+    const warnings = diag.warnings || [];
+    if (bannerEl) {
+      if (warnings.length > 0) {
+        const hasError = warnings.some((w) => w.severity === "error");
+        bannerEl.classList.remove("hidden");
+        bannerEl.classList.toggle("has-error", hasError);
+        bannerEl.innerHTML = warnings
+          .map((w) => {
+            const sevClass = w.severity === "error" ? "badge-err" : "badge-warn";
+            const sevText =
+              w.code === "class_collapse"
+                ? t("scaffold.status_collapse")
+                : w.code === "missing_holdout_classes" || w.code === "missing_classes"
+                  ? t("scaffold.status_missing")
+                  : w.code === "severe_class_imbalance"
+                    ? t("scaffold.status_imbalanced")
+                    : w.code === "regression_mean_shift"
+                      ? t("scaffold.status_shift")
+                      : w.code;
+            return `<div class="scaffold-warning-item"><span class="badge ${sevClass}">${escapeHtml(sevText)}</span><span>${escapeHtml(formatScaffoldWarningText(w))}</span></div>`;
+          })
+          .join("");
+      } else {
+        bannerEl.classList.add("hidden");
+        bannerEl.classList.remove("has-error");
+        bannerEl.innerHTML = "";
+      }
+    }
+
+    const fmtNum = (val) => (typeof val === "number" && Number.isFinite(val) ? Number(val.toFixed(3)).toString() : "-");
+
+    if (isClf) {
+      theadEl.innerHTML = `<tr>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_split"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_count"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_classes"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_ratio"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_status"))}</th>
+      </tr>`;
+
+      tbodyEl.innerHTML = diag.split_stats
+        .map((st) => {
+          const classes = Object.keys(st.class_counts || {});
+          const pills = classes
+            .map((cls) => {
+              const cnt = st.class_counts[cls] || 0;
+              const prop = st.class_proportions?.[cls] ?? 0;
+              const pct = Math.round(prop * 100);
+              const missingCls = cnt === 0 ? " is-missing" : "";
+              return `<span class="scaffold-class-pill${missingCls}">${escapeHtml(cls)}: ${cnt} (${pct}%)</span>`;
+            })
+            .join("");
+          const ratioStr =
+            typeof st.class_balance_ratio === "number" && Number.isFinite(st.class_balance_ratio)
+              ? st.class_balance_ratio.toFixed(2)
+              : "-";
+          let statusBadge = `<span class="badge badge-ok">${escapeHtml(t("scaffold.status_ok"))}</span>`;
+          if (st.labeled_count === 0) {
+            statusBadge = `<span class="badge badge-warn">${escapeHtml(t("scaffold.status_unlabeled"))}</span>`;
+          } else if (st.class_collapse) {
+            const cls = String(st.split || "").trim().toLowerCase() === "test" ? "badge-warn" : "badge-err";
+            statusBadge = `<span class="badge ${cls}">${escapeHtml(t("scaffold.status_collapse"))}</span>`;
+          } else if (Array.isArray(st.missing_classes) && st.missing_classes.length > 0) {
+            statusBadge = `<span class="badge badge-warn">${escapeHtml(t("scaffold.status_missing"))}</span>`;
+          } else if (st.imbalanced) {
+            statusBadge = `<span class="badge badge-warn">${escapeHtml(t("scaffold.status_imbalanced"))}</span>`;
+          }
+          return `<tr>
+            <td><span class="badge badge-ok">${escapeHtml(st.split)}</span></td>
+            <td class="mono-cell">${st.total_count} (${st.labeled_count})</td>
+            <td><div class="scaffold-class-pills">${pills || "-"}</div></td>
+            <td class="mono-cell">${escapeHtml(ratioStr)}</td>
+            <td>${statusBadge}</td>
+          </tr>`;
+        })
+        .join("");
+    } else {
+      theadEl.innerHTML = `<tr>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_split"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_count"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_mean_sd"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_median"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_range"))}</th>
+        <th scope="col">${escapeHtml(t("scaffold.diag_col_status"))}</th>
+      </tr>`;
+
+      tbodyEl.innerHTML = diag.split_stats
+        .map((st) => {
+          const meanSd = st.labeled_count > 0 ? `${fmtNum(st.mean)} ± ${fmtNum(st.std)}` : "-";
+          const med = st.labeled_count > 0 ? fmtNum(st.median) : "-";
+          const range = st.labeled_count > 0 ? `${fmtNum(st.min)} – ${fmtNum(st.max)}` : "-";
+          let statusBadge = `<span class="badge badge-ok">${escapeHtml(t("scaffold.status_ok"))}</span>`;
+          if (st.labeled_count === 0) {
+            statusBadge = `<span class="badge badge-warn">${escapeHtml(t("scaffold.status_unlabeled"))}</span>`;
+          } else if (st.target_shift) {
+            statusBadge = `<span class="badge badge-warn">${escapeHtml(t("scaffold.status_shift"))}</span>`;
+          }
+          return `<tr>
+            <td><span class="badge badge-ok">${escapeHtml(st.split)}</span></td>
+            <td class="mono-cell">${st.total_count} (${st.labeled_count})</td>
+            <td class="mono-cell">${escapeHtml(meanSd)}</td>
+            <td class="mono-cell">${escapeHtml(med)}</td>
+            <td class="mono-cell">${escapeHtml(range)}</td>
+            <td>${statusBadge}</td>
+          </tr>`;
+        })
+        .join("");
+    }
+    return diag;
+  }
+
   function getScaffoldTrainHoldoutPartitions(res = state.lastScaffoldResult) {
     const rows = res?.rows || [];
     const trainRows = [];
     const testRows = [];
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
-      if (!r || !r.smiles || !hasNonEmptyTarget(r.target)) continue;
+      if (!r || !r.smiles || cleanScaffoldTargetValue(r.target) === null) continue;
       const splitName = String(r.split || "").trim().toLowerCase();
       if (splitName === "train") trainRows.push(r);
       else if (splitName === "test") testRows.push(r);
+    }
+    const ready = trainRows.length > 0 && testRows.length > 0;
+    const diag = ready ? getScaffoldDiagnostics(res) : null;
+    const isClassification = diag?.target_profile?.inferred_task === "classification";
+    let trainCollapsed = false;
+    let testMissingClasses = [];
+    if (ready && isClassification) {
+      const trainStat = (diag.split_stats || []).find((s) => String(s.split || "").trim().toLowerCase() === "train");
+      const testStat = (diag.split_stats || []).find((s) => String(s.split || "").trim().toLowerCase() === "test");
+      if (trainStat) {
+        trainCollapsed = Boolean(trainStat.class_collapse || (trainStat.present_class_count ?? 0) < 2);
+      } else {
+        const trainClasses = new Set(trainRows.map((r) => cleanScaffoldTargetValue(r.target)).filter(Boolean));
+        trainCollapsed = trainClasses.size < 2;
+      }
+      if (testStat && Array.isArray(testStat.missing_classes)) {
+        testMissingClasses = testStat.missing_classes;
+      }
     }
     return {
       trainRows,
       testRows,
       targetCol: res?.target_col || "target",
-      ready: trainRows.length > 0 && testRows.length > 0,
+      ready,
+      isClassification,
+      trainCollapsed,
+      testMissingClasses,
     };
   }
 
@@ -7868,16 +8328,29 @@
     const chainHint = $("scaffold-train-holdout-hint");
     if (chainBtn) {
       const partitions = getScaffoldTrainHoldoutPartitions();
-      const disabledReason = t("scaffold.train_holdout_disabled");
-      if (chainHint) {
-        chainHint.textContent = disabledReason;
-      }
       chainBtn.disabled = false;
       if (!partitions.ready) {
+        const disabledReason = t("scaffold.train_holdout_disabled");
+        if (chainHint) chainHint.textContent = disabledReason;
         chainBtn.setAttribute("aria-disabled", "true");
         if (chainHint) chainBtn.setAttribute("aria-describedby", "scaffold-train-holdout-hint");
         chainBtn.title = disabledReason;
+      } else if (partitions.trainCollapsed) {
+        const collapsedReason = t("scaffold.train_holdout_collapsed_hint");
+        if (chainHint) chainHint.textContent = collapsedReason;
+        chainBtn.setAttribute("aria-disabled", "true");
+        if (chainHint) chainBtn.setAttribute("aria-describedby", "scaffold-train-holdout-hint");
+        chainBtn.title = collapsedReason;
+      } else if (partitions.testMissingClasses.length > 0) {
+        const warnHint = t("scaffold.train_holdout_missing_test_hint", {
+          missing: partitions.testMissingClasses.join(", "),
+        });
+        if (chainHint) chainHint.textContent = warnHint;
+        chainBtn.removeAttribute("aria-disabled");
+        if (chainHint) chainBtn.setAttribute("aria-describedby", "scaffold-train-holdout-hint");
+        chainBtn.title = warnHint;
       } else {
+        if (chainHint) chainHint.textContent = t("scaffold.train_holdout_disabled");
         chainBtn.removeAttribute("aria-disabled");
         chainBtn.removeAttribute("aria-describedby");
         chainBtn.removeAttribute("title");
@@ -7950,6 +8423,12 @@
     $("scaf-stat-max").textContent = t("scaffold.max_val", { cnt: res.max_cluster_count, pct: res.max_cluster_pct });
     $("dl-scaf-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
 
+    const diag = renderScaffoldDiagnostics(res);
+    const statBySplit = new Map();
+    if (diag && Array.isArray(diag.split_stats)) {
+      diag.split_stats.forEach((st) => statBySplit.set(st.split, st));
+    }
+
     const splitSel = $("scaffold-split-filter");
     if (splitSel) {
       const prevVal = preserveSelection ? splitSel.value : "";
@@ -7959,7 +8438,16 @@
       });
       const opts = [`<option value="">${escapeHtml(t("scaffold.split_all", { n: rows.length }))}</option>`];
       splitCounts.forEach((cnt, splitName) => {
-        opts.push(`<option value="${escapeHtml(splitName)}">${escapeHtml(t("scaffold.split_opt", { split: splitName, n: cnt }))}</option>`);
+        const st = statBySplit.get(splitName);
+        let label;
+        if (st && st.class_collapse) {
+          label = t("scaffold.split_opt_collapse", { split: splitName, n: cnt });
+        } else if (st && Array.isArray(st.missing_classes) && st.missing_classes.length > 0) {
+          label = t("scaffold.split_opt_missing", { split: splitName, n: cnt });
+        } else {
+          label = t("scaffold.split_opt", { split: splitName, n: cnt });
+        }
+        opts.push(`<option value="${escapeHtml(splitName)}">${escapeHtml(label)}</option>`);
       });
       splitSel.innerHTML = opts.join("");
       splitSel.value = prevVal && splitCounts.has(prevVal) ? prevVal : "";
@@ -8099,6 +8587,18 @@
       showToast(t("scaffold.train_holdout_disabled"), "error");
       return false;
     }
+    if (partitions.trainCollapsed) {
+      showToast(t("scaffold.train_holdout_collapsed_hint"), "error");
+      return false;
+    }
+    if (partitions.testMissingClasses.length > 0) {
+      const ok = confirm(
+        t("scaffold.confirm_holdout_missing_classes", {
+          missing: partitions.testMissingClasses.join(", "),
+        })
+      );
+      if (!ok) return false;
+    }
     return handoffToPanel("train", {
       molecules: partitions.trainRows.map((r) => ({ name: r.name, smiles: r.smiles, target: r.target })),
       targetCol: partitions.targetCol,
@@ -8221,6 +8721,10 @@
       n_splits: mode === "kfold" ? Math.round(paramVal) : 5,
       test_size: mode === "shuffle" ? paramVal : 0.2,
     };
+    if (mode === "shuffle") {
+      const rawSeed = Number($("scaf-seed")?.value);
+      reqBody.seed = Number.isInteger(rawSeed) && rawSeed >= 0 ? rawSeed : 42;
+    }
     if (targetPayload && targetPayload.targets.length === smiles.length) {
       reqBody.targets = targetPayload.targets;
       reqBody.target_col = targetPayload.target_col;
@@ -12764,6 +13268,9 @@
         $("scaf-param").value = String(replay.test_size);
       } else if (replay.n_splits !== undefined) {
         $("scaf-param").value = String(replay.n_splits);
+      }
+      if (replay.seed !== undefined && $("scaf-seed")) {
+        $("scaf-seed").value = String(replay.seed);
       }
       const { molecules, error } = await resolveReplayMolecules(replay);
       if (molecules.length) {

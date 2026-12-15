@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import os
+import statistics
 import time
 from collections import Counter, defaultdict
 from functools import lru_cache
@@ -21,6 +22,7 @@ from typing import Any, Callable, Sequence
 HIGH_VRAM_MIB_THRESHOLD = 20 * 1024  # 20 GiB -> 24 GB+ GPU tier (RTX 3090/4090/A100/H100)
 DOMINANT_SCAFFOLD_PCT_THRESHOLD = 25.0
 IMBALANCE_RATIO_THRESHOLD = 0.35
+REGRESSION_MEAN_SHIFT_THRESHOLD = 0.5
 
 ALLOWED_SCORING_VALUES = (
     "auto",
@@ -225,6 +227,265 @@ def infer_csv_target_profiles(
         vals = [r.get(col) for r in sample_rows]
         profiles[col] = infer_target_profile(vals, column=col)
     return profiles
+
+
+def _clean_target_value(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or s.lower() in ("nan", "none", "null", "na"):
+        return None
+    return s
+
+
+def _sort_class_labels(labels: Sequence[str]) -> list[str]:
+    parsed: list[tuple[float, str]] = []
+    for lbl in labels:
+        val = _parse_finite_float(lbl)
+        if val is None:
+            return sorted(labels)
+        parsed.append((val, lbl))
+    parsed.sort(key=lambda item: (item[0], item[1]))
+    return [lbl for _, lbl in parsed]
+
+
+def _order_split_names(assignments: Sequence[str]) -> list[str]:
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for split_name in assignments:
+        if split_name not in seen_set:
+            seen_set.add(split_name)
+            seen.append(split_name)
+    if "Train" in seen_set or "Test" in seen_set:
+        ordered = [s for s in ("Train", "Test") if s in seen_set]
+        ordered.extend(s for s in seen if s not in ("Train", "Test"))
+        return ordered
+    if seen and all(s.startswith("Fold ") and s[5:].isdigit() for s in seen):
+        return sorted(seen, key=lambda s: int(s[5:]))
+    return seen
+
+
+def compute_scaffold_split_diagnostics(
+    assignments: Sequence[str],
+    targets: Sequence[Any],
+    column: str = "",
+) -> dict[str, Any]:
+    """Compute per-split target distribution statistics and structured warnings."""
+    if len(assignments) != len(targets):
+        raise ValueError(f"assignments length ({len(assignments)}) != targets length ({len(targets)})")
+
+    profile = infer_target_profile(targets, column=column)
+    task = profile["inferred_task"]
+    split_order = _order_split_names(assignments)
+
+    by_split_raw: dict[str, list[Any]] = {name: [] for name in split_order}
+    for split_name, target_val in zip(assignments, targets, strict=True):
+        by_split_raw[split_name].append(target_val)
+
+    split_stats: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    if task == "classification":
+        all_cleaned = [c for v in targets if (c := _clean_target_value(v)) is not None]
+        dataset_classes = _sort_class_labels(list(Counter(all_cleaned).keys()))
+        profile["classes"] = dataset_classes
+
+        for split_name in split_order:
+            raw_vals = by_split_raw[split_name]
+            cleaned = [c for v in raw_vals if (c := _clean_target_value(v)) is not None]
+            labeled_count = len(cleaned)
+            counts = Counter(cleaned)
+
+            class_counts = {cls: int(counts.get(cls, 0)) for cls in dataset_classes}
+            class_proportions = {
+                cls: round(class_counts[cls] / labeled_count, 4) if labeled_count > 0 else 0.0
+                for cls in dataset_classes
+            }
+            present_classes = [cls for cls in dataset_classes if class_counts[cls] > 0]
+            missing_classes = [cls for cls in dataset_classes if class_counts[cls] == 0]
+            present_class_count = len(present_classes)
+            class_collapse = bool(len(dataset_classes) > 0 and present_class_count < 2)
+
+            if present_class_count >= 2:
+                present_counts = [class_counts[cls] for cls in present_classes]
+                min_c = min(present_counts)
+                max_c = max(present_counts)
+                balance_ratio: float | None = round(min_c / max_c, 4) if max_c > 0 else None
+                imbalanced = bool(balance_ratio is not None and balance_ratio < IMBALANCE_RATIO_THRESHOLD)
+            elif missing_classes and labeled_count > 0:
+                balance_ratio = 0.0
+                imbalanced = False
+            else:
+                balance_ratio = None
+                imbalanced = False
+
+            split_stats.append(
+                {
+                    "split": split_name,
+                    "total_count": len(raw_vals),
+                    "labeled_count": labeled_count,
+                    "class_counts": class_counts,
+                    "class_proportions": class_proportions,
+                    "present_class_count": present_class_count,
+                    "missing_classes": missing_classes,
+                    "class_collapse": class_collapse,
+                    "class_balance_ratio": balance_ratio,
+                    "imbalanced": imbalanced,
+                }
+            )
+
+            is_test = split_name.strip().lower() == "test"
+            if class_collapse:
+                present_desc = ", ".join(present_classes) if present_classes else "none"
+                warnings.append(
+                    {
+                        "code": "class_collapse",
+                        "severity": "warning" if is_test else "error",
+                        "split": split_name,
+                        "labeled_count": labeled_count,
+                        "present_classes": present_classes,
+                        "missing_classes": missing_classes,
+                        "message": f"Split '{split_name}' has fewer than two classes (present: {present_desc}).",
+                    }
+                )
+            if is_test and missing_classes:
+                warnings.append(
+                    {
+                        "code": "missing_holdout_classes",
+                        "severity": "warning",
+                        "split": split_name,
+                        "labeled_count": labeled_count,
+                        "present_classes": present_classes,
+                        "missing_classes": missing_classes,
+                        "message": (
+                            f"Holdout split '{split_name}' is missing class(es): {', '.join(missing_classes)}; "
+                            "holdout metrics will be incomplete."
+                        ),
+                    }
+                )
+            elif not class_collapse and missing_classes:
+                warnings.append(
+                    {
+                        "code": "missing_classes",
+                        "severity": "warning",
+                        "split": split_name,
+                        "labeled_count": labeled_count,
+                        "present_classes": present_classes,
+                        "missing_classes": missing_classes,
+                        "message": f"Split '{split_name}' is missing class(es): {', '.join(missing_classes)}.",
+                    }
+                )
+            if imbalanced:
+                warnings.append(
+                    {
+                        "code": "severe_class_imbalance",
+                        "severity": "warning",
+                        "split": split_name,
+                        "labeled_count": labeled_count,
+                        "class_balance_ratio": balance_ratio,
+                        "message": (
+                            f"Split '{split_name}' has severe class imbalance "
+                            f"(min/max ratio {balance_ratio:.2f})."
+                        ),
+                    }
+                )
+    else:
+        dataset_nums: list[float] = []
+        for v in targets:
+            c = _clean_target_value(v)
+            if c is None:
+                continue
+            num = _parse_finite_float(c)
+            if num is not None:
+                dataset_nums.append(num)
+
+        if dataset_nums:
+            dataset_mean = sum(dataset_nums) / len(dataset_nums)
+            dataset_std = statistics.pstdev(dataset_nums)
+            profile["mean"] = round(dataset_mean, 4)
+            profile["std"] = round(dataset_std, 4)
+            profile["median"] = round(statistics.median(dataset_nums), 4)
+            profile["min"] = round(min(dataset_nums), 4)
+            profile["max"] = round(max(dataset_nums), 4)
+        else:
+            dataset_mean = None
+            dataset_std = None
+
+        for split_name in split_order:
+            raw_vals = by_split_raw[split_name]
+            nums: list[float] = []
+            for v in raw_vals:
+                c = _clean_target_value(v)
+                if c is None:
+                    continue
+                num = _parse_finite_float(c)
+                if num is not None:
+                    nums.append(num)
+
+            labeled_count = len(nums)
+            if labeled_count > 0:
+                s_mean = sum(nums) / labeled_count
+                s_std = statistics.pstdev(nums)
+                s_median = statistics.median(nums)
+                s_min = min(nums)
+                s_max = max(nums)
+                if dataset_mean is not None and dataset_std is not None and dataset_std > 0:
+                    mean_shift_z: float | None = round(abs(s_mean - dataset_mean) / dataset_std, 4)
+                    target_shift = bool(mean_shift_z >= REGRESSION_MEAN_SHIFT_THRESHOLD)
+                else:
+                    mean_shift_z = 0.0 if dataset_mean is not None else None
+                    target_shift = False
+                split_stats.append(
+                    {
+                        "split": split_name,
+                        "total_count": len(raw_vals),
+                        "labeled_count": labeled_count,
+                        "mean": round(s_mean, 4),
+                        "std": round(s_std, 4),
+                        "median": round(s_median, 4),
+                        "min": round(s_min, 4),
+                        "max": round(s_max, 4),
+                        "mean_shift_z": mean_shift_z,
+                        "target_shift": target_shift,
+                    }
+                )
+                if target_shift and dataset_mean is not None and mean_shift_z is not None:
+                    warnings.append(
+                        {
+                            "code": "regression_mean_shift",
+                            "severity": "warning",
+                            "split": split_name,
+                            "labeled_count": labeled_count,
+                            "split_mean": round(s_mean, 4),
+                            "dataset_mean": round(dataset_mean, 4),
+                            "mean_shift_z": mean_shift_z,
+                            "message": (
+                                f"Split '{split_name}' mean ({s_mean:.4g}) shifts by {mean_shift_z:.2f} SD "
+                                f"from dataset mean ({dataset_mean:.4g})."
+                            ),
+                        }
+                    )
+            else:
+                split_stats.append(
+                    {
+                        "split": split_name,
+                        "total_count": len(raw_vals),
+                        "labeled_count": 0,
+                        "mean": None,
+                        "std": None,
+                        "median": None,
+                        "min": None,
+                        "max": None,
+                        "mean_shift_z": None,
+                        "target_shift": False,
+                    }
+                )
+
+    return {
+        "target_profile": profile,
+        "split_stats": split_stats,
+        "warnings": warnings,
+    }
 
 
 # ---------------------------------------------------------------------------

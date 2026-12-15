@@ -795,6 +795,10 @@
                 </select>
                 <label for="scaf-param" id="scaf-param-label">折数</label>
                 <input id="scaf-param" type="number" min="2" max="20" value="4" class="input-text input-xs" />
+                <span id="scaf-seed-wrap" class="toolbar-group hidden">
+                  <label for="scaf-seed" data-i18n="scaffold.seed_label">随机种子</label>
+                  <input id="scaf-seed" type="number" min="0" max="2147483647" step="1" value="42" class="input-text input-xs" />
+                </span>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-run-scaffold"><span data-i18n="scaffold.run_btn">执行划分</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>
               </div>
             </div>
@@ -842,6 +846,21 @@
               <div class="metric-box"><span class="metric-label" data-i18n="scaffold.stat_max">最大骨架簇占比</span><strong id="scaf-stat-max">-</strong></div>
               <div class="metric-actions">
                 <a id="dl-scaf-csv" class="btn btn-primary btn-sm" download data-i18n="scaffold.dl_csv">导出划分 CSV</a>
+              </div>
+            </div>
+
+            <div id="scaffold-diagnostics-card" class="card hidden" role="region" aria-labelledby="scaffold-diag-title">
+              <div class="card-header-row scaffold-diag-header">
+                <h3 id="scaffold-diag-title" data-i18n="scaffold.diag_title">各划分目标分布与平衡诊断</h3>
+                <span id="scaffold-diag-badge" class="badge badge-info"></span>
+              </div>
+              <div id="scaffold-warnings-banner" class="scaffold-warnings-banner hidden" role="status" aria-live="polite"></div>
+              <div class="table-wrap" tabindex="0">
+                <table class="data-table compact" id="scaffold-split-stats-table">
+                  <caption class="sr-only" data-i18n="scaffold.diag_caption">各数据集划分的目标分布统计与告警摘要</caption>
+                  <thead id="scaffold-split-stats-thead"></thead>
+                  <tbody id="scaffold-split-stats-tbody"></tbody>
+                </table>
               </div>
             </div>
 
