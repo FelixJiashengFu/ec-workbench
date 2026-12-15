@@ -1930,6 +1930,115 @@ class FrontendBrowserTests(unittest.TestCase):
         new_paths = self.requested_paths[len(before_paths):]
         self.assertFalse(any("cancel" in p or "/api/history/" in p for p in new_paths))
 
+    def test_queue_board_reflows_without_horizontal_overflow_at_320px(self):
+        p = self.page
+        running_id = "20261215-encode-very-long-unbroken-job-identifier-0000123456789abcdef"
+        queued_id = "20261215-train-queued-job-9876543210"
+        bg_id = "20261215-cluster-background-job-abcdef123456"
+        self.queue = {
+            "running": {
+                "job_id": running_id,
+                "kind": "encode",
+                "label": "Encode_SuperLongUnbrokenBatchNameForReflowVerification_ESOL_Dataset_2026",
+                "job_status": "running",
+                "running_sec": 42,
+                "cancellable": True,
+                "progress": {"current": 48, "total": 120, "unit": "molecules"},
+            },
+            "queued": [
+                {
+                    "job_id": queued_id,
+                    "kind": "train",
+                    "position": 1,
+                    "label": "Train Ridge Solubility Regression Model On Extended Screening Library",
+                    "job_status": "queued",
+                    "waiting_sec": 18,
+                    "cancellable": True,
+                },
+            ],
+            "background": [
+                {
+                    "job_id": bg_id,
+                    "kind": "cluster",
+                    "label": "Cluster 12000 Molecules With Hierarchical Scaffold Similarity Analysis",
+                    "job_status": "running",
+                    "cancellable": True,
+                    "progress": {"current": 3, "total": 10, "unit": "batches"},
+                },
+            ],
+            "total": 3,
+            "active_total": 3,
+        }
+        p.route(
+            f"**/api/jobs/{running_id}",
+            lambda route: route.fulfill(json={
+                "kind": "encode",
+                "status": "running",
+                "logs": [
+                    "[info] encoding batch 1/3 with unbroken_token_" + ("x" * 90),
+                    "[info] completed 48/120 molecules",
+                ],
+            }),
+        )
+
+        p.set_viewport_size({"width": 320, "height": 640})
+        p.locator("#tab-btn-history").click()
+        expect(p.locator("#btn-queue-cancel-running")).to_be_visible()
+        expect(p.locator(f'[data-queue-inspect="{queued_id}"]')).to_be_visible()
+        expect(p.locator(f'[data-queue-cancel="{queued_id}"]')).to_be_visible()
+        expect(p.locator(f'[data-queue-inspect="{bg_id}"]')).to_be_visible()
+        expect(p.locator(f'[data-queue-cancel="{bg_id}"]')).to_be_visible()
+
+        def assert_no_overflow_and_controls_in_viewport(locale_label):
+            scroll_width = p.evaluate("document.documentElement.scrollWidth")
+            self.assertLessEqual(
+                scroll_width,
+                320,
+                f"{locale_label}: documentElement.scrollWidth={scroll_width} exceeded 320px",
+            )
+            selectors = [
+                "#btn-queue-toggle-log",
+                "#btn-queue-cancel-running",
+                f'[data-queue-inspect="{queued_id}"]',
+                f'[data-queue-cancel="{queued_id}"]',
+                f'[data-queue-inspect="{bg_id}"]',
+                f'[data-queue-cancel="{bg_id}"]',
+            ]
+            for sel in selectors:
+                box = p.locator(sel).bounding_box()
+                self.assertIsNotNone(box, f"{locale_label}: missing bounding box for {sel}")
+                self.assertGreater(box["width"], 0, f"{locale_label}: zero width for {sel}")
+                self.assertGreater(box["height"], 0, f"{locale_label}: zero height for {sel}")
+                self.assertGreaterEqual(box["x"], 0, f"{locale_label}: {sel} clipped left ({box})")
+                self.assertLessEqual(
+                    box["x"] + box["width"],
+                    320.5,
+                    f"{locale_label}: {sel} overflowed right ({box})",
+                )
+
+        # Verify EN locale with log collapsed and expanded
+        assert_no_overflow_and_controls_in_viewport("en-collapsed")
+        p.locator("#btn-queue-toggle-log").click()
+        expect(p.locator("#queue-running-log-box")).to_be_visible()
+        expect(p.locator("#queue-running-log-box")).to_contain_text("completed 48/120 molecules")
+        assert_no_overflow_and_controls_in_viewport("en-expanded")
+
+        # Switch to zh-CN and verify both expanded and collapsed states
+        p.locator("#btn-lang-toggle").click()
+        expect(p.locator("html")).to_have_attribute("lang", "zh-CN")
+        assert_no_overflow_and_controls_in_viewport("zh-expanded")
+        p.locator("#btn-queue-toggle-log").click()
+        expect(p.locator("#queue-running-log-box")).to_be_hidden()
+        assert_no_overflow_and_controls_in_viewport("zh-collapsed")
+
+        # Verify desktop layout preserves two-column .queue-board
+        p.set_viewport_size({"width": 1280, "height": 800})
+        now_box = p.locator("#queue-now").bounding_box()
+        list_box = p.locator("#queue-list").bounding_box()
+        self.assertIsNotNone(now_box)
+        self.assertIsNotNone(list_box)
+        self.assertLess(now_box["x"] + now_box["width"], list_box["x"] + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

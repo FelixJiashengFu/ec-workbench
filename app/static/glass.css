@@ -1913,6 +1913,7 @@ input[type="range"].slider::-moz-range-thumb {
   flex-direction: column;
   gap: 10px;
   min-height: 112px;
+  min-width: 0;
 }
 
 .queue-now.busy {
@@ -1922,6 +1923,7 @@ input[type="range"].slider::-moz-range-thumb {
 
 .queue-now .qn-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -1954,11 +1956,13 @@ input[type="range"].slider::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .queue-now .qn-title {
   font-size: 16px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .queue-now .qn-time {
@@ -1974,10 +1978,12 @@ input[type="range"].slider::-moz-range-thumb {
   font-size: 11.5px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .queue-now .qn-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -2021,6 +2027,7 @@ input[type="range"].slider::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .queue-background {
@@ -2041,12 +2048,14 @@ input[type="range"].slider::-moz-range-thumb {
   border: 1px solid var(--glass-border);
   background: var(--bg-subtle);
   font-size: 13px;
+  min-width: 0;
 }
 
 .queue-item .qi-main {
   display: flex;
   align-items: flex-start;
   gap: 10px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -2624,7 +2633,7 @@ input[type="range"].slider::-moz-range-thumb {
 @media (max-width: 1100px) {
   .queue-board,
   .history-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .history-item > summary {
@@ -2712,7 +2721,8 @@ input[type="range"].slider::-moz-range-thumb {
   .version-pill { margin-left: auto; }
   .topbar .engine-switch { width: 100%; }
   .topbar .telemetry-group { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .topbar .queue-pill { padding-inline: 10px; }
+  .topbar .queue-pill { padding-inline: 10px; min-width: 0; text-align: left; }
+  .topbar .queue-pill #queue-pill-text { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
   .topbar .capsule:last-child { width: 100%; justify-content: space-between; gap: 2px; }
   .topbar .capsule .btn { padding-inline: 7px; font-size: var(--text-xs); }
   .topbar:lang(en) .capsule .btn { padding-inline: 5px; }
@@ -2763,7 +2773,23 @@ input[type="range"].slider::-moz-range-thumb {
   }
 
   .queue-item {
-    grid-template-columns: auto 1fr;
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .queue-item .qi-main {
+    flex: 1 1 100%;
+  }
+
+  .queue-item .qi-title {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .queue-item .qi-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
   }
 }
 
