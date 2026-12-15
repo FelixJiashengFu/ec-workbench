@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import functools
 import json
 import os
@@ -15,7 +16,8 @@ from pathlib import Path
 from typing import ClassVar
 from urllib.parse import urlsplit
 
-from scripts.build_wavelens import package
+from scripts.build_wavelens import STATIC, package
+from tests.test_studio_browser import analysis_fixture, draw_fixture
 
 try:
     from playwright.sync_api import Error, expect, sync_playwright
@@ -25,7 +27,14 @@ except ImportError:
 REQUIRED = os.environ.get("ZAO_REQUIRE_WAVELENS_BROWSER") == "1"
 
 
+class StaticServer(ThreadingHTTPServer):
+    # Chromium requests the entire ESM graph concurrently. The default listen
+    # backlog of five on Python 3.12 can reset a socket before accept() on macOS.
+    request_queue_size = 64
+
+
 class Handler(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     extensions_map: ClassVar = {**SimpleHTTPRequestHandler.extensions_map, ".mjs": "text/javascript"}
 
     def log_message(self, *args):
@@ -33,17 +42,25 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 @unittest.skipUnless(sync_playwright or REQUIRED, "optional Playwright browser checks")
-class WaveLensBrowserTests(unittest.TestCase):
+class BrowserCase(unittest.TestCase):
+    desktop = False
+
     @classmethod
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
-        package(Path(tmp.name) / "zao-workbench")
-        server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=tmp.name))
+        root = Path(tmp.name)
+        if cls.desktop:
+            shutil.copytree(STATIC, root / "static")
+            shutil.copyfile(STATIC / "index.html", root / "index.html")
+            shutil.copyfile(STATIC.parent / "zao.ico", root / "favicon.ico")
+        else:
+            package(root / "zao-workbench")
+        server = StaticServer(("127.0.0.1", 0), functools.partial(Handler, directory=tmp.name))
         cls.addClassCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         cls.addClassCleanup(server.shutdown)
-        cls.base = f"http://127.0.0.1:{server.server_port}/zao-workbench/"
+        cls.base = f"http://127.0.0.1:{server.server_port}/" + ("" if cls.desktop else "zao-workbench/")
         p = sync_playwright().start()
         cls.addClassCleanup(p.stop)
         path = None if REQUIRED else shutil.which("chromium") or shutil.which("chromium-browser")
@@ -64,14 +81,21 @@ class WaveLensBrowserTests(unittest.TestCase):
         p.on("console", lambda msg: self.issues.append(msg.text) if "INVALID_OPERATION" in msg.text else None)
         p.on("request", lambda r: self.requests.append(r.url) if urlsplit(r.url).scheme in ("http", "https") else None)
         p.on("response", lambda r: self.issues.append(str(r.status) + " " + r.url) if r.status >= 400 else None)
+        p.on("requestfailed", lambda r: self.issues.append(f"{r.url} · {r.failure}") if "/api/" not in r.url else None)
         p.set_default_timeout(30000)
-        p.goto(self.base + "?lang=en&theme=light")
-        expect(p.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
-        expect(p.locator("#busy")).to_be_hidden()
 
     def tearDown(self):
         self.assertEqual(self.issues, [])
         self.assertTrue(all(url.startswith(self.base) for url in self.requests), self.requests)
+
+
+class WaveLensBrowserTests(BrowserCase):
+    def setUp(self):
+        super().setUp()
+        self.page.goto(self.base + "?lang=en&theme=light")
+        self.assertEqual(self.issues, [], "The initial module graph must load without failed requests")
+        expect(self.page.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(self.page.locator("#busy")).to_be_hidden()
 
     def ready(self):
         expect(self.page.locator("#busy")).to_be_hidden(timeout=30000)
@@ -167,3 +191,115 @@ class WaveLensBrowserTests(unittest.TestCase):
         expect(p.locator("#system option:checked")).to_have_text("1,3-丁二烯")
         p.locator("#theme").click()
         expect(p.locator("html")).to_have_attribute("data-theme", "dark")
+
+
+class WaveLensStudioTests(BrowserCase):
+    """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
+
+    desktop = True
+
+    def serve(self, route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if path in ("/api/system", "/api/system/telemetry"):
+            return route.fulfill(
+                json={"workbench_version": "test", "windows": {}, "ram": {"avail_gb": 8, "total_gb": 16}}
+            )
+        if path == "/api/queue":
+            return route.fulfill(json={"running": None, "queued": [], "background": [], "total": 0, "active_total": 0})
+        if path == "/api/studio/analyze":
+            return route.fulfill(json=analysis_fixture(req.post_data_json))
+        if path == "/api/studio/draw":
+            return route.fulfill(json=draw_fixture(req.post_data_json))
+        if path == "/api/studio/conformers":
+            # Rigid translations let the test distinguish exactly which geometry was sent.
+            def conformer(x):
+                block = (
+                    "\n     Fixture        3D\n\n  3  2  0  0  0  0  0  0  0  0  0999 V2000\n"
+                    f"{x:10.4f}    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n"
+                    f"{x - 0.757:10.4f}    0.5859    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0\n"
+                    f"{x + 0.757:10.4f}    0.5859    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0\n"
+                    "  1  2  1  0\n  1  3  1  0\nM  END\n"
+                )
+                return {"molblock": block, "energy": 0.0, "relative_energy": 0.0, "converged": True}
+
+            return route.fulfill(
+                json={
+                    "canonical": "O",
+                    "charge": 0,
+                    "radical_electrons": 0,
+                    "method": "UFF",
+                    "conformers": [conformer(1), conformer(0)],
+                }
+            )
+        if path == "/api/quantum/status":
+            return route.fulfill(json={"configured": True})
+        if path == "/api/quantum/calculate":
+            self.submitted.append(req.post_data_json)
+            return route.fulfill(status=202, json={"job_id": "water-" + str(len(self.submitted))})
+        if path.startswith("/api/jobs/water-"):
+            data = json.loads((STATIC / "wavelens/samples/water.json").read_bytes())
+            return route.fulfill(json={"status": "done", "result": data})
+        if path == "/api/inspect":
+            return route.fulfill(json={"items": [], "inspected": 0, "total_received": 0})
+        if path in {"/api/libraries", "/api/presets", "/api/preflight"}:
+            return route.fulfill(json={})
+        self.issues.append(path)
+        return route.abort()
+
+    def setUp(self):
+        super().setUp()
+        self.submitted = []
+        p = self.page
+        p.route("**/api/**", self.serve)
+        p.goto(self.base + "?lang=en&theme=light")
+        expect(p.locator("#wavelens-frame")).not_to_have_attribute("src", re.compile(".+"))
+        self.draft = p.locator("#encode-smiles-input")
+        self.draft.fill("Water,O\nRepeat,O")
+        p.locator("#btn-studio-encode").click()
+        self.studio = p.frame_locator("#studio-frame")
+        self.lens = p.frame_locator("#wavelens-frame")
+        expect(self.studio.locator("#rows tr")).to_have_count(2)
+
+    def test_selected_geometry_round_trip_and_no_implicit_calculation(self):
+        st, wl = self.studio, self.lens
+        st.locator("#view").click()
+        selector = st.get_by_label("Conformer", exact=True)
+        selector.select_option("1")
+        st.get_by_role("button", name="Use this conformer in WaveLens").click()
+        run = wl.get_by_role("button", name="Run PySCF")
+        expect(run).to_be_enabled(timeout=60000)
+        self.assertEqual(self.submitted, [])
+        run.click()
+        expect(wl.locator("#system option:checked")).to_have_text("Water", timeout=60000)
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0]["atoms"][0], ["O", 0, 0, 0])
+        self.assertIn("#2", self.submitted[0]["geometry"])
+        self.assertNotIn("Water", self.page.locator("#wavelens-frame").get_attribute("src"))
+        wl.locator("#back-studio").click()
+        expect(selector).to_have_value("1")
+        self.page.keyboard.press("Escape")
+        st.locator("#close").click()
+        wl.locator("#send").click()
+        wl.get_by_role("button", name="Encode", exact=True).click()
+        expect(self.draft).to_have_value("Water,O\nRepeat,O\nWater_2,O")
+
+    def test_batch_deduplication_and_property_readback(self):
+        st, wl = self.studio, self.lens
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        self.assertEqual(self.submitted, [])
+        wl.locator("#dialog select[aria-label=Method]").select_option("PBE0")
+        wl.locator("#start-batch").click()
+        wl.locator("#plot-in-studio").click(timeout=60000)
+        self.assertEqual(len(self.submitted), 1)
+        expect(st.locator("#axis-y")).to_have_value("qm_gap")
+        expect(st.locator("#plot circle")).to_have_count(2)
+        with self.page.expect_download() as event:
+            st.locator("#download").click()
+        with event.value.path().open(encoding="utf-8-sig") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["qm_gap"], rows[1]["qm_gap"])
+        self.assertAlmostEqual(float(rows[0]["qm_gap"]), 10.6413, places=4)
