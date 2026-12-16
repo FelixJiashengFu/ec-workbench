@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
@@ -37,6 +38,7 @@ from app.studio_worker import (
     _import,
     _pains,
     _parse,
+    _preflight,
     _properties,
     _unspecified,
     _worker,
@@ -79,6 +81,10 @@ class DrawRequest(BaseModel):
 
 class MatchRequest(Batch):
     smarts: str = Field(min_length=1, max_length=256)
+
+
+class PreflightRequest(Batch):
+    basis: Literal["sto-3g", "6-31g*", "def2-svp"] = "6-31g*"
 
 
 class _WorkerError(RuntimeError):
@@ -315,6 +321,11 @@ def match(request: MatchRequest) -> Response:
 @router.post("/conformers")
 def conformers(request: ConformerRequest) -> Response:
     return _run("conformers", request.model_dump_json().encode())
+
+
+@router.post("/preflight")
+def preflight(request: PreflightRequest) -> Response:
+    return _run("preflight", request.model_dump_json().encode())
 
 
 @router.post("/export")

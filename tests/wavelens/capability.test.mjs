@@ -1,0 +1,230 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+    aoCount,
+    evaluateCapability,
+    evaluatePreflightRow,
+    peekQuantumStatus,
+    fetchQuantumStatus,
+    resetQuantumStatusCache,
+} from "../../app/static/wavelens/capability.mjs";
+
+const makeAtoms = (zs) => zs.map((z, i) => ({ z, r: [i * 3.0, 0, 0] }));
+
+test("exact spherical AO counts for sto-3g, 6-31g*, and def2-svp across H-Ar", () => {
+    // Matches PySCF sample molecules in 6-31g*
+    assert.equal(aoCount(makeAtoms([8, 1, 1]), "6-31g*"), 18); // water
+    assert.equal(aoCount(makeAtoms([8, 8]), "6-31g*"), 28); // oxygen
+    assert.equal(aoCount(makeAtoms([6, 8, 1, 1]), "6-31g*"), 32); // formaldehyde
+    assert.equal(aoCount(makeAtoms([6, 6, 6, 6, 1, 1, 1, 1, 1, 1]), "6-31g*"), 68); // butadiene
+    assert.equal(aoCount(makeAtoms([7, 6, 6, 6, 6, 6, 1, 1, 1, 1, 1]), "6-31g*"), 94); // pyridine
+
+    // sto-3g across periods 1-3
+    assert.equal(aoCount(makeAtoms([1, 2]), "sto-3g"), 2);
+    assert.equal(aoCount(makeAtoms([3, 6, 10]), "sto-3g"), 15);
+    assert.equal(aoCount(makeAtoms([11, 16, 18]), "sto-3g"), 27);
+
+    // def2-svp across periods 1-3
+    assert.equal(aoCount(makeAtoms([1, 2]), "def2-svp"), 10);
+    assert.equal(aoCount(makeAtoms([3, 4]), "def2-svp"), 18);
+    assert.equal(aoCount(makeAtoms([6, 8, 1, 1]), "def2-svp"), 38);
+    assert.equal(aoCount(makeAtoms([16, 17, 18]), "def2-svp"), 54);
+
+    // Unsupported element beyond Ar or unknown basis returns null
+    assert.equal(aoCount(makeAtoms([35]), "6-31g*"), null);
+    assert.equal(aoCount(makeAtoms([6]), "cc-pvtz"), null);
+});
+
+test("Browser RHF limits block >36 AOs, Z>10, M>1, and missing virtual orbitals", () => {
+    // 8 carbons = 40 STO-3G AOs (>36)
+    const bigC = evaluateCapability({
+        atoms: makeAtoms([6, 6, 6, 6, 6, 6, 6, 6]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "sto-3g",
+        engine: "browser",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(bigC.canSubmit, false);
+    assert.ok(bigC.blockers.some((b) => b.code === "ao_limit"));
+    assert.equal(bigC.recommendedEngine, "local");
+
+    // Same molecule when PySCF is unavailable -> recommends deck export
+    const bigCNoPyscf = evaluateCapability({
+        atoms: makeAtoms([6, 6, 6, 6, 6, 6, 6, 6]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "sto-3g",
+        engine: "browser",
+        localAvailable: false,
+        pyscfState: "unavailable",
+    });
+    assert.equal(bigCNoPyscf.canSubmit, false);
+    assert.equal(bigCNoPyscf.recommendedEngine, "deck");
+
+    // Element above Ne (S, Z=16)
+    const h2s = evaluateCapability({
+        atoms: makeAtoms([16, 1, 1]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "sto-3g",
+        engine: "browser",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(h2s.canSubmit, false);
+    assert.ok(h2s.blockers.some((b) => b.code === "element_limit"));
+    assert.deepEqual(h2s.unsupportedForBrowser, ["S"]);
+    assert.equal(h2s.recommendedEngine, "local");
+
+    // Multiplicity > 1 (triplet O2)
+    const tripletO2 = evaluateCapability({
+        atoms: makeAtoms([8, 8]),
+        charge: 0,
+        multiplicity: 3,
+        basis: "sto-3g",
+        engine: "browser",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(tripletO2.canSubmit, false);
+    assert.ok(tripletO2.blockers.some((b) => b.code === "multiplicity"));
+    assert.equal(tripletO2.recommendedEngine, "local");
+
+    // No virtual orbitals in STO-3G (single He atom: 2 e-, 1 occ, 1 AO)
+    const helium = evaluateCapability({
+        atoms: makeAtoms([2]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "sto-3g",
+        engine: "browser",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(helium.canSubmit, false);
+    assert.ok(helium.blockers.some((b) => b.code === "no_virtual_orbitals"));
+});
+
+test("Desktop PySCF limits block >48 atoms, >160 electrons, >400 AOs, and Z>18", () => {
+    // >48 atoms (49 H atoms, +1 charge -> 48 electrons, even)
+    const manyH = evaluateCapability({
+        atoms: makeAtoms(Array(49).fill(1)),
+        charge: 1,
+        multiplicity: 1,
+        basis: "sto-3g",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(manyH.canSubmit, false);
+    assert.ok(manyH.blockers.some((b) => b.code === "atom_limit"));
+    assert.equal(manyH.recommendedEngine, "deck");
+
+    // >160 electrons (11 Ar atoms = 198 e-)
+    const heavyAr = evaluateCapability({
+        atoms: makeAtoms(Array(11).fill(18)),
+        charge: 0,
+        multiplicity: 1,
+        basis: "sto-3g",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(heavyAr.canSubmit, false);
+    assert.ok(heavyAr.blockers.some((b) => b.code === "electron_limit"));
+    assert.equal(heavyAr.recommendedEngine, "deck");
+
+    // >400 AOs in def2-svp (25 C + 22 H = 47 atoms, 172 e- -> wait use 20 C + 26 H = 46 atoms, 146 e-:
+    // def2-svp = 20*14 + 26*5 = 280 + 130 = 410 AOs > 400; 6-31g* = 20*14 + 26*2 = 332 AOs <= 400!)
+    const overAO = evaluateCapability({
+        atoms: makeAtoms([...Array(20).fill(6), ...Array(26).fill(1)]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "def2-svp",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(overAO.canSubmit, false);
+    assert.equal(overAO.basisAO, 410);
+    assert.ok(overAO.blockers.some((b) => b.code === "ao_limit"));
+    assert.equal(overAO.smallerBasisSuggestion, "6-31g*");
+
+    // Element above Ar (Br, Z=35)
+    const hbr = evaluateCapability({
+        atoms: makeAtoms([35, 1]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "6-31g*",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(hbr.canSubmit, false);
+    assert.ok(hbr.blockers.some((b) => b.code === "element_limit"));
+    assert.deepEqual(hbr.unsupportedForLocal, ["Br"]);
+    assert.equal(hbr.recommendedEngine, "deck");
+
+    // While pyscfState is checking, canSubmit is false but no unavailable blocker
+    const checking = evaluateCapability({
+        atoms: makeAtoms([8, 1, 1]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "6-31g*",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "checking",
+    });
+    assert.equal(checking.canSubmit, false);
+    assert.equal(checking.blockers.length, 0);
+});
+
+test("evaluatePreflightRow updates eligibility when switching basis", () => {
+    const row = {
+        electrons: 146,
+        ao_count: 332,
+        ao_by_basis: { "sto-3g": 126, "6-31g*": 332, "def2-svp": 410 },
+        reasons: [],
+    };
+    assert.deepEqual(evaluatePreflightRow(row, "6-31g*"), { eligible: true, ao: 332, reasons: [] });
+    assert.deepEqual(evaluatePreflightRow(row, "def2-svp"), { eligible: false, ao: 410, reasons: ["ao_limit"] });
+    assert.deepEqual(evaluatePreflightRow(row, "sto-3g"), { eligible: true, ao: 126, reasons: [] });
+});
+
+test("quantum/status cache deduplicates requests and retries after transient errors", async () => {
+    resetQuantumStatusCache();
+    assert.equal(peekQuantumStatus(), null);
+
+    let calls = 0;
+    const okApi = async (path) => {
+        calls++;
+        assert.equal(path, "quantum/status");
+        return { configured: true };
+    };
+    const [a, b] = await Promise.all([fetchQuantumStatus(okApi), fetchQuantumStatus(okApi)]);
+    assert.equal(calls, 1);
+    assert.equal(a.configured, true);
+    assert.equal(b.configured, true);
+    assert.deepEqual(peekQuantumStatus(), { configured: true });
+
+    // Subsequent call uses cache without calling API
+    const c = await fetchQuantumStatus(okApi);
+    assert.equal(calls, 1);
+    assert.equal(c.configured, true);
+
+    // Transient error is not cached
+    resetQuantumStatusCache();
+    let attempts = 0;
+    const flakyApi = async () => {
+        attempts++;
+        if (attempts === 1) throw new Error("temporary");
+        return { configured: false };
+    };
+    await assert.rejects(() => fetchQuantumStatus(flakyApi), /temporary/);
+    assert.equal(peekQuantumStatus(), null);
+    const recovered = await fetchQuantumStatus(flakyApi);
+    assert.equal(attempts, 2);
+    assert.equal(recovered.configured, false);
+    resetQuantumStatusCache();
+});

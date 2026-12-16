@@ -16,10 +16,13 @@ import {
     short,
     translate,
     initStatic,
+    disableWithFallback,
+    setBusy,
+    isBusy,
 } from "./ui.mjs";
 import { frontier, EV, check } from "./model.mjs";
 import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
-import { display, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
+import { display, updateAppearance, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
 import { slice, initSlice } from "./slice.mjs";
 import { dialogs } from "./dialogs.mjs";
 import { calculation } from "./calculate.mjs";
@@ -34,7 +37,13 @@ let worker,
     iso = null,
     rendering = false,
     rerun = false,
-    loading = 0;
+    cancelling = false,
+    activeRenderRpcId = null,
+    isoTimer = null,
+    busyState = null,
+    loading = 0,
+    studioParked = false;
+const ISO_DEBOUNCE_MS = 120;
 const pending = new Map(),
     items = new Map();
 const entries = () => [...items.values()];
@@ -44,15 +53,75 @@ const multi = () => ["split", "diff", "map"].includes(mode);
 const fieldEl = (suffix) => $(suffix ? "field-b" : "field-a");
 const fieldName = (i) => fieldEl(i).selectedOptions[0]?.textContent || "";
 const nameStem = () => "ZAO-" + title(active()) + "-" + mode + "-" + fieldName(0);
-function rpc(op, payload) {
+function cancelIsoDebounce() {
+    if (isoTimer !== null) {
+        clearTimeout(isoTimer);
+        isoTimer = null;
+    }
+}
+function renderBusy() {
+    const box = $("busy"),
+        text = $("busy-text"),
+        bar = $("busy-progress"),
+        cancelBtn = $("cancel-render");
+    const hideCancel = () => {
+        if (document.activeElement === cancelBtn) {
+            const fallback = !$("iso")?.hidden ? $("iso") : $("system");
+            fallback?.focus?.();
+        }
+        cancelBtn.hidden = true;
+        setBusy(cancelBtn, false);
+    };
+    if (!busyState) {
+        box.hidden = true;
+        bar.hidden = true;
+        hideCancel();
+        return;
+    }
+    box.hidden = false;
+    if (busyState.kind === "loading") {
+        text.textContent = t("正在解析…", "Reading…");
+        bar.hidden = true;
+        hideCancel();
+        return;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round((busyState.ratio || 0) * 100)));
+    bar.hidden = false;
+    bar.value = pct;
+    cancelBtn.hidden = false;
+    if (busyState.kind === "cancelling") {
+        text.textContent = t("正在取消…", "Cancelling…");
+        setBusy(cancelBtn, true);
+    } else {
+        text.textContent = t("计算网格中… ", "Evaluating… ") + pct + "%";
+        setBusy(cancelBtn, false);
+    }
+}
+function setStageBusy(state) {
+    busyState = state;
+    renderBusy();
+}
+function cancelWorkerRender() {
+    if (worker && activeRenderRpcId != null) {
+        worker.postMessage({ op: "cancel", id: activeRenderRpcId });
+    }
+}
+function rpc(op, payload, onProgress) {
     const id = ++seq;
     if (!worker) {
         worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
         worker.onmessage = ({ data }) => {
-            if (data.ratio != null) return;
+            if (data.ratio != null) {
+                pending.get(data.id)?.onProgress?.(data.ratio);
+                return;
+            }
             const ticket = pending.get(data.id);
             pending.delete(data.id);
-            if (data.error) ticket?.reject(new Error(data.error));
+            if (data.cancelled) {
+                const err = new Error("Render cancelled");
+                err.cancelled = true;
+                ticket?.reject(err);
+            } else if (data.error) ticket?.reject(new Error(data.error));
             else ticket?.resolve(data.value);
         };
         worker.onerror = () => {
@@ -63,12 +132,37 @@ function rpc(op, payload) {
             pending.clear();
         };
     }
-    return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+    const promise = new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject, onProgress });
         worker.postMessage({ ...payload, id, op });
     });
+    promise.rpcId = id;
+    return promise;
 }
 
+function singleStudioPayload(m) {
+    if (!m || m.sample || !m?.meta?.smiles || typeof m.meta.smiles !== "string" || !m.meta.smiles.trim()) return null;
+    const spin = $("spin")?.value || "α";
+    const { h, l, gap } = frontier(m.mos || [], spin);
+    if (!h || !l) return null;
+    const qm_homo = h.energy * EV;
+    const qm_lumo = l.energy * EV;
+    if (!Number.isFinite(qm_homo) || !Number.isFinite(qm_lumo) || !Number.isFinite(gap)) return null;
+    const methodPart = [m.meta.method, m.meta.basis].filter(Boolean).join("/") || method(m);
+    const sourceParts = [m.meta.program || "WaveLens", methodPart, m.meta.geometry].filter(Boolean);
+    return {
+        smiles: m.meta.smiles.trim(),
+        qm_source: sourceParts.join(" · ") || "WaveLens",
+        qm_homo,
+        qm_lumo,
+        qm_gap: gap,
+    };
+}
+function syncStudioPlot() {
+    const btn = $("plot-single-studio");
+    if (!btn) return;
+    btn.hidden = !(embedded && local && studioParked && Boolean(singleStudioPayload(active())));
+}
 function available(m) {
     return !!(m?.grid || m?.hasBasis);
 }
@@ -140,10 +234,13 @@ function setControls() {
     if (!compare) $("assign").value = "A";
     for (const key of ["measure", "rotate", "style", "fit", "background"]) $(key).hidden = planar;
     if (planar) $("measurements").hidden = true;
-    $("remove").disabled = items.size < 2;
+    disableWithFallback($("remove"), items.size < 2, $("system"));
+    disableWithFallback($("clear-inactive"), items.size < 2, $("system"));
+    $("clear-inactive").hidden = items.size < 2;
     $("style").querySelector('[value="hidden"]').disabled = !grid;
     if (!grid && $("style").value === "hidden") $("style").value = "ball";
     inspect(m, selectOrbital);
+    syncStudioPlot();
 }
 
 function selectOrbital(mo, where) {
@@ -152,6 +249,56 @@ function selectOrbital(mo, where) {
         choose($("field-b"), fieldOptions(active()), mo.index);
     } else $("field-a").value = String(mo.index);
     schedule(true);
+}
+function refreshLedger(m = active()) {
+    if (m) ledger(entries(), m, activate, removeDataset);
+}
+async function removeDataset(id) {
+    if (items.size < 2 || !items.has(id)) return false;
+    const cur = active();
+    const wasActive = cur?.id === id;
+    const wasOther = other()?.id === id;
+    items.delete(id);
+    try {
+        await rpc("remove", { key: id });
+    } catch (e) {
+        notice(e.message);
+    }
+    if (wasActive) {
+        activate(entries()[0]);
+    } else if (cur) {
+        choose(
+            $("system"),
+            entries().map((x) => [x.id, title(x)]),
+            cur.id,
+        );
+        fillFields(wasOther);
+        setControls();
+        refreshLedger(cur);
+        if (wasOther && multi()) schedule(true);
+    }
+    return true;
+}
+async function clearInactive() {
+    const cur = active();
+    if (!cur || items.size < 2) return 0;
+    const toRemove = entries()
+        .filter((x) => x.id !== cur.id)
+        .map((x) => x.id);
+    if (!toRemove.length) return 0;
+    const wasOtherRemoved = toRemove.includes(other()?.id);
+    for (const id of toRemove) items.delete(id);
+    await Promise.all(toRemove.map((id) => rpc("remove", { key: id }).catch((e) => notice(e.message))));
+    choose(
+        $("system"),
+        entries().map((x) => [x.id, title(x)]),
+        cur.id,
+    );
+    fillFields(wasOtherRemoved);
+    setControls();
+    refreshLedger(cur);
+    if (wasOtherRemoved && multi()) schedule(true);
+    return toRemove.length;
 }
 function activate(m, spin = "α", keepMode = false) {
     choose(
@@ -170,13 +317,12 @@ function activate(m, spin = "α", keepMode = false) {
         $("field-a").value = String(defaultKey(m, 0, spin));
         $("field-b").value = String(defaultKey(m, 1, spin));
     }
-    ledger(entries(), m, activate);
+    refreshLedger(m);
     schedule(true);
 }
 async function load(blob, name, sample = null, select = true) {
     loading++;
-    $("busy").hidden = false;
-    $("busy").textContent = t("正在解析…", "Reading…");
+    setStageBusy({ kind: "loading" });
     const key = "m" + ++seq;
     try {
         const info = await rpc("load", { blob, name, key });
@@ -185,7 +331,8 @@ async function load(blob, name, sample = null, select = true) {
         if (select) activate(m);
         return m;
     } finally {
-        if (!--loading && !rendering) $("busy").hidden = true;
+        if (!--loading && !rendering) setStageBusy(null);
+        else if (!loading && rendering) setStageBusy({ kind: cancelling ? "cancelling" : "evaluating", ratio: 0 });
     }
 }
 async function openFiles(files) {
@@ -467,6 +614,7 @@ async function render() {
         ticket = turn;
     if (!m) return;
     rendering = true;
+    cancelling = false;
     const req = {
         a: { id: m.id, key: $("field-a").value },
         b: { id: other()?.id, key: $("field-b").value },
@@ -478,7 +626,16 @@ async function render() {
         squared: $("operation").value === "squared",
     };
     try {
-        const output = available(m) ? await rpc("render", req) : { meshes: [[]], summaries: [], grids: [] };
+        let output;
+        if (available(m)) {
+            const call = rpc("render", req, (ratio) => {
+                if (ticket === turn && !cancelling && !loading) setStageBusy({ kind: "evaluating", ratio });
+            });
+            activeRenderRpcId = call.rpcId;
+            output = await call;
+        } else {
+            output = { meshes: [[]], summaries: [], grids: [] };
+        }
         if (ticket !== turn) return;
         frame = { ...output, req };
         if (frame.iso) {
@@ -488,7 +645,7 @@ async function render() {
         }
         await repaint();
     } catch (e) {
-        if (ticket !== turn) return;
+        if (e?.cancelled || ticket !== turn) return;
         frame = null;
         clearModels();
         $("reads").replaceChildren();
@@ -501,25 +658,46 @@ async function render() {
         $("caption-b").replaceChildren();
     } finally {
         rendering = false;
+        activeRenderRpcId = null;
+        cancelling = false;
         if (rerun) {
             rerun = false;
             render();
         } else {
-            $("busy").hidden = !loading;
-            $("snapshot").disabled = !frame;
-            $("export").disabled = false;
+            setStageBusy(loading ? { kind: "loading" } : null);
+            setBusy($("snapshot"), !frame);
+            setBusy($("export"), false);
         }
     }
 }
 function schedule(auto = false) {
+    cancelIsoDebounce();
     if (auto) iso = null;
     turn++;
+    cancelling = false;
+    if (rendering) cancelWorkerRender();
     setControls();
-    $("busy").hidden = false;
-    $("busy").textContent = t("计算网格中…", "Evaluating…");
+    if (!loading) setStageBusy({ kind: "evaluating", ratio: 0 });
     $("stage-note").hidden = true;
-    $("export").disabled = $("snapshot").disabled = true;
+    setBusy($("export"), true);
+    setBusy($("snapshot"), true);
     render();
+}
+function cancelRender() {
+    if (isBusy($("cancel-render"))) return;
+    if (!rendering && isoTimer === null) return;
+    cancelIsoDebounce();
+    rerun = false;
+    turn++;
+    if (rendering) {
+        cancelling = true;
+        if (!loading) setStageBusy({ kind: "cancelling", ratio: busyState?.ratio || 0 });
+        cancelWorkerRender();
+    } else {
+        setStageBusy(loading ? { kind: "loading" } : null);
+        setBusy($("snapshot"), !frame);
+        setBusy($("export"), false);
+    }
 }
 
 async function renderFile(type) {
@@ -530,6 +708,7 @@ async function renderFile(type) {
 function setLanguage(lang) {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
     translate();
+    if (busyState) renderBusy();
     if (!active()) return;
     choose(
         $("system"),
@@ -538,18 +717,24 @@ function setLanguage(lang) {
     );
     fillFields();
     setControls();
-    ledger(entries(), active(), activate);
+    refreshLedger();
     if (!rendering) repaint();
 }
 function bind() {
     initSlice();
     initViewer();
     const ui = dialogs({ active, other, entries, renderFile, label, nameStem, frame: () => frame });
-    $("export").onclick = ui.exportMenu;
+    $("export").onclick = () => {
+        if (isBusy($("export"))) return;
+        ui.exportMenu();
+    };
     $("help").onclick = ui.help;
     $("send").onclick = ui.send;
     $("batch-send").onclick = ui.targets;
-    $("snapshot").onclick = () => savePicture(nameStem()).catch((e) => notice(e.message));
+    $("snapshot").onclick = () => {
+        if (isBusy($("snapshot"))) return;
+        savePicture(nameStem()).catch((e) => notice(e.message));
+    };
     $("open").onclick = () => $("files").click();
     $("files").onchange = (e) => {
         openFiles([...e.target.files]);
@@ -569,12 +754,9 @@ function bind() {
         schedule(true);
     };
     $("remove").onclick = async () => {
-        if (!active() || items.size < 2) return;
-        const m = active();
-        items.delete(m.id);
-        rpc("remove", { key: m.id }).catch((e) => notice(e.message));
-        activate(entries()[0]);
+        if (active()) await removeDataset(active().id);
     };
+    $("clear-inactive").onclick = () => clearInactive();
     $("swap").onclick = () => {
         const a = active(),
             b = other(),
@@ -585,7 +767,7 @@ function bind() {
         choose($("field-a"), fieldOptions(b), kb);
         choose($("field-b"), fieldOptions(a), ka);
         inspect(b, selectOrbital, true);
-        ledger(entries(), b, activate);
+        refreshLedger(b);
         schedule(true);
     };
     for (const el of all("[data-mode]"))
@@ -619,10 +801,15 @@ function bind() {
         }
         schedule(true);
     };
+    $("cancel-render").onclick = cancelRender;
     $("iso").oninput = () => {
         iso = Number((10 ** Number($("iso").value)).toPrecision(3));
         $("iso-value").value = iso;
-        schedule();
+        cancelIsoDebounce();
+        isoTimer = setTimeout(() => {
+            isoTimer = null;
+            schedule();
+        }, ISO_DEBOUNCE_MS);
     };
     $("iso-value").onchange = () => {
         iso = +$("iso-value").value;
@@ -631,22 +818,31 @@ function bind() {
     };
     for (const id of ["wire", "style", "map-limit", "opacity"])
         $(id).oninput = () => {
-            if (!(+$("map-limit").value > 0)) return;
+            if (id === "map-limit" && !(+$("map-limit").value > 0)) return;
             $("opacity-value").textContent = $("opacity").value + "%";
-            if (!rendering) repaint();
+            if (!frame || rendering) return;
+            if (id === "style" || id === "map-limit") caption();
+            if (mode !== "slice") updateAppearance({ recolor: id === "map-limit" });
         };
     $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
-    const calc = calculation({ active, load, entries });
+    const calc = calculation({ active, load, entries, onResult: () => syncStudioPlot(), clearInactive });
     $("compute").onclick = () => calc.open();
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
+        $("plot-single-studio").onclick = () => {
+            const payload = singleStudioPayload(active());
+            if (!studioParked || !payload) return;
+            emit({ kind: "wl-properties", rows: [payload] });
+        };
         window.addEventListener("message", async (e) => {
             if (e.origin !== location.origin || e.source !== parent) return;
             const msg = e.data;
             try {
                 if (msg?.kind === "wl-settings") {
-                    $("back-studio").hidden = !msg.studioParked;
-                    if (!msg.studioParked && $("plot-in-studio")) $("plot-in-studio").remove();
+                    studioParked = Boolean(msg.studioParked);
+                    $("back-studio").hidden = !studioParked;
+                    if (!studioParked && $("plot-in-studio")) $("plot-in-studio").remove();
+                    syncStudioPlot();
                     if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
                 }
                 if (msg?.kind === "wl-geometry") await calc.open(msg);
@@ -657,9 +853,32 @@ function bind() {
             }
         });
         window.addEventListener("keydown", (e) => {
-            if (e.altKey && /^Digit\d$/.test(e.code) && !$("dialog").open) {
+            if (e.defaultPrevented || e.isComposing || e.repeat || $("dialog").open) return;
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === "k" || e.key === "K" || e.code === "KeyK")) {
                 e.preventDefault();
-                emit({ kind: "wl-jump", digit: Number(e.code.at(-1)) });
+                emit({ kind: "wl-shortcut", action: "palette" });
+                return;
+            }
+            const target = e.target;
+            if (
+                target &&
+                (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || Boolean(target.isContentEditable))
+            ) {
+                return;
+            }
+            if (e.altKey && !e.ctrlKey && !e.metaKey) {
+                if (/^[0-9]$/.test(e.key) || /^Digit\d$/.test(e.code)) {
+                    e.preventDefault();
+                    emit({
+                        kind: "wl-jump",
+                        digit: /^[0-9]$/.test(e.key) ? Number(e.key) : Number(e.code.at(-1)),
+                    });
+                    return;
+                }
+                if (e.key === "/" || e.key === "?" || e.code === "Slash") {
+                    e.preventDefault();
+                    emit({ kind: "wl-shortcut", action: "shortcuts" });
+                }
             }
         });
         emit({ kind: "wl-ready" });
@@ -671,10 +890,10 @@ sample("butadiene", false)
         if (!active()) activate(m);
         else {
             fillFields();
-            ledger(entries(), active(), activate);
+            refreshLedger();
         }
     })
     .catch((e) => {
         notice(e.message);
-        $("busy").hidden = true;
+        setStageBusy(null);
     });

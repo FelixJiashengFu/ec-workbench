@@ -14,7 +14,7 @@ window.ZAO_DECIMER = {
     const filterFlaggedBtn = $("filter-flagged");
     const filterEmpty = $("filter-empty");
     const runner = createLatestRunner("decimer");
-    const panelKeys = { encode: "history.kind_encode", pred: "history.kind_predict", scaffold: "history.kind_scaffold" };
+    const panelKeys = { encode: "history.kind_encode", pred: "history.kind_predict", scaffold: "history.kind_scaffold", search: "history.kind_search" };
     const supportedMimes = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"]);
     let target, config, timer;
     let activeFile = null;

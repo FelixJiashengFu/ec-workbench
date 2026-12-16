@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from .advisor import evaluate_predict_applicability, has_applicability_domain_meta
     from .csv_safety import sanitize_csv_row
 except ImportError:
+    from advisor import evaluate_predict_applicability, has_applicability_domain_meta
     from csv_safety import sanitize_csv_row
 
 
@@ -185,24 +187,48 @@ def build_predict_outputs(
     targets: list[Any] | None = None,
     target_col: str | None = None,
     task_type: str | None = None,
+    model_meta: dict[str, Any] | None = None,
+    applicability: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Write prediction CSV and return structured rows plus optional holdout metrics.
 
     When ``targets`` is ``None``, the CSV schema and row structure match the
-    unlabeled prediction format exactly. When ``targets`` is provided, ``actual``
-    and ``residual`` columns are written and holdout metrics are computed.
+    unlabeled prediction format exactly (with an optional ``applicability``
+    column when ``model_meta`` carries domain metadata or ``applicability`` is
+    provided). When ``targets`` is provided, ``actual`` and ``residual``
+    columns are written and holdout metrics are computed.
     """
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
 
+    app_rows: list[dict[str, Any]] | None = None
+    if applicability is not None:
+        app_rows = list(applicability)
+    elif has_applicability_domain_meta(model_meta):
+        app_rows = evaluate_predict_applicability(smiles, model_meta)
+
+    include_applicability = app_rows is not None
+
     if targets is None:
+        header = ["name", "smiles", "prediction"]
+        if include_applicability:
+            header.append("applicability")
         with output_csv.open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["name", "smiles", "prediction"])
+            writer.writerow(header)
             for i, (nm, smi, p) in enumerate(zip(names, smiles, preds, strict=True)):
                 val, str_val = _format_prediction(p)
-                writer.writerow(sanitize_csv_row([nm, smi, str_val]))
-                rows.append({"index": i, "name": nm, "smiles": smi, "prediction": val})
+                csv_row = [nm, smi, str_val]
+                row_dict: dict[str, Any] = {"index": i, "name": nm, "smiles": smi, "prediction": val}
+                if include_applicability and app_rows is not None:
+                    app_item = app_rows[i] if i < len(app_rows) else {}
+                    app_status = str(app_item.get("applicability") or "unknown")
+                    app_novel = bool(app_item.get("novel_scaffold", app_status == "novel_scaffold"))
+                    csv_row.append(app_status)
+                    row_dict["applicability"] = app_status
+                    row_dict["novel_scaffold"] = app_novel
+                writer.writerow(sanitize_csv_row(csv_row))
+                rows.append(row_dict)
         return {"rows": rows}
 
     resolved_task = _resolve_task_type(preds, targets, task_type)
@@ -211,9 +237,13 @@ def build_predict_outputs(
     y_true_clf: list[str] = []
     y_pred_clf: list[str] = []
 
+    header = ["name", "smiles", "prediction", "actual", "residual"]
+    if include_applicability:
+        header.append("applicability")
+
     with output_csv.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["name", "smiles", "prediction", "actual", "residual"])
+        writer.writerow(header)
         for i, (nm, smi, p, raw_t) in enumerate(zip(names, smiles, preds, targets, strict=True)):
             val, str_val = _format_prediction(p)
             actual_val: Any = None
@@ -249,17 +279,24 @@ def build_predict_outputs(
                     y_true_clf.append(t_lbl)
                     y_pred_clf.append(p_lbl)
 
-            writer.writerow(sanitize_csv_row([nm, smi, str_val, actual_str, resid_str]))
-            rows.append(
-                {
-                    "index": i,
-                    "name": nm,
-                    "smiles": smi,
-                    "prediction": val,
-                    "actual": actual_val,
-                    "residual": resid_val,
-                }
-            )
+            csv_row = [nm, smi, str_val, actual_str, resid_str]
+            row_dict = {
+                "index": i,
+                "name": nm,
+                "smiles": smi,
+                "prediction": val,
+                "actual": actual_val,
+                "residual": resid_val,
+            }
+            if include_applicability and app_rows is not None:
+                app_item = app_rows[i] if i < len(app_rows) else {}
+                app_status = str(app_item.get("applicability") or "unknown")
+                app_novel = bool(app_item.get("novel_scaffold", app_status == "novel_scaffold"))
+                csv_row.append(app_status)
+                row_dict["applicability"] = app_status
+                row_dict["novel_scaffold"] = app_novel
+            writer.writerow(sanitize_csv_row(csv_row))
+            rows.append(row_dict)
 
     if resolved_task == "regression":
         metrics: dict[str, Any] = _compute_regression_metrics(y_true_reg, y_pred_reg)

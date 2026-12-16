@@ -1,21 +1,64 @@
 // Sequential, opt-in Studio single points. Only one queue ticket is outstanding.
 // Completed work is durable in ZAO history even if a tab closes during the batch.
-import { $, t, node, add, choose, button, emit, modal, api, notice, fmt } from "./ui.mjs";
+import { $, t, node, add, choose, button, emit, modal, api, notice, fmt, setBusy } from "./ui.mjs";
 import { EV, BOHR, symbols, check, frontier } from "./model.mjs";
 import { table } from "./inspect.mjs";
 import { readXYZ } from "./formats.mjs";
+import { evaluatePreflightRow, peekQuantumStatus, fetchQuantumStatus } from "./capability.mjs";
 
-export function batches({ entries, restore, fromMolblock, setJob, busy }) {
+function preflightReasonText(row, reason, ao) {
+    switch (reason) {
+        case "invalid_smiles":
+            return row.error || t("SMILES 无法解析", "Invalid SMILES");
+        case "disconnected":
+            return t("含多个不相连片段", "Multiple disconnected fragments");
+        case "unspecified_stereo":
+            return t("未指明立体化学", "Unspecified stereochemistry");
+        case "non_neutral":
+            return t(`非中性体系（电荷 ${row.charge}）`, `Non-neutral charge (${row.charge})`);
+        case "radical":
+            return t(`含自由基电子（${row.radical_electrons}）`, `Radical electrons (${row.radical_electrons})`);
+        case "unsupported_element": {
+            const elems = (row.unsupported_elements || []).join(", ");
+            return t(`含超限元素（${elems}）`, `Unsupported element(s) (${elems})`);
+        }
+        case "atom_limit":
+            return t(`原子数超限（${row.atoms} > 48）`, `Atom limit (${row.atoms} > 48)`);
+        case "electron_limit":
+            return t(`电子数超限（${row.electrons} > 160）`, `Electron limit (${row.electrons} > 160)`);
+        case "odd_electrons":
+            return t(`奇数电子（${row.electrons} e⁻）`, `Odd electron count (${row.electrons} e⁻)`);
+        case "ao_limit":
+            return t(`基函数超限（${ao} > 400 AO）`, `Basis limit (${ao} > 400 AOs)`);
+        case "no_virtual_orbitals":
+            return t(`无空轨道（${ao} AO）`, `No virtual orbitals (${ao} AOs)`);
+        default:
+            return reason;
+    }
+}
+
+export function batches({ entries, restore, fromMolblock, setJob, busy, clearInactive }) {
     let state = null;
     const area = $("batch-status");
     function describe(run, working = false) {
         area.hidden = false;
         area.replaceChildren();
+        const eligibleTotal = run.rows.filter((r) => !r.skipped).length;
         const summary = add(
             node("div", null, "titlebar"),
             node(
                 "strong",
-                "PySCF · " + run.method + " / " + run.basis + " · " + run.results.length + " / " + run.rows.length,
+                "PySCF · " +
+                    run.method +
+                    " / " +
+                    run.basis +
+                    " · " +
+                    run.results.length +
+                    " / " +
+                    eligibleTotal +
+                    (eligibleTotal < run.rows.length
+                        ? t(`（跳过 ${run.rows.length - eligibleTotal}）`, ` (${run.rows.length - eligibleTotal} skipped)`)
+                        : ""),
             ),
         );
         const detail = add(node("details"), node("summary", t("查看各行结果", "Review rows")));
@@ -57,7 +100,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy }) {
         if (!state) return false;
         const active = state;
         active.stop = true;
-        $("cancel-job").disabled = true;
+        setBusy($("cancel-job"), true);
         if (active.job) {
             try {
                 await api("jobs/" + encodeURIComponent(active.job) + "/cancel", {});
@@ -131,20 +174,22 @@ export function batches({ entries, restore, fromMolblock, setJob, busy }) {
 
     async function start(rows, method, basis) {
         if (busy()) return;
+        const runnable = rows.filter((r) => !r.skipped);
+        if (!runnable.length) return;
         $("dialog").close();
         const run = { rows, method, basis, results: [], stop: false, job: null };
         state = run;
         setJob("batch");
         $("job").querySelector("progress").value = 0;
+        let doneCount = 0;
         try {
-            for (let i = 0; i < rows.length; i++) {
-                const row = rows[i];
+            for (const row of runnable) {
                 if (run.stop) {
                     row.status = t("已停止", "Stopped");
                     continue;
                 }
                 $("job").querySelector("span").textContent =
-                    "PySCF · " + (i + 1) + " / " + rows.length + " · " + row.name;
+                    "PySCF · " + (doneCount + 1) + " / " + runnable.length + " · " + row.name;
                 row.status = t("计算中", "Running");
                 describe(run, true);
                 try {
@@ -153,7 +198,8 @@ export function batches({ entries, restore, fromMolblock, setJob, busy }) {
                     row.status = e.message;
                 }
                 if (run.stop && !row.status.endsWith(" eV")) row.status = t("已停止", "Stopped");
-                $("job").querySelector("progress").value = ((i + 1) * 100) / rows.length;
+                doneCount++;
+                $("job").querySelector("progress").value = (doneCount * 100) / runnable.length;
             }
         } finally {
             state = null;
@@ -164,7 +210,9 @@ export function batches({ entries, restore, fromMolblock, setJob, busy }) {
     async function review(batch) {
         check(!busy(), t("请先等待当前计算完成。", "Another calculation is active."));
         check(Array.isArray(batch) && batch.length > 0 && batch.length <= 12, "Select 1–12 rows");
-        const rows = batch.filter((r, i) => batch.findIndex((a) => a.smiles === r.smiles) === i);
+        const rows = batch
+            .filter((r, i) => batch.findIndex((a) => a.smiles === r.smiles) === i)
+            .map((r) => ({ ...r }));
         const body = modal(t("批量单点计算", "Batch single points"));
         const method = node("select"),
             basis = node("select");
@@ -173,36 +221,180 @@ export function batches({ entries, restore, fromMolblock, setJob, busy }) {
         choose(
             method,
             ["HF", "PBE0", "B3LYP"].map((s) => [s, s]),
-            "HF",
+            "PBE0",
         );
         choose(
             basis,
             ["sto-3g", "6-31g*", "def2-svp"].map((s) => [s, s]),
             "6-31g*",
         );
-        const hint = node("div", null, "error");
-        const launch = button(t("按顺序计算", "Start batch"), () => start(rows, method.value, basis.value), "primary");
+        const heading = node(
+            "strong",
+            batch.length + t(" 条输入，去重后 ", " selected, ") + rows.length + t(" 个体系", " unique systems"),
+        );
+        const tableWrap = node("div", null, "scroll");
+        const hint = node("div", null, "advisor");
+        hint.id = "batch-hint";
+        hint.setAttribute("role", "status");
+        hint.hidden = true;
+        const launch = button(t("按顺序计算", "Start batch"), () => {
+            const prepared = rows.map((r, i) => {
+                const info = preflightRows?.[i];
+                if (!info) return { ...r, skipped: false };
+                const ev = evaluatePreflightRow(info, basis.value);
+                if (ev.eligible) return { ...r, skipped: false };
+                const reason = ev.reasons.map((code) => preflightReasonText(info, code, ev.ao)).join("; ");
+                return { ...r, skipped: true, status: t("预检跳过 · ", "Skipped · ") + reason };
+            });
+            start(prepared, method.value, basis.value);
+        }, "primary");
         launch.id = "start-batch";
         launch.disabled = true;
+
+        const cachedStatus = peekQuantumStatus();
+        let pyscfState = cachedStatus ? (cachedStatus.configured ? "ready" : "unavailable") : "checking";
+        let preflightState = "checking";
+        let preflightRows = null;
+        let preflightError = "";
+
+        function renderReview() {
+            const evaluated = rows.map((r, i) => {
+                const info = preflightRows?.[i];
+                if (!info) return { row: r, status: t("预检中…", "Checking…"), cls: "pf-pending", eligible: null };
+                const ev = evaluatePreflightRow(info, basis.value);
+                if (ev.eligible) {
+                    const detail =
+                        info.atoms && ev.ao != null
+                            ? t("就绪", "Ready") + " · " + info.atoms + " / " + ev.ao + " AO"
+                            : t("就绪", "Ready");
+                    return { row: r, status: detail, cls: "pf-ready", eligible: true };
+                }
+                const reason = ev.reasons.map((code) => preflightReasonText(info, code, ev.ao)).join("; ");
+                return {
+                    row: r,
+                    status: t("跳过 · ", "Skip · ") + reason,
+                    cls: "pf-skip",
+                    eligible: false,
+                };
+            });
+
+            tableWrap.replaceChildren(
+                table(
+                    [t("分子", "Molecule"), "SMILES", t("预检状态", "Preflight")],
+                    evaluated.map(({ row, status, cls }) => [row.name, row.smiles, node("span", status, cls)]),
+                ),
+            );
+
+            const readyCount = evaluated.filter((e) => e.eligible === true).length;
+            const skipCount = evaluated.filter((e) => e.eligible === false).length;
+            if (preflightState === "done") {
+                heading.textContent =
+                    batch.length +
+                    t(" 条输入，去重后 ", " selected, ") +
+                    rows.length +
+                    t(" 个体系 · ", " unique · ") +
+                    readyCount +
+                    t(" 项就绪", " ready") +
+                    (skipCount ? t(`，${skipCount} 项跳过`, `, ${skipCount} skipped`) : "");
+            }
+
+            hint.replaceChildren();
+            hint.className = "advisor";
+            hint.hidden = true;
+            const needed = preflightState === "done" ? readyCount : rows.length;
+            const loaded = entries().length;
+            const overCapacity = loaded + needed > 16;
+
+            if (pyscfState === "checking" || preflightState === "checking") {
+                hint.hidden = false;
+                hint.append(
+                    node(
+                        "p",
+                        pyscfState === "checking"
+                            ? t("正在检测本机 PySCF 与分子预检…", "Checking local PySCF and running preflight…")
+                            : t("正在进行分子预检…", "Running RDKit preflight…"),
+                    ),
+                );
+                launch.disabled = true;
+                return;
+            }
+            if (preflightState === "error") {
+                hint.className = "advisor error";
+                hint.hidden = false;
+                hint.append(node("p", preflightError || t("预检失败。", "Preflight failed.")));
+                launch.disabled = true;
+                return;
+            }
+            if (pyscfState !== "ready") {
+                hint.className = "advisor error";
+                hint.hidden = false;
+                hint.append(
+                    node("p", t("批量模式需要安装本机 PySCF。", "Install Desktop PySCF to enable batch runs.")),
+                );
+                launch.disabled = true;
+                return;
+            }
+            if (readyCount === 0) {
+                hint.className = "advisor error";
+                hint.hidden = false;
+                hint.append(
+                    node(
+                        "p",
+                        t("没有符合批量条件的体系，请检查预检原因。", "No eligible systems to run. Review the preflight reasons above."),
+                    ),
+                );
+                launch.disabled = true;
+                return;
+            }
+            if (overCapacity) {
+                hint.className = "advisor warn";
+                hint.hidden = false;
+                hint.append(
+                    node(
+                        "p",
+                        t(
+                            `对照表最多 16 个体系（当前已载入 ${loaded} 个，本批将运行 ${readyCount} 个）。请清除非当前数据后再启动。`,
+                            `Workspace holds 16 datasets (${loaded} loaded, ${readyCount} eligible in batch). Clear inactive datasets to continue.`,
+                        ),
+                    ),
+                );
+                if (clearInactive && loaded > 1) {
+                    const inactiveCount = loaded - 1;
+                    const clearBtn = button(
+                        t(`清除非当前数据（${inactiveCount}）`, `Clear inactive datasets (${inactiveCount})`),
+                        async () => {
+                            clearBtn.disabled = true;
+                            try {
+                                await clearInactive();
+                            } finally {
+                                if (launch.isConnected) renderReview();
+                            }
+                        },
+                    );
+                    clearBtn.id = "clear-inactive-batch";
+                    hint.append(add(node("div", null, "actions"), clearBtn));
+                }
+                launch.disabled = true;
+                return;
+            }
+            launch.textContent =
+                skipCount > 0
+                    ? t(`开始计算（${readyCount}/${rows.length}）`, `Start batch (${readyCount}/${rows.length})`)
+                    : t("按顺序计算", "Start batch");
+            launch.disabled = false;
+        }
+
+        basis.onchange = renderReview;
         body.append(
-            node(
-                "strong",
-                batch.length + t(" 条输入，去重后 ", " selected, ") + rows.length + t(" 个体系", " unique systems"),
-            ),
+            heading,
             node(
                 "p",
                 t(
-                    "仅处理中性闭壳层。每个结构生成最多 8 个构象，用已收敛构象中力场能最低的一个。跳过手性未指明、开壳层或超限结构。",
-                    "Neutral closed shells only. Up to eight conformers each, using the lowest converged force-field energy. Unspecified stereo, radicals and oversized structures are skipped.",
+                    "仅处理中性闭壳层。每个结构生成最多 8 个构象，用已收敛构象中力场能最低的一个。预检会提前标出手性未指明、开壳层或超限结构。",
+                    "Neutral closed shells only. Up to eight conformers each, using the lowest converged force-field energy. Preflight flags unspecified stereo, radicals, and oversized structures upfront.",
                 ),
             ),
-            add(
-                node("div", null, "scroll"),
-                table(
-                    [t("分子", "Molecule"), "SMILES"],
-                    rows.map((r) => [r.name, r.smiles]),
-                ),
-            ),
+            tableWrap,
             add(
                 node("div", null, "inline"),
                 add(node("label", t("方法", "Method")), method),
@@ -218,16 +410,35 @@ export function batches({ entries, restore, fromMolblock, setJob, busy }) {
             hint,
             launch,
         );
-        if (entries().length + rows.length > 16) {
-            hint.textContent = t(
-                "对照表最多 16 个体系，请先移除部分数据。",
-                "Remove some datasets first. The table holds 16.",
-            );
-            return;
-        }
-        const status = await api("quantum/status");
-        if (!status.configured) hint.textContent = t("批量模式需要安装 PySCF。", "Install PySCF to enable batches.");
-        else launch.disabled = false;
+        renderReview();
+
+        const statusPromise =
+            pyscfState === "checking"
+                ? fetchQuantumStatus(api)
+                      .then((s) => {
+                          pyscfState = s.configured ? "ready" : "unavailable";
+                      })
+                      .catch((e) => {
+                          pyscfState = "unavailable";
+                          preflightError = e.message;
+                      })
+                : Promise.resolve();
+
+        const preflightPromise = api("studio/preflight", {
+            molecules: rows.map(({ name, smiles }) => ({ name, smiles })),
+            basis: basis.value,
+        })
+            .then((res) => {
+                preflightRows = Array.isArray(res?.rows) ? res.rows : [];
+                preflightState = "done";
+            })
+            .catch((e) => {
+                preflightState = "error";
+                preflightError = e.message;
+            });
+
+        await Promise.all([statusPromise, preflightPromise]);
+        if (launch.isConnected) renderReview();
     }
     return { review, cancel };
 }

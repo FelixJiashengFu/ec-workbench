@@ -626,6 +626,65 @@ class PredictApplicabilityTests(unittest.TestCase):
         self.assertIn("ineligible_molecules", res["warnings"])
         self.assertIn("novel_scaffolds", res["warnings"])
 
+    def test_evaluate_predict_applicability_statuses_and_precedence(self):
+        from app.advisor import evaluate_predict_applicability, has_applicability_domain_meta
+
+        meta = {
+            "training_scaffolds": ["S_KNOWN"],
+            "mw_min": 150.0,
+            "mw_max": 500.0,
+        }
+        self.assertTrue(has_applicability_domain_meta(meta))
+        self.assertFalse(has_applicability_domain_meta(None))
+        self.assertFalse(has_applicability_domain_meta({"engine": "windows", "task_type": "regression"}))
+
+        mw_map = {
+            "IN_DOMAIN": 220.0,
+            "NOVEL_SCAF": 250.0,
+            "NOVEL_AND_HEAVY": 680.0,
+            "MW_LOW": 80.0,
+            "MW_HIGH": 650.0,
+            "INVALID": None,
+        }
+        scaf_map = {
+            "IN_DOMAIN": "S_KNOWN",
+            "NOVEL_SCAF": "S_NEW_1",
+            "NOVEL_AND_HEAVY": "S_NEW_2",
+            "MW_LOW": "S_KNOWN",
+            "MW_HIGH": "S_KNOWN",
+            "INVALID": "",
+        }
+        rows = evaluate_predict_applicability(
+            ["IN_DOMAIN", "NOVEL_SCAF", "NOVEL_AND_HEAVY", "MW_LOW", "MW_HIGH", "INVALID", ""],
+            meta,
+            mw_fn=lambda smi: mw_map.get(smi),
+            scaffold_fn=lambda smis, _kind: [scaf_map.get(s, "") for s in smis],
+        )
+        self.assertEqual(
+            rows,
+            [
+                {"applicability": "in_domain", "novel_scaffold": False},
+                {"applicability": "novel_scaffold", "novel_scaffold": True},
+                {"applicability": "novel_scaffold", "novel_scaffold": True},
+                {"applicability": "mw_out_of_range", "novel_scaffold": False},
+                {"applicability": "mw_out_of_range", "novel_scaffold": False},
+                {"applicability": "unknown", "novel_scaffold": False},
+                {"applicability": "unknown", "novel_scaffold": False},
+            ],
+        )
+
+    def test_evaluate_predict_applicability_legacy_model_returns_unknown(self):
+        from app.advisor import evaluate_predict_applicability
+
+        rows = evaluate_predict_applicability(["CCO", "c1ccccc1"], {"engine": "windows"})
+        self.assertEqual(
+            rows,
+            [
+                {"applicability": "unknown", "novel_scaffold": False},
+                {"applicability": "unknown", "novel_scaffold": False},
+            ],
+        )
+
     def test_legacy_model_meta_without_domain_fields_degrades_gracefully(self):
         preflight = {
             "evaluated_rows": 5,

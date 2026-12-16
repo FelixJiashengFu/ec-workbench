@@ -1,5 +1,5 @@
 import { BOHR, EV, formula, frontier, symbols, difference, norm } from "./model.mjs";
-import { $, all, node, button, add, t, fmt, csv, local, embedded } from "./ui.mjs";
+import { $, all, node, button, add, t, fmt, csv, local, embedded, preserveFocus } from "./ui.mjs";
 
 export const samples = {
     butadiene: ["1,3-丁二烯", "1,3-Butadiene", "C₄H₆"],
@@ -108,64 +108,76 @@ export function inspect(m, selectOrbital, changed = false) {
     const { occupied, virtual, h, l, gap } = frontier(m.mos, spin);
     const levels = m.mos.filter((o) => o.spin === spin);
     const overview = $("gap");
+    const energyList = $("energy-list");
     overview.replaceChildren();
-    $("energy-list").replaceChildren();
     $("dos-block").hidden = !levels.length;
     $("assign").parentElement.hidden = !m.hasBasis;
     $("all-levels").hidden = levels.length <= 8;
-    if (!levels.length) {
-        overview.textContent = t(
-            "此文件不含能级。可打开 Molden、FCHK 或内置算例。",
-            "No orbital levels. Open a Molden, FCHK or bundled calculation.",
-        );
-    } else {
-        const header = add(
-            node("div", null, "horizontal"),
-            node("span", t("轨道能隙", "HOMO–LUMO gap"), "micro"),
-            add(node("strong", fmt(gap)), node("small", " eV")),
-        );
-        const row = add(
-            node("div", null, "frontiers"),
-            node("span", "H " + fmt(h?.energy * EV)),
-            node("span", "L " + fmt(l?.energy * EV)),
-        );
-        overview.append(header, row);
-        const shown = showAll
-            ? levels.slice().sort((a, b) => b.energy - a.energy || b.index - a.index)
-            : [...virtual.slice(0, 4).reverse(), ...occupied.slice(0, 4)];
-        for (const mo of shown) {
-            const assigned = $("assign").value.toLowerCase();
-            const active =
-                $("system" + (assigned === "a" ? "" : "-b")).value === m.id &&
-                $("field-" + assigned).value === String(mo.index);
-            const item = button("", () => selectOrbital(mo, assigned), "level " + (mo.occ > 0 ? "filled" : "empty"));
-            item.setAttribute("aria-pressed", String(active));
-            const name = mo.label.replace(/^[αβ] /, "");
-            item.title = "MO " + mo.number + " · " + fmt(mo.energy, 7) + " Eh · " + t("占据数 ", "Occupancy ") + mo.occ;
-            item.setAttribute("aria-description", "eV · " + item.title);
-            item.disabled = !m.hasBasis;
-            const line = node("span", null, "bar");
-            line.setAttribute("aria-hidden", "true");
-            if (mo.occ > 0) line.append(node("i", mo.occ >= 1.99 ? "↑↓" : mo.spin === "α" ? "↑" : "↓"));
-            item.append(node("span", name), line, node("span", fmt(mo.energy * EV, 3)));
-            $("energy-list").append(item);
-        }
-        $("all-levels").textContent = showAll
-            ? t("仅前线轨道", "Frontier only")
-            : t("全部 ", "All ") + levels.length + " MO";
-        $("all-levels").onclick = () => {
-            showAll = !showAll;
-            inspect(m, selectOrbital);
-            if (showAll)
-                $("energy-list").scrollTop = Math.max(
-                    0,
-                    ($("energy-list").querySelector('[aria-pressed="true"]')?.offsetTop || 0) -
-                        $("energy-list").offsetTop -
-                        100,
+    preserveFocus(
+        energyList,
+        () => {
+            energyList.replaceChildren();
+            if (!levels.length) {
+                overview.textContent = t(
+                    "此文件不含能级。可打开 Molden、FCHK 或内置算例。",
+                    "No orbital levels. Open a Molden, FCHK or bundled calculation.",
                 );
-        };
-        plotDOS(levels, (h || l).energy * EV, Number($("sigma").value));
-    }
+            } else {
+                const header = add(
+                    node("div", null, "horizontal"),
+                    node("span", t("轨道能隙", "HOMO–LUMO gap"), "micro"),
+                    add(node("strong", fmt(gap)), node("small", " eV")),
+                );
+                const row = add(
+                    node("div", null, "frontiers"),
+                    node("span", "H " + fmt(h?.energy * EV)),
+                    node("span", "L " + fmt(l?.energy * EV)),
+                );
+                overview.append(header, row);
+                const shown = showAll
+                    ? levels.slice().sort((a, b) => b.energy - a.energy || b.index - a.index)
+                    : [...virtual.slice(0, 4).reverse(), ...occupied.slice(0, 4)];
+                for (const mo of shown) {
+                    const assigned = $("assign").value.toLowerCase();
+                    const active =
+                        $("system" + (assigned === "a" ? "" : "-b")).value === m.id &&
+                        $("field-" + assigned).value === String(mo.index);
+                    const item = button("", () => selectOrbital(mo, assigned), "level " + (mo.occ > 0 ? "filled" : "empty"));
+                    item.dataset.focusKey = "mo:" + mo.index;
+                    item.setAttribute("aria-pressed", String(active));
+                    const name = mo.label.replace(/^[αβ] /, "");
+                    item.title =
+                        "MO " + mo.number + " · " + fmt(mo.energy, 7) + " Eh · " + t("占据数 ", "Occupancy ") + mo.occ;
+                    item.setAttribute("aria-description", "eV · " + item.title);
+                    item.disabled = !m.hasBasis;
+                    const line = node("span", null, "bar");
+                    line.setAttribute("aria-hidden", "true");
+                    if (mo.occ > 0) line.append(node("i", mo.occ >= 1.99 ? "↑↓" : mo.spin === "α" ? "↑" : "↓"));
+                    item.append(node("span", name), line, node("span", fmt(mo.energy * EV, 3)));
+                    energyList.append(item);
+                }
+                $("all-levels").textContent = showAll
+                    ? t("仅前线轨道", "Frontier only")
+                    : t("全部 ", "All ") + levels.length + " MO";
+                $("all-levels").onclick = () => {
+                    showAll = !showAll;
+                    inspect(m, selectOrbital);
+                    if (showAll)
+                        energyList.scrollTop = Math.max(
+                            0,
+                            (energyList.querySelector('[aria-pressed="true"]')?.offsetTop || 0) -
+                                energyList.offsetTop -
+                                100,
+                        );
+                };
+                plotDOS(levels, (h || l).energy * EV, Number($("sigma").value));
+            }
+        },
+        () =>
+            energyList.querySelector('[aria-pressed="true"]') ||
+            energyList.querySelector("button:not([disabled])") ||
+            $("all-levels"),
+    );
     const s = $("summary"),
         q = $("charges"),
         meta = m.meta;
@@ -232,8 +244,8 @@ export function inspect(m, selectOrbital, changed = false) {
         }
     }
 }
-export function ledger(molecules, m, activate) {
-    const headers = [
+export function ledger(molecules, m, activate, remove = null) {
+    const csvHeaders = [
         t("体系", "System"),
         t("方法 / 基组", "Method / basis"),
         t("自旋", "Spin"),
@@ -243,10 +255,14 @@ export function ledger(molecules, m, activate) {
         "E / Eh",
         "|μ| / D",
     ];
+    const headers = remove ? [...csvHeaders, t("操作", "Action")] : csvHeaders;
     const rows = [],
+        rowMeta = [],
         source = [];
     for (const x of molecules) {
-        for (const spin of x.unrestricted ? ["α", "β"] : ["α"]) {
+        const spins = x.unrestricted ? ["α", "β"] : ["α"];
+        for (let si = 0; si < spins.length; si++) {
+            const spin = spins[si];
             const { h, l, gap } = frontier(x.mos, spin);
             const values = [
                 title(x),
@@ -258,19 +274,43 @@ export function ledger(molecules, m, activate) {
                 x.meta.energy,
                 x.meta.dipole ? norm(x.meta.dipole) : null,
             ];
-            rows.push([
-                button(title(x), () => activate(x, spin)),
+            const rowBtn = button(title(x), () => activate(x, spin));
+            rowBtn.dataset.focusKey = "row:" + x.id + ":" + spin;
+            const cells = [
+                rowBtn,
                 ...values.slice(1, 3),
                 ...values.slice(3).map((v, i) => fmt(v, i === 3 ? 7 : 4)),
-            ]);
+            ];
+            if (remove) {
+                if (si === 0) {
+                    const rm = button(t("移除", "Remove"), () => remove(x.id), "row-remove");
+                    rm.dataset.focusKey = "rm:" + x.id;
+                    rm.disabled = molecules.length < 2;
+                    rm.setAttribute("aria-label", t("移除 ", "Remove ") + title(x));
+                    cells.push(rm);
+                } else {
+                    cells.push("");
+                }
+            }
+            rows.push(cells);
+            rowMeta.push(x.id === m.id);
             source.push([...values, x.meta.smiles, x.meta.charge, x.meta.multiplicity, x.digest]);
         }
     }
     $("total").textContent = "· " + molecules.length;
     const result = table(headers, rows);
-    $("ledger").replaceChildren(...result.children);
+    const bodyRows = result.querySelectorAll("tbody tr");
+    rowMeta.forEach((isActive, idx) => {
+        if (isActive && bodyRows[idx]) bodyRows[idx].classList.add("active");
+    });
+    const ledgerEl = $("ledger");
+    preserveFocus(
+        ledgerEl,
+        () => ledgerEl.replaceChildren(...result.children),
+        () => ledgerEl.querySelector("button:not([disabled])") || $("system"),
+    );
     $("csv").onclick = () =>
-        csv("WaveLens-systems.csv", [[...headers, "SMILES", "charge", "multiplicity", "sha256"], ...source]);
+        csv("WaveLens-systems.csv", [[...csvHeaders, "SMILES", "charge", "multiplicity", "sha256"], ...source]);
     $("send").hidden = !(local && embedded && m.meta.smiles);
     $("batch-send").hidden = !(local && embedded && molecules.some((x) => x.meta.smiles && x.mos.length));
 }

@@ -53,6 +53,10 @@ class FrontendBrowserTests(unittest.TestCase):
         self.scaffold_handler = None
         self.predict_handler = None
         self.match_handler = None
+        self.system_handler = None
+        self.encode_handler = None
+        self.job_handler = None
+        self.cancel_handler = None
         self.system_models = []
         self.presets_response = {}
         self.libraries_response = None
@@ -79,6 +83,8 @@ class FrontendBrowserTests(unittest.TestCase):
         if path.startswith("/static/"):
             return route.fulfill(path=STATIC / path.removeprefix("/static/"))
         if path == "/api/system":
+            if self.system_handler:
+                return self.system_handler(route)
             return route.fulfill(json={"workbench_version": "0.6.0", "windows": {"zao": "0.1.0"},
                                        "ram": {"avail_gb": 8, "total_gb": 16}, "models": self.system_models})
         if path == "/api/system/telemetry":
@@ -159,6 +165,21 @@ class FrontendBrowserTests(unittest.TestCase):
         if path == "/api/search":
             self.search_inputs.append(route.request.post_data_json)
             return route.fulfill(status=409, json={"detail": "Search submission recorded by test"})
+        if path == "/api/encode":
+            payload = route.request.post_data_json
+            if self.encode_handler:
+                return self.encode_handler(route, payload)
+            return route.fulfill(status=404, json={"detail": "Absent in browser test"})
+        if path.startswith("/api/jobs/") and path.endswith("/cancel") and route.request.method == "POST":
+            job_id = path.removeprefix("/api/jobs/").removesuffix("/cancel")
+            if self.cancel_handler:
+                return self.cancel_handler(route, job_id)
+            return route.fulfill(json={"ok": True, "job_id": job_id, "status": "cancelling"})
+        if path.startswith("/api/jobs/") and self.job_handler:
+            job_id = path.removeprefix("/api/jobs/")
+            handled = self.job_handler(route, job_id)
+            if handled is not False:
+                return handled
         if path == "/api/jobs/fifo":
             return route.fulfill(json={"kind": "encode", "status": "running", "logs": ["One log line"]})
         if path == "/api/jobs/background":
@@ -523,7 +544,7 @@ class FrontendBrowserTests(unittest.TestCase):
             "replay": {"library": "second", "query_mode": "library", "query_index": 200},
         }]
         self.page.locator("#tab-btn-history").click()
-        self.page.locator("details[data-id='stored-search'] > summary").click()
+        self.page.locator(".history-item[data-id='stored-search'] summary").click()
         with self.page.expect_response(lambda response: response.url.endswith("/api/search")):
             self.page.locator("[data-replay-run='stored-search']").click()
         expect(select).to_have_value("200")
@@ -531,7 +552,7 @@ class FrontendBrowserTests(unittest.TestCase):
 
         self.records[0]["replay"]["library"] = "removed"
         self.page.locator("#tab-btn-history").click()
-        self.page.locator("details[data-id='stored-search'] > summary").click()
+        self.page.locator(".history-item[data-id='stored-search'] summary").click()
         self.page.locator("[data-replay-run='stored-search']").click()
         expect(self.page.locator("#global-toast")).to_have_text("Library unavailable: removed")
         self.assertEqual(len(self.search_inputs), 1)
@@ -557,29 +578,96 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(toggle).to_be_focused()
 
     def test_shortcut_help_moves_focus_and_restores_it(self):
+        popover = self.page.locator("#shortcut-popover")
+        help_btn = self.page.locator("#btn-shortcuts-help")
+        close_btn = self.page.locator("#btn-close-shortcuts")
+        palette = self.page.locator("#command-palette")
+
         # Pressing bare '?' while focused on a button, link, or tab must NOT open #shortcut-popover
         self.page.locator("#btn-run-encode").focus()
         self.page.keyboard.press("?")
-        expect(self.page.locator("#shortcut-popover")).to_have_class(re.compile(r"\bhidden\b"))
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
         self.page.locator("#tab-btn-encode").focus()
         self.page.keyboard.press("?")
-        expect(self.page.locator("#shortcut-popover")).to_have_class(re.compile(r"\bhidden\b"))
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
 
         # Alt+/ opens and closes #shortcut-popover reliably
         self.page.keyboard.press("Alt+/")
-        expect(self.page.locator("#shortcut-popover")).not_to_have_class(re.compile(r"\bhidden\b"))
-        expect(self.page.locator("#btn-close-shortcuts")).to_be_focused()
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "true")
+        expect(close_btn).to_be_focused()
         self.page.keyboard.press("Alt+/")
-        expect(self.page.locator("#shortcut-popover")).to_have_class(re.compile(r"\bhidden\b"))
-        expect(self.page.locator("#btn-shortcuts-help")).to_be_focused()
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
+        expect(help_btn).to_be_focused()
+
+        # Click open + click #btn-shortcuts-help again closes cleanly without reopening
+        help_btn.click()
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(close_btn).to_be_focused()
+        help_btn.click()
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
 
         # Click open + Escape closes and returns focus to #btn-shortcuts-help
-        self.page.locator("#btn-shortcuts-help").click()
-        expect(self.page.locator("#btn-close-shortcuts")).to_be_focused()
+        help_btn.click()
+        expect(close_btn).to_be_focused()
         self.page.keyboard.press("Escape")
-        expect(self.page.locator("#btn-shortcuts-help")).to_be_focused()
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_be_focused()
+
+        # Tab from #btn-close-shortcuts dismisses #shortcut-popover, keeps focus on next control, and re-enables Ctrl+K
+        self.page.keyboard.press("Alt+/")
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(close_btn).to_be_focused()
+        self.page.keyboard.press("Tab")
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
+        expect(self.page.locator("#tab-btn-encode")).to_be_focused()
+        self.page.keyboard.press("Control+k")
+        expect(palette).to_be_visible()
+        palette.evaluate("dlg => { window.__paletteClosed = new Promise(r => dlg.addEventListener('close', () => r(true), { once: true })); }")
+        self.page.keyboard.press("Escape")
+        self.page.evaluate("() => window.__paletteClosed")
+        expect(palette).not_to_be_visible()
+        expect(self.page.locator("#tab-btn-encode")).to_be_focused()
+
+        # Shift+Tab from #btn-close-shortcuts dismisses #shortcut-popover, keeps focus on previous control, and re-enables Ctrl+K
+        self.page.keyboard.press("Alt+/")
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(close_btn).to_be_focused()
+        self.page.keyboard.press("Shift+Tab")
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
+        expect(self.page.locator("#btn-shutdown")).to_be_focused()
+        self.page.keyboard.press("Control+k")
+        expect(palette).to_be_visible()
+        palette.evaluate("dlg => { window.__paletteClosed = new Promise(r => dlg.addEventListener('close', () => r(true), { once: true })); }")
+        self.page.keyboard.press("Escape")
+        self.page.evaluate("() => window.__paletteClosed")
+        expect(palette).not_to_be_visible()
+        expect(self.page.locator("#btn-shutdown")).to_be_focused()
+
         self.page.keyboard.press("Alt+5")
         expect(self.page.locator("#tab-btn-scaffold")).to_be_focused()
+
+    def test_shortcut_popover_stays_open_on_non_focusable_text_click_and_dismisses_on_tab(self):
+        popover = self.page.locator("#shortcut-popover")
+        help_btn = self.page.locator("#btn-shortcuts-help")
+
+        help_btn.click()
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "true")
+
+        # Clicking non-focusable text inside the popover keeps it open for reading/copying
+        self.page.locator("#shortcut-popover .shortcut-list li").first.click()
+        expect(popover).not_to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "true")
+
+        # A subsequent Tab moves focus into page controls and dismisses the popover
+        self.page.keyboard.press("Tab")
+        expect(popover).to_have_class(re.compile(r"\bhidden\b"))
+        expect(help_btn).to_have_attribute("aria-expanded", "false")
 
     def test_scrollable_regions_are_focusable(self):
         self.queue = {
@@ -598,7 +686,7 @@ class FrontendBrowserTests(unittest.TestCase):
                 logAllZero: logs.every(el => el.getAttribute('tabindex') === '0'),
             };
         }""")
-        self.assertEqual(counts, {"wrapCount": 7, "wrapAllZero": True, "logCount": 7, "logAllZero": True})
+        self.assertEqual(counts, {"wrapCount": 8, "wrapAllZero": True, "logCount": 7, "logAllZero": True})
 
         self.page.locator("#tab-btn-history").click()
         self.page.locator("#btn-queue-toggle-log").click()
@@ -647,7 +735,7 @@ class FrontendBrowserTests(unittest.TestCase):
         for jid, _, _, expected_panel in replay_cases:
             with self.subTest(job_id=jid):
                 self.page.locator("#tab-btn-history").click()
-                self.page.locator(f"details[data-id='{jid}'] > summary").click()
+                self.page.locator(f".history-item[data-id='{jid}'] summary").click()
                 self.page.locator(f"[data-replay-load='{jid}']").click()
                 expect(self.page.locator(f"#{expected_panel}")).to_be_focused()
 
@@ -672,12 +760,12 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-history").click()
 
         # Delete first row -> focus moves to replacement row at index 0 (row-2)
-        self.page.locator("details[data-id='row-1'] > summary").click()
+        self.page.locator(".history-item[data-id='row-1'] summary").click()
         self.page.locator("[data-del='row-1']").click()
         expect(self.page.locator("[data-del='row-2']")).to_be_focused()
 
         # Delete last row (row-3) -> focus moves to previous remaining row (row-2)
-        self.page.locator("details[data-id='row-3'] > summary").click()
+        self.page.locator(".history-item[data-id='row-3'] summary").click()
         self.page.locator("[data-del='row-3']").click()
         expect(self.page.locator("[data-del='row-2']")).to_be_focused()
 
@@ -823,11 +911,15 @@ class FrontendBrowserTests(unittest.TestCase):
 
         toast = self.page.locator("#global-toast")
         expect(toast).to_contain_text("1 invalid")
-        toast.locator(".toast-action-btn").click()
+        expect(toast.locator(".toast-action-btn")).to_have_count(0)
+        undo_btn = self.page.locator("#btn-undo-train-clean")
+        expect(undo_btn).to_be_visible()
+        undo_btn.click()
 
         expect(self.page.locator("#train-dataset-status")).to_contain_text("5 valid")
         expect(clean_bar).to_be_visible()
         expect(clean_btn).to_be_enabled()
+        expect(self.page.locator("#train-clean-undo-bar")).to_be_hidden()
 
     def test_encode_remove_ineligible_beyond_36_and_undo(self):
         self.inspect_handler = lambda route, payload: route.fulfill(json={
@@ -869,8 +961,11 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertNotIn("Mol_2,BAD_SMI", cleaned_lines)
         self.assertNotIn("Mol_39,BAD_SMI", cleaned_lines)
 
-        self.page.locator("#global-toast .toast-action-btn").click()
+        undo_btn = self.page.locator("#btn-undo-encode-clean")
+        expect(undo_btn).to_be_visible()
+        undo_btn.click()
         expect(textarea).to_have_value(original_text)
+        expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
 
     def test_scaffold_clean_recovery_undo_and_zero_eligible_guard(self):
         self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
@@ -929,8 +1024,11 @@ class FrontendBrowserTests(unittest.TestCase):
         with self.page.expect_response(is_cleanup_audit):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value("Good1,CCO\nGood2,CCC")
-        self.page.locator("#global-toast .toast-action-btn").click()
+        undo_btn = self.page.locator("#btn-undo-scaffold-clean")
+        expect(undo_btn).to_be_visible()
+        undo_btn.click()
         expect(textarea).to_have_value(original)
+        expect(self.page.locator("#scaffold-clean-undo-bar")).to_be_hidden()
 
         # Guardrail: zero eligible molecules blocks cleaning
         all_bad = "Bad1,BAD_1\nBad2,BAD_2"
@@ -939,6 +1037,180 @@ class FrontendBrowserTests(unittest.TestCase):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
+
+    def test_clean_buttons_restore_focus_and_inline_undo_persists_across_panels(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "logS"],
+            "smiles_col": "smiles",
+            "target_candidates": ["logS"],
+            "target_profiles": {"logS": {"inferred_task": "regression", "non_empty_count": 5, "unique_count": 5, "recommended_scoring": "r2"}},
+            "row_count": 5,
+            "rows": [
+                {"smiles": "BAD_1", "logS": "-1.0"},
+                {"smiles": "CCO.Cl", "logS": "-1.2"},
+                {"smiles": "CCO.Na", "logS": "-1.5"},
+                {"smiles": "CCC", "logS": "-2.0"},
+                {"smiles": "CCCC", "logS": "-2.5"},
+            ],
+        })
+        self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "total_received": len(payload["smiles"]),
+            "inspected": len(payload["smiles"]),
+            "items": [
+                {
+                    "name": (payload.get("names") or [])[i] if i < len(payload.get("names") or []) else f"Mol_{i+1}",
+                    "smiles": smi,
+                    "eligible": not smi.startswith("BAD"),
+                    "mw": None if smi.startswith("BAD") else 180.0,
+                    "atoms_with_h": 0 if smi.startswith("BAD") else 21,
+                    "reason": "无效 SMILES" if smi.startswith("BAD") else "通过",
+                    "svg": "",
+                }
+                for i, smi in enumerate(payload["smiles"])
+            ],
+        })
+
+        # 1. Encode: keyboard Enter on #btn-clean-encode moves focus to #btn-undo-encode-clean
+        encode_ta = self.page.locator("#encode-smiles-input")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            encode_ta.fill("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        clean_encode = self.page.locator("#btn-clean-encode")
+        expect(clean_encode).to_be_visible()
+        clean_encode.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.keyboard.press("Enter")
+
+        encode_undo = self.page.locator("#btn-undo-encode-clean")
+        expect(encode_undo).to_be_visible()
+        expect(clean_encode).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-undo-encode-clean")
+
+        # Inline Undo survives unrelated toasts
+        self.page.evaluate("document.getElementById('global-toast').classList.add('hidden')")
+        self.page.locator("#btn-load-encode-preset").focus()
+        expect(encode_undo).to_be_visible()
+
+        # Activating Undo restores rows, hides bar, and moves focus back to #btn-clean-encode
+        encode_undo.focus()
+        self.page.keyboard.press("Enter")
+        expect(encode_ta).to_have_value("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-clean-encode")
+
+        # Manual textarea edit clears inline Undo bar
+        clean_encode.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.keyboard.press("Enter")
+        expect(encode_undo).to_be_visible()
+        encode_ta.fill("Good1,CCO")
+        expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
+
+        # 2. Train: keyboard Enter on #btn-clean-train-dataset moves focus to #btn-undo-train-clean
+        self.page.locator("#tab-btn-train").click()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.locator("#train-file-input").set_input_files({
+                "name": "noisy.csv",
+                "mimeType": "text/csv",
+                "buffer": b"smiles,logS\nBAD_1,-1.0\nCCO.Cl,-1.2\nCCO.Na,-1.5\nCCC,-2.0\nCCCC,-2.5\n",
+            })
+        clean_train = self.page.locator("#btn-clean-train-dataset")
+        expect(clean_train).to_be_visible()
+        clean_train.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.keyboard.press("Enter")
+
+        train_undo = self.page.locator("#btn-undo-train-clean")
+        expect(train_undo).to_be_visible()
+        expect(self.page.locator("#train-clean-bar")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-undo-train-clean")
+
+        # Dismiss hides inline Undo bar and restores focus within #train-rec-card (never document.body)
+        train_dismiss = self.page.locator("#btn-dismiss-train-clean-undo")
+        train_dismiss.focus()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#train-clean-undo-bar")).to_be_hidden()
+        active_tag = self.page.evaluate("document.activeElement && document.activeElement.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 3. Predict: keyboard Enter on #btn-exclude-pred-ineligible moves focus to #btn-undo-predict-clean
+        pred_ta = self.page.locator("#pred-smiles-input")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            pred_ta.fill("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        exclude_btn = self.page.locator("#btn-exclude-pred-ineligible")
+        expect(exclude_btn).to_be_visible()
+        exclude_btn.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.keyboard.press("Enter")
+
+        pred_undo = self.page.locator("#btn-undo-predict-clean")
+        expect(pred_undo).to_be_visible()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-undo-predict-clean")
+
+        # Activating Undo restores rows and moves focus back to #btn-exclude-pred-ineligible
+        self.page.keyboard.press("Enter")
+        expect(pred_ta).to_have_value("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        expect(self.page.locator("#predict-clean-undo-bar")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-exclude-pred-ineligible")
+
+        # 4. Scaffold: keyboard Enter on #btn-clean-scaffold moves focus to #btn-undo-scaffold-clean
+        self.page.locator("#tab-btn-scaffold").click()
+        scaf_ta = self.page.locator("#scaffold-smiles-input")
+        scaf_ta.fill("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        clean_scaf = self.page.locator("#btn-clean-scaffold")
+        clean_scaf.focus()
+        with self.page.expect_response(
+            lambda r: r.url.endswith("/api/preflight") and r.request.post_data_json.get("full_audit") is True
+        ):
+            self.page.keyboard.press("Enter")
+
+        scaf_undo = self.page.locator("#btn-undo-scaffold-clean")
+        expect(scaf_undo).to_be_visible()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-undo-scaffold-clean")
+
+        # Language toggle re-renders inline Undo bar labels
+        self.page.locator("#btn-lang-toggle").click()
+        expect(scaf_undo).to_have_text("撤销")
+        expect(self.page.locator("#btn-dismiss-scaffold-clean-undo")).to_have_text("关闭")
+
+    def test_actionable_toast_persists_with_dismiss_and_escape(self):
+        self.scaffold_handler = lambda route, payload: route.fulfill(
+            status=400, json={"detail": "SMILES parse failed"}
+        )
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("Good1,CCO\nBad1,BAD_1")
+
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+
+        toast = self.page.locator("#global-toast")
+        expect(toast).to_be_visible()
+        self.assertEqual(toast.get_attribute("data-persistent"), "true")
+        self.assertIsNone(self.page.evaluate("document.getElementById('global-toast')._hideTimer"))
+        expect(toast.locator(".toast-action-btn")).to_be_visible()
+        dismiss_btn = toast.locator(".toast-dismiss-btn")
+        expect(dismiss_btn).to_be_visible()
+        expect(dismiss_btn).to_have_text("Dismiss")
+
+        # Escape dismisses persistent actionable toast
+        self.page.keyboard.press("Escape")
+        expect(toast).to_be_hidden()
+
+        # Re-trigger and verify Dismiss button click dismisses it and restores focus
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+        expect(toast).to_be_visible()
+        dismiss_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(toast).to_be_hidden()
+        active_tag = self.page.evaluate("document.activeElement && document.activeElement.tagName")
+        self.assertNotEqual(active_tag, "BODY")
 
     def test_reduced_motion_disables_workbench_infinite_animations(self):
         self.queue = {
@@ -1103,7 +1375,7 @@ class FrontendBrowserTests(unittest.TestCase):
             },
         ]
         self.page.locator("#tab-btn-history").click()
-        self.page.locator("details[data-id='replay-search-200'] > summary").click()
+        self.page.locator(".history-item[data-id='replay-search-200'] summary").click()
 
         self.requested_paths.clear()
         self.aborted_paths.clear()
@@ -1118,7 +1390,7 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertEqual(self.aborted_paths, [])
 
         self.page.locator("#tab-btn-history").click()
-        self.page.locator("details[data-id='replay-cluster-lib'] > summary").click()
+        self.page.locator(".history-item[data-id='replay-cluster-lib'] summary").click()
 
         self.requested_paths.clear()
         self.aborted_paths.clear()
@@ -1929,6 +2201,296 @@ class FrontendBrowserTests(unittest.TestCase):
         # Verify no cancel or delete job API calls were triggered
         new_paths = self.requested_paths[len(before_paths):]
         self.assertFalse(any("cancel" in p or "/api/history/" in p for p in new_paths))
+
+    def test_busy_buttons_stay_focusable_with_aria_disabled_click_guard_and_announcements(self):
+        # 1. System refresh button activated with Enter stays focused, blocks re-activation, announces status
+        self.page.locator("#tab-btn-system").click()
+        held_system = []
+        self.system_handler = lambda route: held_system.append(route)
+
+        refresh_btn = self.page.locator("#btn-refresh-system")
+        refresh_btn.focus()
+        self.page.keyboard.press("Enter")
+
+        expect(refresh_btn).to_have_attribute("aria-disabled", "true")
+        expect(refresh_btn).to_have_attribute("aria-busy", "true")
+        self.assertEqual(len(held_system), 1)
+
+        busy_state = self.page.evaluate(
+            """() => {
+                const btn = document.getElementById('btn-refresh-system');
+                const cs = getComputedStyle(btn);
+                return {
+                    activeId: document.activeElement?.id || null,
+                    nativeDisabled: btn.disabled,
+                    cursor: cs.cursor,
+                    pointerEvents: cs.pointerEvents,
+                    outlineStyle: cs.outlineStyle,
+                    outlineWidth: cs.outlineWidth,
+                };
+            }"""
+        )
+        self.assertEqual(busy_state["activeId"], "btn-refresh-system")
+        self.assertFalse(busy_state["nativeDisabled"])
+        self.assertEqual(busy_state["cursor"], "not-allowed")
+        self.assertNotEqual(busy_state["pointerEvents"], "none")
+        self.assertNotEqual(busy_state["outlineStyle"], "none")
+
+        # Capture-phase click guard blocks Enter, Space, and pointer/programmatic clicks
+        self.page.keyboard.press("Enter")
+        self.page.keyboard.press("Space")
+        self.page.evaluate("document.getElementById('btn-refresh-system').click()")
+        self.assertEqual(len(held_system), 1)
+
+        # Polite live region announced busy start without stealing focus
+        self.page.wait_for_function(
+            "() => (document.getElementById('a11y-status-announcer')?.textContent || '').trim().length > 0"
+        )
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-refresh-system")
+
+        # Complete refresh -> button stays focused, aria-disabled & aria-busy cleared, completion announced
+        held_system.pop().fulfill(
+            json={
+                "workbench_version": "0.6.0",
+                "windows": {"zao": "0.1.0"},
+                "ram": {"avail_gb": 8, "total_gb": 16},
+                "models": self.system_models,
+            }
+        )
+        expect(refresh_btn).not_to_have_attribute("aria-busy", "true")
+        expect(refresh_btn).not_to_have_attribute("aria-disabled", "true")
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-refresh-system")
+        self.page.wait_for_function(
+            "() => { const txt = (document.getElementById('a11y-status-announcer')?.textContent || ''); return txt.includes('finished') || txt.includes('已完成'); }"
+        )
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-refresh-system")
+
+        # 2. Scaffold analyze button activated with Space stays focused and preserves aria-disabled on #btn-scaffold-to-train
+        held_scaffold = []
+        self.scaffold_handler = lambda route, payload: held_scaffold.append((route, payload))
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("MolA,CCO\nMolB,c1ccccc1")
+
+        scaffold_btn = self.page.locator("#btn-run-scaffold")
+        scaffold_btn.focus()
+        self.page.keyboard.press("Space")
+
+        expect(scaffold_btn).to_have_attribute("aria-disabled", "true")
+        expect(scaffold_btn).to_have_attribute("aria-busy", "true")
+        self.assertEqual(len(held_scaffold), 1)
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-run-scaffold")
+
+        self.page.keyboard.press("Space")
+        self.page.keyboard.press("Enter")
+        self.page.evaluate("document.getElementById('btn-run-scaffold').click()")
+        self.assertEqual(len(held_scaffold), 1)
+
+        route, _ = held_scaffold.pop()
+        route.fulfill(
+            json={
+                "total_molecules": 2,
+                "unique_scaffolds": 2,
+                "max_cluster_count": 1,
+                "max_cluster_pct": 50.0,
+                "output_csv_name": "scaffold_test.csv",
+                "split_counts": {"train": 2},
+                "top_scaffolds": [
+                    {"label": "c1ccccc1", "count": 1, "svg": ""},
+                ],
+                "rows": [
+                    {"index": 0, "name": "MolA", "smiles": "CCO", "scaffold": "", "cluster_size": 1, "split": "train", "target": None},
+                    {"index": 1, "name": "MolB", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "cluster_size": 1, "split": "train", "target": None},
+                ],
+            }
+        )
+        expect(scaffold_btn).not_to_have_attribute("aria-busy", "true")
+        expect(scaffold_btn).not_to_have_attribute("aria-disabled", "true")
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-run-scaffold")
+        # Precondition unmet (no targets) -> #btn-scaffold-to-train stays aria-disabled="true"
+        expect(self.page.locator("#btn-scaffold-to-train")).to_have_attribute("aria-disabled", "true")
+
+    def test_cancel_button_stays_focusable_while_cancelling_and_restores_focus_when_hidden(self):
+        encode_posts = []
+        cancel_posts = []
+        held_cancel = []
+        job_state = {"status": "running", "logs": ["Encoding started"]}
+
+        def on_encode(route, payload):
+            encode_posts.append(payload)
+            return route.fulfill(json={"job_id": "enc-job-1"})
+
+        def on_job(route, job_id):
+            if job_id != "enc-job-1":
+                return False
+            return route.fulfill(
+                json={
+                    "job_id": job_id,
+                    "kind": "encode",
+                    "status": job_state["status"],
+                    "logs": job_state["logs"],
+                    "error": "Job cancelled" if job_state["status"] == "cancelled" else None,
+                }
+            )
+
+        def on_cancel(route, job_id):
+            cancel_posts.append(job_id)
+            held_cancel.append(route)
+
+        self.encode_handler = on_encode
+        self.job_handler = on_job
+        self.cancel_handler = on_cancel
+
+        self.page.locator("#encode-smiles-input").fill("MolA,CCO")
+        run_btn = self.page.locator("#btn-run-encode")
+        run_btn.focus()
+        self.page.keyboard.press("Enter")
+
+        expect(run_btn).to_have_attribute("aria-disabled", "true")
+        expect(run_btn).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-run-encode")
+        self.assertEqual(len(encode_posts), 1)
+
+        # Pressing Enter again on busy #btn-run-encode triggers no duplicate request
+        self.page.keyboard.press("Enter")
+        self.page.keyboard.press("Space")
+        self.page.evaluate("document.getElementById('btn-run-encode').click()")
+        self.assertEqual(len(encode_posts), 1)
+
+        # Focus #btn-cancel-encode and press Enter -> stays focusable with aria-disabled="true" & aria-busy="true"
+        cancel_btn = self.page.locator("#btn-cancel-encode")
+        expect(cancel_btn).to_be_visible()
+        cancel_btn.focus()
+        self.page.keyboard.press("Enter")
+
+        expect(cancel_btn).to_have_attribute("aria-disabled", "true")
+        expect(cancel_btn).to_have_attribute("aria-busy", "true")
+        self.assertEqual(len(cancel_posts), 1)
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-cancel-encode")
+        self.assertFalse(self.page.evaluate("document.getElementById('btn-cancel-encode').disabled"))
+
+        # Second Enter / Space / click while cancelling triggers no duplicate cancel request
+        self.page.keyboard.press("Enter")
+        self.page.keyboard.press("Space")
+        self.page.evaluate("document.getElementById('btn-cancel-encode').click()")
+        self.assertEqual(len(cancel_posts), 1)
+
+        # Complete cancellation -> cancel button hides and moves focus to #btn-run-encode (not BODY)
+        job_state["status"] = "cancelled"
+        held_cancel.pop().fulfill(json={"ok": True, "job_id": "enc-job-1", "status": "cancelling"})
+
+        expect(cancel_btn).to_be_hidden()
+        expect(run_btn).not_to_have_attribute("aria-busy", "true")
+        expect(run_btn).not_to_have_attribute("aria-disabled", "true")
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-run-encode")
+
+    def test_queue_board_reflows_without_horizontal_overflow_at_320px(self):
+        p = self.page
+        running_id = "20261215-encode-very-long-unbroken-job-identifier-0000123456789abcdef"
+        queued_id = "20261215-train-queued-job-9876543210"
+        bg_id = "20261215-cluster-background-job-abcdef123456"
+        self.queue = {
+            "running": {
+                "job_id": running_id,
+                "kind": "encode",
+                "label": "Encode_SuperLongUnbrokenBatchNameForReflowVerification_ESOL_Dataset_2026",
+                "job_status": "running",
+                "running_sec": 42,
+                "cancellable": True,
+                "progress": {"current": 48, "total": 120, "unit": "molecules"},
+            },
+            "queued": [
+                {
+                    "job_id": queued_id,
+                    "kind": "train",
+                    "position": 1,
+                    "label": "Train Ridge Solubility Regression Model On Extended Screening Library",
+                    "job_status": "queued",
+                    "waiting_sec": 18,
+                    "cancellable": True,
+                },
+            ],
+            "background": [
+                {
+                    "job_id": bg_id,
+                    "kind": "cluster",
+                    "label": "Cluster 12000 Molecules With Hierarchical Scaffold Similarity Analysis",
+                    "job_status": "running",
+                    "cancellable": True,
+                    "progress": {"current": 3, "total": 10, "unit": "batches"},
+                },
+            ],
+            "total": 3,
+            "active_total": 3,
+        }
+        p.route(
+            f"**/api/jobs/{running_id}",
+            lambda route: route.fulfill(json={
+                "kind": "encode",
+                "status": "running",
+                "logs": [
+                    "[info] encoding batch 1/3 with unbroken_token_" + ("x" * 90),
+                    "[info] completed 48/120 molecules",
+                ],
+            }),
+        )
+
+        p.set_viewport_size({"width": 320, "height": 640})
+        p.locator("#tab-btn-history").click()
+        expect(p.locator("#btn-queue-cancel-running")).to_be_visible()
+        expect(p.locator(f'[data-queue-inspect="{queued_id}"]')).to_be_visible()
+        expect(p.locator(f'[data-queue-cancel="{queued_id}"]')).to_be_visible()
+        expect(p.locator(f'[data-queue-inspect="{bg_id}"]')).to_be_visible()
+        expect(p.locator(f'[data-queue-cancel="{bg_id}"]')).to_be_visible()
+
+        def assert_no_overflow_and_controls_in_viewport(locale_label):
+            scroll_width = p.evaluate("document.documentElement.scrollWidth")
+            self.assertLessEqual(
+                scroll_width,
+                320,
+                f"{locale_label}: documentElement.scrollWidth={scroll_width} exceeded 320px",
+            )
+            selectors = [
+                "#btn-queue-toggle-log",
+                "#btn-queue-cancel-running",
+                f'[data-queue-inspect="{queued_id}"]',
+                f'[data-queue-cancel="{queued_id}"]',
+                f'[data-queue-inspect="{bg_id}"]',
+                f'[data-queue-cancel="{bg_id}"]',
+            ]
+            for sel in selectors:
+                box = p.locator(sel).bounding_box()
+                self.assertIsNotNone(box, f"{locale_label}: missing bounding box for {sel}")
+                self.assertGreater(box["width"], 0, f"{locale_label}: zero width for {sel}")
+                self.assertGreater(box["height"], 0, f"{locale_label}: zero height for {sel}")
+                self.assertGreaterEqual(box["x"], 0, f"{locale_label}: {sel} clipped left ({box})")
+                self.assertLessEqual(
+                    box["x"] + box["width"],
+                    320.5,
+                    f"{locale_label}: {sel} overflowed right ({box})",
+                )
+
+        # Verify EN locale with log collapsed and expanded
+        assert_no_overflow_and_controls_in_viewport("en-collapsed")
+        p.locator("#btn-queue-toggle-log").click()
+        expect(p.locator("#queue-running-log-box")).to_be_visible()
+        expect(p.locator("#queue-running-log-box")).to_contain_text("completed 48/120 molecules")
+        assert_no_overflow_and_controls_in_viewport("en-expanded")
+
+        # Switch to zh-CN and verify both expanded and collapsed states
+        p.locator("#btn-lang-toggle").click()
+        expect(p.locator("html")).to_have_attribute("lang", "zh-CN")
+        assert_no_overflow_and_controls_in_viewport("zh-expanded")
+        p.locator("#btn-queue-toggle-log").click()
+        expect(p.locator("#queue-running-log-box")).to_be_hidden()
+        assert_no_overflow_and_controls_in_viewport("zh-collapsed")
+
+        # Verify desktop layout preserves two-column .queue-board
+        p.set_viewport_size({"width": 1280, "height": 800})
+        now_box = p.locator("#queue-now").bounding_box()
+        list_box = p.locator("#queue-list").bounding_box()
+        self.assertIsNotNone(now_box)
+        self.assertIsNotNone(list_box)
+        self.assertLess(now_box["x"] + now_box["width"], list_box["x"] + 1)
 
 
 if __name__ == "__main__":

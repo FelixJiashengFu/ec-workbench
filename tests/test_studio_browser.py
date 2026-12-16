@@ -93,7 +93,9 @@ class StudioBrowserTests(unittest.TestCase):
         }]
         self.wasm_requests = 0
         self.ocl_requests = 0
+        self.analyze_hook = None
         self.draw_hook = None
+        self.neighbors_override = None
         self.page = self.browser.new_page(viewport={"width": 1400, "height": 1000})
         self.addCleanup(self.page.close)
         self.page.set_default_timeout(6000)
@@ -145,6 +147,8 @@ class StudioBrowserTests(unittest.TestCase):
             return route.fulfill(json={"items": [], "inspected": 0, "total_received": 0})
         if path == "/api/studio/analyze":
             self.batches.append(req.post_data_json)
+            if self.analyze_hook is not None:
+                return route.fulfill(json=self.analyze_hook(self.batches[-1]))
             return route.fulfill(json=analysis_fixture(self.batches[-1]))
         if path == "/api/studio/draw":
             payload = req.post_data_json
@@ -191,6 +195,8 @@ class StudioBrowserTests(unittest.TestCase):
             idx = int(qs.get("index", ["0"])[0])
             limit = int(qs.get("limit", ["30"])[0])
             self.neighbors_calls.append({"library": lib, "index": idx, "limit": limit})
+            if self.neighbors_override is not None:
+                return route.fulfill(json={"library": lib, "valid_count": 59, "molecules": self.neighbors_override})
             if idx == 2:
                 mols = [
                     {"index": 2, "name": "Aspirin", "smiles": "CCO", "cosine": 1.0},
@@ -466,7 +472,7 @@ class StudioBrowserTests(unittest.TestCase):
 
     def test_scatter_redraws_only_when_its_pixel_dimensions_change(self):
         plot = self.studio.locator("#plot")
-        expect(plot.locator("circle")).to_have_count(4)
+        expect(plot.locator("[data-index]")).to_have_count(4)
         same_node, resized = plot.evaluate("""async host => {
             const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
             const width = host.clientWidth;
@@ -485,11 +491,11 @@ class StudioBrowserTests(unittest.TestCase):
         self.assertTrue(resized, "A real resize must rescale the chart")
 
     def test_scatter_lasso_replace_shift_union_and_alt_subtract(self):
-        expect(self.studio.locator("#plot circle")).to_have_count(4)
+        expect(self.studio.locator("#plot [data-index]")).to_have_count(4)
 
         def drag_around(index, key=None):
             # Playwright resolves the current mark in top-level mouse coordinates.
-            mark = self.studio.locator(f'#plot circle[data-index="{index}"]')
+            mark = self.studio.locator(f'#plot [data-index="{index}"]')
             expect(mark).to_be_visible()
             box = mark.bounding_box()
             self.assertIsNotNone(box)
@@ -539,3 +545,563 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
         expect(self.studio.locator("#picture .picture-loading")).to_have_count(0)
         expect(self.studio.locator("#picture")).to_have_attribute("aria-busy", "false")
+
+    def _assert_studio_focus_restoration(self, lang):
+        if lang == "zh":
+            self.page.goto("http://workbench.test/?lang=zh")
+            expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+            self.page.locator("#encode-smiles-input").fill(DRAFT)
+            self.page.locator("#btn-studio-encode").click()
+            self.studio = self.page.frame_locator("#studio-frame")
+            self.rows = self.studio.locator("#rows tr")
+            expect(self.rows).to_have_count(5)
+            expect(self.studio.locator("#picture img")).to_have_count(1)
+
+        # 1. #reference -> moves focus to #view (never BODY)
+        self.rows.filter(has_text="Near").click()
+        ref_btn = self.studio.locator("#reference")
+        expect(ref_btn).to_be_enabled()
+        ref_btn.focus()
+        ref_btn.press("Enter")
+        expect(ref_btn).to_be_disabled()
+        expect(self.studio.locator("#view")).to_be_focused()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 2. #none -> disables #none/#download/#send and moves focus to #pick (never BODY)
+        self.studio.locator("#all").check()
+        none_btn = self.studio.locator("#none")
+        expect(none_btn).to_be_enabled()
+        none_btn.focus()
+        none_btn.press("Enter")
+        expect(none_btn).to_be_disabled()
+        expect(self.studio.locator("#download")).to_be_disabled()
+        expect(self.studio.locator("#send")).to_be_disabled()
+        expect(self.studio.locator("#pick")).to_be_focused()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 3. #sv-draw Load -> keeps focus inside dialog on apply (valid) or draft (empty)
+        self.studio.locator("#draw").click()
+        dialog = self.studio.locator("#sv-draw")
+        expect(dialog).to_be_visible()
+        draft_input = dialog.get_by_role("textbox", name="SMILES")
+        load_label = "Load" if lang == "en" else "载入"
+        apply_label = "Use structure" if lang == "en" else "使用此结构"
+        load_btn = dialog.get_by_role("button", name=load_label)
+        apply_btn = dialog.get_by_role("button", name=apply_label)
+        expect(draft_input).to_be_enabled()
+
+        draft_input.fill("CCO")
+        expect(load_btn).to_be_enabled()
+        load_btn.focus()
+        load_btn.press("Enter")
+        expect(load_btn).to_be_disabled()
+        expect(apply_btn).to_be_enabled()
+        expect(apply_btn).to_be_focused()
+        self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+
+        draft_input.fill("")
+        expect(load_btn).to_be_enabled()
+        load_btn.focus()
+        load_btn.press("Enter")
+        expect(load_btn).to_be_disabled()
+        expect(apply_btn).to_be_disabled()
+        expect(draft_input).to_be_focused()
+        self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+
+        close_label = "Close" if lang == "en" else "关闭"
+        dialog.get_by_role("button", name=close_label).click()
+        expect(dialog).to_have_count(0)
+
+    def test_focus_restored_when_disabling_studio_controls_en_and_zh(self):
+        self._assert_studio_focus_restoration("en")
+        self._assert_studio_focus_restoration("zh")
+
+    def test_keyboard_focus_is_never_obscured_by_studio_footer(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        batch = "\n".join(
+            f"Mol_{i},{'CCO' if i % 3 == 0 else 'CCN' if i % 3 == 1 else 'c1ccccc1'}"
+            for i in range(1, 16)
+        )
+        self.draft.fill(batch)
+        self.page.locator("#btn-studio-encode").click()
+        expect(self.rows).to_have_count(15)
+        expect(self.studio.locator("#picture img")).to_have_count(1)
+
+        studio_frame = self.page.frame(url=re.compile(r"/static/studio\.html"))
+        self.assertIsNotNone(studio_frame, "Expected #studio-frame iframe to be loaded")
+
+        inspect_focus_js = """() => {
+            const footer = document.querySelector('#studio footer');
+            const el = document.activeElement;
+            if (!footer || !el || el === document.body || el === document.documentElement) {
+                return null;
+            }
+            const inFooter = Boolean(el.closest('footer'));
+            const fRect = footer.getBoundingClientRect();
+            const eRect = el.getBoundingClientRect();
+            const overlapW = Math.max(0, Math.min(eRect.right, fRect.right) - Math.max(eRect.left, fRect.left));
+            const overlapH = Math.max(0, Math.min(eRect.bottom, fRect.bottom) - Math.max(eRect.top, fRect.top));
+            return {
+                tag: el.tagName,
+                id: el.id || '',
+                inFooter,
+                inRows: Boolean(el.closest('#rows')),
+                inDetail: Boolean(el.closest('.detail')),
+                footerPosition: getComputedStyle(footer).position,
+                overlapArea: overlapW * overlapH,
+                eRect: { top: eRect.top, bottom: eRect.bottom, left: eRect.left, right: eRect.right },
+                fRect: { top: fRect.top, bottom: fRect.bottom, left: fRect.left, right: fRect.right },
+            };
+        }"""
+
+        for width, height in ((1440, 900), (1280, 720), (840, 720), (801, 720)):
+            self.page.set_viewport_size({"width": width, "height": height})
+            footer_pos = studio_frame.evaluate(
+                "() => getComputedStyle(document.querySelector('#studio footer')).position"
+            )
+            self.assertEqual(footer_pos, "static", f"{width}x{height}: #studio footer must be position:static")
+            if width == 840:
+                frame_width = studio_frame.evaluate("() => window.innerWidth")
+                self.assertGreater(frame_width, 800, "840x720 should keep #studio-frame above the 800px breakpoint")
+                self.assertLessEqual(frame_width, 1060, "840x720 should exercise the 801-1060px wrapped-footer layout")
+
+            studio_frame.locator("#draw").focus()
+            seen_rows = False
+            seen_detail = False
+            reached_footer = False
+
+            # Tab forward from #draw through explore, table rows, detail panel, and into footer.
+            for _ in range(120):
+                info = studio_frame.evaluate(inspect_focus_js)
+                if info is None:
+                    break
+                if info["inFooter"]:
+                    reached_footer = True
+                    break
+                seen_rows = seen_rows or info["inRows"]
+                seen_detail = seen_detail or info["inDetail"]
+                self.assertEqual(
+                    info["overlapArea"],
+                    0,
+                    f"{width}x{height} forward Tab obscured {info['tag']}#{info['id']}: "
+                    f"el={info['eRect']} footer={info['fRect']}",
+                )
+                self.page.keyboard.press("Tab")
+
+            self.assertTrue(seen_rows, f"{width}x{height}: forward Tab should visit #rows controls")
+            self.assertTrue(seen_detail, f"{width}x{height}: forward Tab should visit .detail controls")
+            self.assertTrue(reached_footer, f"{width}x{height}: forward Tab should reach #studio footer")
+
+            # Shift+Tab backward from the footer back to #draw.
+            seen_rows_back = False
+            seen_detail_back = False
+            for _ in range(120):
+                self.page.keyboard.press("Shift+Tab")
+                info = studio_frame.evaluate(inspect_focus_js)
+                if info is None:
+                    break
+                if info["inFooter"]:
+                    continue
+                seen_rows_back = seen_rows_back or info["inRows"]
+                seen_detail_back = seen_detail_back or info["inDetail"]
+                self.assertEqual(
+                    info["overlapArea"],
+                    0,
+                    f"{width}x{height} Shift+Tab obscured {info['tag']}#{info['id']}: "
+                    f"el={info['eRect']} footer={info['fRect']}",
+                )
+                if info["id"] == "draw":
+                    break
+
+            self.assertTrue(seen_detail_back, f"{width}x{height}: Shift+Tab should visit .detail controls")
+            self.assertTrue(seen_rows_back, f"{width}x{height}: Shift+Tab should visit #rows controls")
+
+    def test_active_row_aria_current_and_localized_copy_button_labels(self):
+        def enriched_analysis(payload):
+            data = analysis_fixture(payload)
+            for row in data["rows"]:
+                if row["valid"]:
+                    row.update(
+                        inchikey=f"INCHIKEY-{row['index']}",
+                        inchi=f"InChI=1S/{row['canonical']}",
+                        scaffold="c1ccccc1",
+                        qm_gap=4.25,
+                        qm_homo=-6.10,
+                        qm_lumo=-1.85,
+                        qm_source="PySCF · B3LYP/6-31G*",
+                    )
+            return data
+
+        self.analyze_hook = enriched_analysis
+
+        def verify_locale(lang, expected_valid_names, expected_invalid_name):
+            self.page.goto(f"http://workbench.test/?lang={lang}")
+            expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+            self.draft.fill(DRAFT)
+            self.page.locator("#btn-studio-encode").click()
+            expect(self.rows).to_have_count(5)
+
+            # Initial active row button exposes aria-current="true" exclusively.
+            active_buttons = self.studio.locator('#rows button[aria-current="true"]')
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("◆ Seed")
+            expect(self.rows.filter(has_text="Near").locator("button")).not_to_have_attribute("aria-current", re.compile(".+"))
+
+            # Clicking another row moves aria-current="true" exclusively without moving the reference marker.
+            self.rows.filter(has_text="Near").locator("button").click()
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("Near")
+            expect(self.rows.filter(has_text="Seed").locator("button")).to_have_text("◆ Seed")
+            expect(self.rows.filter(has_text="Seed").locator("button")).not_to_have_attribute("aria-current", re.compile(".+"))
+
+            # Filtering out the active row falls back to the first visible row; empty filter leaves none.
+            self.studio.locator("#find").fill("Ring")
+            expect(self.rows).to_have_count(1)
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("Ring")
+
+            self.studio.locator("#find").fill("NoSuchMolecule")
+            expect(self.rows).to_have_count(0)
+            expect(active_buttons).to_have_count(0)
+
+            self.studio.locator("#find").clear()
+            expect(self.rows).to_have_count(5)
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("◆ Seed")
+
+            # Invalid molecule exposes a single localized SMILES copy button.
+            self.rows.filter(has_text="Broken").locator("button").click()
+            expect(active_buttons).to_have_text("Broken")
+            expect(self.studio.locator("#strings button")).to_have_count(1)
+            expect(self.studio.locator("#strings").get_by_role("button", name=expected_invalid_name, exact=True)).to_have_count(1)
+
+            # Add a catalog hit so Source is also rendered alongside SMILES, WaveLens, InChIKey, InChI, and Murcko scaffold.
+            self.studio.locator("#catalog").click()
+            self.studio.locator("#provider").select_option("chembl")
+            self.studio.locator("#keyword").fill("CHEMBL25")
+            self.studio.locator("#lookup-form button").click()
+            self.studio.locator("#hits button").click()
+            expect(self.rows).to_have_count(6)
+            expect(active_buttons).to_have_count(1)
+            expect(active_buttons).to_have_text("Aspirin")
+
+            copy_buttons = self.studio.locator("#strings button")
+            expect(copy_buttons).to_have_count(len(expected_valid_names))
+            actual_labels = copy_buttons.evaluate_all("els => els.map(el => el.getAttribute('aria-label'))")
+            self.assertEqual(actual_labels, expected_valid_names)
+            self.assertEqual(len(set(actual_labels)), len(expected_valid_names))
+            for name in expected_valid_names:
+                expect(self.studio.locator("#strings").get_by_role("button", name=name, exact=True)).to_have_count(1)
+
+        verify_locale(
+            "en",
+            [
+                "Copy SMILES",
+                "Copy WaveLens",
+                "Copy InChIKey",
+                "Copy InChI",
+                "Copy Murcko scaffold",
+                "Copy Source",
+            ],
+            "Copy SMILES",
+        )
+        verify_locale(
+            "zh",
+            [
+                "复制 SMILES",
+                "复制 WaveLens",
+                "复制 InChIKey",
+                "复制 InChI",
+                "复制 Murcko 骨架",
+                "复制 数据来源",
+            ],
+            "复制 SMILES",
+        )
+
+    def test_studio_aria_labels_and_frame_title_match_active_language(self):
+        en_labels = {
+            "find": "Name / SMILES / InChIKey",
+            "all": "Select visible",
+            "format": "Export format",
+            "target": "Append to",
+            "provider": "Database",
+            "keyword": "Compound name or ID",
+            "library-molecules": "Reference molecule",
+        }
+        zh_labels = {
+            "find": "名称 / SMILES / InChIKey",
+            "all": "选择全部可见分子",
+            "format": "导出格式",
+            "target": "追加目标",
+            "provider": "数据库",
+            "keyword": "化合物名称或编号",
+            "library-molecules": "参照分子",
+        }
+
+        # English mode (?lang=en from setUp)
+        expect(self.page.locator("#studio-frame")).to_have_attribute("title", "ZAO Molecular Studio")
+        for control_id, expected in en_labels.items():
+            expect(self.studio.locator(f"#{control_id}")).to_have_attribute("aria-label", expected)
+
+        # Chinese mode (?lang=zh)
+        self.page.goto("http://workbench.test/?lang=zh")
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+        expect(self.page.locator("#studio-frame")).to_have_attribute("title", "ZAO 分子工作室")
+        self.page.locator("#encode-smiles-input").fill(DRAFT)
+        self.page.locator("#btn-studio-encode").click()
+        studio_zh = self.page.frame_locator("#studio-frame")
+        expect(studio_zh.locator("#rows tr")).to_have_count(5)
+        for control_id, expected in zh_labels.items():
+            expect(studio_zh.locator(f"#{control_id}")).to_have_attribute("aria-label", expected)
+
+    def test_scatter_plot_aria_semantics_shape_coding_and_keyboard_navigation(self):
+        svg = self.studio.locator("#plot svg")
+        expect(svg).to_have_attribute("role", "group")
+        expect(svg).to_have_attribute("aria-roledescription", "scatter plot")
+        expect(svg).to_have_attribute("aria-describedby", "plot-legend")
+        expect(self.studio.locator("#plot-legend")).to_be_visible()
+
+        # Decorative grid lines and axis labels must be hidden from assistive tech.
+        lines = svg.locator("line")
+        texts = svg.locator("text")
+        self.assertGreater(lines.count(), 0)
+        self.assertGreater(texts.count(), 0)
+        for i in range(lines.count()):
+            expect(lines.nth(i)).to_have_attribute("aria-hidden", "true")
+        for i in range(texts.count()):
+            expect(texts.nth(i)).to_have_attribute("aria-hidden", "true")
+
+        # Legend uses distinct SVG shapes (circle, diamond polygon, square rect) matching the plot.
+        expect(self.studio.locator("#plot-legend svg circle.legend-icon")).to_have_count(1)
+        expect(self.studio.locator("#plot-legend svg polygon.legend-icon.ref")).to_have_count(1)
+        expect(self.studio.locator("#plot-legend svg rect.legend-icon.chosen")).to_have_count(1)
+
+        # Initial plot shapes: Seed (index 0) is Reference -> diamond; Repeat/Near/Ring (1,2,3) -> circles.
+        expect(svg.locator('polygon.plot-point.ref[data-index="0"][data-shape="diamond"]')).to_have_count(1)
+        expect(svg.locator('circle.plot-point[data-index="1"][data-shape="circle"]')).to_have_count(1)
+        expect(svg.locator('circle.plot-point[data-index="2"][data-shape="circle"]')).to_have_count(1)
+        expect(svg.locator('circle.plot-point[data-index="3"][data-shape="circle"]')).to_have_count(1)
+
+        # Roving tabindex: exactly one marker has tabindex="0", others have tabindex="-1".
+        expect(svg.locator('[data-index][tabindex="0"]')).to_have_count(1)
+        expect(svg.locator('[data-index][tabindex="-1"]')).to_have_count(3)
+
+        # Focus the initial roving marker (Seed, index 0, lowest MW=46) and navigate along X-axis order.
+        first = svg.locator('[data-index="0"]')
+        expect(first).to_have_attribute("role", "button")
+        expect(first).to_have_attribute("aria-pressed", "false")
+        expect(first).to_have_attribute("aria-label", re.compile(r"Seed.*Reference"))
+        first.focus()
+
+        # ArrowRight -> index 1 (Repeat, MW=47), ArrowDown -> index 2 (Near, MW=48)
+        self.page.keyboard.press("ArrowRight")
+        expect(svg.locator('[data-index="1"]')).to_be_focused()
+        expect(svg.locator('[data-index="1"]')).to_have_attribute("tabindex", "0")
+        expect(svg.locator('[data-index="0"]')).to_have_attribute("tabindex", "-1")
+
+        self.page.keyboard.press("ArrowDown")
+        expect(svg.locator('[data-index="2"]')).to_be_focused()
+
+        # Enter inspects Near (index 2) and preserves keyboard focus across plot() redraw.
+        self.page.keyboard.press("Enter")
+        expect(self.studio.locator("#name")).to_have_text("Near")
+        expect(svg.locator('[data-index="2"]')).to_be_focused()
+
+        # Space toggles selection on Near -> changes marker to a square <rect> and keeps focus.
+        self.page.keyboard.press("Space")
+        near_selected = svg.locator('rect.plot-point.chosen[data-index="2"][data-shape="square"]')
+        expect(near_selected).to_have_count(1)
+        expect(near_selected).to_be_focused()
+        expect(near_selected).to_have_attribute("aria-pressed", "true")
+        expect(near_selected).to_have_attribute("aria-label", re.compile(r"Near.*Candidate, Selected"))
+        expect(self.rows.filter(has_text="Near").get_by_role("checkbox")).to_be_checked()
+
+        # End jumps to Ring (index 3, MW=49); Home jumps to Seed (index 0, MW=46).
+        self.page.keyboard.press("End")
+        expect(svg.locator('[data-index="3"]')).to_be_focused()
+        self.page.keyboard.press("Home")
+        expect(svg.locator('[data-index="0"]')).to_be_focused()
+
+        # Shift+ArrowRight extends selection across Seed (0) and Repeat (1), preserving focus on Repeat (1).
+        self.page.keyboard.press("Shift+ArrowRight")
+        expect(svg.locator('rect.plot-point.chosen[data-index="1"][data-shape="square"]')).to_be_focused()
+        # Seed (0) is now Reference + Selected -> diamond with .chosen.ref and aria-pressed="true".
+        seed_selected = svg.locator('polygon.plot-point.ref.chosen[data-index="0"][data-shape="diamond"]')
+        expect(seed_selected).to_have_count(1)
+        expect(seed_selected).to_have_attribute("aria-pressed", "true")
+        expect(seed_selected).to_have_attribute("aria-label", re.compile(r"Seed.*Reference, Selected"))
+        # Near (2) remains selected as well (3 total selected).
+        expect(self.studio.locator("#rows input:checked")).to_have_count(3)
+
+        # ArrowLeft / ArrowUp move backward to Seed (0).
+        self.page.keyboard.press("ArrowLeft")
+        expect(svg.locator('[data-index="0"]')).to_be_focused()
+        self.page.keyboard.press("ArrowRight")
+        self.page.keyboard.press("ArrowUp")
+        expect(svg.locator('[data-index="0"]')).to_be_focused()
+
+    def test_selection_and_focus_update_plot_circles_in_place(self):
+        plot = self.studio.locator("#plot")
+        expect(plot.locator(".plot-point[data-index]")).to_have_count(4)
+        plot.evaluate("""host => {
+            host.__origSvg = host.querySelector('svg');
+            host.__origRing = host.querySelector('.plot-point[data-index="3"]');
+        }""")
+
+        # Toggle individual row checkbox -> swaps marker shape in place without replacing <svg> or untouched markers
+        self.rows.filter(has_text="Near").get_by_role("checkbox").check()
+        state_after_check = plot.evaluate("""host => {
+            const c = host.querySelector('.plot-point[data-index="2"]');
+            return {
+                sameSvg: host.querySelector('svg') === host.__origSvg,
+                sameRing: host.querySelector('.plot-point[data-index="3"]') === host.__origRing,
+                chosen: c.classList.contains('chosen'),
+                shape: c.getAttribute('data-shape'),
+            };
+        }""")
+        self.assertTrue(state_after_check["sameSvg"])
+        self.assertTrue(state_after_check["sameRing"])
+        self.assertTrue(state_after_check["chosen"])
+        self.assertEqual(state_after_check["shape"], "square")
+
+        # Select all / deselect all -> still keeps the exact same <svg>
+        self.studio.locator("#all").check()
+        self.assertTrue(plot.evaluate("host => host.querySelector('svg') === host.__origSvg"))
+        self.assertEqual(plot.locator(".plot-point.chosen").count(), 4)
+        self.studio.locator("#none").click()
+        self.assertTrue(plot.evaluate("host => host.querySelector('svg') === host.__origSvg"))
+        self.assertEqual(plot.locator(".plot-point.chosen").count(), 0)
+        plot.evaluate("host => { host.__origRingAfterDeselect = host.querySelector('.plot-point[data-index=\"3\"]'); }")
+
+        # Row focus click -> updates .active and radius (7 vs 5.5) in place without replacing <svg> or the candidate circle
+        self.rows.filter(has_text="Ring").click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Ring · c1ccccc1")
+        state_after_focus = plot.evaluate("""host => {
+            const prev = host.querySelector('.plot-point[data-index="0"]');
+            const curr = host.querySelector('.plot-point[data-index="3"]');
+            return {
+                sameSvg: host.querySelector('svg') === host.__origSvg,
+                sameRingNode: curr === host.__origRingAfterDeselect,
+                prevActive: prev.classList.contains('active'),
+                currActive: curr.classList.contains('active'),
+                currR: curr.getAttribute('r'),
+            };
+        }""")
+        self.assertTrue(state_after_focus["sameSvg"])
+        self.assertTrue(state_after_focus["sameRingNode"])
+        self.assertFalse(state_after_focus["prevActive"])
+        self.assertTrue(state_after_focus["currActive"])
+        self.assertEqual(state_after_focus["currR"], "7")
+
+    def test_debounced_find_and_qed_inputs_and_clear_cancellation(self):
+        # Burst of #find input events coalesces into a single #rows rebuild
+        find_burst = self.studio.locator("#rows").evaluate("""async tbody => {
+            let mutations = 0;
+            const obs = new MutationObserver(() => { mutations += 1; });
+            obs.observe(tbody, { childList: true });
+            const input = document.getElementById("find");
+            for (const val of ["n", "ne", "nea", "near"]) {
+                input.value = val;
+                input.dispatchEvent(new Event("input"));
+            }
+            const immediateMutations = mutations;
+            await new Promise(r => setTimeout(r, 220));
+            obs.disconnect();
+            return { immediateMutations, finalMutations: mutations, rowCount: tbody.children.length };
+        }""")
+        self.assertEqual(find_burst["immediateMutations"], 0)
+        self.assertEqual(find_burst["finalMutations"], 1)
+        self.assertEqual(find_burst["rowCount"], 1)
+        expect(self.rows).to_contain_text("Near")
+
+        # Burst of #qed input events coalesces into a single #rows rebuild
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        qed_burst = self.studio.locator("#rows").evaluate("""async tbody => {
+            let mutations = 0;
+            const obs = new MutationObserver(() => { mutations += 1; });
+            obs.observe(tbody, { childList: true });
+            const input = document.getElementById("qed");
+            for (const val of ["0.1", "0.2", "0.4", "0.8"]) {
+                input.value = val;
+                input.dispatchEvent(new Event("input"));
+            }
+            const immediateMutations = mutations;
+            await new Promise(r => setTimeout(r, 220));
+            obs.disconnect();
+            return { immediateMutations, finalMutations: mutations, rowCount: tbody.children.length };
+        }""")
+        self.assertEqual(qed_burst["immediateMutations"], 0)
+        self.assertEqual(qed_burst["finalMutations"], 1)
+        self.assertEqual(qed_burst["rowCount"], 0)
+
+        # Clicking #clear while a #find debounce timer is pending cancels the stale render
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        cancelled = self.studio.locator("#rows").evaluate("""async tbody => {
+            const input = document.getElementById("find");
+            input.value = "ring";
+            input.dispatchEvent(new Event("input"));
+            document.getElementById("clear").click();
+            await new Promise(r => setTimeout(r, 220));
+            return { value: input.value, rowCount: tbody.children.length };
+        }""")
+        self.assertEqual(cancelled["value"], "")
+        self.assertEqual(cancelled["rowCount"], 5)
+
+    def test_resize_observer_coalesces_burst_into_single_frame(self):
+        plot = self.studio.locator("#plot")
+        expect(plot.locator(".plot-point[data-index]")).to_have_count(4)
+        result = plot.evaluate("""async host => {
+            const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+            const baseWidth = host.clientWidth;
+            let svgAdds = 0;
+            const obs = new MutationObserver(records => {
+                for (const rec of records) {
+                    for (const node of rec.addedNodes) {
+                        if (node.tagName && node.tagName.toLowerCase() === "svg") svgAdds += 1;
+                    }
+                }
+            });
+            obs.observe(host, { childList: true });
+            for (const delta of [20, 40, 60, 80]) {
+                host.style.width = (baseWidth - delta) + "px";
+                void host.clientWidth;
+            }
+            await frame();
+            await frame();
+            await frame();
+            obs.disconnect();
+            const svg = host.querySelector("svg");
+            return { svgAdds, finalWidth: svg ? svg.viewBox.baseVal.width : 0, expectedWidth: baseWidth - 80 };
+        }""")
+        self.assertEqual(result["svgAdds"], 1)
+        self.assertEqual(result["finalWidth"], result["expectedWidth"])
+
+    def test_library_comparison_tied_rank_gaps(self):
+        self.page.on("dialog", lambda d: d.accept())
+        self.neighbors_override = [
+            {"index": 2, "name": "RefMol", "smiles": "CCO", "cosine": 1.0},
+            {"index": 10, "name": "TieA", "smiles": "CCO", "cosine": 0.80},
+            {"index": 11, "name": "TieB", "smiles": "CCN", "cosine": 0.90},
+            {"index": 12, "name": "TieC", "smiles": "CCN", "cosine": 0.80},
+            {"index": 13, "name": "TieD", "smiles": "c1ccccc1", "cosine": 0.50},
+        ]
+        self.studio.locator("#library").click()
+        rows = self.studio.locator("#library-molecules .library-mol-row")
+        expect(rows).to_have_count(50)
+        rows.filter(has_text="Aspirin").click()
+        self.studio.locator("#compare").click()
+        expect(self.rows).to_have_count(5)
+        # Expected competition ranks (excluding RefMol):
+        # cosine:     TieB=1 (0.90), TieA=2 (0.80), TieC=2 (0.80), TieD=4 (0.50)
+        # similarity: TieA=1 (1.00), TieB=2 (0.50), TieC=2 (0.50), TieD=4 (0.00)
+        # gap = |cosineRank - similarityRank|: TieA=1, TieB=1, TieC=0, TieD=0
+        expect(self.rows.filter(has_text="RefMol").locator("td").nth(4)).to_have_text("—")
+        expect(self.rows.filter(has_text="TieA").locator("td").nth(4)).to_have_text("1")
+        expect(self.rows.filter(has_text="TieB").locator("td").nth(4)).to_have_text("1")
+        expect(self.rows.filter(has_text="TieC").locator("td").nth(4)).to_have_text("0")
+        expect(self.rows.filter(has_text="TieD").locator("td").nth(4)).to_have_text("0")

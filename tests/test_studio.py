@@ -144,6 +144,44 @@ class StudioChemistryTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(self.studio.InputError):
                 self.studio._draw(self.studio.DrawRequest(**bad))
 
+    def test_preflight_flags_stereo_charge_radicals_elements_and_limits_without_embedding(self):
+        req = self.studio.PreflightRequest(
+            molecules=[
+                {"name": "Water", "smiles": "O"},
+                {"name": "Stereo", "smiles": "CC(Cl)F"},
+                {"name": "Ion", "smiles": "[NH4+]"},
+                {"name": "Radical", "smiles": "[CH3]"},
+                {"name": "Bromide", "smiles": "CBr"},
+                {"name": "BigAlkane", "smiles": "C" * 16},
+                {"name": "Salt", "smiles": "O.C"},
+                {"name": "Invalid", "smiles": "C1"},
+            ],
+            basis="6-31g*",
+        )
+        rows = self.studio._preflight(req)["rows"]
+        self.assertEqual(len(rows), 8)
+        water, stereo, ion, radical, bromide, big, salt, invalid = rows
+        self.assertTrue(water["eligible"])
+        self.assertEqual(water["atoms"], 3)
+        self.assertEqual(water["electrons"], 10)
+        self.assertEqual(water["ao_count"], 18)
+        self.assertEqual(water["ao_by_basis"], {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24})
+        self.assertFalse(stereo["eligible"])
+        self.assertIn("unspecified_stereo", stereo["reasons"])
+        self.assertFalse(ion["eligible"])
+        self.assertIn("non_neutral", ion["reasons"])
+        self.assertFalse(radical["eligible"])
+        self.assertIn("radical", radical["reasons"])
+        self.assertFalse(bromide["eligible"])
+        self.assertIn("unsupported_element", bromide["reasons"])
+        self.assertEqual(bromide["unsupported_elements"], ["Br"])
+        self.assertFalse(big["eligible"])
+        self.assertIn("atom_limit", big["reasons"])
+        self.assertFalse(salt["eligible"])
+        self.assertIn("disconnected", salt["reasons"])
+        self.assertFalse(invalid["eligible"])
+        self.assertIn("invalid_smiles", invalid["reasons"])
+
     def test_match_skips_properties_fingerprints_and_drawing(self):
         req = self.studio.MatchRequest(
             molecules=[{"smiles": ASPIRIN}, {"smiles": "CCO"}, {"smiles": "C1"}],

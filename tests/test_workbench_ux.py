@@ -189,7 +189,7 @@ class WorkbenchUxWiringTests(unittest.TestCase):
         node = shutil.which("node")
         if node is None:
             self.skipTest("node is not installed")
-        for js_file in (APP_JS, STATIC / "decimer.js", STATIC / "studio.js", STATIC / "studio-viewer.js", STATIC / "i18n.js", STATIC / "theme.js"):
+        for js_file in (APP_JS, STATIC / "decimer.js", STATIC / "focus.js", STATIC / "studio.js", STATIC / "studio-viewer.js", STATIC / "i18n.js", STATIC / "theme.js"):
             proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, f"syntax error in {js_file.name}:\n{proc.stderr}")
 

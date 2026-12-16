@@ -30,6 +30,7 @@
         </div>
       </div>
       <div class="actions">
+        <button id="plot-single-studio" class="primary" hidden data-en="Plot in Studio">写回工作室散点图</button>
         <button id="back-studio" hidden data-en="Back to Studio">回分子工作室</button>
         <button id="examples"><i data-icon="library"></i><span data-en="Examples">示例</span></button>
         <button id="open" class="primary"><i data-icon="folder"></i><span data-en="Open files">打开文件</span></button>
@@ -67,6 +68,7 @@
           <button id="send" class="quiet" hidden>
             <i data-icon="send"></i><span data-en="Send to ZAO">送回 ZAO</span>
           </button>
+          <button id="clear-inactive" class="quiet" hidden disabled data-en="Clear inactive">清除非当前</button>
           <button id="remove" class="icon quiet" aria-label="移除当前数据 / Remove active dataset">
             <i data-icon="trash"></i>
           </button>
@@ -109,7 +111,11 @@
               <button id="snapshot" aria-label="下载 PNG / Save PNG"><i data-icon="camera"></i></button>
               <button id="expand" aria-label="放大视图 / Expand"><i data-icon="expand"></i></button>
             </div>
-            <span class="stage-message" id="busy" role="status" data-en="Loading wavefunction…">正在载入波函数…</span>
+            <div class="stage-message" id="busy" role="status">
+              <span id="busy-text" data-en="Loading wavefunction…">正在载入波函数…</span>
+              <progress id="busy-progress" max="100" value="0" hidden></progress>
+              <button id="cancel-render" type="button" hidden data-en="Cancel">取消</button>
+            </div>
             <span class="stage-message" id="stage-note" role="status" hidden></span>
             <div class="stage-footer">
               <div id="legend"></div>

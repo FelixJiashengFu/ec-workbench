@@ -12,6 +12,7 @@ STATIC = ROOT / "app" / "static"
 INDEX_HTML = STATIC / "index.html"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
+STUDIO_CSS = STATIC / "studio.css"
 
 
 class _FileLabelParser(HTMLParser):
@@ -57,8 +58,9 @@ class NestedFileLabelMarkupTests(unittest.TestCase):
             "pred-file-input": "predict.import_file",
             "scaffold-file-input": "scaffold.import_file",
             "egmof-file-input": "egmof.import_csv",
+            "search-file-input": "search.import_file",
         }
-        self.assertEqual(len(self.file_labels), 5)
+        self.assertEqual(len(self.file_labels), 6)
         seen: dict[str, str] = {}
         for label in self.file_labels:
             label_attrs = label["attrs"]
@@ -84,6 +86,7 @@ class FocusTokenAndRuleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.styles = STYLES_CSS.read_text(encoding="utf-8")
         self.glass = GLASS_CSS.read_text(encoding="utf-8")
+        self.studio = STUDIO_CSS.read_text(encoding="utf-8")
 
     def test_no_outline_none_on_focused_form_inputs(self) -> None:
         for name, css in (("styles.css", self.styles), ("glass.css", self.glass)):
@@ -161,6 +164,20 @@ class FocusTokenAndRuleTests(unittest.TestCase):
         self.assertNotRegex(sym_block, r"\boverflow\s*:\s*hidden\b")
         self.assertRegex(sym_block, r"\boverflow-x\s*:\s*auto\b")
 
+    def test_studio_footer_stays_in_normal_document_flow(self) -> None:
+        footer_blocks = re.findall(r"#studio\s+footer\s*\{([^}]*)\}", self.studio, flags=re.S)
+        self.assertGreaterEqual(len(footer_blocks), 1, "studio.css: missing #studio footer rule")
+        for body in footer_blocks:
+            self.assertNotRegex(
+                body,
+                r"\bposition\s*:\s*(?:fixed|sticky)\b",
+                "studio.css: #studio footer must not use position:fixed or position:sticky (WCAG 2.4.11)",
+            )
+        base_footer = footer_blocks[0]
+        self.assertRegex(base_footer, r"\bposition\s*:\s*static\b")
+        self.assertRegex(base_footer, r"\bwidth\s*:\s*100%(?=[;\s]|$)")
+        self.assertNotRegex(base_footer, r"\b(?:bottom|left|z-index)\s*:")
+
 
 class ScrollFocusAndShortcutTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -171,7 +188,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
 
     def test_all_table_wraps_and_log_boxes_have_tabindex_zero(self) -> None:
         table_wraps = re.findall(r'<div\b[^>]*class="[^"]*\btable-wrap\b[^"]*"[^>]*>', self.html)
-        self.assertEqual(len(table_wraps), 7)
+        self.assertEqual(len(table_wraps), 8)
         for tag in table_wraps:
             self.assertIn('tabindex="0"', tag, f".table-wrap missing tabindex=0: {tag}")
 
@@ -187,13 +204,64 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         )
 
     def test_zao_focus_helpers_and_wiring_exist(self) -> None:
-        self.assertIn("window.ZaoFocus = ZaoFocus;", self.app_js)
-        for fn in ("focusProgrammatic", "restoreFocusAfterRemoval", "guardPanelHide"):
-            self.assertIn(f"function {fn}(", self.app_js)
+        focus_js = (STATIC / "focus.js").read_text(encoding="utf-8")
+        studio_html = (STATIC / "studio.html").read_text(encoding="utf-8")
+        studio_js = (STATIC / "studio.js").read_text(encoding="utf-8")
+        studio_viewer_js = (STATIC / "studio-viewer.js").read_text(encoding="utf-8")
+
+        self.assertIn("window.ZaoFocus = ZaoFocus;", focus_js)
+        for fn in (
+            "isElementVisibleForFocus",
+            "getVisibleFocusables",
+            "focusProgrammatic",
+            "restoreFocusAfterRemoval",
+            "guardPanelHide",
+            "setControlDisabled",
+            "captureFocusIntent",
+            "restoreFocusFromIntent",
+        ):
+            self.assertIn(f"function {fn}(", focus_js)
+
+        self.assertLess(self.html.index('src="/static/focus.js"'), self.html.index('src="/static/app.js"'))
+        self.assertLess(studio_html.index('src="/static/focus.js"'), studio_html.index('src="/static/studio-viewer.js"'))
+        self.assertLess(studio_html.index('src="/static/focus.js"'), studio_html.index('src="/static/studio.js"'))
+
+        self.assertIn("const ZaoFocus = window.ZaoFocus;", self.app_js)
         self.assertIn('id="shutdown-heading" tabindex="-1"', self.app_js)
         self.assertIn('ZaoFocus.focusProgrammatic($("shutdown-heading"))', self.app_js)
         self.assertIn('<article class="theory-section" id="th-${sec.id}" tabindex="-1">', self.theory_js)
         self.assertIn("window.ZaoFocus.focusProgrammatic(el, { preventScroll: true })", self.theory_js)
+        self.assertIn("window.ZaoFocus.setControlDisabled", studio_js)
+        self.assertIn("window.ZaoFocus.setControlDisabled", studio_viewer_js)
+
+    def test_inline_clean_undo_bars_markup_and_toast_persistence_wiring(self) -> None:
+        for panel, bar_id in (
+            ("encode", "encode-clean-undo-bar"),
+            ("train", "train-clean-undo-bar"),
+            ("predict", "predict-clean-undo-bar"),
+            ("scaffold", "scaffold-clean-undo-bar"),
+        ):
+            match = re.search(rf'<div\b[^>]*id="{bar_id}"[^>]*>', self.html)
+            self.assertIsNotNone(match, f"Missing #{bar_id} in index.html")
+            tag = match.group(0)
+            self.assertIn(f'data-clean-undo-panel="{panel}"', tag)
+            self.assertIn("clean-undo-bar", tag)
+            self.assertNotIn("aria-live", tag, f"#{bar_id} must not create a nested aria-live region")
+            self.assertNotIn('role="status"', tag, f"#{bar_id} must not duplicate role='status'")
+
+        self.assertIn("function renderCleanUndoBar(", self.app_js)
+        self.assertIn("toast-dismiss-btn", self.app_js)
+        self.assertIn("pauseToastCountdown", self.app_js)
+        self.assertIn("resumeToastCountdown", self.app_js)
+        self.assertIn('el.dataset.persistent = "true"', self.app_js)
+
+        for name, css in (
+            ("styles.css", STYLES_CSS.read_text(encoding="utf-8")),
+            ("glass.css", GLASS_CSS.read_text(encoding="utf-8")),
+        ):
+            self.assertIn(".clean-undo-bar", css, f"{name}: missing .clean-undo-bar styles")
+            self.assertIn(".toast-dismiss-btn:focus-visible", css, f"{name}: missing .toast-dismiss-btn:focus-visible")
+            self.assertIn(".clean-undo-bar button:focus-visible", css, f"{name}: missing .clean-undo-bar button:focus-visible")
 
     def test_shortcut_uses_alt_slash_instead_of_bare_question_mark(self) -> None:
         self.assertNotIn('!e.altKey && e.key === "?"', self.app_js)
@@ -202,6 +270,31 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn('title="键盘快捷键 (Alt+/)"', self.html)
         self.assertIn('"shortcuts.btn_title": "键盘快捷键 (Alt+/)"', self.i18n_js)
         self.assertIn('"shortcuts.btn_title": "Keyboard shortcuts (Alt+/)"', self.i18n_js)
+
+    def test_history_compare_drawer_uses_native_dialog_outside_panel(self) -> None:
+        self.assertRegex(
+            self.html,
+            r'<dialog\b[^>]*id="history-compare-drawer"[^>]*aria-labelledby="history-compare-title"',
+            "#history-compare-drawer must be a native <dialog> element",
+        )
+        self.assertNotRegex(
+            self.html,
+            r'<div\b[^>]*id="history-compare-drawer"',
+            "#history-compare-drawer must not use a custom <div>",
+        )
+        panel_match = re.search(
+            r'<section\b[^>]*id="panel-history"[^>]*>.*?</section>',
+            self.html,
+            flags=re.S,
+        )
+        self.assertIsNotNone(panel_match, "missing #panel-history section")
+        self.assertNotIn(
+            'id="history-compare-drawer"',
+            panel_match.group(0),
+            "#history-compare-drawer must live outside #panel-history alongside other top-level <dialog> modals",
+        )
+        self.assertIn('$("history-compare-drawer")?.open', self.app_js)
+        self.assertIn('itemSelector: "[data-compare-remove]"', self.app_js)
 
 
 if __name__ == "__main__":

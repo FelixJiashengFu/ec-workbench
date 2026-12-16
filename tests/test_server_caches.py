@@ -641,6 +641,17 @@ class ServerCacheTests(unittest.TestCase):
         model_path = models_dir / "sec.joblib"
         sig_path = model_io.signature_path_for(model_path)
 
+        last_mtime_ns = 0
+
+        def _bump_mtime(*paths: Path):
+            nonlocal last_mtime_ns
+            max_existing = max((p.stat().st_mtime_ns for p in paths if p.exists()), default=0)
+            last_mtime_ns = max(last_mtime_ns, max_existing) + 2_000_000
+            for p in paths:
+                if p.exists():
+                    st = p.stat()
+                    os.utime(p, ns=(st.st_atime_ns, last_mtime_ns))
+
         def _sign_fresh(payload: dict):
             model_io.save_signed_model(
                 payload,
@@ -648,6 +659,7 @@ class ServerCacheTests(unittest.TestCase):
                 key_path=key_path,
                 dumper=lambda obj, dst: dst.write_text(json.dumps(obj), encoding="utf-8"),
             )
+            _bump_mtime(model_path, sig_path)
 
         def _verified_load(path):
             return model_io.load_verified_model(
@@ -672,8 +684,7 @@ class ServerCacheTests(unittest.TestCase):
             self.assertEqual(srv._get_cached_verified_model(model_path), {"v": 2})
             bad_digest = ("0" if sig_path.read_text(encoding="utf-8").startswith("1") else "1") * 64 + "\n"
             sig_path.write_text(bad_digest, encoding="utf-8")
-            st = sig_path.stat()
-            os.utime(sig_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            _bump_mtime(sig_path)
             with self.assertRaises(model_io.ModelIntegrityError):
                 srv._get_cached_verified_model(model_path)
 
@@ -681,8 +692,7 @@ class ServerCacheTests(unittest.TestCase):
             _sign_fresh({"v": 3})
             self.assertEqual(srv._get_cached_verified_model(model_path), {"v": 3})
             key_path.write_text("f" * 64 + "\n", encoding="utf-8")
-            st = key_path.stat()
-            os.utime(key_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            _bump_mtime(key_path)
             with self.assertRaises(model_io.ModelIntegrityError):
                 srv._get_cached_verified_model(model_path)
 

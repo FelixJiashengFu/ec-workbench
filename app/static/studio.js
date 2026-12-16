@@ -12,6 +12,7 @@
   const axes = {mw:"MW",logp:"cLogP",qed:"QED",tpsa:"TPSA",fsp3:"Fsp³",rotors:t("可旋转键","Rotors"),
     heavy_atoms:t("重原子","Heavy atoms"),similarity:"Tanimoto",cosine:"ZAO cos"};
   const quantumAxes = {qm_gap:"Δε / eV",qm_homo:"HOMO / eV",qm_lumo:"LUMO / eV"};
+  const quantumFields = [...Object.keys(quantumAxes), "qm_source"];
   function syncQuantumAxes() {
     const available = state.rows.some(row=>Number.isFinite(row.qm_gap));
     for (const [key,label] of Object.entries(quantumAxes)) {
@@ -27,6 +28,24 @@
           if (el.value===key) el.value=id==="axis-x"?"mw":"logp";
           opt.remove();
         }
+      }
+    }
+    const clearBtn = $("clear-qm");
+    if (clearBtn) clearBtn.hidden = !available;
+    const noticeEl = $("qm-notice");
+    if (noticeEl) {
+      const sources = [...new Set(
+        state.rows.filter(r => Number.isFinite(r.qm_gap) && r.qm_source).map(r => r.qm_source)
+      )];
+      if (sources.length > 1) {
+        noticeEl.hidden = false;
+        noticeEl.textContent = t(
+          `注意：当前列表包含 ${sources.length} 种不同的量化来源（${sources.join("；")}），不同方法或构象的轨道能级不可直接横向比较。`,
+          `Mixed QM sources (${sources.length}): ${sources.join("; ")}. Orbital energies from different methods or geometries are not directly comparable.`
+        );
+      } else {
+        noticeEl.hidden = true;
+        noticeEl.textContent = "";
       }
     }
   }
@@ -46,6 +65,13 @@
   let drawController = null;
   let drawKey = "";
   let drawSeq = 0;
+  let plotFocusIndex = null;
+  const plotMarkers = new Map();
+  let plotAxes = { x: null, y: null };
+  let lastPlotWidth = 0;
+  let lastPlotHeight = 0;
+  let plotResizeFrame = 0;
+  let filterRenderTimer = null;
   function node(tag, text, className) {
     const el = document.createElement(tag);
     if (text != null) el.textContent = text;
@@ -151,6 +177,17 @@
     if (!wasm || !wasm.reset(rows.length)) return;
     rows.forEach((r, i) => { if (r.valid) r.bits.forEach(b => wasm.mark(i,b)); });
   }
+  function competitionRanks(candidates, key) {
+    const ranks = new Map();
+    if (!candidates.length) return ranks;
+    const sorted = candidates.slice().sort((a, b) => b[key] - a[key]);
+    let rank = 1;
+    for (let i = 0; i < sorted.length; i++) {
+      if (i > 0 && sorted[i][key] < sorted[i - 1][key]) rank = i + 1;
+      ranks.set(sorted[i], rank);
+    }
+    return ranks;
+  }
   function reference(index) {
     state.ref = index;
     setPool(state.rows);
@@ -161,13 +198,28 @@
     if (state.library) {
       const candidates = state.rows.filter(r => r.valid && r.index !== index && Number.isFinite(r.similarity));
       // Shared ranks for ties. Restrict both rankings to the same eligible candidates.
+      const cosineRanks = competitionRanks(candidates, "cosine");
+      const similarityRanks = competitionRanks(candidates, "similarity");
       for (const r of candidates) {
-        const rank = key => 1 + candidates.filter(x => x[key] > r[key]).length;
-        r.gap = Math.abs(rank("cosine") - rank("similarity"));
+        r.gap = Math.abs(cosineRanks.get(r) - similarityRanks.get(r));
       }
     }
   }
+  function cancelFilterRender() {
+    if (filterRenderTimer != null) {
+      clearTimeout(filterRenderTimer);
+      filterRenderTimer = null;
+    }
+  }
+  function scheduleFilterRender() {
+    cancelFilterRender();
+    filterRenderTimer = setTimeout(() => {
+      filterRenderTimer = null;
+      render();
+    }, 120);
+  }
   function resetFilters() {
+    cancelFilterRender();
     ["unique","passes","clean","matches"].forEach(id => $(id).checked = false);
     $("find").value = "";
     $("qed").value = 0;
@@ -301,29 +353,75 @@
       return diff * state.direction || a.index - b.index;
     });
   }
+  function setDisabled(el, disabled, opts) {
+    if (window.ZaoFocus && typeof window.ZaoFocus.setControlDisabled === "function") {
+      return window.ZaoFocus.setControlDisabled(el, disabled, opts);
+    }
+    if (el) el.disabled = Boolean(disabled);
+    return false;
+  }
   function selected() { return state.visible.filter(r => r.valid && state.picked.has(r.index)); }
-  function updateSelection() {
+  function syncPlotState() {
+    if (!plotMarkers.size || !$("plot").firstElementChild) return;
+    const x = plotAxes.x || $("axis-x").value;
+    const y = plotAxes.y || $("axis-y").value;
+    if (plotFocusIndex == null || !plotMarkers.has(plotFocusIndex)) {
+      plotFocusIndex = plotMarkers.has(state.active) ? state.active : plotMarkers.keys().next().value;
+    }
+    for (const [i, entry] of plotMarkers) {
+      const isChosen = state.picked.has(i);
+      const isRef = i === state.ref;
+      const isActive = i === state.active;
+      const isTabTarget = i === plotFocusIndex;
+      const desiredShape = isRef ? "diamond" : isChosen ? "square" : "circle";
+      if (entry.el.getAttribute("data-shape") !== desiredShape) {
+        const wasFocused = document.activeElement === entry.el;
+        const nextEl = createPlotMarker(svgNode, entry.cx, entry.cy, { active: isActive, isRef, isChosen });
+        configurePlotMarker(nextEl, i, { x, y, isChosen, isRef, isActive, isTabTarget });
+        entry.el.replaceWith(nextEl);
+        entry.el = nextEl;
+        if (wasFocused) nextEl.focus({ preventScroll: true });
+      } else {
+        updateMarkerGeometry(entry.el, entry.cx, entry.cy, desiredShape, isActive);
+        configurePlotMarker(entry.el, i, { x, y, isChosen, isRef, isActive, isTabTarget });
+      }
+    }
+  }
+  function updateSelection(syncPlot = true) {
     const count = selected().length;
     const total = state.visible.filter(r => r.valid).length;
     $("all").disabled = !total;
     $("all").checked = total > 0 && total === count;
     $("all").indeterminate = count > 0 && count < total;
     $("selected").textContent = t("已选 ","Selected ") + count + " / " + total;
-    $("download").disabled = $("send").disabled = $("none").disabled = !count;
-    $("quantum-batch").disabled = !count || count>12;
-    $("quantum-batch").title = t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
+    const footer = $("none").closest("footer");
+    const footerOpts = { fallbacks: [$("pick"), $("k")], container: footer };
     $("pick").disabled = !wasm || !total;
+    setDisabled($("download"), !count, footerOpts);
+    setDisabled($("send"), !count, footerOpts);
+    setDisabled($("none"), !count, footerOpts);
+    setDisabled($("quantum-batch"), !count || count>12, footerOpts);
+    $("quantum-batch").title = t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
-    plot();
+    if (syncPlot) syncPlotState();
+  }
+  function syncActiveRow(tr, active) {
+    tr.classList.toggle("active", active);
+    const button = tr.querySelector("button");
+    if (!button) return;
+    if (active) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
   }
   function focus(index, scroll = false) {
     state.active = index;
-    for (const el of $("rows").children) el.classList.toggle("active",+el.dataset.index === index);
+    plotFocusIndex = index;
+    for (const el of $("rows").children) syncActiveRow(el, +el.dataset.index === index);
     if (scroll) $("entry-" + index)?.scrollIntoView({block:"nearest"});
     renderDetail();
-    plot();
+    syncPlotState();
   }
   function render() {
+    cancelFilterRender();
     state.visible = visibleRows();
     const showing = new Set(state.visible.map(r => r.index));
     for (const i of state.picked) if (!showing.has(i)) state.picked.delete(i);
@@ -357,6 +455,7 @@
       const button = action((r.index === state.ref ? "◆ " : "") + r.name,() => focus(r.index));
       button.title = r.name + " · " + r.smiles;
       tr.insertCell().append(button);
+      syncActiveRow(tr, state.active === r.index);
       tr.onclick = e => { if (!e.target.closest("button,input")) focus(r.index); };
       tr.insertCell().textContent = num(r.similarity,3);
       for (const value of [num(r.cosine,3),num(r.gap,0)]) {
@@ -367,7 +466,8 @@
     }
     $("rows").replaceChildren(fragment);
     renderDetail();
-    updateSelection();
+    updateSelection(false);
+    plot();
   }
   function clearDrawLoading() {
     const pic = $("picture");
@@ -411,15 +511,20 @@
     $("quantum").disabled = !r?.valid;
     const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
     const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
-    $("reference").disabled = !(canPivotLibrary || canSetLocalRef);
+    setDisabled($("reference"), !(canPivotLibrary || canSetLocalRef), {
+      fallbacks: [$("view"), $("edit")],
+      container: $("reference").closest(".tools"),
+    });
     if (!r) { abortDraw(); return; }
     function identifier(label, value) {
       if (!value) return;
       const group = node("div");
-      group.append(node("small",label),node("code",value),action(t("复制","Copy"),async () => {
+      const copy = action(t("复制","Copy"),async () => {
         try { await navigator.clipboard.writeText(value); status(t("已复制 ","Copied ") + label); }
         catch { status(t("请选中文字手动复制。","Select the text to copy manually."),true); }
-      }));
+      });
+      copy.setAttribute("aria-label", t("复制 ","Copy ") + label);
+      group.append(node("small",label),node("code",value),copy);
       $("strings").append(group);
     }
     if (!r.valid) {
@@ -499,19 +604,87 @@
     identifier(t("Murcko 骨架","Murcko scaffold"),r.scaffold);
     if (r.source) identifier(t("数据来源","Source"), r.source + " · " + r.id);
   }
+  function svgNode(tag, attrs) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, val] of Object.entries(attrs)) el.setAttribute(key, val);
+    return el;
+  }
+  function createPlotMarker(mkNode, cx, cy, { active, isRef, isChosen }) {
+    if (isRef) {
+      const d = active ? 8.5 : 7;
+      return mkNode("polygon", {
+        points: `${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}`,
+        "data-shape": "diamond",
+      });
+    }
+    if (isChosen) {
+      const s = active ? 6.5 : 5;
+      return mkNode("rect", {
+        x: cx - s, y: cy - s, width: s * 2, height: s * 2, rx: 1.2,
+        "data-shape": "square",
+      });
+    }
+    return mkNode("circle", { cx, cy, r: active ? 7 : 5.5, "data-shape": "circle" });
+  }
+  function updateMarkerGeometry(marker, cx, cy, shape, active) {
+    if (shape === "diamond") {
+      const d = active ? 8.5 : 7;
+      marker.setAttribute("points", `${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}`);
+    } else if (shape === "square") {
+      const s = active ? 6.5 : 5;
+      marker.setAttribute("x", cx - s);
+      marker.setAttribute("y", cy - s);
+      marker.setAttribute("width", s * 2);
+      marker.setAttribute("height", s * 2);
+    } else {
+      marker.setAttribute("r", active ? "7" : "5.5");
+    }
+  }
+  function configurePlotMarker(marker, i, { x, y, isChosen, isRef, isActive, isTabTarget }) {
+    const r = state.rows[i];
+    marker.classList.add("plot-point");
+    marker.classList.toggle("chosen", isChosen);
+    marker.classList.toggle("ref", isRef);
+    marker.classList.toggle("active", isActive);
+    marker.setAttribute("data-index", String(i));
+    marker.setAttribute("role", "button");
+    marker.setAttribute("tabindex", isTabTarget ? "0" : "-1");
+    marker.setAttribute("aria-pressed", String(isChosen));
+    const states = [isRef ? t("参照", "Reference") : t("候选", "Candidate")];
+    if (isChosen) states.push(t("已选", "Selected"));
+    const labelText = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3) + " · " + states.join(", ");
+    marker.setAttribute("aria-label", labelText);
+    let title = marker.querySelector("title");
+    if (!title) {
+      title = svgNode("title", {});
+      marker.append(title);
+    }
+    title.textContent = labelText;
+  }
   function plot() {
+    if (plotResizeFrame) {
+      cancelAnimationFrame(plotResizeFrame);
+      plotResizeFrame = 0;
+    }
     const host = $("plot");
+    const prevFocused = document.activeElement?.closest?.("#plot [data-index]");
+    const restoreIndex = prevFocused ? Number(prevFocused.dataset.index) : null;
     const w = host.clientWidth, h = host.clientHeight;
+    lastPlotWidth = w;
+    lastPlotHeight = h;
+    plotMarkers.clear();
     const x = $("axis-x").value, y = $("axis-y").value;
+    plotAxes = { x, y };
     const valid = state.visible.filter(r => Number.isFinite(r[x]) && Number.isFinite(r[y]));
     host.replaceChildren();
     if (!valid.length || !w || !h) return;
-    const svgNode = (tag, attrs) => {
-      const el = document.createElementNS("http://www.w3.org/2000/svg",tag);
-      for (const [key, val] of Object.entries(attrs)) el.setAttribute(key,val);
-      return el;
-    };
-    const svg = svgNode("svg",{viewBox:"0 0 " + w + " " + h, role:"img", "aria-label":axes[x] + " × " + axes[y]});
+    const svg = svgNode("svg", {
+      viewBox: "0 0 " + w + " " + h,
+      role: "group",
+      "aria-roledescription": t("散点图", "scatter plot"),
+      "aria-label": axes[x] + " × " + axes[y],
+      "aria-describedby": "plot-legend",
+    });
     host.append(svg);
     function axis(key, horizontal) {
       const values = valid.map(r => r[key]);
@@ -522,31 +695,81 @@
       const steps = horizontal && w<440 ? 2 : 4;
       for (let i=0;i<=steps;i++) {
         const value=low+span*i/steps, a=scale(value);
-        svg.append(svgNode("line",horizontal ? {x1:a,x2:a,y1:18,y2:h-30} : {x1:58,x2:w-28,y1:a,y2:a}));
-        const label = svgNode("text",horizontal ? {x:a,y:h-8,"text-anchor":"middle"} : {x:50,y:a+4,"text-anchor":"end"});
+        svg.append(svgNode("line",horizontal
+          ? {x1:a,x2:a,y1:18,y2:h-30,"aria-hidden":"true"}
+          : {x1:58,x2:w-28,y1:a,y2:a,"aria-hidden":"true"}));
+        const label = svgNode("text",horizontal
+          ? {x:a,y:h-8,"text-anchor":"middle","aria-hidden":"true"}
+          : {x:50,y:a+4,"text-anchor":"end","aria-hidden":"true"});
         label.textContent = num(value,span>20?0:span>2?1:span<.1?3:2);
         svg.append(label);
       }
       return scale;
     }
     const sx = axis(x,true), sy = axis(y,false);
+    const ordered = valid.slice().sort((a, b) => (a[x] - b[x]) || (a[y] - b[y]) || (a.index - b.index));
+    const orderedIndices = ordered.map(r => r.index);
+    const validSet = new Set(orderedIndices);
+    const tabIndexTarget = restoreIndex != null && validSet.has(restoreIndex) ? restoreIndex
+      : plotFocusIndex != null && validSet.has(plotFocusIndex) ? plotFocusIndex
+      : validSet.has(state.active) ? state.active
+      : orderedIndices[0];
+    plotFocusIndex = tabIndexTarget;
     const coords = valid.map(r => ({cx:sx(r[x]),cy:sy(r[y]),i:r.index}));
     for (const pos of coords) {
-      const {cx,cy,i}=pos, r=state.rows[i];
-      const circle = svgNode("circle",{cx,cy,r:i===state.active?7:5.5,"data-index":i});
-      if (state.picked.has(i)) circle.classList.add("chosen");
-      if (i === state.ref) circle.classList.add("ref");
-      if (i === state.active) circle.classList.add("active");
-      const label=svgNode("title",{});
-      label.textContent = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3);
-      circle.append(label);
-      svg.append(circle);
+      const {cx,cy,i} = pos;
+      const isChosen = state.picked.has(i);
+      const isRef = i === state.ref;
+      const isActive = i === state.active;
+      const marker = createPlotMarker(svgNode, cx, cy, { active: isActive, isRef, isChosen });
+      configurePlotMarker(marker, i, { x, y, isChosen, isRef, isActive, isTabTarget: i === tabIndexTarget });
+      svg.append(marker);
+      plotMarkers.set(i, { el: marker, cx, cy });
     }
+    svg.addEventListener("keydown", e => {
+      const current = e.target.closest?.("[data-index]");
+      if (!current) return;
+      const index = Number(current.dataset.index);
+      const pos = orderedIndices.indexOf(index);
+      if (pos < 0) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        focus(index, true);
+        return;
+      }
+      if (e.key === " " || e.key === "Spacebar") {
+        e.preventDefault();
+        if (state.picked.has(index)) state.picked.delete(index); else state.picked.add(index);
+        updateSelection();
+        return;
+      }
+      let nextPos = null;
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") nextPos = Math.min(orderedIndices.length - 1, pos + 1);
+      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") nextPos = Math.max(0, pos - 1);
+      else if (e.key === "Home") nextPos = 0;
+      else if (e.key === "End") nextPos = orderedIndices.length - 1;
+      if (nextPos === null) return;
+      e.preventDefault();
+      const nextIndex = orderedIndices[nextPos];
+      plotFocusIndex = nextIndex;
+      current.setAttribute("tabindex", "-1");
+      const nextMarker = plotMarkers.get(nextIndex)?.el;
+      if (nextMarker) {
+        nextMarker.setAttribute("tabindex", "0");
+        nextMarker.focus({ preventScroll: true });
+      }
+      if (e.shiftKey) {
+        const lo = Math.min(pos, nextPos), hi = Math.max(pos, nextPos);
+        for (let k = lo; k <= hi; k++) state.picked.add(orderedIndices[k]);
+        updateSelection();
+      }
+    });
     const point = e => new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
     svg.onpointerdown = e => {
       if (e.button !== 0) return;
-      const start = point(e), index = e.target.dataset.index;
-      const rect = svgNode("rect",{});
+      e.preventDefault();
+      const start = point(e), marker = e.target.closest?.("[data-index]"), index = marker?.dataset.index;
+      const rect = svgNode("rect", { class: "brush", "aria-hidden": "true" });
       svg.append(rect);
       svg.setPointerCapture(e.pointerId);
       svg.onpointermove = move => {
@@ -575,6 +798,7 @@
         updateSelection();
       };
     };
+    if (restoreIndex != null) plotMarkers.get(tabIndexTarget)?.el?.focus({ preventScroll: true });
   }
 
   function abortLibraryPicker() {
@@ -909,15 +1133,23 @@
     const byStructure=new Map(rows.map(r=>[r.smiles,r]));
     const hits=state.rows.filter(r=>r.valid&&byStructure.has(r.canonical));
     if(!hits.length) return status(t("无匹配结构。","No matching structures."),true);
-    for(const r of state.rows) {
-      for(const key of [...Object.keys(quantumAxes),"qm_source"]) delete r[key];
-      const data=r.valid && byStructure.get(r.canonical);
-      if(data) for(const key of [...Object.keys(quantumAxes),"qm_source"])r[key]=data[key];
+    for(const r of hits) {
+      const data=byStructure.get(r.canonical);
+      for(const key of quantumFields) r[key]=data[key];
     }
     syncQuantumAxes();
     $("axis-y").value="qm_gap";
     state.active=hits[0].index;
-    status("WaveLens · "+hits.length+" / "+state.rows.length+" · "+rows[0].qm_source);
+    const totalQm=state.rows.filter(r=>Number.isFinite(r.qm_gap)).length;
+    status("WaveLens · "+totalQm+" / "+state.rows.length+" · "+rows[0].qm_source);
+    render();
+  });
+  $("clear-qm")?.addEventListener("click", () => {
+    for (const r of state.rows) {
+      for (const key of quantumFields) delete r[key];
+    }
+    syncQuantumAxes();
+    status(t("已清除量化列。", "Cleared QM columns."));
     render();
   });
   $("view").onclick = () => {
@@ -957,7 +1189,8 @@
     status(t("选出 ","Picked ") + n + t(" 个不同指纹 · Rust / WebAssembly"," distinct fingerprints · Rust / WebAssembly"));
     updateSelection();
   };
-  for (const id of ["find","qed","unique","clean","passes","matches"]) $(id).oninput = render;
+  for (const id of ["unique","clean","passes","matches"]) $(id).oninput = render;
+  for (const id of ["find","qed"]) $(id).oninput = scheduleFilterRender;
   function clearSmarts() {
     state.smarts = "";
     for (const r of state.rows) { r.match = null; r.matched_atoms = []; }
@@ -974,11 +1207,17 @@
   };
   for (const id of ["axis-x","axis-y"]) $(id).onchange = plot;
   // The initial notification can arrive after plot() has already rendered.
-  // Keep the SVG (and its pointer capture) when its drawing size has not changed.
+  // Keep the SVG (and its pointer capture) when its drawing size has not changed,
+  // and coalesce rapid resize notifications into a single animation frame.
   new ResizeObserver(([{ target }]) => {
-    const view = target.querySelector("svg")?.viewBox.baseVal;
-    if (view && view.width === target.clientWidth && view.height === target.clientHeight) return;
-    plot();
+    if (target.clientWidth === lastPlotWidth && target.clientHeight === lastPlotHeight) return;
+    if (plotResizeFrame) return;
+    plotResizeFrame = requestAnimationFrame(() => {
+      plotResizeFrame = 0;
+      const host = $("plot");
+      if (host.clientWidth === lastPlotWidth && host.clientHeight === lastPlotHeight) return;
+      plot();
+    });
   }).observe($("plot"));
   function rescan(pattern) {
     if (!pattern) {
@@ -1076,6 +1315,7 @@
   if (english) {
     document.querySelectorAll("[data-en]").forEach(el => el.textContent = el.dataset.en);
     document.querySelectorAll("[data-ph]").forEach(el => el.placeholder = el.dataset.ph);
+    document.querySelectorAll("[data-aria-en]").forEach(el => el.setAttribute("aria-label", el.dataset.ariaEn));
   }
   render();
   if (embedded) {

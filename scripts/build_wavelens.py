@@ -33,6 +33,7 @@ MODULES = (
     "viewer",
     "inspect",
     "dialogs",
+    "capability",
     "calculate",
     "sto3g",
     "rhf",
