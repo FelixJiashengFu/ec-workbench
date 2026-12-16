@@ -44,8 +44,9 @@
       const rows = Array.from(container.querySelectorAll(opts.itemSelector)).filter(isElementVisibleForFocus);
       if (rows.length > 0) {
         const targetRow = rows[Math.min(safeIndex, rows.length - 1)];
-        if (targetRow.tagName === "DETAILS" && opts.openDetails !== false) {
-          targetRow.open = true;
+        const detailsEl = targetRow.tagName === "DETAILS" ? targetRow : targetRow.querySelector(":scope > details");
+        if (detailsEl && opts.openDetails !== false) {
+          detailsEl.open = true;
         }
         const selectors = Array.isArray(opts.controlSelectors)
           ? opts.controlSelectors
