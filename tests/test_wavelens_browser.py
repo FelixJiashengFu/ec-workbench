@@ -318,6 +318,186 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#dialog")).not_to_be_visible()
         self.assertNotEqual(active_info()["tag"], "BODY")
 
+    def test_progress_cancel_debounce_lru_cache_and_inplace_viewer(self):
+        p = self.page
+        p.add_init_script(
+            """(() => {
+            window.__wlStats = {
+                renderPosts: 0,
+                cancelPosts: 0,
+                progressEvents: [],
+                removeAllModels: 0,
+                removeAllShapes: 0,
+                updateStyleCalls: 0,
+                setStyleCalls: 0,
+            };
+            const OrigWorker = window.Worker;
+            window.Worker = function(...args) {
+                const w = new OrigWorker(...args);
+                const origPost = w.postMessage.bind(w);
+                w.postMessage = (msg, ...rest) => {
+                    if (msg && msg.op === "render") window.__wlStats.renderPosts++;
+                    if (msg && msg.op === "cancel") window.__wlStats.cancelPosts++;
+                    return origPost(msg, ...rest);
+                };
+                w.addEventListener("message", (e) => {
+                    if (e.data && e.data.ratio != null) {
+                        window.__wlStats.progressEvents.push({ id: e.data.id, ratio: e.data.ratio });
+                    }
+                });
+                return w;
+            };
+        })()"""
+        )
+        p.goto(self.base + "?lang=en&theme=light")
+        expect(p.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        self.ready()
+
+        # Load Pyridine (11 atoms, 94 AOs) from Examples.
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Pyridine").click()
+        self.ready()
+        expect(p.locator("#system option:checked")).to_have_text("Pyridine")
+        before_reads = p.locator("#reads").text_content()
+        self.assertTrue(before_reads)
+
+        # 1. Start High · 128 evaluation on Density ρ and verify live progress bar, percentage, and Cancel button.
+        p.evaluate("() => { window.__wlStats.progressEvents = []; window.__wlStats.cancelPosts = 0; }")
+        p.locator("#field-a").select_option("rho")
+        self.ready()
+        before_rho_reads = p.locator("#reads").text_content()
+        p.evaluate("() => { window.__wlStats.progressEvents = []; window.__wlStats.cancelPosts = 0; }")
+        p.locator("#resolution").select_option("128")
+        expect(p.locator("#busy")).to_be_visible(timeout=10000)
+        expect(p.locator("#busy-progress")).to_be_visible()
+        expect(p.locator("#cancel-render")).to_be_visible()
+        # Wait for at least one progress event > 0% before clicking Cancel.
+        p.wait_for_function("() => window.__wlStats.progressEvents.some(e => e.ratio > 0)", timeout=15000)
+        busy_text = p.locator("#busy-text").text_content()
+        self.assertRegex(busy_text, r"\d+%")
+        progress_val = p.evaluate("() => document.getElementById('busy-progress').value")
+        self.assertGreater(progress_val, 0)
+        self.assertEqual(p.locator("#busy").evaluate("el => getComputedStyle(el).pointerEvents"), "auto")
+
+        # Click Cancel and verify prompt halt, previous valid frame/readings preserved, and controls re-enabled.
+        events_at_cancel = p.evaluate("() => window.__wlStats.progressEvents.length")
+        p.locator("#cancel-render").click()
+        expect(p.locator("#busy")).to_be_hidden(timeout=10000)
+        expect(p.locator("#stage-note")).to_be_hidden()
+        expect(p.locator("#export")).to_be_enabled()
+        expect(p.locator("#snapshot")).to_be_enabled()
+        self.assertEqual(p.locator("#reads").text_content(), before_rho_reads)
+        events_after_cancel = p.evaluate("() => window.__wlStats.progressEvents.length")
+        self.assertGreaterEqual(p.evaluate("() => window.__wlStats.cancelPosts"), 1)
+        # Worker halted within at most 1-2 slice batches after cancel.
+        self.assertLessEqual(events_after_cancel - events_at_cancel, 2)
+
+        # Reset resolution to 40 for fast LRU cache, debounce, and in-place viewer verification.
+        p.locator("#resolution").select_option("40")
+        self.ready()
+
+        # 2. Rapid #iso slider input (10 events) updates #iso-value every time but triggers at most 1 render after settle.
+        p.evaluate("() => { window.__wlStats.renderPosts = 0; }")
+        seen_values = p.evaluate(
+            """() => {
+            const slider = document.getElementById("iso");
+            const readout = document.getElementById("iso-value");
+            const vals = [];
+            for (let i = 0; i < 10; i++) {
+                slider.value = String(-2.4 + i * 0.08);
+                slider.dispatchEvent(new Event("input", { bubbles: true }));
+                vals.push(readout.value);
+            }
+            return vals;
+        }"""
+        )
+        self.assertEqual(len(set(seen_values)), 10)
+        p.wait_for_timeout(350)
+        self.ready()
+        self.assertEqual(p.evaluate("() => window.__wlStats.renderPosts"), 1)
+
+        # 3. Toggling among HOMO, LUMO, Density, and ESP on pyridine hits LRU cache with zero recomputation on revisit.
+        homo_val, lumo_val = p.evaluate(
+            """() => {
+            const opts = [...document.getElementById("field-a").options];
+            const homo = opts.find(o => o.textContent.includes("HOMO"))?.value;
+            const lumo = opts.find(o => o.textContent.includes("LUMO"))?.value;
+            return [homo, lumo];
+        }"""
+        )
+        self.assertIsNotNone(homo_val)
+        self.assertIsNotNone(lumo_val)
+        for key in (homo_val, lumo_val, "rho", "esp"):
+            p.locator("#field-a").select_option(key)
+            self.ready()
+        # Revisit all 4 fields: zero progress events should be emitted because all 4 are cached.
+        p.evaluate("() => { window.__wlStats.progressEvents = []; }")
+        for key in (homo_val, lumo_val, "rho", "esp", homo_val):
+            p.locator("#field-a").select_option(key)
+            self.ready()
+        self.assertEqual(p.evaluate("() => window.__wlStats.progressEvents.length"), 0)
+
+        # 4. In-place viewer updates: opacity, wireframe, style, and map-limit preserve camera & picks without teardown.
+        # Enable measurement and pick two atoms via the measurement dropdowns.
+        p.locator("#measure").click()
+        p.locator("#measurements select").nth(0).select_option("0")
+        p.locator("#measurements select").nth(1).select_option("1")
+        measure_before = p.locator("#measurements output").text_content()
+        self.assertIn("Å", measure_before)
+
+        # Rotate camera slightly via keyboard so it differs from default orientation.
+        p.locator("#canvas-a").press("ArrowRight")
+        p.locator("#canvas-a").press("ArrowUp")
+
+        # Wrap GLViewer prototype methods to verify removeAllModels/removeAllShapes are NOT called on display tweaks.
+        p.evaluate(
+            """async () => {
+            const lib = await import("./vendor/3dmol-3.0.0.js");
+            const proto = lib.GLViewer.prototype;
+            const origRmModels = proto.removeAllModels;
+            const origRmShapes = proto.removeAllShapes;
+            const origSetStyle = proto.setStyle;
+            proto.removeAllModels = function(...a) { window.__wlStats.removeAllModels++; return origRmModels.apply(this, a); };
+            proto.removeAllShapes = function(...a) { window.__wlStats.removeAllShapes++; return origRmShapes.apply(this, a); };
+            proto.setStyle = function(...a) { window.__wlStats.setStyleCalls++; return origSetStyle.apply(this, a); };
+            const sProto = lib.GLShape.prototype;
+            const origUpd = sProto.updateStyle;
+            sProto.updateStyle = function(...a) { window.__wlStats.updateStyleCalls++; return origUpd.apply(this, a); };
+        }"""
+        )
+        p.evaluate(
+            """() => {
+            window.__wlStats.removeAllModels = 0;
+            window.__wlStats.removeAllShapes = 0;
+            window.__wlStats.setStyleCalls = 0;
+            window.__wlStats.updateStyleCalls = 0;
+        }"""
+        )
+        p.locator("#opacity").evaluate("el => { el.value = '45'; el.dispatchEvent(new Event('input', { bubbles: true })); }")
+        p.locator("#wire").check()
+        p.locator("#style").select_option("stick")
+        p.locator("#style").select_option("atoms")
+        p.locator("#style").select_option("ball")
+        p.wait_for_timeout(120)
+        stats = p.evaluate("() => window.__wlStats")
+        self.assertEqual(stats["removeAllModels"], 0)
+        self.assertEqual(stats["removeAllShapes"], 0)
+        self.assertGreater(stats["setStyleCalls"], 0)
+        self.assertGreater(stats["updateStyleCalls"], 0)
+        self.assertEqual(p.locator("#measurements output").text_content(), measure_before)
+        self.assertEqual(p.locator("#opacity-value").text_content(), "45%")
+
+        # Verify map-limit recoloring in map mode also avoids model/shape teardown.
+        self.mode("map")
+        p.evaluate("() => { window.__wlStats.removeAllModels = 0; window.__wlStats.removeAllShapes = 0; window.__wlStats.updateStyleCalls = 0; }")
+        p.locator("#map-limit").fill("0.08")
+        p.wait_for_timeout(120)
+        map_stats = p.evaluate("() => window.__wlStats")
+        self.assertEqual(map_stats["removeAllModels"], 0)
+        self.assertEqual(map_stats["removeAllShapes"], 0)
+        self.assertGreater(map_stats["updateStyleCalls"], 0)
+        expect(p.locator("#legend")).to_contain_text("+0.08")
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""

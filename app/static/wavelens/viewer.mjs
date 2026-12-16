@@ -11,11 +11,14 @@ const styles = {
 };
 let lib,
     models = [],
+    views = [],
     observers = [],
     rotation = false,
     prevScene = null,
     measuring = false,
-    picks = [];
+    picks = [],
+    appearanceFrame = null,
+    pendingRecolor = false;
 const stageColor = () => getComputedStyle($("stage")).getPropertyValue("--stage-bg").trim();
 const rgb = (x, limit) => {
     const q = Math.min(1, Math.abs(x) / limit);
@@ -26,7 +29,15 @@ const rgb = (x, limit) => {
         Math.round(255 + q * (end[2] - 255))
     );
 };
+function cancelAppearanceFrame() {
+    if (appearanceFrame !== null) {
+        cancelAnimationFrame(appearanceFrame);
+        appearanceFrame = null;
+    }
+    pendingRecolor = false;
+}
 export function clearModels() {
+    cancelAppearanceFrame();
     for (const o of observers) o.disconnect();
     observers = [];
     for (const v of models) {
@@ -34,6 +45,7 @@ export function clearModels() {
         v.destroy();
     }
     models = [];
+    views = [];
     for (const suffix of ["a", "b"]) $("canvas-" + suffix).replaceChildren();
 }
 function setup(suffix) {
@@ -129,50 +141,105 @@ function showPicks() {
     );
 }
 
-function paint(viewer, item, surfaces, index, fresh) {
-    // Both calls trigger show(). Do them before disposing the old attribute buffers.
-    if (!fresh) {
-        viewer.setBackgroundColor(stageColor());
-        viewer.removeAllLabels().removeAllShapes().removeAllModels();
-    }
-    if (item.atoms.length) {
-        viewer.addModel(xyz(item.atoms), "xyz", { keepH: true });
-        viewer.setStyle({}, styles[$("style").value]);
-        if (index === 0)
-            viewer.setClickable({}, true, (a) => {
-                if (!measuring || picks.length === 4) picks = [];
-                measuring = true;
-                $("measure").setAttribute("aria-expanded", "true");
-                if (!picks.includes(a.index)) picks.push(a.index);
-                showPicks();
-            });
-    }
-    if ($("style").value !== "atoms")
-        for (const mesh of surfaces) {
-            const { vertices, faces, normals, colors } = mesh;
-            const vector = (buf, i) => ({ x: buf[i], y: buf[i + 1], z: buf[i + 2] });
-            const vertexArr = [],
-                normalArr = [];
-            for (let i = 0; i < vertices.length; i += 3) {
-                vertexArr.push(vector(vertices, i));
-                normalArr.push(vector(normals, i));
-            }
-            const limit = Number($("map-limit").value);
-            const color = colors.length
-                ? Array.from(colors, (n) => lib.CC.color(rgb(n, limit)))
-                : mesh.level > 0
-                  ? PLUS
-                  : MINUS;
-            viewer.addCustom({
-                vertexArr,
-                normalArr,
-                faceArr: faces,
-                color,
-                opacity: Number($("opacity").value) / 100,
-                wireframe: $("wire").checked,
-            });
+function surfaceColor(mesh, limit) {
+    return mesh.colors.length
+        ? Array.from(mesh.colors, (n) => lib.CC.color(rgb(n, limit)))
+        : mesh.level > 0
+          ? PLUS
+          : MINUS;
+}
+
+function addSurfaces(viewer, surfaces) {
+    const shapes = [];
+    const limit = Number($("map-limit").value);
+    const opacity = Number($("opacity").value) / 100;
+    const wireframe = $("wire").checked;
+    const hidden = $("style").value === "atoms";
+    for (const mesh of surfaces) {
+        const { vertices, faces, normals } = mesh;
+        const vertexArr = [],
+            normalArr = [];
+        for (let i = 0; i < vertices.length; i += 3) {
+            vertexArr.push({ x: vertices[i], y: vertices[i + 1], z: vertices[i + 2] });
+            normalArr.push({ x: normals[i], y: normals[i + 1], z: normals[i + 2] });
         }
-    viewer.render();
+        const shape = viewer.addCustom({
+            vertexArr,
+            normalArr,
+            faceArr: faces,
+            color: surfaceColor(mesh, limit),
+            opacity,
+            wireframe,
+            hidden,
+        });
+        shapes.push({ shape, mesh });
+    }
+    return shapes;
+}
+
+function applyViewAppearance(view, recolor = false) {
+    const styleVal = $("style").value;
+    const hidden = styleVal === "atoms";
+    const opacity = Number($("opacity").value) / 100;
+    const wireframe = $("wire").checked;
+    const limit = Number($("map-limit").value);
+    if (view.item?.atoms?.length) view.viewer.setStyle({}, styles[styleVal]);
+    for (const { shape, mesh } of view.shapes) {
+        const spec = { opacity, wireframe, hidden };
+        if (recolor && mesh.colors.length && limit > 0) spec.color = surfaceColor(mesh, limit);
+        shape.updateStyle(spec);
+    }
+    view.viewer.render();
+}
+
+export function updateAppearance({ recolor = false } = {}) {
+    if (!views.length) return;
+    pendingRecolor ||= recolor;
+    if (appearanceFrame !== null) return;
+    appearanceFrame = requestAnimationFrame(() => {
+        const doRecolor = pendingRecolor;
+        appearanceFrame = null;
+        pendingRecolor = false;
+        for (const view of views) applyViewAppearance(view, doRecolor);
+    });
+}
+
+function paint(view, item, surfaces, index, fresh) {
+    const viewer = view.viewer;
+    const sameItem = !fresh && view.item === item;
+    if (!sameItem) {
+        // Both calls trigger show(). Do them before disposing the old attribute buffers.
+        if (!fresh) {
+            viewer.setBackgroundColor(stageColor());
+            viewer.removeAllLabels().removeAllShapes().removeAllModels();
+        }
+        if (item.atoms.length) {
+            viewer.addModel(xyz(item.atoms), "xyz", { keepH: true });
+            viewer.setStyle({}, styles[$("style").value]);
+            if (index === 0)
+                viewer.setClickable({}, true, (a) => {
+                    if (!measuring || picks.length === 4) picks = [];
+                    measuring = true;
+                    $("measure").setAttribute("aria-expanded", "true");
+                    if (!picks.includes(a.index)) picks.push(a.index);
+                    showPicks();
+                });
+        }
+        view.shapes = addSurfaces(viewer, surfaces);
+        view.item = item;
+        view.surfaces = surfaces;
+        viewer.render();
+        return;
+    }
+    if (view.surfaces !== surfaces) {
+        viewer.removeAllShapes();
+        view.shapes = addSurfaces(viewer, surfaces);
+        view.surfaces = surfaces;
+        if (item.atoms.length) viewer.setStyle({}, styles[$("style").value]);
+        viewer.render();
+        return;
+    }
+    applyViewAppearance(view, false);
 }
 
 function reset(v, index) {
@@ -213,6 +280,7 @@ function spin(next) {
     if (models.length) models[0].spin(next ? "y" : false, 0.38, true);
 }
 export async function display(scene, resetView = false) {
+    cancelAppearanceFrame();
     const need = scene.items.length;
     const old = prevScene;
     if (!lib) lib = await import("../vendor/3dmol-3.0.0.js");
@@ -220,14 +288,18 @@ export async function display(scene, resetView = false) {
     if (fresh) {
         clearModels();
         resetView = true;
-        for (let i = 0; i < need; i++) models.push(setup(i ? "b" : "a"));
+        for (let i = 0; i < need; i++) {
+            const viewer = setup(i ? "b" : "a");
+            models.push(viewer);
+            views.push({ viewer, item: null, surfaces: null, shapes: [] });
+        }
     }
     if (old?.items[0] !== scene.items[0]) picks = [];
     prevScene = scene;
-    models.forEach((v, i) => {
-        v.setViewChangeCallback(null);
-        paint(v, scene.items[i], scene.meshes[i], i, fresh);
-        if (resetView || old?.items[i] !== scene.items[i]) reset(v, i);
+    views.forEach((view, i) => {
+        view.viewer.setViewChangeCallback(null);
+        paint(view, scene.items[i], scene.meshes[i], i, fresh);
+        if (resetView || old?.items[i] !== scene.items[i]) reset(view.viewer, i);
     });
     if (need === 2) {
         // Share orientation, not origins: centering a different molecule at A's origin can hide it.
