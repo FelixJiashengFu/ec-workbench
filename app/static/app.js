@@ -14029,6 +14029,15 @@
     }
   });
 
+  document.addEventListener("focusin", (e) => {
+    const pop = $("shortcut-popover");
+    const btn = $("btn-shortcuts-help");
+    if (!pop || pop.classList.contains("hidden")) return;
+    if (e.target instanceof Node && !pop.contains(e.target) && (!btn || !btn.contains(e.target))) {
+      setShortcutPopoverOpen(false);
+    }
+  });
+
   document.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || e.isComposing || $("decimer-dialog").open || studio.open) return;
 
@@ -14067,8 +14076,16 @@
     if (e.key === "Escape") {
       if (popoverOpen) {
         e.preventDefault();
+        const active = document.activeElement;
+        const btn = $("btn-shortcuts-help");
+        const shouldRestoreFocus =
+          !active ||
+          active === document.body ||
+          active === document.documentElement ||
+          popover.contains(active) ||
+          Boolean(btn && btn.contains(active));
         setShortcutPopoverOpen(false);
-        $("btn-shortcuts-help")?.focus();
+        if (shouldRestoreFocus) btn?.focus();
       }
       return;
     }
