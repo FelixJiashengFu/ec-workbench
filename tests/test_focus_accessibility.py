@@ -12,6 +12,7 @@ STATIC = ROOT / "app" / "static"
 INDEX_HTML = STATIC / "index.html"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
+STUDIO_CSS = STATIC / "studio.css"
 
 
 class _FileLabelParser(HTMLParser):
@@ -84,6 +85,7 @@ class FocusTokenAndRuleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.styles = STYLES_CSS.read_text(encoding="utf-8")
         self.glass = GLASS_CSS.read_text(encoding="utf-8")
+        self.studio = STUDIO_CSS.read_text(encoding="utf-8")
 
     def test_no_outline_none_on_focused_form_inputs(self) -> None:
         for name, css in (("styles.css", self.styles), ("glass.css", self.glass)):
@@ -160,6 +162,20 @@ class FocusTokenAndRuleTests(unittest.TestCase):
         sym_block = block(".sym-table")
         self.assertNotRegex(sym_block, r"\boverflow\s*:\s*hidden\b")
         self.assertRegex(sym_block, r"\boverflow-x\s*:\s*auto\b")
+
+    def test_studio_footer_stays_in_normal_document_flow(self) -> None:
+        footer_blocks = re.findall(r"#studio\s+footer\s*\{([^}]*)\}", self.studio, flags=re.S)
+        self.assertGreaterEqual(len(footer_blocks), 1, "studio.css: missing #studio footer rule")
+        for body in footer_blocks:
+            self.assertNotRegex(
+                body,
+                r"\bposition\s*:\s*(?:fixed|sticky)\b",
+                "studio.css: #studio footer must not use position:fixed or position:sticky (WCAG 2.4.11)",
+            )
+        base_footer = footer_blocks[0]
+        self.assertRegex(base_footer, r"\bposition\s*:\s*static\b")
+        self.assertRegex(base_footer, r"\bwidth\s*:\s*100%(?=[;\s]|$)")
+        self.assertNotRegex(base_footer, r"\b(?:bottom|left|z-index)\s*:")
 
 
 class ScrollFocusAndShortcutTests(unittest.TestCase):

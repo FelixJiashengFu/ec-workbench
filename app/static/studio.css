@@ -1,6 +1,6 @@
 html,body { overflow: auto; min-height: 100%; height: auto; }
 body { background: var(--app-background); background-attachment: fixed; }
-#studio { max-width: 1660px; margin: auto; padding: 20px 24px 100px; }
+#studio { max-width: 1660px; margin: auto; padding: 20px 24px 20px; }
 #studio header,.identity,.tools,.section-title,.axes,.filters,.statusline,#studio footer,.legend,#search,#source .hit {
   display:flex; align-items:center; flex-wrap:wrap; gap:9px;
 }
@@ -91,7 +91,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio tr.active td:first-child {box-shadow:inset 3px 0 var(--accent);}
 #studio tbody tr:hover { background:var(--glass-inset); }
 #studio:not(.comparing) .zcol {display:none;}
-#studio footer { position:fixed;bottom:10px;left:1.5%;width:97%;padding:11px 18px;z-index:2;backdrop-filter:blur(22px);background:var(--glass-strong);box-shadow:var(--glass-shadow-lg); }
+#studio footer { position:static;width:100%;margin-top:18px;padding:11px 18px;backdrop-filter:blur(22px);background:var(--glass-strong);box-shadow:var(--glass-shadow-lg); }
 #selected {color:var(--accent);}
 .right {margin-left:auto;}
 #source {width:min(550px,94vw);box-shadow:var(--glass-shadow-lg); padding:24px; background:var(--dialog-background);}
@@ -122,7 +122,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 #source .library-pager button { padding:4px 10px; font-size:var(--text-xs); }
 @media (max-width:1060px) {
   .layout {grid-template-columns:minmax(0,1.55fr) minmax(280px,1fr);gap:10px;}
-  #studio {padding:12px 12px 125px;}
+  #studio {padding:12px 12px 14px;}
   .pane {padding:14px;}
   #studio footer {padding:9px 12px;}
   #studio .tools {gap:6px;}
@@ -131,7 +131,7 @@ body { background: var(--app-background); background-attachment: fixed; }
   #studio header .identity + .tools {order:3;}
   .layout {grid-template-columns:minmax(0,1fr);}
   .detail {position:static;}
-  #studio footer {position:static;margin-top:12px;width:100%;}
+  #studio footer {margin-top:12px;}
   .right {margin-left:0;}
   #studio {padding-bottom:14px;}
   #studio .legend span:last-child {margin-left:0;}
