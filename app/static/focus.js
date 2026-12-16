@@ -114,6 +114,59 @@
     return movedFocus;
   }
 
+  function captureFocusIntent(triggerEl, containerEl = null) {
+    const active = document.activeElement;
+    const hadFocus = Boolean(
+      triggerEl &&
+      active &&
+      (active === triggerEl || (typeof triggerEl.contains === "function" && triggerEl.contains(active)))
+    );
+    const container =
+      containerEl ||
+      (triggerEl && typeof triggerEl.closest === "function"
+        ? triggerEl.closest(".rec-card, .card, .tab-panel")
+        : null);
+    const focusablesBefore = container ? getVisibleFocusables(container) : [];
+    const triggerIndex = triggerEl ? focusablesBefore.indexOf(triggerEl) : -1;
+    return {
+      triggerEl: triggerEl || null,
+      container: container || null,
+      hadFocus,
+      triggerIndex: triggerIndex >= 0 ? triggerIndex : 0,
+      consumed: false,
+    };
+  }
+
+  function restoreFocusFromIntent(intent, opts = {}) {
+    if (!intent || intent.consumed) return false;
+    if (!intent.hadFocus && !opts.force) return false;
+
+    const active = document.activeElement;
+    const activeIsBody = !active || active === document.body || active === document.documentElement;
+    const activeIsTrigger = Boolean(
+      intent.triggerEl &&
+      active &&
+      (active === intent.triggerEl || (typeof intent.triggerEl.contains === "function" && intent.triggerEl.contains(active)))
+    );
+    const activeStillValid = !activeIsBody && !activeIsTrigger && isElementVisibleForFocus(active);
+    if (activeStillValid && !opts.force) {
+      intent.consumed = true;
+      return false;
+    }
+
+    intent.consumed = true;
+    const preferred = opts.preferredEl || null;
+    if (preferred && isElementVisibleForFocus(preferred)) {
+      return focusProgrammatic(preferred);
+    }
+    if (intent.triggerEl && isElementVisibleForFocus(intent.triggerEl)) {
+      return focusProgrammatic(intent.triggerEl);
+    }
+    const container = opts.container || intent.container;
+    const fallbackEl = opts.fallbackEl || container;
+    return restoreFocusAfterRemoval(container, intent.triggerIndex, fallbackEl);
+  }
+
   const ZaoFocus = {
     FOCUSABLE_SELECTOR,
     isElementVisibleForFocus,
@@ -122,6 +175,8 @@
     restoreFocusAfterRemoval,
     guardPanelHide,
     setControlDisabled,
+    captureFocusIntent,
+    restoreFocusFromIntent,
   };
 
   window.ZaoFocus = ZaoFocus;

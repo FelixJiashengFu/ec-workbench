@@ -773,7 +773,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         exclude = self.page.locator("#btn-exclude-pred-ineligible")
         exclude.click()
         expect(badge).to_have_text("Holdout labels: logS (1)")
-        self.page.locator("#global-toast .toast-action-btn").click()
+        self.page.locator("#btn-undo-predict-clean").click()
         expect(badge).to_have_text("Holdout labels: logS (2)")
         exclude.click()
         expect(badge).to_have_text("Holdout labels: logS (1)")

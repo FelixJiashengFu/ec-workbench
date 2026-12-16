@@ -216,6 +216,8 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             "restoreFocusAfterRemoval",
             "guardPanelHide",
             "setControlDisabled",
+            "captureFocusIntent",
+            "restoreFocusFromIntent",
         ):
             self.assertIn(f"function {fn}(", focus_js)
 
@@ -230,6 +232,35 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn("window.ZaoFocus.focusProgrammatic(el, { preventScroll: true })", self.theory_js)
         self.assertIn("window.ZaoFocus.setControlDisabled", studio_js)
         self.assertIn("window.ZaoFocus.setControlDisabled", studio_viewer_js)
+
+    def test_inline_clean_undo_bars_markup_and_toast_persistence_wiring(self) -> None:
+        for panel, bar_id in (
+            ("encode", "encode-clean-undo-bar"),
+            ("train", "train-clean-undo-bar"),
+            ("predict", "predict-clean-undo-bar"),
+            ("scaffold", "scaffold-clean-undo-bar"),
+        ):
+            match = re.search(rf'<div\b[^>]*id="{bar_id}"[^>]*>', self.html)
+            self.assertIsNotNone(match, f"Missing #{bar_id} in index.html")
+            tag = match.group(0)
+            self.assertIn(f'data-clean-undo-panel="{panel}"', tag)
+            self.assertIn("clean-undo-bar", tag)
+            self.assertNotIn("aria-live", tag, f"#{bar_id} must not create a nested aria-live region")
+            self.assertNotIn('role="status"', tag, f"#{bar_id} must not duplicate role='status'")
+
+        self.assertIn("function renderCleanUndoBar(", self.app_js)
+        self.assertIn("toast-dismiss-btn", self.app_js)
+        self.assertIn("pauseToastCountdown", self.app_js)
+        self.assertIn("resumeToastCountdown", self.app_js)
+        self.assertIn('el.dataset.persistent = "true"', self.app_js)
+
+        for name, css in (
+            ("styles.css", STYLES_CSS.read_text(encoding="utf-8")),
+            ("glass.css", GLASS_CSS.read_text(encoding="utf-8")),
+        ):
+            self.assertIn(".clean-undo-bar", css, f"{name}: missing .clean-undo-bar styles")
+            self.assertIn(".toast-dismiss-btn:focus-visible", css, f"{name}: missing .toast-dismiss-btn:focus-visible")
+            self.assertIn(".clean-undo-bar button:focus-visible", css, f"{name}: missing .clean-undo-bar button:focus-visible")
 
     def test_shortcut_uses_alt_slash_instead_of_bare_question_mark(self) -> None:
         self.assertNotIn('!e.altKey && e.key === "?"', self.app_js)

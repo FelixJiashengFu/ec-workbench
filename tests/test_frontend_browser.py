@@ -911,11 +911,15 @@ class FrontendBrowserTests(unittest.TestCase):
 
         toast = self.page.locator("#global-toast")
         expect(toast).to_contain_text("1 invalid")
-        toast.locator(".toast-action-btn").click()
+        expect(toast.locator(".toast-action-btn")).to_have_count(0)
+        undo_btn = self.page.locator("#btn-undo-train-clean")
+        expect(undo_btn).to_be_visible()
+        undo_btn.click()
 
         expect(self.page.locator("#train-dataset-status")).to_contain_text("5 valid")
         expect(clean_bar).to_be_visible()
         expect(clean_btn).to_be_enabled()
+        expect(self.page.locator("#train-clean-undo-bar")).to_be_hidden()
 
     def test_encode_remove_ineligible_beyond_36_and_undo(self):
         self.inspect_handler = lambda route, payload: route.fulfill(json={
@@ -957,8 +961,11 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertNotIn("Mol_2,BAD_SMI", cleaned_lines)
         self.assertNotIn("Mol_39,BAD_SMI", cleaned_lines)
 
-        self.page.locator("#global-toast .toast-action-btn").click()
+        undo_btn = self.page.locator("#btn-undo-encode-clean")
+        expect(undo_btn).to_be_visible()
+        undo_btn.click()
         expect(textarea).to_have_value(original_text)
+        expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
 
     def test_scaffold_clean_recovery_undo_and_zero_eligible_guard(self):
         self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
@@ -1017,8 +1024,11 @@ class FrontendBrowserTests(unittest.TestCase):
         with self.page.expect_response(is_cleanup_audit):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value("Good1,CCO\nGood2,CCC")
-        self.page.locator("#global-toast .toast-action-btn").click()
+        undo_btn = self.page.locator("#btn-undo-scaffold-clean")
+        expect(undo_btn).to_be_visible()
+        undo_btn.click()
         expect(textarea).to_have_value(original)
+        expect(self.page.locator("#scaffold-clean-undo-bar")).to_be_hidden()
 
         # Guardrail: zero eligible molecules blocks cleaning
         all_bad = "Bad1,BAD_1\nBad2,BAD_2"
@@ -1027,6 +1037,180 @@ class FrontendBrowserTests(unittest.TestCase):
             self.page.locator("#btn-clean-scaffold").click()
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
+
+    def test_clean_buttons_restore_focus_and_inline_undo_persists_across_panels(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "logS"],
+            "smiles_col": "smiles",
+            "target_candidates": ["logS"],
+            "target_profiles": {"logS": {"inferred_task": "regression", "non_empty_count": 5, "unique_count": 5, "recommended_scoring": "r2"}},
+            "row_count": 5,
+            "rows": [
+                {"smiles": "BAD_1", "logS": "-1.0"},
+                {"smiles": "CCO.Cl", "logS": "-1.2"},
+                {"smiles": "CCO.Na", "logS": "-1.5"},
+                {"smiles": "CCC", "logS": "-2.0"},
+                {"smiles": "CCCC", "logS": "-2.5"},
+            ],
+        })
+        self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "total_received": len(payload["smiles"]),
+            "inspected": len(payload["smiles"]),
+            "items": [
+                {
+                    "name": (payload.get("names") or [])[i] if i < len(payload.get("names") or []) else f"Mol_{i+1}",
+                    "smiles": smi,
+                    "eligible": not smi.startswith("BAD"),
+                    "mw": None if smi.startswith("BAD") else 180.0,
+                    "atoms_with_h": 0 if smi.startswith("BAD") else 21,
+                    "reason": "无效 SMILES" if smi.startswith("BAD") else "通过",
+                    "svg": "",
+                }
+                for i, smi in enumerate(payload["smiles"])
+            ],
+        })
+
+        # 1. Encode: keyboard Enter on #btn-clean-encode moves focus to #btn-undo-encode-clean
+        encode_ta = self.page.locator("#encode-smiles-input")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            encode_ta.fill("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        clean_encode = self.page.locator("#btn-clean-encode")
+        expect(clean_encode).to_be_visible()
+        clean_encode.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.keyboard.press("Enter")
+
+        encode_undo = self.page.locator("#btn-undo-encode-clean")
+        expect(encode_undo).to_be_visible()
+        expect(clean_encode).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-undo-encode-clean")
+
+        # Inline Undo survives unrelated toasts
+        self.page.evaluate("document.getElementById('global-toast').classList.add('hidden')")
+        self.page.locator("#btn-load-encode-preset").focus()
+        expect(encode_undo).to_be_visible()
+
+        # Activating Undo restores rows, hides bar, and moves focus back to #btn-clean-encode
+        encode_undo.focus()
+        self.page.keyboard.press("Enter")
+        expect(encode_ta).to_have_value("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-clean-encode")
+
+        # Manual textarea edit clears inline Undo bar
+        clean_encode.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.keyboard.press("Enter")
+        expect(encode_undo).to_be_visible()
+        encode_ta.fill("Good1,CCO")
+        expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
+
+        # 2. Train: keyboard Enter on #btn-clean-train-dataset moves focus to #btn-undo-train-clean
+        self.page.locator("#tab-btn-train").click()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.locator("#train-file-input").set_input_files({
+                "name": "noisy.csv",
+                "mimeType": "text/csv",
+                "buffer": b"smiles,logS\nBAD_1,-1.0\nCCO.Cl,-1.2\nCCO.Na,-1.5\nCCC,-2.0\nCCCC,-2.5\n",
+            })
+        clean_train = self.page.locator("#btn-clean-train-dataset")
+        expect(clean_train).to_be_visible()
+        clean_train.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.keyboard.press("Enter")
+
+        train_undo = self.page.locator("#btn-undo-train-clean")
+        expect(train_undo).to_be_visible()
+        expect(self.page.locator("#train-clean-bar")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-undo-train-clean")
+
+        # Dismiss hides inline Undo bar and restores focus within #train-rec-card (never document.body)
+        train_dismiss = self.page.locator("#btn-dismiss-train-clean-undo")
+        train_dismiss.focus()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#train-clean-undo-bar")).to_be_hidden()
+        active_tag = self.page.evaluate("document.activeElement && document.activeElement.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 3. Predict: keyboard Enter on #btn-exclude-pred-ineligible moves focus to #btn-undo-predict-clean
+        pred_ta = self.page.locator("#pred-smiles-input")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            pred_ta.fill("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        exclude_btn = self.page.locator("#btn-exclude-pred-ineligible")
+        expect(exclude_btn).to_be_visible()
+        exclude_btn.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            self.page.keyboard.press("Enter")
+
+        pred_undo = self.page.locator("#btn-undo-predict-clean")
+        expect(pred_undo).to_be_visible()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-undo-predict-clean")
+
+        # Activating Undo restores rows and moves focus back to #btn-exclude-pred-ineligible
+        self.page.keyboard.press("Enter")
+        expect(pred_ta).to_have_value("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        expect(self.page.locator("#predict-clean-undo-bar")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-exclude-pred-ineligible")
+
+        # 4. Scaffold: keyboard Enter on #btn-clean-scaffold moves focus to #btn-undo-scaffold-clean
+        self.page.locator("#tab-btn-scaffold").click()
+        scaf_ta = self.page.locator("#scaffold-smiles-input")
+        scaf_ta.fill("Good1,CCO\nBad1,BAD_1\nGood2,CCC")
+        clean_scaf = self.page.locator("#btn-clean-scaffold")
+        clean_scaf.focus()
+        with self.page.expect_response(
+            lambda r: r.url.endswith("/api/preflight") and r.request.post_data_json.get("full_audit") is True
+        ):
+            self.page.keyboard.press("Enter")
+
+        scaf_undo = self.page.locator("#btn-undo-scaffold-clean")
+        expect(scaf_undo).to_be_visible()
+        active_id = self.page.evaluate("document.activeElement && document.activeElement.id")
+        self.assertEqual(active_id, "btn-undo-scaffold-clean")
+
+        # Language toggle re-renders inline Undo bar labels
+        self.page.locator("#btn-lang-toggle").click()
+        expect(scaf_undo).to_have_text("撤销")
+        expect(self.page.locator("#btn-dismiss-scaffold-clean-undo")).to_have_text("关闭")
+
+    def test_actionable_toast_persists_with_dismiss_and_escape(self):
+        self.scaffold_handler = lambda route, payload: route.fulfill(
+            status=400, json={"detail": "SMILES parse failed"}
+        )
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("Good1,CCO\nBad1,BAD_1")
+
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+
+        toast = self.page.locator("#global-toast")
+        expect(toast).to_be_visible()
+        self.assertEqual(toast.get_attribute("data-persistent"), "true")
+        self.assertIsNone(self.page.evaluate("document.getElementById('global-toast')._hideTimer"))
+        expect(toast.locator(".toast-action-btn")).to_be_visible()
+        dismiss_btn = toast.locator(".toast-dismiss-btn")
+        expect(dismiss_btn).to_be_visible()
+        expect(dismiss_btn).to_have_text("Dismiss")
+
+        # Escape dismisses persistent actionable toast
+        self.page.keyboard.press("Escape")
+        expect(toast).to_be_hidden()
+
+        # Re-trigger and verify Dismiss button click dismisses it and restores focus
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+        expect(toast).to_be_visible()
+        dismiss_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(toast).to_be_hidden()
+        active_tag = self.page.evaluate("document.activeElement && document.activeElement.tagName")
+        self.assertNotEqual(active_tag, "BODY")
 
     def test_reduced_motion_disables_workbench_infinite_animations(self):
         self.queue = {
