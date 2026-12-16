@@ -24,8 +24,29 @@ BASES = ("sto-3g", "6-31g*", "def2-svp")
 METHODS = ("HF", "PBE0", "B3LYP")
 MAX_ATOMS = 48
 MAX_ELECTRONS = 160
+MAX_AO = 400
 MAX_SECONDS = 300
 MAX_RESULT = 12 * 1024 * 1024
+
+# Exact spherical (pure 5D) PySCF AO counts per element Z=1..18 (index 0 unused).
+AO_COUNTS: dict[str, tuple[int, ...]] = {
+    "sto-3g": (0, 1, 1, 5, 5, 5, 5, 5, 5, 5, 5, 9, 9, 9, 9, 9, 9, 9, 9),
+    "6-31g*": (0, 2, 2, 14, 14, 14, 14, 14, 14, 14, 14, 18, 18, 18, 18, 18, 18, 18, 18),
+    "def2-svp": (0, 5, 5, 9, 9, 14, 14, 14, 14, 14, 14, 10, 15, 18, 18, 18, 18, 18, 18),
+}
+
+
+def estimate_ao_count(atomic_numbers: list[int], basis: str) -> int | None:
+    """Return exact spherical AO count for H-Ar in the requested basis, or None if unsupported."""
+    table = AO_COUNTS.get(basis)
+    if table is None:
+        return None
+    total = 0
+    for z in atomic_numbers:
+        if not isinstance(z, int) or isinstance(z, bool) or not 1 <= z <= len(ELEMENTS):
+            return None
+        total += table[z]
+    return total
 
 
 class QuantumError(ValueError):

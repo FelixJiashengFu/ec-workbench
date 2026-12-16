@@ -19,6 +19,7 @@ import { check, BOHR, symbols, xyz } from "./model.mjs";
 import { readXYZ } from "./formats.mjs";
 import { title } from "./inspect.mjs";
 import { batches } from "./batch.mjs";
+import { evaluateCapability, peekQuantumStatus, fetchQuantumStatus } from "./capability.mjs";
 
 function controlled(tag, label, options, initial) {
     const el = node(tag);
@@ -73,7 +74,7 @@ export function deck(atoms, charge, multiplicity, method, basis, program) {
     );
 }
 
-export function calculation({ active, load, entries }) {
+export function calculation({ active, load, entries, clearInactive }) {
     let jobID = null,
         timer = null,
         failures = 0,
@@ -98,7 +99,7 @@ export function calculation({ active, load, entries }) {
         if (job) seen.set(job, m.id);
         return m;
     }
-    const batch = batches({ entries, restore, fromMolblock, setJob, busy: () => Boolean(jobID) });
+    const batch = batches({ entries, restore, fromMolblock, setJob, busy: () => Boolean(jobID), clearInactive });
     async function watch(id) {
         if (jobID === id) return;
         if (jobID) {
@@ -203,7 +204,7 @@ export function calculation({ active, load, entries }) {
             null,
             source ? "" : m?.atoms.length ? xyz(m.atoms, title(m)) : "",
         );
-        xyzField.rows = 6;
+        xyzField.rows = 5;
         xyzField.spellcheck = false;
         const choice = (label, arr, v) =>
             controlled(
@@ -243,9 +244,17 @@ export function calculation({ active, load, entries }) {
             ["deck", t("生成 ORCA / Gaussian 输入", "Prepare ORCA / Gaussian input")],
         ];
         if (local) modes.unshift(["local", t("本机 PySCF", "Desktop PySCF")]);
-        const engine = controlled("select", t("计算引擎", "Engine"), modes, local ? "local" : "browser");
-        let configured = false;
+        const cachedStatus = local ? peekQuantumStatus() : null;
+        let pyscfState = !local ? "unavailable" : cachedStatus ? (cachedStatus.configured ? "ready" : "unavailable") : "checking";
+        const initialEngine = local && pyscfState !== "unavailable" ? "local" : "browser";
+        const engine = controlled("select", t("计算引擎", "Engine"), modes, initialEngine);
+        let lastLocalMethod = method.value,
+            lastLocalBasis = basis.value;
         const state = node("p");
+        const advisor = node("div", null, "advisor");
+        advisor.id = "calc-advisor";
+        advisor.setAttribute("role", "status");
+        advisor.hidden = true;
         const esp = node("input");
         esp.type = "checkbox";
         const espChoice = add(
@@ -255,17 +264,101 @@ export function calculation({ active, load, entries }) {
                 t("计算静电势 · 40³ 网格，需额外时间", "Compute electrostatic potential · 40³ grid, extra time"),
             ),
         );
+        function renderAdvisor(cap, parseError = null) {
+            advisor.replaceChildren();
+            advisor.className = "advisor";
+            if (parseError) {
+                if (xyzField.value.trim()) {
+                    advisor.className = "advisor error";
+                    advisor.hidden = false;
+                    advisor.append(node("p", parseError));
+                } else {
+                    advisor.hidden = true;
+                }
+                return;
+            }
+            if (!cap) {
+                advisor.hidden = true;
+                return;
+            }
+            const lines = [];
+            if (cap.blockers.length) {
+                advisor.className = "advisor error";
+                for (const b of cap.blockers) lines.push(t(b.zh, b.en));
+            } else if (cap.warnings.length) {
+                advisor.className = "advisor warn";
+                for (const w of cap.warnings) lines.push(t(w.zh, w.en));
+            }
+            const actions = node("div", null, "actions");
+            if (cap.smallerBasisSuggestion && engine.value === "local") {
+                const target = cap.smallerBasisSuggestion;
+                lines.push(
+                    t(
+                        `可改用较小基组 ${target}（${cap.aoByBasis[target]} AO），或导出 ORCA / Gaussian 输入文件。`,
+                        `Try the smaller ${target} basis (${cap.aoByBasis[target]} AOs), or export an ORCA / Gaussian input deck.`,
+                    ),
+                );
+                actions.append(
+                    button(t(`改用 ${target}`, `Use ${target}`), () => {
+                        basis.value = lastLocalBasis = target;
+                        preview();
+                    }),
+                );
+            } else if (cap.recommendedEngine === "local") {
+                lines.push(
+                    t(
+                        "建议切换到本机 PySCF 运行该体系。",
+                        "Recommended: switch to Desktop PySCF for this molecule.",
+                    ),
+                );
+                actions.append(
+                    button(t("切换到本机 PySCF", "Switch to Desktop PySCF"), () => {
+                        engine.value = "local";
+                        configure();
+                    }),
+                );
+            } else if (cap.recommendedEngine === "browser") {
+                lines.push(
+                    t(
+                        "建议切换到浏览器 RHF / STO-3G，或安装本机 PySCF。",
+                        "Recommended: switch to Browser RHF / STO-3G, or configure Desktop PySCF.",
+                    ),
+                );
+                actions.append(
+                    button(t("切换到浏览器 RHF", "Switch to Browser RHF"), () => {
+                        engine.value = "browser";
+                        configure();
+                    }),
+                );
+            } else if (cap.recommendedEngine === "deck") {
+                lines.push(
+                    t(
+                        "建议导出 ORCA (.inp) 或 Gaussian (.gjf) 输入文件在外部程序计算。",
+                        "Recommended: export an ORCA (.inp) or Gaussian (.gjf) input deck for an external solver.",
+                    ),
+                );
+            }
+            if (!lines.length) {
+                advisor.hidden = true;
+                return;
+            }
+            advisor.hidden = false;
+            for (const line of lines) advisor.append(node("p", line));
+            if (actions.childElementCount) advisor.append(actions);
+        }
         function configure() {
             const native = engine.value === "local",
                 browser = engine.value === "browser";
-            method.disabled = basis.disabled = browser;
             if (browser) {
                 method.value = "HF";
                 basis.value = "sto-3g";
+            } else {
+                method.value = lastLocalMethod;
+                basis.value = lastLocalBasis;
             }
+            method.disabled = basis.disabled = browser;
             run.hidden = !native && !browser;
             espChoice.hidden = !native;
-            run.disabled = native && !configured;
             run.textContent = native ? t("提交 PySCF", "Run PySCF") : t("在浏览器计算", "Run in browser");
             status.textContent = browser
                 ? t(
@@ -274,30 +367,71 @@ export function calculation({ active, load, entries }) {
                   )
                 : !native
                   ? t("输入文件由本页生成，未调用外部程序。", "Input decks only. No external programs run.")
-                  : configured
-                    ? t(
-                          "本机 CPU · H–Ar，最多 48 个原子。计算及结构写入任务历史。",
-                          "Local CPU · H–Ar, up to 48 atoms. Geometry and results enter History.",
-                      )
-                    : t(
-                          "未配置 PySCF，可切换到浏览器计算。安装见使用指南。",
-                          "PySCF unavailable. Select the browser engine or see the setup guide.",
-                      );
+                  : pyscfState === "checking"
+                    ? t("正在检测本机 PySCF 状态…", "Checking local PySCF availability…")
+                    : pyscfState === "ready"
+                      ? t(
+                            "本机 CPU · H–Ar，最多 48 个原子、160 个电子、400 个 AO。计算及结构写入任务历史。",
+                            "Local CPU · H–Ar, up to 48 atoms, 160 electrons, 400 AOs. Geometry and results enter History.",
+                        )
+                      : t(
+                            "未配置 PySCF，可切换到浏览器计算或导出输入文件。安装见使用指南。",
+                            "PySCF unavailable. Select Browser RHF, export an input deck, or see the setup guide.",
+                        );
             error.textContent = "";
             preview();
         }
         function preview() {
-            try {
-                const p = request(),
-                    n = p.atoms.reduce((s, a) => s + a.z, -p.charge);
-                const ao = p.atoms.reduce((s, a) => s + (a.z <= 2 ? 1 : 5), 0);
-                const summary = n + " e⁻   ·   " + p.atoms.length + t(" 个原子", " atoms");
-                state.textContent = engine.value === "browser" ? summary + "   ·   " + ao + " AO" : summary;
-            } catch {
-                state.textContent = "";
+            const native = engine.value === "local",
+                browser = engine.value === "browser";
+            if (!native && !browser) {
+                run.disabled = true;
             }
+            if (isBusy(embed) || embed.disabled) {
+                state.textContent = t("正在生成构象…", "Building conformers…");
+                run.disabled = true;
+                renderAdvisor(null);
+                return;
+            }
+            if (!xyzField.value.trim()) {
+                state.textContent = "";
+                run.disabled = true;
+                renderAdvisor(null);
+                return;
+            }
+            let parsed;
+            try {
+                parsed = readXYZ(xyzField.value, name.value);
+            } catch (e) {
+                state.textContent = "";
+                run.disabled = true;
+                renderAdvisor(null, e.message);
+                return;
+            }
+            const cap = evaluateCapability({
+                atoms: parsed.atoms,
+                charge: Number(charge.value),
+                multiplicity: Number(mult.value),
+                basis: basis.value,
+                engine: engine.value,
+                localAvailable: local,
+                pyscfState,
+            });
+            const aoLabel = cap.basisAO != null ? cap.basisAO + " AO (" + cap.basis + ")" : "AO —";
+            state.textContent =
+                cap.electrons + " e⁻   ·   " + cap.atomCount + t(" 个原子", " atoms") + "   ·   " + aoLabel;
+            run.disabled = !cap.canSubmit;
+            renderAdvisor(cap);
         }
         engine.onchange = configure;
+        method.onchange = () => {
+            if (engine.value !== "browser") lastLocalMethod = method.value;
+            preview();
+        };
+        basis.onchange = () => {
+            if (engine.value !== "browser") lastLocalBasis = basis.value;
+            preview();
+        };
         charge.onchange = mult.onchange = preview;
         function selectConformer() {
             const index = Number(conformer.value),
@@ -465,6 +599,7 @@ export function calculation({ active, load, entries }) {
                 ),
             ),
             status,
+            advisor,
             error,
             add(
                 node("div", null, "actions end"),
@@ -475,13 +610,21 @@ export function calculation({ active, load, entries }) {
         body.lastChild.append(run);
         configure();
         if (local) {
-            api("quantum/status")
-                .then((s) => {
-                    configured = s.configured;
-                    if (!configured && engine.value === "local") engine.value = "browser";
-                    configure();
-                })
-                .catch((e) => (status.textContent = e.message));
+            if (pyscfState === "checking") {
+                fetchQuantumStatus(api)
+                    .then((s) => {
+                        if (!engine.isConnected) return;
+                        pyscfState = s.configured ? "ready" : "unavailable";
+                        if (!s.configured && engine.value === "local") engine.value = "browser";
+                        configure();
+                    })
+                    .catch((e) => {
+                        if (!engine.isConnected) return;
+                        pyscfState = "unavailable";
+                        configure();
+                        status.textContent = e.message;
+                    });
+            }
             if (source?.conformers) populate(source, source.selected);
             else if (source?.smiles) embed.click();
         }

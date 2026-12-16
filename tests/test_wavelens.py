@@ -36,6 +36,22 @@ class QuantumContractTests(unittest.TestCase):
     def test_geometry_spin_limits_and_enumerated_inputs(self):
         payload = {k: v for k, v in WATER.items() if k != "name"}
         self.assertEqual(quantum.validate_geometry(**payload), 10)
+        self.assertEqual(quantum.estimate_ao_count([8, 1, 1], "sto-3g"), 7)
+        self.assertEqual(quantum.estimate_ao_count([8, 1, 1], "6-31g*"), 18)
+        self.assertEqual(quantum.estimate_ao_count([8, 1, 1], "def2-svp"), 24)
+        self.assertIsNone(quantum.estimate_ao_count([35, 1], "6-31g*"))
+        self.assertIsNone(quantum.estimate_ao_count([8, 1, 1], "unknown"))
+        from app import studio_worker
+
+        parsed = studio_worker._parse_preflight(
+            json.dumps({"molecules": [{"name": "Water", "smiles": "O"}], "basis": "def2-svp"}).encode("utf-8")
+        )
+        self.assertEqual(parsed.basis, "def2-svp")
+        self.assertEqual(len(parsed.molecules), 1)
+        with self.assertRaises(studio_worker.InputError):
+            studio_worker._parse_preflight(
+                json.dumps({"molecules": [{"name": "Water", "smiles": "O"}], "basis": "bad-basis"}).encode("utf-8")
+            )
         for changes in (
             {"atoms": []},
             {"atoms": [["C", 0, 0, 0]] * 2},

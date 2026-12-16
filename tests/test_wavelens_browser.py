@@ -535,6 +535,47 @@ class WaveLensBrowserTests(BrowserCase):
         persisted_rgb = p.evaluate(sample_corner)
         self.assertGreater(persisted_rgb[0], 220, persisted_rgb)
 
+    def test_advisor_limits_and_bulk_cleanup_controls(self):
+        p = self.page
+        # Load all 5 examples -> toolbar Clear inactive and per-row remove become active
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(p.locator("#total")).to_have_text("· 5", timeout=30000)
+        expect(p.locator("#clear-inactive")).to_be_visible()
+        expect(p.locator("#clear-inactive")).to_be_enabled()
+        # Remove one inactive row via the comparison table per-row button
+        p.locator("#ledger tbody tr:not(.active) .row-remove").first.click()
+        expect(p.locator("#total")).to_have_text("· 4")
+        # Clear all remaining inactive datasets in one click
+        p.locator("#clear-inactive").click()
+        expect(p.locator("#total")).to_have_text("· 1")
+        expect(p.locator("#clear-inactive")).to_be_hidden()
+
+        # Open single-point dialog (standalone browser mode) and verify live advisor checks
+        p.locator("#compute").click()
+        run = p.get_by_role("button", name="Run in browser")
+        # 1,3-Butadiene has 26 STO-3G AOs -> valid in browser RHF
+        expect(run).to_be_enabled()
+        expect(p.locator("#dialog-body")).to_contain_text("26 AO (sto-3g)")
+        # Multiplicity > 1 disables Browser RHF and recommends deck export
+        p.locator('#dialog select[aria-label="Multiplicity"]').select_option("3")
+        expect(run).to_be_disabled()
+        expect(p.locator("#calc-advisor")).to_contain_text("closed-shell singlet")
+        expect(p.locator("#calc-advisor")).to_contain_text("ORCA")
+        p.locator('#dialog select[aria-label="Multiplicity"]').select_option("1")
+        expect(run).to_be_enabled()
+        # Element above Ne (S) disables Browser RHF
+        p.locator("#dialog textarea").fill("3\nH2S\nS 0 0 0\nH 0 1 0\nH 1 0 0\n")
+        expect(run).to_be_disabled()
+        expect(p.locator("#calc-advisor")).to_contain_text("H–Ne")
+        # >36 STO-3G AOs (8 carbons = 40 AOs) disables Browser RHF
+        lines = ["8", "C8"] + [f"C {i * 1.5:.2f} 0 0" for i in range(8)]
+        p.locator("#dialog textarea").fill("\n".join(lines) + "\n")
+        expect(run).to_be_disabled()
+        expect(p.locator("#calc-advisor")).to_contain_text("40")
+        expect(p.locator("#calc-advisor")).to_contain_text("36")
+        p.locator("#dismiss").click()
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
@@ -575,7 +616,56 @@ class WaveLensStudioTests(BrowserCase):
                     "conformers": [conformer(1), conformer(0)],
                 }
             )
+        if path == "/api/studio/preflight":
+            body = req.post_data_json or {}
+            basis = body.get("basis", "6-31g*")
+            rows = []
+            for idx, m in enumerate(body.get("molecules", [])):
+                smi = m.get("smiles", "")
+                if smi == "CC(Cl)F":
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smi,
+                            "canonical": smi,
+                            "eligible": False,
+                            "atoms": 8,
+                            "electrons": 42,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 1,
+                            "unsupported_elements": [],
+                            "ao_count": 56,
+                            "ao_by_basis": {"sto-3g": 23, "6-31g*": 56, "def2-svp": 68},
+                            "reasons": ["unspecified_stereo"],
+                            "error": None,
+                        }
+                    )
+                else:
+                    ao_map = {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24}
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smi,
+                            "canonical": smi,
+                            "eligible": True,
+                            "atoms": 3,
+                            "electrons": 10,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": [],
+                            "error": None,
+                        }
+                    )
+            return route.fulfill(json={"basis": basis, "rows": rows})
         if path == "/api/quantum/status":
+            self.status_calls += 1
             return route.fulfill(json={"configured": True})
         if path == "/api/quantum/calculate":
             self.submitted.append(req.post_data_json)
@@ -602,6 +692,7 @@ class WaveLensStudioTests(BrowserCase):
         self.submitted = []
         self.cancelled = []
         self.job_status = "done"
+        self.status_calls = 0
         p = self.page
         p.route("**/api/**", self.serve)
         p.goto(self.base + "?lang=en&theme=light")
@@ -674,7 +765,10 @@ class WaveLensStudioTests(BrowserCase):
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
         self.assertEqual(self.submitted, [])
-        wl.locator("#dialog select[aria-label=Method]").select_option("PBE0")
+        # Batch modal defaults to PBE0 and 6-31g*
+        expect(wl.locator("#dialog select[aria-label=Method]")).to_have_value("PBE0")
+        expect(wl.locator("#dialog select[aria-label=Basis]")).to_have_value("6-31g*")
+        expect(wl.locator("#dialog-body")).to_contain_text("Ready")
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").click(timeout=60000)
         self.assertEqual(len(self.submitted), 1)
@@ -858,3 +952,72 @@ class WaveLensStudioTests(BrowserCase):
         wl.locator("#slice").focus()
         p.keyboard.press("Alt+1")
         expect(p.locator("#tab-btn-encode")).to_have_attribute("aria-selected", "true")
+
+    def test_cached_status_no_flash_and_pyscf_advisor_limits(self):
+        st, wl = self.studio, self.lens
+        st.locator("#view").click()
+        st.get_by_role("button", name="Use this conformer in WaveLens").click()
+        run = wl.get_by_role("button", name="Run PySCF")
+        expect(run).to_be_enabled(timeout=60000)
+        self.assertEqual(self.status_calls, 1)
+        # Re-opening single-point dialog reuses cached quantum/status without extra request or unavailable flash
+        wl.locator("#dismiss").click()
+        wl.locator("#compute").click()
+        expect(run).to_be_enabled()
+        expect(wl.locator("#dialog-body")).not_to_contain_text("PySCF unavailable")
+        self.assertEqual(self.status_calls, 1)
+        # Element above Ar (Br) disables PySCF submission
+        wl.locator("#dialog textarea").fill("2\nHBr\nBr 0 0 0\nH 1.4 0 0\n")
+        expect(run).to_be_disabled()
+        expect(wl.locator("#calc-advisor")).to_contain_text("H–Ar")
+        # >48 atoms disables PySCF submission
+        lines = ["50", "H50"] + [f"H {i * 1.0:.2f} 0 0" for i in range(50)]
+        wl.locator("#dialog textarea").fill("\n".join(lines) + "\n")
+        expect(run).to_be_disabled()
+        expect(wl.locator("#calc-advisor")).to_contain_text("48")
+        wl.locator("#dismiss").click()
+
+    def test_batch_preflight_skips_flagged_rows_and_inline_cleanup_unblocks_capacity(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Close initial studio and open with a mixed valid + flagged batch (1 valid + 1 unspecified stereo)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        self.draft.fill("Water,O\nChiral,CC(Cl)F")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows")).to_contain_text("Chiral")
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#dialog-body")).to_contain_text("Ready")
+        expect(wl.locator("#dialog-body")).to_contain_text("Skip")
+        expect(wl.locator("#dialog-body")).to_contain_text("Unspecified stereochemistry")
+        # Launch runs only the 1 eligible row
+        wl.locator("#start-batch").click()
+        wl.locator("#plot-in-studio").click(timeout=60000)
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0]["smiles"], "O")
+
+        # Now load 5 examples into WaveLens (total 6) and open a 12-row batch (6 + 12 = 18 > 16)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        wl.locator("#examples").click()
+        wl.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(wl.locator("#total")).to_have_text("· 6", timeout=30000)
+        # Switch back to Encode -> Studio with 12 unique valid SMILES
+        p.locator("#tab-btn-encode").click()
+        twelve = "\n".join(f"M{i},{'C' * (i + 1)}" for i in range(12))
+        self.draft.fill(twelve)
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(12)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        # Capacity exceeded -> Start batch is disabled and inline Clear inactive datasets button is visible
+        expect(wl.locator("#clear-inactive-batch")).to_be_visible(timeout=60000)
+        expect(wl.locator("#start-batch")).to_be_disabled()
+        wl.locator("#clear-inactive-batch").click()
+        # After clearing inactive datasets (leaving 1 active + 12 batch = 13 <= 16), Start batch is enabled!
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        expect(wl.locator("#total")).to_have_text("· 1")
+        wl.locator("#dismiss").click()
