@@ -498,6 +498,43 @@ class WaveLensBrowserTests(BrowserCase):
         self.assertGreater(map_stats["updateStyleCalls"], 0)
         expect(p.locator("#legend")).to_contain_text("+0.08")
 
+    def test_slice_palette_and_manual_stage_contrast(self):
+        p = self.page
+        self.mode("slice")
+        sample_corner = """() => {
+            const c = document.getElementById("slice");
+            const ctx = c.getContext("2d");
+            return Array.from(ctx.getImageData(12, 12, 1, 1).data);
+        }"""
+        # Initial light theme uses paper stage and light neutral slice pixels.
+        expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        light_rgb = p.evaluate(sample_corner)
+        self.assertGreater(light_rgb[0], 220, light_rgb)
+        self.assertGreater(light_rgb[1], 220, light_rgb)
+        self.assertGreater(light_rgb[2], 220, light_rgb)
+        # Before manual toggle, switching theme updates stage and redraws slice to dark.
+        p.locator("#theme").click()
+        expect(p.locator("html")).to_have_attribute("data-theme", "dark")
+        expect(p.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        dark_rgb = p.evaluate(sample_corner)
+        self.assertLess(dark_rgb[0], 50, dark_rgb)
+        self.assertLess(dark_rgb[1], 65, dark_rgb)
+        self.assertLess(dark_rgb[2], 85, dark_rgb)
+        # Manual #background click in 3D mode flips stage to paper and persists across theme toggles.
+        self.mode("single")
+        p.locator("#background").click()
+        expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        expect(p.locator("#background")).to_have_attribute("aria-pressed", "true")
+        p.locator("#theme").click()
+        expect(p.locator("html")).to_have_attribute("data-theme", "light")
+        p.locator("#theme").click()
+        expect(p.locator("html")).to_have_attribute("data-theme", "dark")
+        expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        # Switching to 2D slice reflects the preserved paper stage.
+        self.mode("slice")
+        persisted_rgb = p.evaluate(sample_corner)
+        self.assertGreater(persisted_rgb[0], 220, persisted_rgb)
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
@@ -743,3 +780,81 @@ class WaveLensStudioTests(BrowserCase):
         frame.evaluate("() => window.__gate.release('cancel')")
         expect(wl.locator("#job")).to_be_hidden(timeout=15000)
         self.assertEqual(frame.evaluate("() => document.activeElement?.id"), "compute")
+
+    def test_embedded_shortcuts_and_manual_stage_contrast(self):
+        p, st, wl = self.page, self.studio, self.lens
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        # Ctrl+K inside WaveLens opens the parent command palette.
+        wl.locator("#canvas-a").focus()
+        p.keyboard.press("Control+k")
+        expect(p.locator("#command-palette")).to_be_visible()
+        p.keyboard.press("Escape")
+        expect(p.locator("#command-palette")).to_be_hidden()
+
+        # Alt+/ inside WaveLens toggles the parent shortcut help popover.
+        wl.locator("#canvas-a").focus()
+        p.keyboard.press("Alt+/")
+        expect(p.locator("#shortcut-popover")).to_be_visible()
+        wl.locator("#canvas-a").focus()
+        p.keyboard.press("Alt+/")
+        expect(p.locator("#shortcut-popover")).to_be_hidden()
+
+        # Text-input and modifier guards prevent unintended forwarding.
+        wl.locator("#iso-value").focus()
+        p.keyboard.press("Alt+/")
+        expect(p.locator("#shortcut-popover")).to_be_hidden()
+        p.keyboard.press("Alt+1")
+        expect(p.locator("#tab-btn-wavelens")).to_have_attribute("aria-selected", "true")
+        wl.locator("#canvas-a").focus()
+        p.keyboard.press("Control+Alt+1")
+        expect(p.locator("#tab-btn-wavelens")).to_have_attribute("aria-selected", "true")
+
+        # Dialog-open guard suppresses forwarding while #dialog is open.
+        wl.locator("#help").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        p.keyboard.press("Control+k")
+        expect(p.locator("#command-palette")).to_be_hidden()
+        p.keyboard.press("Alt+1")
+        expect(p.locator("#tab-btn-wavelens")).to_have_attribute("aria-selected", "true")
+        wl.locator("#dismiss").click()
+        expect(wl.locator("#dialog")).to_be_hidden()
+
+        # 2D slice initially matches light paper stage and redraws on workspace theme toggles.
+        slice_red = "(el) => Array.from(el.getContext('2d').getImageData(12, 12, 1, 1).data)[0]"
+        wl.locator('[data-mode="slice"]').click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        self.assertGreater(wl.locator("#slice").evaluate(slice_red), 220)
+        p.locator("#btn-theme-toggle").click()
+        expect(wl.locator("html")).to_have_attribute("data-theme", "dark")
+        expect(wl.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        self.assertLess(wl.locator("#slice").evaluate(slice_red), 50)
+        p.locator("#btn-theme-toggle").click()
+        expect(wl.locator("html")).to_have_attribute("data-theme", "light")
+        expect(wl.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        self.assertGreater(wl.locator("#slice").evaluate(slice_red), 220)
+
+        # Manual #background contrast in 3D mode persists across parent #btn-theme-toggle clicks.
+        wl.locator('[data-mode="single"]').click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        wl.locator("#background").click()
+        expect(wl.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        expect(wl.locator("#background")).to_have_attribute("aria-pressed", "false")
+        p.locator("#btn-theme-toggle").click()
+        expect(wl.locator("html")).to_have_attribute("data-theme", "dark")
+        p.locator("#btn-theme-toggle").click()
+        expect(wl.locator("html")).to_have_attribute("data-theme", "light")
+        expect(wl.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        wl.locator('[data-mode="slice"]').click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        self.assertLess(wl.locator("#slice").evaluate(slice_red), 50)
+
+        # Guarded Alt+1 switches back to the Encode tab.
+        wl.locator("#slice").focus()
+        p.keyboard.press("Alt+1")
+        expect(p.locator("#tab-btn-encode")).to_have_attribute("aria-selected", "true")

@@ -772,9 +772,32 @@ function bind() {
             }
         });
         window.addEventListener("keydown", (e) => {
-            if (e.altKey && /^Digit\d$/.test(e.code) && !$("dialog").open) {
+            if (e.defaultPrevented || e.isComposing || e.repeat || $("dialog").open) return;
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === "k" || e.key === "K" || e.code === "KeyK")) {
                 e.preventDefault();
-                emit({ kind: "wl-jump", digit: Number(e.code.at(-1)) });
+                emit({ kind: "wl-shortcut", action: "palette" });
+                return;
+            }
+            const target = e.target;
+            if (
+                target &&
+                (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || Boolean(target.isContentEditable))
+            ) {
+                return;
+            }
+            if (e.altKey && !e.ctrlKey && !e.metaKey) {
+                if (/^[0-9]$/.test(e.key) || /^Digit\d$/.test(e.code)) {
+                    e.preventDefault();
+                    emit({
+                        kind: "wl-jump",
+                        digit: /^[0-9]$/.test(e.key) ? Number(e.key) : Number(e.code.at(-1)),
+                    });
+                    return;
+                }
+                if (e.key === "/" || e.key === "?" || e.code === "Slash") {
+                    e.preventDefault();
+                    emit({ kind: "wl-shortcut", action: "shortcuts" });
+                }
             }
         });
         emit({ kind: "wl-ready" });
