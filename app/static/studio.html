@@ -46,8 +46,10 @@
           <div class="axes">
             <label>X <select id="axis-x" aria-label="X"></select></label>
             <label>Y <select id="axis-y" aria-label="Y"></select></label>
+            <button type="button" id="clear-qm" class="quiet" hidden data-en="Clear QM columns">清除量化列</button>
           </div>
         </div>
+        <div id="qm-notice" class="qm-notice" role="status" hidden></div>
         <div id="plot"></div>
         <div class="legend" id="plot-legend">
           <span class="legend-item">
