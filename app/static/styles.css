@@ -2986,12 +2986,22 @@ math {
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
 }
+.workflow-chain-banner.is-paused {
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  background: var(--warn-soft);
+}
 .workflow-chain-main {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
   min-width: 0;
+}
+.workflow-chain-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 .workflow-chain-text {
   font-size: 13px;

@@ -212,10 +212,14 @@
         <div id="a11y-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
         <div id="workflow-chain-banner" class="workflow-chain-banner hidden" role="status" aria-live="polite">
           <div class="workflow-chain-main">
-            <span class="badge badge-info" data-i18n="chain.badge">工作流串联</span>
+            <span id="workflow-chain-badge" class="badge badge-info" data-i18n="chain.badge">工作流串联</span>
             <span id="workflow-chain-text" class="workflow-chain-text"></span>
           </div>
-          <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
+          <div class="workflow-chain-actions">
+            <button type="button" class="btn btn-primary btn-sm hidden" id="btn-retry-chain" data-i18n="chain.retry_btn">重试当前步骤</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-dismiss-chain" data-i18n="chain.dismiss_btn">忽略</button>
+            <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
+          </div>
         </div>
 
         <!-- TAB 1: Encode & Explore -->
