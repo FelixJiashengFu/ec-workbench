@@ -7,6 +7,7 @@
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
   <script src="/static/i18n.js"></script>
   <script src="/static/theme.js"></script>
+  <script src="/static/focus.js"></script>
   <link rel="stylesheet" href="/static/theme.css" />
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="stylesheet" href="/static/glass.css" />
@@ -47,6 +48,12 @@
       </div>
 
       <div class="topbar-right">
+        <div class="studio-parked-pill capsule hidden" id="studio-parked-pill" role="status" aria-live="polite">
+          <span class="q-dot" aria-hidden="true"></span>
+          <span class="studio-parked-label" data-i18n="studio.parked_label">工作室已暂停</span>
+          <button type="button" class="btn btn-primary btn-xs" id="btn-studio-parked-resume" data-i18n="studio.parked_resume">恢复工作室</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-studio-parked-discard" data-i18n="studio.parked_discard">放弃</button>
+        </div>
         <button type="button" class="queue-pill capsule" id="btn-queue-pill" title="查看任务队列与历史" data-i18n-title="queue.pill_title">
           <span class="q-dot" aria-hidden="true"></span>
           <span id="queue-pill-text">队列空闲</span>
@@ -205,10 +212,14 @@
         <div id="a11y-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
         <div id="workflow-chain-banner" class="workflow-chain-banner hidden" role="status" aria-live="polite">
           <div class="workflow-chain-main">
-            <span class="badge badge-info" data-i18n="chain.badge">工作流串联</span>
+            <span id="workflow-chain-badge" class="badge badge-info" data-i18n="chain.badge">工作流串联</span>
             <span id="workflow-chain-text" class="workflow-chain-text"></span>
           </div>
-          <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
+          <div class="workflow-chain-actions">
+            <button type="button" class="btn btn-primary btn-sm hidden" id="btn-retry-chain" data-i18n="chain.retry_btn">重试当前步骤</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-dismiss-chain" data-i18n="chain.dismiss_btn">忽略</button>
+            <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
+          </div>
         </div>
 
         <!-- TAB 1: Encode & Explore -->
@@ -307,6 +318,7 @@
               <div class="inspect-header-meta">
                 <span class="muted-text" id="inspect-summary" role="status" aria-live="polite" data-i18n="encode.inspect_waiting">等待输入 SMILES…</span>
                 <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-clean-encode" data-i18n="encode.clean_ineligible_btn">移除不合格行</button>
+                <div id="encode-clean-undo-bar" class="clean-undo-bar clean-undo-bar-compact hidden" data-clean-undo-panel="encode"></div>
                 <span class="inline-loading hidden" id="inspect-loading" role="status" aria-live="polite">
                   <span class="btn-spinner" aria-hidden="true"></span>
                   <span data-i18n="encode.inspect_loading">校验中… · 正在更新最新输入</span>
@@ -415,6 +427,8 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
               <div class="table-wrap" tabindex="0">
@@ -490,6 +504,7 @@
                     <button type="button" class="btn btn-primary btn-sm" id="btn-clean-train-dataset" data-i18n="rec.clean_dedup_btn">一键清洗并去重</button>
                   </div>
                 </div>
+                <div id="train-clean-undo-bar" class="clean-undo-bar hidden" data-clean-undo-panel="train"></div>
                 <div id="train-lib-rec-bar" class="rec-library-bar hidden">
                   <span class="rec-library-summary" id="train-lib-rec-summary"></span>
                   <div class="rec-library-actions">
@@ -637,6 +652,7 @@
                   </div>
                 </div>
                 <ul class="rec-bullets" id="predict-rec-bullets"></ul>
+                <div id="predict-clean-undo-bar" class="clean-undo-bar hidden" data-clean-undo-panel="predict"></div>
                 <div id="predict-lib-rec-bar" class="rec-library-bar hidden">
                   <span class="rec-library-summary" id="predict-lib-rec-summary"></span>
                   <div class="rec-library-actions">
@@ -711,6 +727,14 @@
                     <label class="check-item"><input type="checkbox" id="pred-filter-exclude-nan" /> <span data-i18n="predict.exclude_nan">隐藏 NaN</span></label>
                   </div>
                   <div class="toolbar-group">
+                    <label for="pred-filter-applicability" class="inline-label" data-i18n="predict.filter_applicability">适用域</label>
+                    <select id="pred-filter-applicability" class="input-select input-sm">
+                      <option value="all" data-i18n="predict.applicability_all">全部</option>
+                      <option value="in_domain" data-i18n="predict.applicability_in_domain">仅域内</option>
+                      <option value="novel_only" data-i18n="predict.applicability_novel_only">仅新骨架</option>
+                    </select>
+                  </div>
+                  <div class="toolbar-group">
                     <label for="pred-filter-min" class="inline-label" data-i18n="predict.filter_min">最小</label>
                     <input id="pred-filter-min" type="number" step="any" class="input-text input-xs" placeholder="-∞" aria-label="最小预测值" data-i18n-aria-label="predict.filter_min_aria" />
                     <label for="pred-filter-max" class="inline-label" data-i18n="predict.filter_max">最大</label>
@@ -737,6 +761,8 @@
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-cluster" data-i18n="predict.encode_for_cluster">编码后聚类</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-search" data-i18n="handoff.send_search">送入相似检索</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                   </div>
                 </div>
                 <div class="pagination-row">
@@ -749,7 +775,7 @@
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
-                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
+                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-applicability-th" data-i18n="predict.col_applicability">适用域</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
 
                     <tbody id="pred-result-tbody"></tbody>
                   </table>
@@ -781,6 +807,7 @@
                 <button type="button" id="btn-studio-scaffold" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="studio-shell" data-i18n="studio.open">分子工作室</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-clean-scaffold" data-i18n="scaffold.clean_btn">清理无效 SMILES</button>
                 <span class="muted-text" id="scaffold-file-status"></span>
+                <div id="scaffold-clean-undo-bar" class="clean-undo-bar clean-undo-bar-compact hidden" data-clean-undo-panel="scaffold"></div>
               </div>
               <div class="toolbar-group">
                 <label for="scaf-type" data-i18n="scaffold.type_label">骨架定义</label>
@@ -795,6 +822,10 @@
                 </select>
                 <label for="scaf-param" id="scaf-param-label">折数</label>
                 <input id="scaf-param" type="number" min="2" max="20" value="4" class="input-text input-xs" />
+                <span id="scaf-seed-wrap" class="toolbar-group hidden">
+                  <label for="scaf-seed" data-i18n="scaffold.seed_label">随机种子</label>
+                  <input id="scaf-seed" type="number" min="0" max="2147483647" step="1" value="42" class="input-text input-xs" />
+                </span>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-run-scaffold"><span data-i18n="scaffold.run_btn">执行划分</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>
               </div>
             </div>
@@ -845,6 +876,29 @@
               </div>
             </div>
 
+            <div id="scaffold-diagnostics-card" class="card hidden" role="region" aria-labelledby="scaffold-diag-title">
+              <div class="card-header-row scaffold-diag-header">
+                <h3 id="scaffold-diag-title" data-i18n="scaffold.diag_title">各划分目标分布与平衡诊断</h3>
+                <span id="scaffold-diag-badge" class="badge badge-info"></span>
+              </div>
+              <div id="scaffold-warnings-banner" class="scaffold-warnings-banner hidden" role="status" aria-live="polite"></div>
+              <div class="table-wrap" tabindex="0">
+                <table class="data-table compact" id="scaffold-split-stats-table">
+                  <caption class="sr-only" data-i18n="scaffold.diag_caption">各数据集划分的目标分布统计与告警摘要</caption>
+                  <thead id="scaffold-split-stats-thead">
+                    <tr>
+                      <th scope="col" data-i18n="scaffold.diag_col_split">划分</th>
+                      <th scope="col" data-i18n="scaffold.diag_col_count">分子数 (有标签)</th>
+                      <th scope="col" data-i18n="scaffold.diag_col_classes">类别分布</th>
+                      <th scope="col" data-i18n="scaffold.diag_col_ratio">最小/最大比</th>
+                      <th scope="col" data-i18n="scaffold.diag_col_status">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="scaffold-split-stats-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
             <div class="card">
               <h3 data-i18n="scaffold.top_title">高频分子骨架结构 (Top 16)</h3>
               <div id="scaffold-svg-grid" class="mol-grid"></div>
@@ -883,6 +937,8 @@
                   <span id="scaffold-train-hint" class="sr-only" data-i18n="scaffold.send_train_disabled">当前选中子集没有目标值，请先在导入 CSV 时映射目标列</span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
               <div class="table-wrap" tabindex="0">
@@ -1148,6 +1204,8 @@
                   <button type="button" class="btn btn-primary btn-sm" id="btn-send-zao-encode" data-i18n="egmof.send_encode">送入「分子编码与分析」(4D PCA / 相似度)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-predict" data-i18n="egmof.send_predict">送入「性质预测建模」(溶解度 / QSAR)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-scaffold" data-i18n="egmof.send_scaffold">送入「骨架划分工具」(Murcko 去重)</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
 
@@ -1241,6 +1299,25 @@
               </div>
               <div class="control-stack span-2 hidden" id="search-query-new-wrap">
                 <label for="search-query-smiles" data-i18n="search.query_smiles_multi">查询 SMILES（每行一个，支持 名称,SMILES 批量检索）</label>
+                <div class="toolbar-row">
+                  <label for="search-file-input" class="btn btn-secondary btn-sm file-label">
+                    <span data-i18n="search.import_file">导入 .csv / .smi</span>
+                    <input type="file" id="search-file-input" accept=".csv,.smi,.txt" class="sr-only" />
+                  </label>
+                  <button type="button" id="btn-decimer-search" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="decimer-dialog" data-i18n="decimer.open">识别 PDF / 图片</button>
+                  <button type="button" id="btn-studio-search" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="studio-shell" data-i18n="studio.open">分子工作室</button>
+                  <span class="muted-text" id="search-file-status"></span>
+                </div>
+                <div id="search-csv-mapper" class="csv-mapper hidden">
+                  <span class="csv-mapper-field">
+                    <label for="search-csv-smiles-col" data-i18n="encode.csv_smiles_col">SMILES 列</label>
+                    <select id="search-csv-smiles-col" class="input-select input-sm"></select>
+                  </span>
+                  <span class="csv-mapper-field">
+                    <label for="search-csv-name-col" data-i18n="encode.csv_name_col">名称列</label>
+                    <select id="search-csv-name-col" class="input-select input-sm"></select>
+                  </span>
+                </div>
                 <textarea id="search-query-smiles" class="code-textarea" rows="3" placeholder="例如 CC(=O)Nc1ccc(O)cc1&#10;Aspirin,CC(=O)Oc1ccccc1C(=O)O" data-i18n-placeholder="search.query_smiles_multi_ph" spellcheck="false"></textarea>
                 <span class="lib-meta hidden" id="search-query-count" role="status" aria-live="polite"></span>
               </div>
@@ -1323,6 +1400,8 @@
                   <button type="button" class="btn btn-primary btn-sm" id="btn-search-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
               <div class="hit-grid" id="search-hit-grid" style="margin-top: 16px;"></div>
@@ -1434,6 +1513,8 @@
                 <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
               </div>
             </div>
 
@@ -1507,6 +1588,8 @@
                   <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-member-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
               <div id="cluster-member-drawer-body" class="cluster-member-drawer-body" tabindex="0"></div>
@@ -1598,22 +1681,6 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-history-prev" data-i18n="history.prev_page">上一页</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-history-next" data-i18n="history.next_page">下一页</button>
               </div>
-            </div>
-          </div>
-
-          <div id="history-compare-drawer" class="compare-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-compare-title" tabindex="-1">
-            <div class="compare-drawer-panel">
-              <div class="compare-drawer-header">
-                <h3 id="history-compare-title"></h3>
-                <div class="control-row">
-                  <label class="compare-diff-toggle">
-                    <input type="checkbox" id="history-compare-diff-only" />
-                    <span data-i18n="history.compare_diff_only">仅看差异项</span>
-                  </label>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-close" data-i18n="history.compare_close">关闭对比</button>
-                </div>
-              </div>
-              <div id="history-compare-body" class="compare-drawer-body" tabindex="0"></div>
             </div>
           </div>
         </section>
@@ -1734,8 +1801,24 @@
     </div>
   </dialog>
 
+  <dialog id="history-compare-drawer" class="compare-drawer-dialog" aria-labelledby="history-compare-title">
+    <div class="compare-drawer-panel">
+      <div class="compare-drawer-header">
+        <h3 id="history-compare-title"></h3>
+        <div class="control-row">
+          <label class="compare-diff-toggle">
+            <input type="checkbox" id="history-compare-diff-only" />
+            <span data-i18n="history.compare_diff_only">仅看差异项</span>
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-close" data-i18n="history.compare_close">关闭对比</button>
+        </div>
+      </div>
+      <div id="history-compare-body" class="compare-drawer-body" tabindex="0"></div>
+    </div>
+  </dialog>
+
   <dialog id="studio-shell" aria-label="分子工作室" data-i18n-aria-label="studio.open">
-    <iframe id="studio-frame" title="ZAO Molecular Studio"></iframe>
+    <iframe id="studio-frame" title="ZAO 分子工作室" data-i18n-title="studio.frame_title"></iframe>
   </dialog>
   <dialog id="studio-entry-dialog" aria-labelledby="studio-entry-title">
     <div class="studio-entry-header">
@@ -1758,6 +1841,26 @@
       <button type="button" class="studio-entry-option" id="studio-entry-empty">
         <strong data-i18n="studio.entry_empty">打开空白画布</strong>
         <span data-i18n="studio.entry_empty_desc">不载入当前列表，直接在工作室中绘制、粘贴、查库或对照 ZAO 近邻。</span>
+      </button>
+    </div>
+  </dialog>
+  <dialog id="studio-parked-dialog" aria-labelledby="studio-parked-title">
+    <div class="studio-entry-header">
+      <div>
+        <div class="eyebrow">ZAO · MOLECULAR STUDIO</div>
+        <h2 id="studio-parked-title" data-i18n="studio.parked_prompt_title">分子工作室已暂停</h2>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="studio-parked-cancel" data-i18n="common.cancel">取消</button>
+    </div>
+    <p id="studio-parked-summary" class="studio-entry-summary"></p>
+    <div class="studio-entry-options">
+      <button type="button" class="studio-entry-option" id="studio-parked-opt-resume">
+        <strong data-i18n="studio.parked_opt_resume">恢复暂停中的工作室会话</strong>
+        <span data-i18n="studio.parked_opt_resume_desc">继续编辑原有分子并保留 WaveLens 量化写回通道。</span>
+      </button>
+      <button type="button" class="studio-entry-option" id="studio-parked-opt-replace">
+        <strong data-i18n="studio.parked_opt_replace">放弃旧会话，载入当前面板分子</strong>
+        <span id="studio-parked-opt-replace-desc"></span>
       </button>
     </div>
   </dialog>

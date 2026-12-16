@@ -28,10 +28,80 @@ export function add(el, ...children) {
     el.append(...children);
     return el;
 }
+function isVisibleForFocus(el) {
+    if (!el || el.disabled || el.hidden) return false;
+    if (el.closest?.(".hidden, [hidden], [aria-hidden='true']")) return false;
+    const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+    if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+    return true;
+}
+export function focusControl(el) {
+    if (!el || typeof el.focus !== "function" || !isVisibleForFocus(el)) return false;
+    try {
+        el.focus({ preventScroll: true });
+    } catch {
+        el.focus();
+    }
+    return document.activeElement === el;
+}
+export function preserveFocus(container, fn, fallback = null) {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const inside = Boolean(container && active && container.contains(active));
+    const key = inside
+        ? (active.dataset?.focusKey ?? active.closest?.("[data-focus-key]")?.dataset?.focusKey ?? null)
+        : null;
+    try {
+        return fn();
+    } finally {
+        if (inside && (!active.isConnected || document.activeElement !== active || !isVisibleForFocus(active))) {
+            let target = null;
+            if (key != null) {
+                for (const candidate of container.querySelectorAll("[data-focus-key]")) {
+                    if (candidate.dataset.focusKey === key && isVisibleForFocus(candidate)) {
+                        target = candidate;
+                        break;
+                    }
+                }
+            }
+            if (!target && fallback) {
+                target =
+                    typeof fallback === "function"
+                        ? fallback()
+                        : typeof fallback === "string"
+                          ? container.querySelector(fallback)
+                          : fallback;
+            }
+            focusControl(target);
+        }
+    }
+}
+export function isBusy(el) {
+    return el?.getAttribute?.("aria-disabled") === "true";
+}
+export function setBusy(el, busy) {
+    if (!el) return;
+    if (busy) el.setAttribute("aria-disabled", "true");
+    else el.removeAttribute("aria-disabled");
+}
+export function disableWithFallback(el, disabled, fallbackEl) {
+    if (!el) return;
+    const shouldDisable = Boolean(disabled);
+    if (shouldDisable && document.activeElement === el) {
+        const target = typeof fallbackEl === "function" ? fallbackEl() : fallbackEl;
+        focusControl(target);
+    }
+    el.disabled = shouldDisable;
+}
 export function button(text, fn, cls = "") {
     const btn = node("button", text, cls);
     btn.type = "button";
-    btn.onclick = fn;
+    btn.onclick = (e) => {
+        if (isBusy(btn)) {
+            e?.preventDefault?.();
+            return;
+        }
+        return fn?.(e);
+    };
     return btn;
 }
 export function choose(el, options, value) {

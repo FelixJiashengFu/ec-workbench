@@ -453,6 +453,7 @@ def run_predict(req: dict, log_file: Path) -> dict:
         targets=targets,
         target_col=target_col,
         task_type=task_type,
+        model_meta=req.get("model_meta"),
     )
 
     emit_progress(log_file, "done", total, total, 100.0)

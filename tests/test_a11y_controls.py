@@ -4,20 +4,37 @@ from __future__ import annotations
 
 import re
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 INDEX_HTML = STATIC / "index.html"
+STUDIO_HTML = STATIC / "studio.html"
+STUDIO_JS = STATIC / "studio.js"
 I18N_JS = STATIC / "i18n.js"
 APP_JS = STATIC / "app.js"
 STYLES_CSS = STATIC / "styles.css"
+
+
+class _AttrsByIdParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.by_id: dict[str, dict[str, str | None]] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        el_id = attr_map.get("id")
+        if el_id:
+            self.by_id[el_id] = attr_map
 
 
 class AccessibleControlGuardsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.index = INDEX_HTML.read_text(encoding="utf-8")
+        cls.studio_html = STUDIO_HTML.read_text(encoding="utf-8")
+        cls.studio_js = STUDIO_JS.read_text(encoding="utf-8")
         cls.i18n = I18N_JS.read_text(encoding="utf-8")
         cls.app = APP_JS.read_text(encoding="utf-8")
         cls.styles = STYLES_CSS.read_text(encoding="utf-8")
@@ -117,6 +134,41 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         for control_id in ("tr-use-zao", "tr-search-blocks", "tr-use-mordred"):
             self.assertIn(f'id="{control_id}"', body)
         self.assertIn("fieldset.checkbox-row", self.styles)
+
+    def test_studio_controls_localize_aria_labels_with_data_aria_en(self):
+        parser = _AttrsByIdParser()
+        parser.feed(self.studio_html)
+        expected = {
+            "find": ("名称 / SMILES / InChIKey", "Name / SMILES / InChIKey"),
+            "all": ("选择全部可见分子", "Select visible"),
+            "format": ("导出格式", "Export format"),
+            "target": ("追加目标", "Append to"),
+            "provider": ("数据库", "Database"),
+            "keyword": ("化合物名称或编号", "Compound name or ID"),
+            "library-molecules": ("参照分子", "Reference molecule"),
+        }
+        for control_id, (zh_label, en_label) in expected.items():
+            attrs = parser.by_id.get(control_id)
+            self.assertIsNotNone(attrs, f"#{control_id} not found in studio.html")
+            self.assertEqual(attrs.get("aria-label"), zh_label, f"#{control_id} Chinese default mismatch")
+            self.assertEqual(attrs.get("data-aria-en"), en_label, f"#{control_id} English data-aria-en mismatch")
+            self.assertRegex(zh_label, r"[\u4e00-\u9fff]")
+            self.assertNotRegex(en_label, r"[\u4e00-\u9fff]")
+
+        en_block = re.search(r"if\s*\(english\)\s*\{(.*?)\n\s*\}", self.studio_js, flags=re.S)
+        self.assertIsNotNone(en_block, "if (english) block not found in studio.js")
+        self.assertIn('document.querySelectorAll("[data-aria-en]")', en_block.group(1))
+        self.assertIn('setAttribute("aria-label", el.dataset.ariaEn)', en_block.group(1))
+
+    def test_studio_frame_localizes_title_with_data_i18n_title(self):
+        parser = _AttrsByIdParser()
+        parser.feed(self.index)
+        frame = parser.by_id.get("studio-frame")
+        self.assertIsNotNone(frame, "#studio-frame not found in index.html")
+        self.assertEqual(frame.get("title"), "ZAO 分子工作室")
+        self.assertEqual(frame.get("data-i18n-title"), "studio.frame_title")
+        self.assertIn('"studio.frame_title": "ZAO 分子工作室"', self.i18n)
+        self.assertIn('"studio.frame_title": "ZAO Molecular Studio"', self.i18n)
 
 
 if __name__ == "__main__":

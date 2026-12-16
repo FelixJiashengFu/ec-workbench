@@ -129,8 +129,8 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
             'document.addEventListener("focusin", handlePendingFocusIn, true)',
             'document.removeEventListener("focusin", handlePendingFocusIn, true)',
             "el.focus({ preventScroll: true })",
-            "ZAO_ANNOUNCE.status(startMsg)",
-            "ZAO_ANNOUNCE.status(doneMsg)",
+            "ZAO_ANNOUNCE.status(formatBusyStartAnnouncement(",
+            "ZAO_ANNOUNCE.status(formatBusyDoneAnnouncement(",
             "function resolveCancelFallback(",
         ):
             self.assertIn(symbol, self.app_js, f"missing focus-restore/live-region symbol: {symbol}")
@@ -146,6 +146,55 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
             '"btn-cancel-egmof-cif"',
         ):
             self.assertIn(cancel_id, self.app_js)
+
+    def test_busy_buttons_use_aria_disabled_capture_guard_and_cancel_fallback(self):
+        self.assertIn("function findBusyActivationTarget(", self.app_js)
+        self.assertRegex(
+            self.app_js,
+            r'document\.addEventListener\(\s*"click",\s*\(event\)\s*=>\s*\{\s*if\s*\(findBusyActivationTarget\(event\.target\)\)',
+        )
+        self.assertIn("function setCancelButtonBusyState(", self.app_js)
+        self.assertIn("function focusFallbackAfterCancelHide(", self.app_js)
+        self.assertIn("ZAO_ANNOUNCE.status(formatBusyStartAnnouncement(", self.app_js)
+        self.assertIn("ZAO_ANNOUNCE.status(formatBusyDoneAnnouncement(", self.app_js)
+
+        busy_block = re.search(r"\.btn\.is-busy\s*,\s*\.file-label\.is-busy\s*\{([^}]*)\}", self.styles_css, flags=re.S)
+        self.assertIsNotNone(busy_block, ".btn.is-busy rule missing from styles.css")
+        self.assertNotIn("pointer-events: none", busy_block.group(1))
+        self.assertIn("cursor: not-allowed", busy_block.group(1))
+
+        glass_css = (STATIC / "glass.css").read_text(encoding="utf-8")
+        self.assertIn('.btn[aria-disabled="true"]', self.styles_css)
+        self.assertIn(".btn.is-busy", glass_css)
+
+    def test_cluster_drawer_bulk_actions_share_busy_guard_and_abort_feedback(self):
+        i18n_js = I18N_JS.read_text(encoding="utf-8")
+        for symbol in (
+            "bulkActionBusy: false",
+            "bulkAbortController: null",
+            "CLUSTER_DRAWER_BULK_BUTTON_IDS",
+            "function abortClusterDrawerBulkAction(",
+            "function runClusterDrawerBulkAction(",
+            "async function resolveSelectedClusterMembers({ signal } = {})",
+            "cluster.drawer_bulk_aborted",
+            "cluster.drawer_copy_retry_notice",
+            "cluster.drawer_copy_retry_btn",
+        ):
+            self.assertIn(symbol, self.app_js)
+        for btn_id in (
+            "btn-cluster-member-export-csv",
+            "btn-cluster-member-copy-smiles",
+            "btn-cluster-member-to-predict",
+            "btn-cluster-member-to-encode",
+            "btn-cluster-member-to-scaffold",
+        ):
+            self.assertIn(f'"{btn_id}"', self.app_js)
+        for key in (
+            "cluster.drawer_bulk_aborted",
+            "cluster.drawer_copy_retry_notice",
+            "cluster.drawer_copy_retry_btn",
+        ):
+            self.assertEqual(i18n_js.count(f'"{key}"'), 2, f"expected zh+en definitions for {key}")
 
 
 if __name__ == "__main__":

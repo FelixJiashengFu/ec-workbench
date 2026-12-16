@@ -62,12 +62,12 @@ button {
 .actions button.primary { box-shadow: var(--primary-shadow); }
 input::placeholder, textarea::placeholder { color: var(--text-placeholder); opacity: 1; }
 option { background: var(--surface-solid); color: var(--text-primary); }
-button:hover:not(:disabled),
-select:hover:not(:disabled) {
+button:hover:not(:disabled):not([aria-disabled="true"]),
+select:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--glass-hover);
   border-color: var(--control-border);
 }
-button:active:not(:disabled) {
+button:active:not(:disabled):not([aria-disabled="true"]) {
   transform: translateY(1px);
 }
 input:not([type="range"], [type="checkbox"]),
@@ -92,7 +92,7 @@ input[type="checkbox"] {
   width: 15px;
   height: 15px;
 }
-:is(button, select, input):disabled {
+:is(button, select, input, textarea):is(:disabled, [aria-disabled="true"]) {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -129,13 +129,13 @@ svg {
   flex-shrink: 0;
 }
 .primary,
-.primary:hover:not(:disabled) {
+.primary:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-grad);
   color: var(--text-on-accent);
   border-color: transparent;
   box-shadow: var(--primary-shadow);
 }
-.primary:hover:not(:disabled) {
+.primary:hover:not(:disabled):not([aria-disabled="true"]) {
   filter: brightness(1.06);
 }
 .quiet {
@@ -305,8 +305,8 @@ main {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.modes button:hover:not(:disabled),
-.tabs button:hover:not(:disabled) {
+.modes button:hover:not(:disabled):not([aria-disabled="true"]),
+.tabs button:hover:not(:disabled):not([aria-disabled="true"]) {
   border-color: transparent;
 }
 .stage {
@@ -427,7 +427,7 @@ main {
   color: inherit;
   padding: 7px;
 }
-.viewtools button:is(:hover:not(:disabled), [aria-pressed="true"]) {
+.viewtools button:is(:hover:not(:disabled):not([aria-disabled="true"]), [aria-pressed="true"]) {
   background: var(--edge);
   border-color: transparent;
 }
@@ -446,15 +446,38 @@ main {
 }
 #busy {
   z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  pointer-events: auto;
 }
 #busy:before {
   display: inline-block;
+  flex-shrink: 0;
   width: 9px;
   height: 9px;
   background: var(--accent);
   border-radius: 50%;
   content: "";
-  margin-right: 8px;
+}
+#busy progress {
+  width: min(26vw, 150px);
+  height: 8px;
+  accent-color: var(--accent);
+}
+#busy button {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: inherit;
+  background: var(--edge);
+  border-color: var(--edge);
+}
+#busy button:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }
 #slice-view {
   display: flex;
@@ -661,7 +684,7 @@ label > span {
   background: transparent;
   min-height: 38px;
 }
-.level:hover:not(:disabled) {
+.level:hover:not(:disabled):not([aria-disabled="true"]) {
   border-color: transparent;
 }
 .level .bar {
@@ -846,6 +869,9 @@ dialog h2 {
   background: var(--surface-solid);
   margin-top: 8px;
 }
+#dialog-body .scroll {
+  max-height: 220px;
+}
 #dialog-body .actions.end {
   position: sticky;
   bottom: -21px;
@@ -900,6 +926,50 @@ dialog .inline input {
 .error {
   color: var(--danger);
   overflow-wrap: anywhere;
+}
+.advisor {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#dialog-body .advisor p {
+  color: inherit;
+  line-height: 1.5;
+}
+.advisor.warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+.advisor.error {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border-strong));
+}
+.advisor .actions {
+  margin-top: 2px;
+}
+.pf-ready {
+  color: var(--success);
+  font-weight: 600;
+}
+.pf-skip {
+  color: var(--danger);
+  font-weight: 500;
+}
+.pf-pending {
+  color: var(--text-secondary);
+}
+td button.row-remove {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+td button.row-remove:hover:not(:disabled) {
+  color: var(--danger);
 }
 .drag:after {
   content: "Cube  /  Molden  /  FCHK  /  XYZ  /  JSON";

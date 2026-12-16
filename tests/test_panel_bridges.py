@@ -36,6 +36,8 @@ class PanelBridgeStaticTests(unittest.TestCase):
         for el_id in (
             "pred-sort-select",
             "pred-filter-exclude-nan",
+            "pred-filter-applicability",
+            "pred-applicability-th",
             "pred-filter-min",
             "pred-filter-max",
             "pred-filter-top-n",
@@ -48,6 +50,13 @@ class PanelBridgeStaticTests(unittest.TestCase):
             "btn-pred-to-scaffold",
             "btn-pred-to-cluster",
             "btn-pred-to-search",
+            "btn-pred-to-studio",
+            "btn-encode-to-studio",
+            "btn-scaffold-to-studio",
+            "btn-send-zao-studio",
+            "btn-search-to-studio",
+            "btn-cluster-to-studio",
+            "btn-cluster-member-to-studio",
             "pred-pagination",
             "btn-pred-prev",
             "pred-page-info",
@@ -171,9 +180,86 @@ class ScaffoldTargetApiTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         data = resp.json()
         self.assertNotIn("target_col", data)
+        self.assertNotIn("target_profile", data)
+        self.assertNotIn("split_stats", data)
+        self.assertNotIn("warnings", data)
         self.assertNotIn("target", data["rows"][0])
         csv_rows = self._download_csv_rows(data["output_csv_name"])
         self.assertEqual(csv_rows[0], ["name", "smiles", "scaffold", "split"])
+
+    def test_scaffold_classification_and_regression_diagnostics_and_seed(self):
+        fake_groups = lambda smiles, scaffold="generic": [f"scaf_{i}" for i in range(len(smiles))]  # noqa: E731
+        smiles = [f"C{'C' * i}O" for i in range(6)]
+        names = [f"Mol_{i}" for i in range(6)]
+        with mock.patch.object(self.server, "scaffold_groups", side_effect=fake_groups):
+            # Default seed omitted vs explicit seed=42 must match identically
+            r_default = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": ["0", "0", "0", "1", "1", "1"],
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                },
+            )
+            r_42 = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": ["0", "0", "0", "1", "1", "1"],
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                    "seed": 42,
+                },
+            )
+            r_other = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": ["0", "0", "0", "1", "1", "1"],
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                    "seed": 7,
+                },
+            )
+            r_reg = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": [1.0, 1.5, 2.0, 2.5, 10.0, 12.0],
+                    "target_col": "logS",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                },
+            )
+        self.assertEqual(r_default.status_code, 200, r_default.text)
+        self.assertEqual(r_42.status_code, 200, r_42.text)
+        self.assertEqual(r_other.status_code, 200, r_other.text)
+        self.assertEqual(r_reg.status_code, 200, r_reg.text)
+
+        d_def, d_42, d_other = r_default.json(), r_42.json(), r_other.json()
+        self.assertEqual([r["split"] for r in d_def["rows"]], [r["split"] for r in d_42["rows"]])
+        self.assertNotEqual([r["split"] for r in d_def["rows"]], [r["split"] for r in d_other["rows"]])
+        self.assertEqual(d_def["target_profile"]["inferred_task"], "classification")
+        self.assertEqual(len(d_def["split_stats"]), 2)
+        self.assertIn("warnings", d_def)
+
+        d_reg = r_reg.json()
+        self.assertEqual(d_reg["target_profile"]["inferred_task"], "regression")
+        self.assertEqual(len(d_reg["split_stats"]), 2)
+        for st in d_reg["split_stats"]:
+            self.assertIsNotNone(st["mean"])
+            self.assertIsNotNone(st["std"])
+            self.assertIsNotNone(st["median"])
+            self.assertIsNotNone(st["min"])
+            self.assertIsNotNone(st["max"])
 
     def test_scaffold_with_targets_preserves_json_and_sanitizes_csv(self):
         fake_groups = lambda smiles, scaffold="generic": [  # noqa: E731
@@ -558,7 +644,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.route("**/api/history?*", lambda route: route.fulfill(json={"stats": stats, "records": [record]}))
         self.page.route("**/api/history/sc1?restore_inputs=true", lambda route: route.fulfill(json={**record, "replay": restored}))
         self.page.locator("#tab-btn-history").click()
-        self.page.locator('details[data-id="sc1"] summary').click()
+        self.page.locator('.history-item[data-id="sc1"] summary').click()
         with self.page.expect_request(lambda request: request.url.endswith("/api/scaffold")):
             self.page.locator('[data-replay-run="sc1"]').click()
         expect(self.page.locator("#scaffold-results")).to_be_visible()
@@ -657,7 +743,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
                 .filter(th => th.id !== 'pred-col-prediction')
                 .map(th => th.getAttribute('aria-sort'))"""
         )
-        self.assertEqual(other_sorts, [None] * 6)  # Includes both holdout columns.
+        self.assertEqual(other_sorts, [None] * 7)  # Includes applicability and both holdout columns.
 
         # Switching sort updates aria-sort and announces sort mode
         self.page.evaluate("window.__testStatusLog.length = 0")
@@ -1537,6 +1623,496 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.locator("#btn-run-cluster").click()
         expect(self.page.locator("#cluster-no-csv-hint")).to_be_visible()
         expect(self.page.locator("#cluster-list .cluster-inspect-btn").first).to_be_disabled()
+
+    def test_cluster_drawer_bulk_busy_guard_abort_feedback_and_clipboard_retry(self):
+        bulk_btn_ids = [
+            "btn-cluster-member-export-csv",
+            "btn-cluster-member-copy-smiles",
+            "btn-cluster-member-to-predict",
+            "btn-cluster-member-to-encode",
+            "btn-cluster-member-to-scaffold",
+        ]
+        cluster_members = [
+            {
+                "index": i,
+                "name": f"C0_Mol_{i + 1}",
+                "smiles": "c1ccccc1" if i % 2 == 0 else "CCO",
+                "cluster": 0,
+                "is_representative": i == 0,
+                "is_maxmin_pick": i in (0, 2),
+                "svg": "<svg role='img' aria-label='mol'></svg>",
+            }
+            for i in range(30)
+        ]
+
+        def handle_cluster_members(route):
+            qs = parse_qs(urlsplit(route.request.url).query)
+            offset = int(qs.get("offset", ["0"])[0])
+            limit = int(qs.get("limit", ["24"])[0])
+            page_rows = cluster_members[offset : offset + limit]
+            return route.fulfill(
+                status=200,
+                json={
+                    "csv_name": "cluster_out.csv",
+                    "cluster_id": 0,
+                    "q": "",
+                    "offset": offset,
+                    "limit": limit,
+                    "total": len(cluster_members),
+                    "cluster_total": len(cluster_members),
+                    "has_more": offset + len(page_rows) < len(cluster_members),
+                    "items": page_rows,
+                },
+            )
+
+        self.page.route("**/api/cluster/members*", handle_cluster_members)
+
+        cluster_payload = {
+            "ok": True,
+            "library": "demo_lib",
+            "n_molecules": 30,
+            "library_size": 30,
+            "k": 1,
+            "inertia": 1.0,
+            "silhouette": 0.7,
+            "pick_spread": {"min_distance": 0.4, "mean_distance": 0.5},
+            "clusters": [
+                {
+                    "id": 0,
+                    "size": 30,
+                    "share": 1.0,
+                    "mean_similarity": 0.9,
+                    "representative": {"index": 0, "name": "C0_Mol_1", "smiles": "c1ccccc1"},
+                }
+            ],
+            "picked": [
+                {"rank": 1, "index": 0, "cluster": 0, "name": "C0_Mol_1", "smiles": "c1ccccc1"},
+            ],
+            "n_picked": 1,
+            "pca": {
+                "explained_ratio": [0.6, 0.3],
+                "points": [
+                    {"x": 0.1, "y": 0.2, "c": 0, "name": "C0_Mol_1", "smiles": "c1ccccc1", "index": 0, "rep": True, "pick": True},
+                ],
+            },
+            "output_csv_name": "cluster_out.csv",
+        }
+        self.page.route(
+            "**/api/jobs/job-cluster-bulk-guard",
+            lambda route: route.fulfill(
+                status=200,
+                json={"job_id": "job-cluster-bulk-guard", "status": "done", "result": cluster_payload, "logs": []},
+            ),
+        )
+        self.page.route(
+            "**/api/cluster",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-cluster-bulk-guard"}),
+        )
+
+        # Wrap window.fetch so limit=5000 bulk fetches can be held in-flight, aborted via AbortSignal,
+        # rejected, or resolved deterministically without blocking Playwright's route handler.
+        self.page.evaluate(
+            """(allRows) => {
+                const origFetch = window.fetch.bind(window);
+                window.__bulkFetchCount = 0;
+                window.__bulkAbortedCount = 0;
+                window.__pendingBulk = [];
+                window.fetch = (url, opts = {}) => {
+                    const urlStr = String(url);
+                    if (urlStr.includes("/api/cluster/members") && urlStr.includes("limit=5000")) {
+                        window.__bulkFetchCount += 1;
+                        return new Promise((resolve, reject) => {
+                            const entry = {
+                                settled: false,
+                                resolveSuccess() {
+                                    if (this.settled) return;
+                                    this.settled = true;
+                                    resolve(new Response(JSON.stringify({
+                                        csv_name: "cluster_out.csv",
+                                        cluster_id: 0,
+                                        q: "",
+                                        offset: 0,
+                                        limit: 5000,
+                                        total: allRows.length,
+                                        cluster_total: allRows.length,
+                                        has_more: false,
+                                        items: allRows,
+                                    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+                                },
+                                rejectError(msg) {
+                                    if (this.settled) return;
+                                    this.settled = true;
+                                    reject(new Error(msg));
+                                },
+                            };
+                            const signal = opts && opts.signal;
+                            if (signal) {
+                                const onAbort = () => {
+                                    if (entry.settled) return;
+                                    entry.settled = true;
+                                    window.__bulkAbortedCount += 1;
+                                    reject(new DOMException("Aborted", "AbortError"));
+                                };
+                                if (signal.aborted) {
+                                    onAbort();
+                                    return;
+                                }
+                                signal.addEventListener("abort", onAbort, { once: true });
+                            }
+                            window.__pendingBulk.push(entry);
+                        });
+                    }
+                    return origFetch(url, opts);
+                };
+            }""",
+            cluster_members,
+        )
+
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+
+        def open_drawer():
+            self.page.locator('#cluster-list .cluster-inspect-btn[data-inspect-cluster="0"]').click()
+            expect(self.page.locator("#cluster-member-drawer")).to_be_visible()
+            expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(24)
+
+        def assert_all_bulk_buttons_idle():
+            for bid in bulk_btn_ids:
+                btn = self.page.locator(f"#{bid}")
+                expect(btn).to_be_enabled()
+                self.assertIsNone(btn.get_attribute("aria-busy"))
+
+        # 1. Duplicate-click blocking, busy state, sibling disable, and error restoration
+        open_drawer()
+        self.page.locator("#btn-cluster-member-export-csv").click()
+        expect(self.page.locator("#btn-cluster-member-export-csv")).to_have_attribute("aria-busy", "true")
+        expect(self.page.locator("#btn-cluster-member-export-csv")).to_be_disabled()
+        for bid in bulk_btn_ids[1:]:
+            expect(self.page.locator(f"#{bid}")).to_be_disabled()
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 1)
+
+        # Programmatically dispatch duplicate clicks while busy; lock must block extra fetches
+        self.page.evaluate(
+            """() => {
+                document.getElementById("btn-cluster-member-export-csv").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+                document.getElementById("btn-cluster-member-to-predict").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            }"""
+        )
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 1)
+
+        # Reject fetch with a network error -> toast shown and all 5 buttons restored cleanly
+        self.page.evaluate("() => window.__pendingBulk.shift().rejectError('Simulated network error')")
+        expect(self.page.locator("#global-toast")).to_be_visible()
+        expect(self.page.locator("#global-toast")).to_contain_text("Simulated network error")
+        assert_all_bulk_buttons_idle()
+
+        # 2. Pagination aborts in-flight bulk action and shows localized cancellation toast
+        self.page.locator("#btn-cluster-member-to-predict").click()
+        expect(self.page.locator("#btn-cluster-member-to-predict")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 2)
+
+        self.page.locator("#btn-cluster-member-next").click()
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(6)
+        self.assertEqual(self.page.evaluate("() => window.__bulkAbortedCount"), 1)
+        expect(self.page.locator("#global-toast")).to_contain_text("Cluster member bulk action cancelled")
+        assert_all_bulk_buttons_idle()
+
+        # 3. Closing drawer aborts in-flight bulk action with toast; closing idle drawer shows no toast
+        self.page.locator("#btn-cluster-member-to-encode").click()
+        expect(self.page.locator("#btn-cluster-member-to-encode")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 3)
+
+        self.page.locator("#btn-cluster-member-close").click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("() => window.__bulkAbortedCount"), 2)
+        expect(self.page.locator("#global-toast")).to_contain_text("Cluster member bulk action cancelled")
+
+        # Reopen drawer: all buttons must be enabled; closing while idle must not trigger a toast
+        open_drawer()
+        assert_all_bulk_buttons_idle()
+        self.page.evaluate("() => { document.getElementById('global-toast').classList.add('hidden'); }")
+        self.page.locator("#btn-cluster-member-close").click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        expect(self.page.locator("#global-toast")).to_be_hidden()
+
+        # 4. Clipboard copy failure after async fetch offers fresh-gesture retry without extra /api/cluster/members call
+        open_drawer()
+        self.page.evaluate(
+            """() => {
+                window.__clipCalls = 0;
+                window.__retriedCopyText = null;
+                Object.defineProperty(navigator, "clipboard", {
+                    configurable: true,
+                    value: {
+                        writeText: (text) => {
+                            window.__clipCalls += 1;
+                            if (window.__clipCalls === 1) {
+                                return Promise.reject(new DOMException("NotAllowedError", "NotAllowedError"));
+                            }
+                            window.__retriedCopyText = text;
+                            return Promise.resolve();
+                        },
+                    },
+                });
+                document.execCommand = () => false;
+            }"""
+        )
+        self.page.locator("#btn-cluster-member-copy-smiles").click()
+        expect(self.page.locator("#btn-cluster-member-copy-smiles")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 4)
+
+        self.page.evaluate("() => window.__pendingBulk.pop().resolveSuccess()")
+        expect(self.page.locator("#global-toast")).to_be_visible()
+        expect(self.page.locator("#global-toast")).to_contain_text("Clipboard copy failed; click retry to copy 30 SMILES")
+        retry_btn = self.page.locator("#global-toast .toast-action-btn")
+        expect(retry_btn).to_be_visible()
+        expect(retry_btn).to_have_text("Retry Copy")
+        assert_all_bulk_buttons_idle()
+
+        retry_btn.click()
+        expect(self.page.locator("#global-toast")).to_contain_text("Copied 30 SMILES to clipboard")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 4)
+        copied_lines = self.page.evaluate("() => (window.__retriedCopyText || '').split('\\n').filter(Boolean)")
+        self.assertEqual(len(copied_lines), 30)
+
+        # 5. Successful handoff closes drawer without abort toast and restores all buttons for next open
+        self.page.locator("#btn-cluster-member-to-predict").click()
+        expect(self.page.locator("#btn-cluster-member-to-predict")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__bulkFetchCount"), 5)
+        self.page.evaluate("() => window.__pendingBulk.pop().resolveSuccess()")
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        pred_lines = [ln for ln in self.page.locator("#pred-smiles-input").input_value().splitlines() if ln.strip()]
+        self.assertEqual(len(pred_lines), 30)
+        self.assertNotIn("cancelled", self.page.locator("#global-toast").inner_text().lower())
+
+        self.page.locator("#tab-btn-cluster").click()
+        open_drawer()
+        assert_all_bulk_buttons_idle()
+
+    def test_predict_applicability_badges_filtering_export_and_legacy_fallback(self):
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill(
+            "InDom,c1ccccc1\nNovelMol,c1ccncc1\nHeavyMol,CCCCCCCCCCCCCCCCCCCC"
+        )
+        pred_payload = {
+            "ok": True,
+            "engine": "windows",
+            "elapsed_sec": 0.12,
+            "output_csv_name": "pred_app.csv",
+            "rows": [
+                {"index": 0, "name": "InDom", "smiles": "c1ccccc1", "prediction": 2.4, "applicability": "in_domain", "novel_scaffold": False},
+                {"index": 1, "name": "NovelMol", "smiles": "c1ccncc1", "prediction": 3.9, "applicability": "novel_scaffold", "novel_scaffold": True},
+                {"index": 2, "name": "HeavyMol", "smiles": "CCCCCCCCCCCCCCCCCCCC", "prediction": 1.1, "applicability": "mw_out_of_range", "novel_scaffold": False},
+            ],
+        }
+        self.page.route(
+            "**/api/predict",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-app"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-pred-app",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-app", "status": "done", "result": pred_payload, "logs": []}),
+        )
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        # Verify per-row applicability badges render for all 3 statuses
+        expect(self.page.locator('#pred-result-tbody [data-applicability="in_domain"]')).to_have_count(1)
+        expect(self.page.locator('#pred-result-tbody [data-applicability="novel_scaffold"]')).to_have_count(1)
+        expect(self.page.locator('#pred-result-tbody [data-applicability="mw_out_of_range"]')).to_have_count(1)
+
+        # Filter to in_domain only
+        self.page.locator("#pred-filter-applicability").select_option("in_domain")
+        expect(self.page.locator("#pred-result-tbody tr")).to_have_count(1)
+        expect(self.page.locator("#pred-result-tbody")).to_contain_text("InDom")
+
+        # Export selected CSV while filtered to in_domain and verify applicability column is present
+        self.page.evaluate(
+            """() => {
+                window.__capturedBlob = null;
+                const origCreate = URL.createObjectURL;
+                URL.createObjectURL = (blob) => { window.__capturedBlob = blob; return origCreate.call(URL, blob); };
+            }"""
+        )
+        self.page.locator("#btn-pred-export-csv").click()
+        exported_csv = self.page.evaluate("async () => window.__capturedBlob ? await window.__capturedBlob.text() : ''")
+        self.assertIn("applicability", exported_csv.splitlines()[0])
+        self.assertIn("InDom", exported_csv)
+        self.assertIn("in_domain", exported_csv)
+        self.assertNotIn("NovelMol", exported_csv)
+
+        # Filter to novel_only
+        self.page.locator("#pred-filter-applicability").select_option("novel_only")
+        expect(self.page.locator("#pred-result-tbody tr")).to_have_count(1)
+        expect(self.page.locator("#pred-result-tbody")).to_contain_text("NovelMol")
+
+        # Legacy model without applicability metadata resets filter safely to all and renders unknown badge
+        legacy_payload = {
+            "ok": True,
+            "engine": "windows",
+            "elapsed_sec": 0.08,
+            "output_csv_name": "pred_legacy.csv",
+            "rows": [
+                {"index": 0, "name": "LegacyA", "smiles": "CCO", "prediction": 0.5},
+                {"index": 1, "name": "LegacyB", "smiles": "CCC", "prediction": 0.9},
+            ],
+        }
+        self.page.route(
+            "**/api/predict",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-legacy"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-pred-legacy",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-legacy", "status": "done", "result": legacy_payload, "logs": []}),
+        )
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-filter-applicability")).to_have_value("all")
+        expect(self.page.locator("#pred-result-tbody tr")).to_have_count(2)
+        expect(self.page.locator('#pred-result-tbody [data-applicability="unknown"]')).to_have_count(2)
+
+    def test_studio_handoff_across_result_bars_preserves_inputs_and_enforces_limits(self):
+        # Intercept studio.html inside the iframe with a lightweight handshake stub that records studio-start
+        stub_studio_html = """<!doctype html><html><body><script>
+            window.addEventListener("message", (event) => {
+                if (event.data && event.data.kind === "studio-start") {
+                    parent.__studioStartPayloads = parent.__studioStartPayloads || [];
+                    parent.__studioStartPayloads.push(event.data);
+                }
+            });
+            parent.postMessage({ kind: "studio-ready" }, location.origin);
+        </script></body></html>"""
+        self.page.route(
+            "**/static/studio.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=stub_studio_html),
+        )
+
+        # Seed distinct sentinel text in raw input textareas to verify Studio handoff never overwrites them
+        self.page.evaluate(
+            """() => {
+                document.getElementById('encode-smiles-input').value = 'SentEnc,CCO';
+                document.getElementById('pred-smiles-input').value = 'SentPred,CCC';
+                document.getElementById('scaffold-smiles-input').value = 'SentScaf,CCCC';
+            }"""
+        )
+
+        # 1. Predict result bar -> Studio (plus 0-selected and >200-selected guardrails)
+        self.page.locator("#tab-btn-train").click()
+        many_rows = [
+            {"index": i, "name": f"Mol_{i + 1}", "smiles": "c1ccccc1", "prediction": float(i), "applicability": "in_domain", "novel_scaffold": False}
+            for i in range(205)
+        ]
+        self.page.route(
+            "**/api/predict",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-205"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-pred-205",
+            lambda route: route.fulfill(
+                status=200,
+                json={"job_id": "job-pred-205", "status": "done", "result": {"ok": True, "engine": "windows", "elapsed_sec": 0.1, "output_csv_name": "pred_205.csv", "rows": many_rows}, "logs": []},
+            ),
+        )
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        # >200 selected shows error toast and does NOT open studio-shell
+        self.page.locator("#btn-pred-to-studio").click()
+        expect(self.page.locator("#global-toast")).to_contain_text("200")
+        self.assertFalse(self.page.evaluate("() => document.getElementById('studio-shell').open"))
+
+        # 0 selected shows error toast and does NOT open studio-shell
+        self.page.locator("#btn-pred-clear").click()
+        self.page.locator("#btn-pred-to-studio").click()
+        expect(self.page.locator("#global-toast")).to_contain_text("Select at least 1 molecule")
+        self.assertFalse(self.page.evaluate("() => document.getElementById('studio-shell').open"))
+
+        # Select 2 molecules -> opens studio-shell with returnTarget='pred' and preserves textareas
+        self.page.locator("#pred-result-tbody .pred-row-check").nth(0).check()
+        self.page.locator("#pred-result-tbody .pred-row-check").nth(1).check()
+        self.page.locator("#btn-pred-to-studio").click()
+        self.page.wait_for_function("() => (window.__studioStartPayloads || []).length === 1")
+        payload_pred = self.page.evaluate("() => window.__studioStartPayloads[0]")
+        self.assertEqual(payload_pred["target"], "pred")
+        self.assertEqual([m["name"] for m in payload_pred["molecules"]], ["Mol_1", "Mol_2"])
+        self.page.evaluate("() => document.getElementById('studio-shell').close()")
+
+        # 2. Encode result bar -> Studio
+        self.page.locator("#tab-btn-encode").click()
+        self.page.route(
+            "**/api/encode",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-enc-studio"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-enc-studio",
+            lambda route: route.fulfill(
+                status=200,
+                json={
+                    "job_id": "job-enc-studio",
+                    "status": "done",
+                    "result": {
+                        "ok": True,
+                        "engine": "windows",
+                        "conformer_backend": "rdkit",
+                        "valid_count": 2,
+                        "total_count": 2,
+                        "dim": 4,
+                        "elapsed_sec": 0.1,
+                        "peak_vram_mib": 0,
+                        "output_npy_name": "enc_studio.npy",
+                        "output_csv_name": "enc_studio.csv",
+                        "rows": [
+                            {"index": 0, "name": "EncA", "smiles": "c1ccccc1", "ok": True, "norm": 1.0, "preview": [0.1, 0.2, 0.3, 0.4]},
+                            {"index": 1, "name": "EncB", "smiles": "CCO", "ok": True, "norm": 1.0, "preview": [0.1, 0.2, 0.3, 0.4]},
+                        ],
+                    },
+                    "logs": [],
+                },
+            ),
+        )
+        self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        self.page.locator("#btn-encode-to-studio").click()
+        self.page.wait_for_function("() => (window.__studioStartPayloads || []).length === 2")
+        payload_enc = self.page.evaluate("() => window.__studioStartPayloads[1]")
+        self.assertEqual(payload_enc["target"], "encode")
+        self.assertEqual([m["name"] for m in payload_enc["molecules"]], ["EncA", "EncB"])
+        self.page.evaluate("() => document.getElementById('studio-shell').close()")
+
+        # 3. Scaffold result bar -> Studio
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.route(
+            "**/api/scaffold",
+            lambda route: route.fulfill(
+                status=200,
+                json={
+                    "ok": True,
+                    "n_total": 2,
+                    "n_scaffolds": 2,
+                    "n_splits": 2,
+                    "leakage_count": 0,
+                    "split_counts": {"Train": 1, "Test": 1},
+                    "output_csv_name": "scaf_studio.csv",
+                    "rows": [
+                        {"index": 0, "name": "ScafA", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "split": "Train"},
+                        {"index": 1, "name": "ScafB", "smiles": "c1ccncc1", "scaffold": "c1ccncc1", "split": "Test"},
+                    ],
+                },
+            ),
+        )
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        self.page.locator("#btn-scaffold-to-studio").click()
+        self.page.wait_for_function("() => (window.__studioStartPayloads || []).length === 3")
+        payload_scaf = self.page.evaluate("() => window.__studioStartPayloads[2]")
+        self.assertEqual(payload_scaf["target"], "scaffold")
+        self.assertEqual([m["name"] for m in payload_scaf["molecules"]], ["ScafA", "ScafB"])
+        self.page.evaluate("() => document.getElementById('studio-shell').close()")
+
+        # Verify none of the raw input textareas were modified
+        self.assertEqual(self.page.locator("#encode-smiles-input").input_value(), "SentEnc,CCO")
+        self.assertEqual(self.page.locator("#pred-smiles-input").input_value(), "SentPred,CCC")
+        self.assertEqual(self.page.locator("#scaffold-smiles-input").input_value(), "SentScaf,CCCC")
 
 
 if __name__ == "__main__":

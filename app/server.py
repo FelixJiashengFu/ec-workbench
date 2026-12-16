@@ -49,6 +49,7 @@ from .advisor import (
     assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
+    compute_scaffold_split_diagnostics,
     infer_csv_target_profiles,
     infer_target_profile,
 )
@@ -836,7 +837,6 @@ def list_saved_models() -> list[dict[str, Any]]:
                 "mw_max": meta.get("mw_max"),
                 "atom_count_max": meta.get("atom_count_max"),
                 "generic_scaffold_count": meta.get("generic_scaffold_count"),
-                "training_scaffolds": meta.get("training_scaffolds"),
                 "created_at": meta.get(
                     "created_at",
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
@@ -1461,6 +1461,7 @@ class ScaffoldRequest(BaseModel):
     split_mode: str = "kfold"
     n_splits: int = Field(default=5, ge=2, le=20)
     test_size: float = Field(default=0.2, gt=0.05, lt=0.95)
+    seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
 
 
 class SearchRequest(BaseModel):
@@ -2666,6 +2667,7 @@ def start_predict(req: PredictRequest):
     meta_path = model_path.with_suffix(".meta.json")
     engine = "windows"
     task_type: str | None = None
+    domain_meta: dict[str, Any] | None = None
     if meta_path.exists():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -2673,6 +2675,14 @@ def start_predict(req: PredictRequest):
             raw_task = meta.get("task_type")
             if raw_task in ("regression", "classification"):
                 task_type = raw_task
+            if isinstance(meta, dict):
+                dm = {
+                    k: meta[k]
+                    for k in ("training_scaffolds", "mw_min", "mw_max")
+                    if k in meta and meta[k] is not None
+                }
+                if dm:
+                    domain_meta = dm
         except Exception:
             engine = "windows"
 
@@ -2736,6 +2746,8 @@ def start_predict(req: PredictRequest):
                         wsl_payload["targets"] = req.targets
                         wsl_payload["target_col"] = target_col
                         wsl_payload["task_type"] = task_type
+                    if domain_meta is not None:
+                        wsl_payload["model_meta"] = domain_meta
                     if library_stem and library_paths is not None:
                         wsl_payload["library"] = library_stem
                         wsl_payload["library_npy"] = to_wsl_path(library_paths[0])
@@ -2800,6 +2812,7 @@ def start_predict(req: PredictRequest):
                         targets=req.targets,
                         target_col=target_col,
                         task_type=task_type,
+                        model_meta=domain_meta,
                     )
 
                     res = {
@@ -2962,7 +2975,8 @@ def split_scaffolds(req: ScaffoldRequest):
     else:
         if n_unique < 2:
             raise HTTPException(status_code=400, detail="独特骨架数少于 2，无法划分训练/测试集")
-        splitter = GroupShuffleSplit(n_splits=1, test_size=req.test_size, random_state=42)
+        split_seed = 42 if req.seed is None else req.seed
+        splitter = GroupShuffleSplit(n_splits=1, test_size=req.test_size, random_state=split_seed)
         try:
             train_idx, test_idx = next(splitter.split(req.smiles, groups=groups))
         except ValueError as exc:
@@ -3030,6 +3044,11 @@ def split_scaffolds(req: ScaffoldRequest):
     }
     if has_targets:
         res["target_col"] = target_col_name
+        diagnostics = compute_scaffold_split_diagnostics(assignments, req.targets, column=target_col_name)
+        res["target_profile"] = diagnostics["target_profile"]
+        res["split_stats"] = diagnostics["split_stats"]
+        res["warnings"] = diagnostics["warnings"]
+    split_seed = 42 if req.seed is None else req.seed
     record_history(
         job_id,
         "scaffold",
@@ -3040,6 +3059,7 @@ def split_scaffolds(req: ScaffoldRequest):
             "骨架类型": req.scaffold_type,
             "划分方式": req.split_mode,
             "参数": req.n_splits if req.split_mode == "kfold" else req.test_size,
+            **({"随机种子": split_seed} if req.split_mode != "kfold" else {}),
         },
         result={
             "total": len(req.smiles),
@@ -3055,6 +3075,7 @@ def split_scaffolds(req: ScaffoldRequest):
             "split_mode": req.split_mode,
             "n_splits": req.n_splits,
             "test_size": req.test_size,
+            **({"seed": split_seed} if req.split_mode != "kfold" else {}),
             "source_csv": out_csv.name,
         },
         started_at=started,

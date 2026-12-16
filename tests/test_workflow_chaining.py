@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 sys.path.insert(0, str(ROOT))
 
+from app.advisor import compute_scaffold_split_diagnostics  # noqa: E402
 from app.holdout import build_predict_outputs  # noqa: E402
 
 NEEDED_API = ("fastapi", "httpx", "rdkit", "numpy", "joblib", "sklearn")
@@ -122,6 +123,53 @@ class HoldoutHelperTests(unittest.TestCase):
         csv_rows = self._read_csv(out_csv)
         self.assertEqual(csv_rows[0], ["name", "smiles", "prediction", "actual", "residual"])
         self.assertEqual(csv_rows[3][3:], ["0", "1"])
+
+    def test_unlabeled_and_holdout_outputs_include_applicability_when_domain_meta_exists(self):
+        out_csv = self.tmp / "unlabeled_app.csv"
+        flags = [
+            {"applicability": "in_domain", "novel_scaffold": False},
+            {"applicability": "novel_scaffold", "novel_scaffold": True},
+            {"applicability": "mw_out_of_range", "novel_scaffold": False},
+        ]
+        res = build_predict_outputs(
+            ["MolA", "MolB", "MolC"],
+            ["c1ccccc1", "c1ccncc1", "CCCCCCCCCCCCCCCCCCCC"],
+            [1.2, 2.3, 3.4],
+            out_csv,
+            applicability=flags,
+        )
+        self.assertEqual([r["applicability"] for r in res["rows"]], ["in_domain", "novel_scaffold", "mw_out_of_range"])
+        self.assertEqual([r["novel_scaffold"] for r in res["rows"]], [False, True, False])
+        csv_rows = self._read_csv(out_csv)
+        self.assertEqual(csv_rows[0], ["name", "smiles", "prediction", "applicability"])
+        self.assertEqual(csv_rows[1][3], "in_domain")
+        self.assertEqual(csv_rows[2][3], "novel_scaffold")
+        self.assertEqual(csv_rows[3][3], "mw_out_of_range")
+
+        holdout_csv = self.tmp / "holdout_app.csv"
+        with mock.patch(
+            "app.holdout.evaluate_predict_applicability",
+            return_value=[
+                {"applicability": "in_domain", "novel_scaffold": False},
+                {"applicability": "novel_scaffold", "novel_scaffold": True},
+            ],
+        ):
+            hres = build_predict_outputs(
+                ["M1", "M2"],
+                ["c1ccccc1", "c1ccncc1"],
+                [1.5, 2.5],
+                holdout_csv,
+                targets=[1.0, 2.0],
+                target_col="logS",
+                task_type="regression",
+                model_meta={"training_scaffolds": ["c1ccccc1"], "mw_min": 50.0, "mw_max": 400.0},
+            )
+        self.assertEqual([r["applicability"] for r in hres["rows"]], ["in_domain", "novel_scaffold"])
+        self.assertEqual([r["novel_scaffold"] for r in hres["rows"]], [False, True])
+        h_csv_rows = self._read_csv(holdout_csv)
+        self.assertEqual(h_csv_rows[0], ["name", "smiles", "prediction", "actual", "residual", "applicability"])
+        self.assertEqual(h_csv_rows[1][5], "in_domain")
+        self.assertEqual(h_csv_rows[2][5], "novel_scaffold")
 
 
 class _StubRegressor:
@@ -410,6 +458,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.encode_payloads = []
         self.cluster_payloads = []
         self.train_payloads = []
+        self.scaffold_payloads = []
         self.cancelled_jobs = []
         self.encode_job_status = "done"
         self.cluster_job_status = "done"
@@ -481,29 +530,40 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
             })
         if path == "/api/scaffold":
             body = route.request.post_data_json
+            self.scaffold_payloads.append(body)
             splits = ["Train", "Train", "Test", "Test"]
             rows = []
+            assignments = []
             for i, smi in enumerate(body["smiles"]):
+                sp = splits[i % len(splits)]
+                assignments.append(sp)
                 r = {
                     "index": i,
                     "name": body["names"][i],
                     "smiles": smi,
                     "scaffold": "c1ccccc1" if "c1" in smi else "(Acyclic)",
-                    "split": splits[i % len(splits)],
+                    "split": sp,
                 }
                 if body.get("targets") is not None:
                     r["target"] = body["targets"][i]
                 rows.append(r)
-            return route.fulfill(json={
+            payload = {
                 "total_molecules": len(rows),
                 "unique_scaffolds": 2,
                 "max_cluster_count": 2,
                 "max_cluster_pct": 50.0,
                 "output_csv_name": "scaf_out.csv",
                 "top_scaffolds": [{"scaffold": "c1ccccc1", "label": "c1ccccc1", "count": 2, "svg": None}],
-                "target_col": body.get("target_col"),
                 "rows": rows,
-            })
+            }
+            if body.get("targets") is not None:
+                tcol = body.get("target_col") or "target"
+                payload["target_col"] = tcol
+                diag = compute_scaffold_split_diagnostics(assignments, body["targets"], column=tcol)
+                payload["target_profile"] = diag["target_profile"]
+                payload["split_stats"] = diag["split_stats"]
+                payload["warnings"] = diag["warnings"]
+            return route.fulfill(json=payload)
         if path == "/api/predict":
             body = route.request.post_data_json
             self.predict_payloads.append(body)
@@ -773,7 +833,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         exclude = self.page.locator("#btn-exclude-pred-ineligible")
         exclude.click()
         expect(badge).to_have_text("Holdout labels: logS (1)")
-        self.page.locator("#global-toast .toast-action-btn").click()
+        self.page.locator("#btn-undo-predict-clean").click()
         expect(badge).to_have_text("Holdout labels: logS (2)")
         exclude.click()
         expect(badge).to_have_text("Holdout labels: logS (1)")
@@ -923,7 +983,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.route("**/api/history**", history_handler)
         self.page.locator("#tab-btn-history").click()
         expect(self.page.locator('#history-list .history-item[data-id="pred_big_hist"]')).to_be_visible()
-        self.page.click('.history-item[data-id="pred_big_hist"] > summary')
+        self.page.click('.history-item[data-id="pred_big_hist"] summary')
         self.page.click('[data-replay-load="pred_big_hist"]')
 
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
@@ -1016,7 +1076,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
         self.assertEqual(self.cluster_payloads, [])
 
-    def test_busy_cluster_slot_aborts_encode_to_cluster_chain(self):
+    def test_busy_cluster_slot_pauses_encode_to_cluster_chain_and_allows_retry(self):
         self.hold_cluster_running = True
         self.page.locator("#tab-btn-cluster").click()
         expect(self.page.locator("#cluster-library")).to_have_value("demo_lib")
@@ -1030,7 +1090,12 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
 
         self.page.locator("#btn-pred-to-cluster").click()
         expect(self.page.locator("#encode-results")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("busy")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+        expect(self.page.locator("#btn-cancel-chain")).to_be_hidden()
         expect(self.page.locator("#global-toast")).to_contain_text("busy")
         self.assertEqual(len(self.encode_payloads), 1)
         self.assertEqual(len(self.cluster_payloads), 1)
@@ -1040,6 +1105,13 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-cluster").click()
         expect(self.page.locator("#cluster-results")).to_be_visible()
         self.assertEqual(len(self.cluster_payloads), 1)
+
+        # Once slot clears, Retry Step runs the chained Cluster job with the encoded library
+        self.page.locator("#btn-retry-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        self.assertEqual(len(self.cluster_payloads), 2)
+        self.assertEqual(self.cluster_payloads[-1]["library"], "predict_cluster_20261212")
 
     def test_cancel_chain_during_in_flight_submission_cancels_returned_job(self):
         gate = {"release": False}
@@ -1244,6 +1316,351 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
         self.assertEqual(self.cluster_payloads, [])
+
+    def test_scaffold_diagnostics_seed_and_train_holdout_guards(self):
+        # 1. Unlabeled split omits diagnostics card and seed input appears only in shuffle mode
+        self.page.locator("#tab-btn-scaffold").click()
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_hidden()
+        self.page.locator("#scaf-mode").select_option("shuffle")
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_visible()
+        self.page.locator("#scaf-seed").fill("123")
+        self.page.locator("#scaffold-smiles-input").fill("M1,c1ccccc1\nM2,c1ccccc1C\nM3,CCO\nM4,CCCO")
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaffold-diagnostics-card")).to_be_hidden()
+        self.assertEqual(self.scaffold_payloads[-1]["seed"], 123)
+
+        # 2. Single-class Train split renders diagnostics + warning banner + split filter badge and blocks Train+Holdout
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 4,
+            "rows": [
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "active": "1"},
+                {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "active": "1"},
+                {"name": "Ethanol", "smiles": "CCO", "active": "0"},
+                {"name": "Propanol", "smiles": "CCCO", "active": "1"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "collapsed_train.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-diagnostics-card")).to_be_visible()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_be_visible()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("Train")
+        expect(self.page.locator("#scaffold-split-filter option[value='Train']")).to_contain_text("Single class")
+
+        chain_btn = self.page.locator("#btn-scaffold-train-holdout")
+        expect(chain_btn).to_have_attribute("aria-disabled", "true")
+        expect(chain_btn).to_have_attribute("aria-describedby", "scaffold-train-holdout-hint")
+        expect(self.page.locator("#scaffold-train-holdout-hint")).to_contain_text("one class")
+
+        chain_btn.click(force=True)
+        self.assertEqual(len(self.train_payloads), 0)
+        expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
+
+        # 3. Balanced Train + missing-class Test requires confirmation before launching
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 4,
+            "rows": [
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "active": "1"},
+                {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "active": "0"},
+                {"name": "Ethanol", "smiles": "CCO", "active": "0"},
+                {"name": "Propanol", "smiles": "CCCO", "active": "0"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "missing_test.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-diagnostics-card")).to_be_visible()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("Holdout split 'Test'")
+        self.assertIsNone(chain_btn.get_attribute("aria-disabled"))
+
+        dialogs = []
+        self.page.once("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
+        chain_btn.click()
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("Test", dialogs[0])
+        self.assertEqual(len(self.train_payloads), 0)
+
+        self.page.once("dialog", lambda d: (dialogs.append(d.message), d.accept()))
+        chain_btn.click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.assertEqual(len(self.train_payloads), 1)
+        self.assertEqual(len(self.predict_payloads), 1)
+
+        # 4. Regression split renders summary stats, mean shift warning, and supports zh/en toggle
+        self.page.locator("#tab-btn-scaffold").click()
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "logS"],
+            "smiles_col": "smiles",
+            "target_candidates": ["logS"],
+            "row_count": 4,
+            "rows": [
+                {"name": "A", "smiles": "c1ccccc1", "logS": "1.0"},
+                {"name": "B", "smiles": "c1ccccc1C", "logS": "2.0"},
+                {"name": "C", "smiles": "CCO", "logS": "10.0"},
+                {"name": "D", "smiles": "CCCO", "logS": "12.0"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "reg_shift.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-diagnostics-card")).to_be_visible()
+        expect(self.page.locator("#scaffold-diag-badge")).to_contain_text("Regression")
+        expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("Mean Shift")
+        expect(self.page.locator("#scaffold-split-stats-tbody")).to_contain_text("11 ± 1")
+
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#scaffold-diag-badge")).to_contain_text("回归")
+        expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("均值偏移")
+
+    def test_reload_during_active_encode_to_cluster_chain_restores_and_completes(self):
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#encode-status-badge")).to_have_text("Running")
+        self.page.wait_for_timeout(150)
+
+        # Reload while encode job is still running
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Cluster")
+
+        # Complete step 1 -> step 2 (Cluster) should launch automatically
+        self.hold_encode_running = False
+        expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(len(self.cluster_payloads), 1)
+        self.assertEqual(self.cluster_payloads[0]["library"], "predict_cluster_20261212")
+
+    def test_reload_after_train_completed_advances_to_holdout_predict_with_targets(self):
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.hold_train_running = True
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#train-status-badge")).to_have_text("Training")
+        self.page.wait_for_timeout(150)
+
+        # Step 1 finishes on the server before the reloaded page initializes
+        self.hold_train_running = False
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+        self.assertEqual(len(self.predict_payloads), 1)
+        self.assertEqual(self.predict_payloads[0]["model_name"], self.train_payloads[0]["model_name"])
+        self.assertEqual(self.predict_payloads[0]["smiles"], ["CCO", "CCCO"])
+        self.assertEqual(self.predict_payloads[0]["target_col"], "logS")
+        self.assertEqual(self.predict_payloads[0]["targets"], ["0.10", "-0.30"])
+
+    def test_train_chain_syncs_selected_library_and_clears_when_zao_unchecked(self):
+        # Load libraries on Train tab and select demo_lib with ZAO enabled
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-select option[value='demo_lib']")).to_be_attached()
+        self.page.locator("#tr-use-zao").check()
+        self.page.locator("#tr-library-select").select_option("demo_lib")
+        self.page.locator("#pred-library-select").select_option("")
+
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#pred-library-select")).to_have_value("demo_lib")
+        self.assertEqual(self.train_payloads[-1]["library"], "demo_lib")
+        self.assertEqual(self.predict_payloads[-1]["library"], "demo_lib")
+
+        # Now uncheck ZAO on Train (pred-library-select still holds demo_lib) -> Holdout Predict must clear it
+        self.page.locator("#tr-use-zao").uncheck()
+        self.page.locator("#tab-btn-scaffold").click()
+        self.hold_train_running = True
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#train-status-badge")).to_have_text("Training")
+        self.hold_train_running = False
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#pred-library-select")).to_have_value("")
+        self.assertEqual(len(self.train_payloads), 2)
+        self.assertEqual(len(self.predict_payloads), 2)
+        self.assertIsNone(self.train_payloads[-1]["library"])
+        self.assertIsNone(self.predict_payloads[-1]["library"])
+
+    def test_scaffold_train_chain_awaits_preflight_applies_recommended_cv_and_pauses_on_block(self):
+        preflight_mode = {"mode": "cv3"}
+
+        def custom_preflight(route):
+            body = route.request.post_data_json
+            count = len(body["smiles"])
+            if preflight_mode["mode"] == "cv3":
+                self.page.wait_for_timeout(120)
+                return route.fulfill(json={
+                    "evaluated_rows": count,
+                    "eligible_count": count,
+                    "ineligible_count": 0,
+                    "ineligible_indices": [],
+                    "cv_feasible": True,
+                    "recommended_cv": 3,
+                    "generic_scaffolds": 3,
+                })
+            if preflight_mode["mode"] == "blocked":
+                return route.fulfill(json={
+                    "evaluated_rows": count,
+                    "eligible_count": count,
+                    "ineligible_count": 0,
+                    "ineligible_indices": [],
+                    "cv_feasible": False,
+                    "recommended_cv": 0,
+                    "generic_scaffolds": 1,
+                })
+            return route.fulfill(json={
+                "evaluated_rows": count,
+                "eligible_count": count,
+                "ineligible_count": 0,
+                "ineligible_indices": [],
+            })
+
+        self.page.route("**/api/preflight", custom_preflight)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        # Clean tr-cv -> awaits preflight and submits recommended_cv=3
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(self.train_payloads[-1]["cv"], 3)
+
+        # Manual override of tr-cv (dirty) -> must be preserved instead of overwritten by recommended_cv=3
+        self.page.locator("#tr-cv").fill("4")
+        self.page.locator("#tr-cv").dispatch_event("change")
+        self.page.locator("#tab-btn-scaffold").click()
+        self.hold_train_running = True
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#train-status-badge")).to_have_text("Training")
+        self.hold_train_running = False
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(len(self.train_payloads), 2)
+        self.assertEqual(self.train_payloads[-1]["cv"], 4)
+
+        # Blocking preflight (cv_feasible: False) -> pauses chain without submitting Train
+        preflight_mode["mode"] = "blocked"
+        prev_train_count = len(self.train_payloads)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+        self.assertEqual(len(self.train_payloads), prev_train_count)
+
+        # Dismiss clears paused chain
+        self.page.locator("#btn-dismiss-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+    def test_step2_predict_submission_error_pauses_preserves_holdout_across_reload_and_retries(self):
+        fail_predict = {"active": True}
+
+        def flaky_predict(route):
+            if fail_predict["active"]:
+                return route.fulfill(status=500, json={"detail": "Temporary GPU OOM"})
+            body = route.request.post_data_json
+            self.predict_payloads.append(body)
+            return route.fulfill(json={"job_id": "pred_job"})
+
+        self.page.route("**/api/predict", flaky_predict)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Temporary GPU OOM")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        self.assertEqual(len(self.predict_payloads), 0)
+        self.page.wait_for_timeout(150)
+
+        # Reload page while paused -> paused banner and holdout payload must persist
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Temporary GPU OOM")
+
+        # Clear error and click Retry Step -> Holdout Predict succeeds with intact targets
+        fail_predict["active"] = False
+        self.page.locator("#btn-retry-chain").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertEqual(len(self.predict_payloads), 1)
+        self.assertEqual(self.predict_payloads[0]["smiles"], ["CCO", "CCCO"])
+        self.assertEqual(self.predict_payloads[0]["target_col"], "logS")
+        self.assertEqual(self.predict_payloads[0]["targets"], ["0.10", "-0.30"])
+
+    def test_reload_with_missing_active_job_pauses_chain_and_dismiss_clears_snapshot(self):
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#encode-status-badge")).to_have_text("Running")
+        self.page.wait_for_timeout(150)
+
+        # Simulate server losing the job (404) before reload
+        self.page.route("**/api/jobs/enc_job", lambda route: route.fulfill(status=404, json={"detail": "Job not found"}))
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+
+        # Dismiss clears persisted chain snapshot so a subsequent reload stays clean
+        self.page.locator("#btn-dismiss-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.page.wait_for_timeout(150)
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
 
 
 if __name__ == "__main__":

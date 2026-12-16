@@ -66,6 +66,11 @@ class _ConformerData:
     count: int = 4
 
 
+@dataclass(frozen=True)
+class _PreflightData(_BatchData):
+    basis: str = "6-31g*"
+
+
 def _read_exact(stream: Any, size: int) -> bytes | None:
     if size == 0:
         return b""
@@ -190,6 +195,17 @@ def _parse_conformers(data: bytes) -> _ConformerData:
     if type(count) is not int or not 1 <= count <= 8:
         raise InputError("Conformer count must be an integer between 1 and 8.")
     return _ConformerData(smiles=smiles, count=count)
+
+
+def _parse_preflight(data: bytes) -> _PreflightData:
+    from app import quantum
+
+    obj = _load_json_object(data)
+    molecules = _parse_molecules(obj.get("molecules"))
+    basis = obj.get("basis", "6-31g*")
+    if not isinstance(basis, str) or basis not in quantum.BASES:
+        raise InputError("Unsupported basis for preflight.")
+    return _PreflightData(molecules=molecules, basis=basis)
 
 
 def _check_mol(mol: Any) -> Any:
@@ -406,6 +422,91 @@ def _conformers(request: Any) -> dict:
     }
 
 
+def _preflight(request: Any) -> dict:
+    from rdkit import Chem
+    from app import quantum
+
+    basis = getattr(request, "basis", "6-31g*")
+    if basis not in quantum.BASES:
+        raise InputError("Unsupported basis for preflight.")
+    rows = []
+    for index, item in enumerate(request.molecules):
+        row: dict[str, Any] = {
+            "index": index,
+            "name": item.name.strip() or f"Mol_{index + 1}",
+            "smiles": item.smiles,
+            "canonical": "",
+            "eligible": False,
+            "atoms": 0,
+            "electrons": 0,
+            "charge": 0,
+            "radical_electrons": 0,
+            "unspecified_stereo": 0,
+            "unsupported_elements": [],
+            "ao_count": None,
+            "ao_by_basis": {},
+            "reasons": [],
+            "error": None,
+        }
+        try:
+            source = _parse(item.smiles)
+            row["canonical"] = Chem.MolToSmiles(source, isomericSmiles=True)
+            reasons: list[str] = []
+            if len(Chem.GetMolFrags(source)) != 1:
+                reasons.append("disconnected")
+            mol = Chem.AddHs(source)
+            atoms = mol.GetNumAtoms()
+            charge = int(Chem.GetFormalCharge(mol))
+            radicals = int(sum(a.GetNumRadicalElectrons() for a in mol.GetAtoms()))
+            stereo = int(_unspecified(source))
+            atomic_nums = [int(a.GetAtomicNum()) for a in mol.GetAtoms()]
+            electrons = sum(atomic_nums) - charge
+            unsupported = sorted({a.GetSymbol() for a in mol.GetAtoms() if not 1 <= a.GetAtomicNum() <= len(quantum.ELEMENTS)})
+            ao_by_basis = {b: quantum.estimate_ao_count(atomic_nums, b) for b in quantum.BASES}
+            ao_count = ao_by_basis.get(basis)
+
+            if stereo > 0:
+                reasons.append("unspecified_stereo")
+            if charge != 0:
+                reasons.append("non_neutral")
+            if radicals > 0:
+                reasons.append("radical")
+            if unsupported:
+                reasons.append("unsupported_element")
+            if atoms > quantum.MAX_ATOMS:
+                reasons.append("atom_limit")
+            if electrons < 1 or electrons > quantum.MAX_ELECTRONS:
+                reasons.append("electron_limit")
+            elif electrons % 2 != 0:
+                reasons.append("odd_electrons")
+            if ao_count is not None:
+                if ao_count > quantum.MAX_AO:
+                    reasons.append("ao_limit")
+                elif electrons > 0 and electrons % 2 == 0 and electrons // 2 >= ao_count:
+                    reasons.append("no_virtual_orbitals")
+
+            row.update(
+                eligible=not reasons,
+                atoms=atoms,
+                electrons=electrons,
+                charge=charge,
+                radical_electrons=radicals,
+                unspecified_stereo=stereo,
+                unsupported_elements=unsupported,
+                ao_count=ao_count,
+                ao_by_basis=ao_by_basis,
+                reasons=reasons,
+            )
+        except InputError as exc:
+            row["reasons"] = ["invalid_smiles"]
+            row["error"] = str(exc)
+        except (ValueError, RuntimeError, OverflowError):
+            row["reasons"] = ["invalid_smiles"]
+            row["error"] = "RDKit could not process this molecule."
+        rows.append(row)
+    return {"basis": basis, "rows": rows}
+
+
 def _export(request: Any) -> str:
     from rdkit import Chem
     from rdkit.Chem import rdDepictor
@@ -517,6 +618,8 @@ def _worker(operation: str, data: bytes) -> bytes:
         result = _match(_parse_analysis(data))
     elif operation == "conformers":
         result = _conformers(_parse_conformers(data))
+    elif operation == "preflight":
+        result = _preflight(_parse_preflight(data))
     elif operation == "export":
         return _export(_parse_batch(data)).encode("utf-8")
     elif operation in FORMATS:

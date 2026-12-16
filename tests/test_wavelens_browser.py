@@ -200,6 +200,382 @@ class WaveLensBrowserTests(BrowserCase):
         p.goto(self.base + "?lang=en")
         expect(p.locator("html")).to_have_attribute("data-theme", "dark")
 
+    def test_keyboard_focus_preserved_across_rebuilds_and_actions(self):
+        p = self.page
+
+        def active_info():
+            return p.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    return {
+                        tag: el?.tagName || "",
+                        id: el?.id || "",
+                        focusKey: el?.dataset?.focusKey || "",
+                        inEnergyList: Boolean(el && document.getElementById("energy-list")?.contains(el)),
+                        inLedger: Boolean(el && document.getElementById("ledger")?.contains(el)),
+                        inMeasurements: Boolean(el && document.getElementById("measurements")?.contains(el)),
+                        focusVisible: Boolean(el && el.matches(":focus-visible")),
+                    };
+                }"""
+            )
+
+        # 1. Orbital selection in #energy-list keeps focus on the activated orbital button.
+        orbital = p.locator('#energy-list button[aria-pressed="false"]').first
+        orbital_key = orbital.get_attribute("data-focus-key")
+        self.assertTrue(orbital_key and orbital_key.startswith("mo:"))
+        orbital.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        info = active_info()
+        self.assertTrue(info["inEnergyList"], info)
+        self.assertEqual(info["focusKey"], orbital_key)
+        self.assertTrue(info["focusVisible"], info)
+        expect(p.locator(f'#energy-list button[data-focus-key="{orbital_key}"]')).to_have_attribute(
+            "aria-pressed", "true"
+        )
+
+        # Toggling #all-levels keeps focus on #all-levels, and selecting an orbital in full list preserves focus.
+        all_levels = p.locator("#all-levels")
+        all_levels.focus()
+        p.keyboard.press("Enter")
+        self.assertEqual(active_info()["id"], "all-levels")
+        full_orbital = p.locator('#energy-list button[aria-pressed="false"]').first
+        full_key = full_orbital.get_attribute("data-focus-key")
+        full_orbital.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        info = active_info()
+        self.assertTrue(info["inEnergyList"], info)
+        self.assertEqual(info["focusKey"], full_key)
+        self.assertTrue(info["focusVisible"], info)
+
+        # 2. Switching systems in #ledger keeps focus on the activated system row button.
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Water").click()
+        self.ready()
+        row_btn = p.locator("#ledger button").filter(has_text="1,3-Butadiene").first
+        row_key = row_btn.get_attribute("data-focus-key")
+        self.assertTrue(row_key and row_key.startswith("row:"))
+        row_btn.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        info = active_info()
+        self.assertTrue(info["inLedger"], info)
+        self.assertEqual(info["focusKey"], row_key)
+        self.assertTrue(info["focusVisible"], info)
+
+        # 3. Removing the second-to-last dataset with #remove moves focus to #system instead of BODY.
+        remove_btn = p.locator("#remove")
+        expect(remove_btn).to_be_enabled()
+        remove_btn.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        expect(remove_btn).to_be_disabled()
+        info = active_info()
+        self.assertEqual(info["id"], "system", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # 4. #measurements atom selects and Clear button preserve focus inside #measurements.
+        p.locator("#measure").click()
+        sel0 = p.locator('#measurements select[data-focus-key="pick:0"]')
+        sel0.focus()
+        sel0.select_option("0")
+        info = active_info()
+        self.assertTrue(info["inMeasurements"], info)
+        self.assertEqual(info["focusKey"], "pick:0")
+
+        sel1 = p.locator('#measurements select[data-focus-key="pick:1"]')
+        sel1.focus()
+        sel1.select_option("1")
+        expect(p.locator("#measurements output")).to_contain_text("Å")
+        info = active_info()
+        self.assertTrue(info["inMeasurements"], info)
+        self.assertEqual(info["focusKey"], "pick:1")
+
+        clear_btn = p.locator('#measurements button[data-focus-key="clear"]')
+        clear_btn.focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#measurements output")).to_have_text("")
+        info = active_info()
+        self.assertTrue(info["inMeasurements"], info)
+        self.assertEqual(info["focusKey"], "clear")
+        self.assertTrue(info["focusVisible"], info)
+
+        # 5. Toolbar #snapshot and #export modal actions never drop focus to document.body.
+        snapshot_btn = p.locator("#snapshot")
+        snapshot_btn.focus()
+        with p.expect_download():
+            p.keyboard.press("Enter")
+        self.assertEqual(active_info()["id"], "snapshot")
+
+        export_btn = p.locator("#export")
+        export_btn.focus()
+        p.keyboard.press("Enter")
+        coords_btn = p.locator("#dialog-body button").filter(has_text="Coordinates")
+        coords_btn.focus()
+        with p.expect_download():
+            p.keyboard.press("Enter")
+        expect(p.locator("#dialog")).not_to_be_visible()
+        self.assertNotEqual(active_info()["tag"], "BODY")
+
+    def test_progress_cancel_debounce_lru_cache_and_inplace_viewer(self):
+        p = self.page
+        p.add_init_script(
+            """(() => {
+            window.__wlStats = {
+                renderPosts: 0,
+                cancelPosts: 0,
+                progressEvents: [],
+                removeAllModels: 0,
+                removeAllShapes: 0,
+                updateStyleCalls: 0,
+                setStyleCalls: 0,
+            };
+            const OrigWorker = window.Worker;
+            window.Worker = function(...args) {
+                const w = new OrigWorker(...args);
+                const origPost = w.postMessage.bind(w);
+                w.postMessage = (msg, ...rest) => {
+                    if (msg && msg.op === "render") window.__wlStats.renderPosts++;
+                    if (msg && msg.op === "cancel") window.__wlStats.cancelPosts++;
+                    return origPost(msg, ...rest);
+                };
+                w.addEventListener("message", (e) => {
+                    if (e.data && e.data.ratio != null) {
+                        window.__wlStats.progressEvents.push({ id: e.data.id, ratio: e.data.ratio });
+                    }
+                });
+                return w;
+            };
+        })()"""
+        )
+        p.goto(self.base + "?lang=en&theme=light")
+        expect(p.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        self.ready()
+
+        # Load Pyridine (11 atoms, 94 AOs) from Examples.
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Pyridine").click()
+        self.ready()
+        expect(p.locator("#system option:checked")).to_have_text("Pyridine")
+        before_reads = p.locator("#reads").text_content()
+        self.assertTrue(before_reads)
+
+        # 1. Start High · 128 evaluation on Density ρ and verify live progress bar, percentage, and Cancel button.
+        p.evaluate("() => { window.__wlStats.progressEvents = []; window.__wlStats.cancelPosts = 0; }")
+        p.locator("#field-a").select_option("rho")
+        self.ready()
+        before_rho_reads = p.locator("#reads").text_content()
+        p.evaluate("() => { window.__wlStats.progressEvents = []; window.__wlStats.cancelPosts = 0; }")
+        p.locator("#resolution").select_option("128")
+        expect(p.locator("#busy")).to_be_visible(timeout=10000)
+        expect(p.locator("#busy-progress")).to_be_visible()
+        expect(p.locator("#cancel-render")).to_be_visible()
+        # Wait for at least one progress event > 0% before clicking Cancel.
+        p.wait_for_function("() => window.__wlStats.progressEvents.some(e => e.ratio > 0)", timeout=15000)
+        busy_text = p.locator("#busy-text").text_content()
+        self.assertRegex(busy_text, r"\d+%")
+        progress_val = p.evaluate("() => document.getElementById('busy-progress').value")
+        self.assertGreater(progress_val, 0)
+        self.assertEqual(p.locator("#busy").evaluate("el => getComputedStyle(el).pointerEvents"), "auto")
+
+        # Click Cancel and verify prompt halt, previous valid frame/readings preserved, and controls re-enabled.
+        events_at_cancel = p.evaluate("() => window.__wlStats.progressEvents.length")
+        p.locator("#cancel-render").click()
+        expect(p.locator("#busy")).to_be_hidden(timeout=10000)
+        expect(p.locator("#stage-note")).to_be_hidden()
+        expect(p.locator("#export")).to_be_enabled()
+        expect(p.locator("#snapshot")).to_be_enabled()
+        self.assertEqual(p.locator("#reads").text_content(), before_rho_reads)
+        events_after_cancel = p.evaluate("() => window.__wlStats.progressEvents.length")
+        self.assertGreaterEqual(p.evaluate("() => window.__wlStats.cancelPosts"), 1)
+        # Worker halted within at most 1-2 slice batches after cancel.
+        self.assertLessEqual(events_after_cancel - events_at_cancel, 2)
+
+        # Reset resolution to 40 for fast LRU cache, debounce, and in-place viewer verification.
+        p.locator("#resolution").select_option("40")
+        self.ready()
+
+        # 2. Rapid #iso slider input (10 events) updates #iso-value every time but triggers at most 1 render after settle.
+        p.evaluate("() => { window.__wlStats.renderPosts = 0; }")
+        seen_values = p.evaluate(
+            """() => {
+            const slider = document.getElementById("iso");
+            const readout = document.getElementById("iso-value");
+            const vals = [];
+            for (let i = 0; i < 10; i++) {
+                slider.value = String(-2.4 + i * 0.08);
+                slider.dispatchEvent(new Event("input", { bubbles: true }));
+                vals.push(readout.value);
+            }
+            return vals;
+        }"""
+        )
+        self.assertEqual(len(set(seen_values)), 10)
+        p.wait_for_timeout(350)
+        self.ready()
+        self.assertEqual(p.evaluate("() => window.__wlStats.renderPosts"), 1)
+
+        # 3. Toggling among HOMO, LUMO, Density, and ESP on pyridine hits LRU cache with zero recomputation on revisit.
+        homo_val, lumo_val = p.evaluate(
+            """() => {
+            const opts = [...document.getElementById("field-a").options];
+            const homo = opts.find(o => o.textContent.includes("HOMO"))?.value;
+            const lumo = opts.find(o => o.textContent.includes("LUMO"))?.value;
+            return [homo, lumo];
+        }"""
+        )
+        self.assertIsNotNone(homo_val)
+        self.assertIsNotNone(lumo_val)
+        for key in (homo_val, lumo_val, "rho", "esp"):
+            p.locator("#field-a").select_option(key)
+            self.ready()
+        # Revisit all 4 fields: zero progress events should be emitted because all 4 are cached.
+        p.evaluate("() => { window.__wlStats.progressEvents = []; }")
+        for key in (homo_val, lumo_val, "rho", "esp", homo_val):
+            p.locator("#field-a").select_option(key)
+            self.ready()
+        self.assertEqual(p.evaluate("() => window.__wlStats.progressEvents.length"), 0)
+
+        # 4. In-place viewer updates: opacity, wireframe, style, and map-limit preserve camera & picks without teardown.
+        # Enable measurement and pick two atoms via the measurement dropdowns.
+        p.locator("#measure").click()
+        p.locator("#measurements select").nth(0).select_option("0")
+        p.locator("#measurements select").nth(1).select_option("1")
+        measure_before = p.locator("#measurements output").text_content()
+        self.assertIn("Å", measure_before)
+
+        # Rotate camera slightly via keyboard so it differs from default orientation.
+        p.locator("#canvas-a").press("ArrowRight")
+        p.locator("#canvas-a").press("ArrowUp")
+
+        # Wrap GLViewer prototype methods to verify removeAllModels/removeAllShapes are NOT called on display tweaks.
+        p.evaluate(
+            """async () => {
+            const lib = await import("./vendor/3dmol-3.0.0.js");
+            const proto = lib.GLViewer.prototype;
+            const origRmModels = proto.removeAllModels;
+            const origRmShapes = proto.removeAllShapes;
+            const origSetStyle = proto.setStyle;
+            proto.removeAllModels = function(...a) { window.__wlStats.removeAllModels++; return origRmModels.apply(this, a); };
+            proto.removeAllShapes = function(...a) { window.__wlStats.removeAllShapes++; return origRmShapes.apply(this, a); };
+            proto.setStyle = function(...a) { window.__wlStats.setStyleCalls++; return origSetStyle.apply(this, a); };
+            const sProto = lib.GLShape.prototype;
+            const origUpd = sProto.updateStyle;
+            sProto.updateStyle = function(...a) { window.__wlStats.updateStyleCalls++; return origUpd.apply(this, a); };
+        }"""
+        )
+        p.evaluate(
+            """() => {
+            window.__wlStats.removeAllModels = 0;
+            window.__wlStats.removeAllShapes = 0;
+            window.__wlStats.setStyleCalls = 0;
+            window.__wlStats.updateStyleCalls = 0;
+        }"""
+        )
+        p.locator("#opacity").evaluate("el => { el.value = '45'; el.dispatchEvent(new Event('input', { bubbles: true })); }")
+        p.locator("#wire").check()
+        p.locator("#style").select_option("stick")
+        p.locator("#style").select_option("atoms")
+        p.locator("#style").select_option("ball")
+        p.wait_for_timeout(120)
+        stats = p.evaluate("() => window.__wlStats")
+        self.assertEqual(stats["removeAllModels"], 0)
+        self.assertEqual(stats["removeAllShapes"], 0)
+        self.assertGreater(stats["setStyleCalls"], 0)
+        self.assertGreater(stats["updateStyleCalls"], 0)
+        self.assertEqual(p.locator("#measurements output").text_content(), measure_before)
+        self.assertEqual(p.locator("#opacity-value").text_content(), "45%")
+
+        # Verify map-limit recoloring in map mode also avoids model/shape teardown.
+        self.mode("map")
+        p.evaluate("() => { window.__wlStats.removeAllModels = 0; window.__wlStats.removeAllShapes = 0; window.__wlStats.updateStyleCalls = 0; }")
+        p.locator("#map-limit").fill("0.08")
+        p.wait_for_timeout(120)
+        map_stats = p.evaluate("() => window.__wlStats")
+        self.assertEqual(map_stats["removeAllModels"], 0)
+        self.assertEqual(map_stats["removeAllShapes"], 0)
+        self.assertGreater(map_stats["updateStyleCalls"], 0)
+        expect(p.locator("#legend")).to_contain_text("+0.08")
+
+    def test_slice_palette_and_manual_stage_contrast(self):
+        p = self.page
+        self.mode("slice")
+        sample_corner = """() => {
+            const c = document.getElementById("slice");
+            const ctx = c.getContext("2d");
+            return Array.from(ctx.getImageData(12, 12, 1, 1).data);
+        }"""
+        # Initial light theme uses paper stage and light neutral slice pixels.
+        expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        light_rgb = p.evaluate(sample_corner)
+        self.assertGreater(light_rgb[0], 220, light_rgb)
+        self.assertGreater(light_rgb[1], 220, light_rgb)
+        self.assertGreater(light_rgb[2], 220, light_rgb)
+        # Before manual toggle, switching theme updates stage and redraws slice to dark.
+        p.locator("#theme").click()
+        expect(p.locator("html")).to_have_attribute("data-theme", "dark")
+        expect(p.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        dark_rgb = p.evaluate(sample_corner)
+        self.assertLess(dark_rgb[0], 50, dark_rgb)
+        self.assertLess(dark_rgb[1], 65, dark_rgb)
+        self.assertLess(dark_rgb[2], 85, dark_rgb)
+        # Manual #background click in 3D mode flips stage to paper and persists across theme toggles.
+        self.mode("single")
+        p.locator("#background").click()
+        expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        expect(p.locator("#background")).to_have_attribute("aria-pressed", "true")
+        p.locator("#theme").click()
+        expect(p.locator("html")).to_have_attribute("data-theme", "light")
+        p.locator("#theme").click()
+        expect(p.locator("html")).to_have_attribute("data-theme", "dark")
+        expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        # Switching to 2D slice reflects the preserved paper stage.
+        self.mode("slice")
+        persisted_rgb = p.evaluate(sample_corner)
+        self.assertGreater(persisted_rgb[0], 220, persisted_rgb)
+
+    def test_advisor_limits_and_bulk_cleanup_controls(self):
+        p = self.page
+        # Load all 5 examples -> toolbar Clear inactive and per-row remove become active
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(p.locator("#total")).to_have_text("· 5", timeout=30000)
+        expect(p.locator("#clear-inactive")).to_be_visible()
+        expect(p.locator("#clear-inactive")).to_be_enabled()
+        # Remove one inactive row via the comparison table per-row button
+        p.locator("#ledger tbody tr:not(.active) .row-remove").first.click()
+        expect(p.locator("#total")).to_have_text("· 4")
+        # Clear all remaining inactive datasets in one click
+        p.locator("#clear-inactive").click()
+        expect(p.locator("#total")).to_have_text("· 1")
+        expect(p.locator("#clear-inactive")).to_be_hidden()
+
+        # Open single-point dialog (standalone browser mode) and verify live advisor checks
+        p.locator("#compute").click()
+        run = p.get_by_role("button", name="Run in browser")
+        # 1,3-Butadiene has 26 STO-3G AOs -> valid in browser RHF
+        expect(run).to_be_enabled()
+        expect(p.locator("#dialog-body")).to_contain_text("26 AO (sto-3g)")
+        # Multiplicity > 1 disables Browser RHF and recommends deck export
+        p.locator('#dialog select[aria-label="Multiplicity"]').select_option("3")
+        expect(run).to_be_disabled()
+        expect(p.locator("#calc-advisor")).to_contain_text("closed-shell singlet")
+        expect(p.locator("#calc-advisor")).to_contain_text("ORCA")
+        p.locator('#dialog select[aria-label="Multiplicity"]').select_option("1")
+        expect(run).to_be_enabled()
+        # Element above Ne (S) disables Browser RHF
+        p.locator("#dialog textarea").fill("3\nH2S\nS 0 0 0\nH 0 1 0\nH 1 0 0\n")
+        expect(run).to_be_disabled()
+        expect(p.locator("#calc-advisor")).to_contain_text("H–Ne")
+        # >36 STO-3G AOs (8 carbons = 40 AOs) disables Browser RHF
+        lines = ["8", "C8"] + [f"C {i * 1.5:.2f} 0 0" for i in range(8)]
+        p.locator("#dialog textarea").fill("\n".join(lines) + "\n")
+        expect(run).to_be_disabled()
+        expect(p.locator("#calc-advisor")).to_contain_text("40")
+        expect(p.locator("#calc-advisor")).to_contain_text("36")
+        p.locator("#dismiss").click()
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
@@ -240,12 +616,68 @@ class WaveLensStudioTests(BrowserCase):
                     "conformers": [conformer(1), conformer(0)],
                 }
             )
+        if path == "/api/studio/preflight":
+            body = req.post_data_json or {}
+            basis = body.get("basis", "6-31g*")
+            rows = []
+            for idx, m in enumerate(body.get("molecules", [])):
+                smi = m.get("smiles", "")
+                if smi == "CC(Cl)F":
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smi,
+                            "canonical": smi,
+                            "eligible": False,
+                            "atoms": 8,
+                            "electrons": 42,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 1,
+                            "unsupported_elements": [],
+                            "ao_count": 56,
+                            "ao_by_basis": {"sto-3g": 23, "6-31g*": 56, "def2-svp": 68},
+                            "reasons": ["unspecified_stereo"],
+                            "error": None,
+                        }
+                    )
+                else:
+                    ao_map = {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24}
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smi,
+                            "canonical": smi,
+                            "eligible": True,
+                            "atoms": 3,
+                            "electrons": 10,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": [],
+                            "error": None,
+                        }
+                    )
+            return route.fulfill(json={"basis": basis, "rows": rows})
         if path == "/api/quantum/status":
+            self.status_calls += 1
             return route.fulfill(json={"configured": True})
         if path == "/api/quantum/calculate":
             self.submitted.append(req.post_data_json)
             return route.fulfill(status=202, json={"job_id": "water-" + str(len(self.submitted))})
+        if path.startswith("/api/jobs/water-") and path.endswith("/cancel"):
+            self.cancelled.append(path)
+            return route.fulfill(json={"status": "cancelled"})
         if path.startswith("/api/jobs/water-"):
+            if self.job_status == "running":
+                return route.fulfill(json={"status": "running", "progress": {"phase": "SCF", "percent": 40}})
+            if self.job_status == "cancelled":
+                return route.fulfill(json={"status": "cancelled"})
             data = json.loads((STATIC / "wavelens/samples/water.json").read_bytes())
             return route.fulfill(json={"status": "done", "result": data})
         if path == "/api/inspect":
@@ -258,6 +690,9 @@ class WaveLensStudioTests(BrowserCase):
     def setUp(self):
         super().setUp()
         self.submitted = []
+        self.cancelled = []
+        self.job_status = "done"
+        self.status_calls = 0
         p = self.page
         p.route("**/api/**", self.serve)
         p.goto(self.base + "?lang=en&theme=light")
@@ -330,12 +765,15 @@ class WaveLensStudioTests(BrowserCase):
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
         self.assertEqual(self.submitted, [])
-        wl.locator("#dialog select[aria-label=Method]").select_option("PBE0")
+        # Batch modal defaults to PBE0 and 6-31g*
+        expect(wl.locator("#dialog select[aria-label=Method]")).to_have_value("PBE0")
+        expect(wl.locator("#dialog select[aria-label=Basis]")).to_have_value("6-31g*")
+        expect(wl.locator("#dialog-body")).to_contain_text("Ready")
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").click(timeout=60000)
         self.assertEqual(len(self.submitted), 1)
         expect(st.locator("#axis-y")).to_have_value("qm_gap")
-        expect(st.locator("#plot circle")).to_have_count(2)
+        expect(st.locator("#plot [data-index]")).to_have_count(2)
         with self.page.expect_download() as event:
             st.locator("#download").click()
         with event.value.path().open(encoding="utf-8-sig") as stream:
@@ -343,3 +781,243 @@ class WaveLensStudioTests(BrowserCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["qm_gap"], rows[1]["qm_gap"])
         self.assertAlmostEqual(float(rows[0]["qm_gap"]), 10.6413, places=4)
+
+    def test_keyboard_focus_preserved_for_async_calculate_and_cancel(self):
+        st, wl = self.studio, self.lens
+        st.locator("#view").click()
+        st.get_by_role("button", name="Use this conformer in WaveLens").click()
+        run = wl.get_by_role("button", name="Run PySCF")
+        expect(run).to_be_enabled(timeout=60000)
+
+        frame = self.page.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+
+        # Install a controllable fetch gate inside WaveLens to verify in-flight aria-disabled focus & dedupe.
+        frame.evaluate(
+            """() => {
+                const orig = window.fetch.bind(window);
+                window.__gate = {
+                    counts: { conformers: 0, calculate: 0, cancel: 0 },
+                    pending: {},
+                    failNextCalculate: false,
+                    pause(kind) {
+                        let release;
+                        const promise = new Promise((r) => { release = r; });
+                        this.pending[kind] = { promise, release };
+                    },
+                    release(kind) {
+                        this.pending[kind]?.release();
+                        delete this.pending[kind];
+                    },
+                };
+                window.fetch = async (url, opts) => {
+                    const s = String(url);
+                    if (s.includes("/api/studio/conformers")) {
+                        window.__gate.counts.conformers++;
+                        if (window.__gate.pending.conformers) await window.__gate.pending.conformers.promise;
+                    } else if (s.includes("/api/quantum/calculate")) {
+                        window.__gate.counts.calculate++;
+                        if (window.__gate.pending.calculate) await window.__gate.pending.calculate.promise;
+                        if (window.__gate.failNextCalculate) {
+                            window.__gate.failNextCalculate = false;
+                            throw new Error("Simulated PySCF failure");
+                        }
+                    } else if (s.includes("/cancel")) {
+                        window.__gate.counts.cancel++;
+                        if (window.__gate.pending.cancel) await window.__gate.pending.cancel.promise;
+                    }
+                    return orig(url, opts);
+                };
+            }"""
+        )
+
+        # 1. Build conformers keeps focus during in-flight request, blocks duplicates, and retains focus after.
+        embed = wl.get_by_role("button", name="Build conformers")
+        frame.evaluate("() => window.__gate.pause('conformers')")
+        embed.focus()
+        self.page.keyboard.press("Enter")
+        expect(embed).to_have_attribute("aria-disabled", "true")
+        self.assertTrue(frame.evaluate("() => document.activeElement?.textContent === 'Build conformers'"))
+        self.page.keyboard.press("Enter")
+        self.assertEqual(frame.evaluate("() => window.__gate.counts.conformers"), 1)
+        frame.evaluate("() => window.__gate.release('conformers')")
+        expect(embed).not_to_have_attribute("aria-disabled", "true")
+        self.assertTrue(frame.evaluate("() => document.activeElement?.textContent === 'Build conformers'"))
+
+        # 2. Run PySCF keeps focus during in-flight request, blocks duplicates, and retains focus on error.
+        frame.evaluate("() => { window.__gate.failNextCalculate = true; window.__gate.pause('calculate'); }")
+        run.focus()
+        self.page.keyboard.press("Enter")
+        expect(run).to_have_attribute("aria-disabled", "true")
+        self.assertTrue(frame.evaluate("() => document.activeElement?.textContent === 'Run PySCF'"))
+        self.page.keyboard.press("Enter")
+        self.assertEqual(frame.evaluate("() => window.__gate.counts.calculate"), 1)
+        frame.evaluate("() => window.__gate.release('calculate')")
+        expect(run).not_to_have_attribute("aria-disabled", "true")
+        expect(wl.locator("#dialog-body .error")).to_contain_text("Simulated PySCF failure")
+        self.assertTrue(frame.evaluate("() => document.activeElement?.textContent === 'Run PySCF'"))
+
+        # 3. Submitting a running PySCF job and cancelling via #cancel-job uses aria-disabled then falls back to #compute.
+        self.job_status = "running"
+        run.focus()
+        self.page.keyboard.press("Enter")
+        cancel_btn = wl.locator("#cancel-job")
+        expect(cancel_btn).to_be_visible()
+        frame.evaluate("() => window.__gate.pause('cancel')")
+        cancel_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(cancel_btn).to_have_attribute("aria-disabled", "true")
+        self.assertEqual(frame.evaluate("() => document.activeElement?.id"), "cancel-job")
+        self.page.keyboard.press("Enter")
+        self.assertEqual(frame.evaluate("() => window.__gate.counts.cancel"), 1)
+        self.job_status = "cancelled"
+        frame.evaluate("() => window.__gate.release('cancel')")
+        expect(wl.locator("#job")).to_be_hidden(timeout=15000)
+        self.assertEqual(frame.evaluate("() => document.activeElement?.id"), "compute")
+
+    def test_embedded_shortcuts_and_manual_stage_contrast(self):
+        p, st, wl = self.page, self.studio, self.lens
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        # Ctrl+K inside WaveLens opens the parent command palette.
+        wl.locator("#canvas-a").focus()
+        p.keyboard.press("Control+k")
+        expect(p.locator("#command-palette")).to_be_visible()
+        p.keyboard.press("Escape")
+        expect(p.locator("#command-palette")).to_be_hidden()
+
+        # Alt+/ inside WaveLens toggles the parent shortcut help popover.
+        wl.locator("#canvas-a").focus()
+        p.keyboard.press("Alt+/")
+        expect(p.locator("#shortcut-popover")).to_be_visible()
+        wl.locator("#canvas-a").focus()
+        p.keyboard.press("Alt+/")
+        expect(p.locator("#shortcut-popover")).to_be_hidden()
+
+        # Text-input and modifier guards prevent unintended forwarding.
+        wl.locator("#iso-value").focus()
+        p.keyboard.press("Alt+/")
+        expect(p.locator("#shortcut-popover")).to_be_hidden()
+        p.keyboard.press("Alt+1")
+        expect(p.locator("#tab-btn-wavelens")).to_have_attribute("aria-selected", "true")
+        wl.locator("#canvas-a").focus()
+        p.keyboard.press("Control+Alt+1")
+        expect(p.locator("#tab-btn-wavelens")).to_have_attribute("aria-selected", "true")
+
+        # Dialog-open guard suppresses forwarding while #dialog is open.
+        wl.locator("#help").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        p.keyboard.press("Control+k")
+        expect(p.locator("#command-palette")).to_be_hidden()
+        p.keyboard.press("Alt+1")
+        expect(p.locator("#tab-btn-wavelens")).to_have_attribute("aria-selected", "true")
+        wl.locator("#dismiss").click()
+        expect(wl.locator("#dialog")).to_be_hidden()
+
+        # 2D slice initially matches light paper stage and redraws on workspace theme toggles.
+        slice_red = "(el) => Array.from(el.getContext('2d').getImageData(12, 12, 1, 1).data)[0]"
+        wl.locator('[data-mode="slice"]').click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        self.assertGreater(wl.locator("#slice").evaluate(slice_red), 220)
+        p.locator("#btn-theme-toggle").click()
+        expect(wl.locator("html")).to_have_attribute("data-theme", "dark")
+        expect(wl.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        self.assertLess(wl.locator("#slice").evaluate(slice_red), 50)
+        p.locator("#btn-theme-toggle").click()
+        expect(wl.locator("html")).to_have_attribute("data-theme", "light")
+        expect(wl.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        self.assertGreater(wl.locator("#slice").evaluate(slice_red), 220)
+
+        # Manual #background contrast in 3D mode persists across parent #btn-theme-toggle clicks.
+        wl.locator('[data-mode="single"]').click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        wl.locator("#background").click()
+        expect(wl.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        expect(wl.locator("#background")).to_have_attribute("aria-pressed", "false")
+        p.locator("#btn-theme-toggle").click()
+        expect(wl.locator("html")).to_have_attribute("data-theme", "dark")
+        p.locator("#btn-theme-toggle").click()
+        expect(wl.locator("html")).to_have_attribute("data-theme", "light")
+        expect(wl.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        wl.locator('[data-mode="slice"]').click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        self.assertLess(wl.locator("#slice").evaluate(slice_red), 50)
+
+        # Guarded Alt+1 switches back to the Encode tab.
+        wl.locator("#slice").focus()
+        p.keyboard.press("Alt+1")
+        expect(p.locator("#tab-btn-encode")).to_have_attribute("aria-selected", "true")
+
+    def test_cached_status_no_flash_and_pyscf_advisor_limits(self):
+        st, wl = self.studio, self.lens
+        st.locator("#view").click()
+        st.get_by_role("button", name="Use this conformer in WaveLens").click()
+        run = wl.get_by_role("button", name="Run PySCF")
+        expect(run).to_be_enabled(timeout=60000)
+        self.assertEqual(self.status_calls, 1)
+        # Re-opening single-point dialog reuses cached quantum/status without extra request or unavailable flash
+        wl.locator("#dismiss").click()
+        wl.locator("#compute").click()
+        expect(run).to_be_enabled()
+        expect(wl.locator("#dialog-body")).not_to_contain_text("PySCF unavailable")
+        self.assertEqual(self.status_calls, 1)
+        # Element above Ar (Br) disables PySCF submission
+        wl.locator("#dialog textarea").fill("2\nHBr\nBr 0 0 0\nH 1.4 0 0\n")
+        expect(run).to_be_disabled()
+        expect(wl.locator("#calc-advisor")).to_contain_text("H–Ar")
+        # >48 atoms disables PySCF submission
+        lines = ["50", "H50"] + [f"H {i * 1.0:.2f} 0 0" for i in range(50)]
+        wl.locator("#dialog textarea").fill("\n".join(lines) + "\n")
+        expect(run).to_be_disabled()
+        expect(wl.locator("#calc-advisor")).to_contain_text("48")
+        wl.locator("#dismiss").click()
+
+    def test_batch_preflight_skips_flagged_rows_and_inline_cleanup_unblocks_capacity(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Close initial studio and open with a mixed valid + flagged batch (1 valid + 1 unspecified stereo)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        self.draft.fill("Water,O\nChiral,CC(Cl)F")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows")).to_contain_text("Chiral")
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#dialog-body")).to_contain_text("Ready")
+        expect(wl.locator("#dialog-body")).to_contain_text("Skip")
+        expect(wl.locator("#dialog-body")).to_contain_text("Unspecified stereochemistry")
+        # Launch runs only the 1 eligible row
+        wl.locator("#start-batch").click()
+        wl.locator("#plot-in-studio").click(timeout=60000)
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0]["smiles"], "O")
+
+        # Now load 5 examples into WaveLens (total 6) and open a 12-row batch (6 + 12 = 18 > 16)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        wl.locator("#examples").click()
+        wl.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(wl.locator("#total")).to_have_text("· 6", timeout=30000)
+        # Switch back to Encode -> Studio with 12 unique valid SMILES
+        p.locator("#tab-btn-encode").click()
+        twelve = "\n".join(f"M{i},{'C' * (i + 1)}" for i in range(12))
+        self.draft.fill(twelve)
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(12)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        # Capacity exceeded -> Start batch is disabled and inline Clear inactive datasets button is visible
+        expect(wl.locator("#clear-inactive-batch")).to_be_visible(timeout=60000)
+        expect(wl.locator("#start-batch")).to_be_disabled()
+        wl.locator("#clear-inactive-batch").click()
+        # After clearing inactive datasets (leaving 1 active + 12 batch = 13 <= 16), Start batch is enabled!
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        expect(wl.locator("#total")).to_have_text("· 1")
+        wl.locator("#dismiss").click()

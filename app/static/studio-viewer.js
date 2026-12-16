@@ -84,20 +84,30 @@
       }
     }, true);
 
+    function setDisabled(el, disabled, opts) {
+      if (window.ZaoFocus && typeof window.ZaoFocus.setControlDisabled === "function") {
+        return window.ZaoFocus.setControlDisabled(el, disabled, opts);
+      }
+      if (el) el.disabled = Boolean(disabled);
+      return false;
+    }
+
     let dirty = false;
-    function pending(value) {
+    function pending(value, { deferLoad = false } = {}) {
       dirty = value;
       // Do not apply a previous drawing when the typed SMILES has changed.
       panel.inert = value;
       panel.classList.toggle("sv-pending", value);
-      load.disabled = !value;
-      apply.disabled = true;
+      setDisabled(apply, true, { fallbacks: [draft], container: dialog });
+      if (!deferLoad) {
+        setDisabled(load, !value, { fallbacks: [apply, draft], container: dialog });
+      }
     }
 
     function syncDrawing(original) {
       if (dirty || !dialog.open) return;
       const mol = editor.getMolecule();
-      apply.disabled = true;
+      setDisabled(apply, true, { fallbacks: [draft], container: dialog });
       if (!mol.getAllAtoms()) {
         draft.value = "";
         status.textContent = "";
@@ -123,8 +133,9 @@
         const mol = text ? Molecule.fromSmiles(text) : new Molecule(0, 0);
         if (text && !mol.getAllAtoms()) throw new Error();
         editor.setMolecule(mol);
-        pending(false);
+        pending(false, { deferLoad: true });
         syncDrawing(text);
+        setDisabled(load, true, { fallbacks: [apply, draft], container: dialog });
       } catch {
         pending(true);
         status.textContent = t("无法绘制该 SMILES。请检查或清空后重新载入。", "Cannot draw this SMILES. Correct or clear it, then load again.");
@@ -251,20 +262,27 @@
       "sv-conformers", "3Dmol.js · ETKDGv3", name || t("三维构象", "3D conformers"),
     );
     status.textContent = t("正在本机生成并优化构象…", "Generating and optimizing conformers locally…");
-    let data;
+    let data, lib;
     try {
-      const response = await fetch("/api/studio/conformers", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles, count: 8 }), signal,
-      });
-      data = await response.json();
-      if (!response.ok || !data.conformers?.length) {
-        status.textContent = typeof data.detail === "string" ? data.detail :
-          t("该结构无法生成三维构象。", "Could not generate conformers for this structure.");
-        return;
-      }
-    } catch {
-      status.textContent = t("本机计算服务暂不可用。", "Local calculation service unavailable.");
+      const conformers = (async () => {
+        const response = await fetch("/api/studio/conformers", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles, count: 8 }), signal,
+        });
+        const payload = await response.json();
+        if (!response.ok || !payload.conformers?.length) {
+          const message = typeof payload.detail === "string" ? payload.detail :
+            t("该结构无法生成三维构象。", "Could not generate conformers for this structure.");
+          throw Object.assign(new Error(message), { userMessage: message });
+        }
+        return payload;
+      })();
+      const bundle = import("/static/vendor/3dmol-3.0.0.js").catch(() => null);
+      [data, lib] = await Promise.all([conformers, bundle]);
+    } catch (error) {
+      if (!dialog.open) return;
+      status.textContent = typeof error?.userMessage === "string" ? error.userMessage :
+        t("本机计算服务暂不可用。", "Local calculation service unavailable.");
       return;
     }
     if (!dialog.open) return;
@@ -276,10 +294,14 @@
     const energy = node(footer, "output", "sv-energy");
     button(footer, t("导出全部构象 SDF", "Export all as SDF"), () => downloadSdf(name, data), true);
     try {
-      const lib = await import("/static/vendor/3dmol-3.0.0.js");
-      if (!dialog.open) return;
+      if (!lib) throw new Error();
       const background = () => getComputedStyle(stage).getPropertyValue("--viewer-bg").trim();
       const viewer = lib.createViewer(stage, { backgroundColor: background() });
+      for (const canvas of stage.querySelectorAll("canvas")) {
+        canvas.setAttribute("aria-hidden", "true");
+        canvas.setAttribute("tabindex", "-1");
+        if (canvas.getAttribute("id") === "undefined") canvas.removeAttribute("id");
+      }
       window.addEventListener("zao-theme-change", () => {
         viewer.setBackgroundColor(background());
         viewer.render();
@@ -297,6 +319,8 @@
         });
       }
       stage.tabIndex = 0;
+      stage.setAttribute("role", "application");
+      stage.setAttribute("aria-roledescription", t("三维分子模型查看器", "3D molecular viewer"));
       const hint = node(body, "div", "sv-note", t(
         "拖动或用方向键旋转，滚轮或 + / − 缩放。点击两个原子测距。相对能量仅在本组内比较。",
         "Drag or use arrow keys to rotate. Scroll or press + / − to zoom. Select two atoms to measure. Compare ΔE within this set only.",
