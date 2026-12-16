@@ -686,7 +686,7 @@ class FrontendBrowserTests(unittest.TestCase):
                 logAllZero: logs.every(el => el.getAttribute('tabindex') === '0'),
             };
         }""")
-        self.assertEqual(counts, {"wrapCount": 7, "wrapAllZero": True, "logCount": 7, "logAllZero": True})
+        self.assertEqual(counts, {"wrapCount": 8, "wrapAllZero": True, "logCount": 7, "logAllZero": True})
 
         self.page.locator("#tab-btn-history").click()
         self.page.locator("#btn-queue-toggle-log").click()

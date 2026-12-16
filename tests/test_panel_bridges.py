@@ -171,9 +171,86 @@ class ScaffoldTargetApiTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         data = resp.json()
         self.assertNotIn("target_col", data)
+        self.assertNotIn("target_profile", data)
+        self.assertNotIn("split_stats", data)
+        self.assertNotIn("warnings", data)
         self.assertNotIn("target", data["rows"][0])
         csv_rows = self._download_csv_rows(data["output_csv_name"])
         self.assertEqual(csv_rows[0], ["name", "smiles", "scaffold", "split"])
+
+    def test_scaffold_classification_and_regression_diagnostics_and_seed(self):
+        fake_groups = lambda smiles, scaffold="generic": [f"scaf_{i}" for i in range(len(smiles))]  # noqa: E731
+        smiles = [f"C{'C' * i}O" for i in range(6)]
+        names = [f"Mol_{i}" for i in range(6)]
+        with mock.patch.object(self.server, "scaffold_groups", side_effect=fake_groups):
+            # Default seed omitted vs explicit seed=42 must match identically
+            r_default = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": ["0", "0", "0", "1", "1", "1"],
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                },
+            )
+            r_42 = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": ["0", "0", "0", "1", "1", "1"],
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                    "seed": 42,
+                },
+            )
+            r_other = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": ["0", "0", "0", "1", "1", "1"],
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                    "seed": 7,
+                },
+            )
+            r_reg = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": [1.0, 1.5, 2.0, 2.5, 10.0, 12.0],
+                    "target_col": "logS",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                },
+            )
+        self.assertEqual(r_default.status_code, 200, r_default.text)
+        self.assertEqual(r_42.status_code, 200, r_42.text)
+        self.assertEqual(r_other.status_code, 200, r_other.text)
+        self.assertEqual(r_reg.status_code, 200, r_reg.text)
+
+        d_def, d_42, d_other = r_default.json(), r_42.json(), r_other.json()
+        self.assertEqual([r["split"] for r in d_def["rows"]], [r["split"] for r in d_42["rows"]])
+        self.assertNotEqual([r["split"] for r in d_def["rows"]], [r["split"] for r in d_other["rows"]])
+        self.assertEqual(d_def["target_profile"]["inferred_task"], "classification")
+        self.assertEqual(len(d_def["split_stats"]), 2)
+        self.assertIn("warnings", d_def)
+
+        d_reg = r_reg.json()
+        self.assertEqual(d_reg["target_profile"]["inferred_task"], "regression")
+        self.assertEqual(len(d_reg["split_stats"]), 2)
+        for st in d_reg["split_stats"]:
+            self.assertIsNotNone(st["mean"])
+            self.assertIsNotNone(st["std"])
+            self.assertIsNotNone(st["median"])
+            self.assertIsNotNone(st["min"])
+            self.assertIsNotNone(st["max"])
 
     def test_scaffold_with_targets_preserves_json_and_sanitizes_csv(self):
         fake_groups = lambda smiles, scaffold="generic": [  # noqa: E731
