@@ -818,3 +818,38 @@ class StudioBrowserTests(unittest.TestCase):
             "复制 SMILES",
         )
 
+    def test_studio_aria_labels_and_frame_title_match_active_language(self):
+        en_labels = {
+            "find": "Name / SMILES / InChIKey",
+            "all": "Select visible",
+            "format": "Export format",
+            "target": "Append to",
+            "provider": "Database",
+            "keyword": "Compound name or ID",
+            "library-molecules": "Reference molecule",
+        }
+        zh_labels = {
+            "find": "名称 / SMILES / InChIKey",
+            "all": "选择全部可见分子",
+            "format": "导出格式",
+            "target": "追加目标",
+            "provider": "数据库",
+            "keyword": "化合物名称或编号",
+            "library-molecules": "参照分子",
+        }
+
+        # English mode (?lang=en from setUp)
+        expect(self.page.locator("#studio-frame")).to_have_attribute("title", "ZAO Molecular Studio")
+        for control_id, expected in en_labels.items():
+            expect(self.studio.locator(f"#{control_id}")).to_have_attribute("aria-label", expected)
+
+        # Chinese mode (?lang=zh)
+        self.page.goto("http://workbench.test/?lang=zh")
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+        expect(self.page.locator("#studio-frame")).to_have_attribute("title", "ZAO 分子工作室")
+        self.page.locator("#encode-smiles-input").fill(DRAFT)
+        self.page.locator("#btn-studio-encode").click()
+        studio_zh = self.page.frame_locator("#studio-frame")
+        expect(studio_zh.locator("#rows tr")).to_have_count(5)
+        for control_id, expected in zh_labels.items():
+            expect(studio_zh.locator(f"#{control_id}")).to_have_attribute("aria-label", expected)

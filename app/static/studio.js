@@ -1100,6 +1100,7 @@
   if (english) {
     document.querySelectorAll("[data-en]").forEach(el => el.textContent = el.dataset.en);
     document.querySelectorAll("[data-ph]").forEach(el => el.placeholder = el.dataset.ph);
+    document.querySelectorAll("[data-aria-en]").forEach(el => el.setAttribute("aria-label", el.dataset.ariaEn));
   }
   render();
   if (embedded) {
