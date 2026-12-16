@@ -236,3 +236,29 @@ class ViewerBrowserTests(unittest.TestCase):
         self.assertIn("Fallback 1\n", text)
         self.page.keyboard.press("Escape")
         expect(self.page.locator("#sv-conformers")).to_have_count(0)
+
+    def test_3d_stage_has_application_role_bilingual_roledescription_and_hidden_canvas(self):
+        for lang, expected_desc, expected_label in (
+            ("en", "3D molecular viewer", "3D molecular model"),
+            ("zh-CN", "三维分子模型查看器", "三维分子模型"),
+        ):
+            self.page.evaluate("lang => { document.documentElement.lang = lang; }", lang)
+            self.page.evaluate("StudioViewer.open3D({smiles:'CO',name:'Fixture'})")
+            stage = self.page.locator(".sv-stage")
+            canvas = self.page.locator(".sv-stage canvas")
+            expect(canvas).to_be_visible(timeout=15000)
+            expect(stage).to_have_attribute("role", "application")
+            expect(stage).to_have_attribute("aria-roledescription", expected_desc)
+            expect(stage).to_have_attribute("aria-label", expected_label)
+            expect(stage).to_have_attribute("aria-describedby", "sv-hint")
+            expect(stage).to_have_attribute("tabindex", "0")
+            expect(self.page.locator("#sv-hint")).to_be_visible()
+            expect(canvas).to_have_attribute("aria-hidden", "true")
+            expect(canvas).to_have_attribute("tabindex", "-1")
+            self.assertNotEqual(canvas.get_attribute("id"), "undefined")
+            stage.focus()
+            self.page.keyboard.press("ArrowRight")
+            self.page.keyboard.press("+")
+            self.page.keyboard.press("-")
+            self.page.keyboard.press("Escape")
+            expect(self.page.locator("#sv-conformers")).to_have_count(0)

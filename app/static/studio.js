@@ -46,6 +46,7 @@
   let drawController = null;
   let drawKey = "";
   let drawSeq = 0;
+  let plotFocusIndex = null;
   function node(tag, text, className) {
     const el = document.createElement(tag);
     if (text != null) el.textContent = text;
@@ -336,6 +337,7 @@
   }
   function focus(index, scroll = false) {
     state.active = index;
+    plotFocusIndex = index;
     for (const el of $("rows").children) syncActiveRow(el, +el.dataset.index === index);
     if (scroll) $("entry-" + index)?.scrollIntoView({block:"nearest"});
     renderDetail();
@@ -523,8 +525,27 @@
     identifier(t("Murcko 骨架","Murcko scaffold"),r.scaffold);
     if (r.source) identifier(t("数据来源","Source"), r.source + " · " + r.id);
   }
+  function createPlotMarker(svgNode, cx, cy, { active, isRef, isChosen }) {
+    if (isRef) {
+      const d = active ? 8.5 : 7;
+      return svgNode("polygon", {
+        points: `${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}`,
+        "data-shape": "diamond",
+      });
+    }
+    if (isChosen) {
+      const s = active ? 6.5 : 5;
+      return svgNode("rect", {
+        x: cx - s, y: cy - s, width: s * 2, height: s * 2, rx: 1.2,
+        "data-shape": "square",
+      });
+    }
+    return svgNode("circle", { cx, cy, r: active ? 7 : 5.5, "data-shape": "circle" });
+  }
   function plot() {
     const host = $("plot");
+    const prevFocused = document.activeElement?.closest?.("#plot [data-index]");
+    const restoreIndex = prevFocused ? Number(prevFocused.dataset.index) : null;
     const w = host.clientWidth, h = host.clientHeight;
     const x = $("axis-x").value, y = $("axis-y").value;
     const valid = state.visible.filter(r => Number.isFinite(r[x]) && Number.isFinite(r[y]));
@@ -535,7 +556,13 @@
       for (const [key, val] of Object.entries(attrs)) el.setAttribute(key,val);
       return el;
     };
-    const svg = svgNode("svg",{viewBox:"0 0 " + w + " " + h, role:"img", "aria-label":axes[x] + " × " + axes[y]});
+    const svg = svgNode("svg", {
+      viewBox: "0 0 " + w + " " + h,
+      role: "group",
+      "aria-roledescription": t("散点图", "scatter plot"),
+      "aria-label": axes[x] + " × " + axes[y],
+      "aria-describedby": "plot-legend",
+    });
     host.append(svg);
     function axis(key, horizontal) {
       const values = valid.map(r => r[key]);
@@ -546,31 +573,95 @@
       const steps = horizontal && w<440 ? 2 : 4;
       for (let i=0;i<=steps;i++) {
         const value=low+span*i/steps, a=scale(value);
-        svg.append(svgNode("line",horizontal ? {x1:a,x2:a,y1:18,y2:h-30} : {x1:58,x2:w-28,y1:a,y2:a}));
-        const label = svgNode("text",horizontal ? {x:a,y:h-8,"text-anchor":"middle"} : {x:50,y:a+4,"text-anchor":"end"});
+        svg.append(svgNode("line",horizontal
+          ? {x1:a,x2:a,y1:18,y2:h-30,"aria-hidden":"true"}
+          : {x1:58,x2:w-28,y1:a,y2:a,"aria-hidden":"true"}));
+        const label = svgNode("text",horizontal
+          ? {x:a,y:h-8,"text-anchor":"middle","aria-hidden":"true"}
+          : {x:50,y:a+4,"text-anchor":"end","aria-hidden":"true"});
         label.textContent = num(value,span>20?0:span>2?1:span<.1?3:2);
         svg.append(label);
       }
       return scale;
     }
     const sx = axis(x,true), sy = axis(y,false);
+    const ordered = valid.slice().sort((a, b) => (a[x] - b[x]) || (a[y] - b[y]) || (a.index - b.index));
+    const orderedIndices = ordered.map(r => r.index);
+    const validSet = new Set(orderedIndices);
+    const tabIndexTarget = restoreIndex != null && validSet.has(restoreIndex) ? restoreIndex
+      : plotFocusIndex != null && validSet.has(plotFocusIndex) ? plotFocusIndex
+      : validSet.has(state.active) ? state.active
+      : orderedIndices[0];
+    plotFocusIndex = tabIndexTarget;
     const coords = valid.map(r => ({cx:sx(r[x]),cy:sy(r[y]),i:r.index}));
+    const markers = new Map();
     for (const pos of coords) {
-      const {cx,cy,i}=pos, r=state.rows[i];
-      const circle = svgNode("circle",{cx,cy,r:i===state.active?7:5.5,"data-index":i});
-      if (state.picked.has(i)) circle.classList.add("chosen");
-      if (i === state.ref) circle.classList.add("ref");
-      if (i === state.active) circle.classList.add("active");
-      const label=svgNode("title",{});
-      label.textContent = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3);
-      circle.append(label);
-      svg.append(circle);
+      const {cx,cy,i} = pos, r = state.rows[i];
+      const isChosen = state.picked.has(i);
+      const isRef = i === state.ref;
+      const isActive = i === state.active;
+      const marker = createPlotMarker(svgNode, cx, cy, { active: isActive, isRef, isChosen });
+      marker.classList.add("plot-point");
+      if (isChosen) marker.classList.add("chosen");
+      if (isRef) marker.classList.add("ref");
+      if (isActive) marker.classList.add("active");
+      marker.setAttribute("data-index", String(i));
+      marker.setAttribute("role", "button");
+      marker.setAttribute("tabindex", i === tabIndexTarget ? "0" : "-1");
+      marker.setAttribute("aria-pressed", String(isChosen));
+      const states = [isRef ? t("参照", "Reference") : t("候选", "Candidate")];
+      if (isChosen) states.push(t("已选", "Selected"));
+      const labelText = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3) + " · " + states.join(", ");
+      marker.setAttribute("aria-label", labelText);
+      const title = svgNode("title",{});
+      title.textContent = labelText;
+      marker.append(title);
+      svg.append(marker);
+      markers.set(i, marker);
     }
+    svg.addEventListener("keydown", e => {
+      const current = e.target.closest?.("[data-index]");
+      if (!current) return;
+      const index = Number(current.dataset.index);
+      const pos = orderedIndices.indexOf(index);
+      if (pos < 0) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        focus(index, true);
+        return;
+      }
+      if (e.key === " " || e.key === "Spacebar") {
+        e.preventDefault();
+        if (state.picked.has(index)) state.picked.delete(index); else state.picked.add(index);
+        updateSelection();
+        return;
+      }
+      let nextPos = null;
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") nextPos = Math.min(orderedIndices.length - 1, pos + 1);
+      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") nextPos = Math.max(0, pos - 1);
+      else if (e.key === "Home") nextPos = 0;
+      else if (e.key === "End") nextPos = orderedIndices.length - 1;
+      if (nextPos === null) return;
+      e.preventDefault();
+      const nextIndex = orderedIndices[nextPos];
+      plotFocusIndex = nextIndex;
+      current.setAttribute("tabindex", "-1");
+      const nextMarker = markers.get(nextIndex);
+      if (nextMarker) {
+        nextMarker.setAttribute("tabindex", "0");
+        nextMarker.focus({ preventScroll: true });
+      }
+      if (e.shiftKey) {
+        const lo = Math.min(pos, nextPos), hi = Math.max(pos, nextPos);
+        for (let k = lo; k <= hi; k++) state.picked.add(orderedIndices[k]);
+        updateSelection();
+      }
+    });
     const point = e => new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
     svg.onpointerdown = e => {
       if (e.button !== 0) return;
-      const start = point(e), index = e.target.dataset.index;
-      const rect = svgNode("rect",{});
+      const start = point(e), marker = e.target.closest?.("[data-index]"), index = marker?.dataset.index;
+      const rect = svgNode("rect", { class: "brush", "aria-hidden": "true" });
       svg.append(rect);
       svg.setPointerCapture(e.pointerId);
       svg.onpointermove = move => {
@@ -599,6 +690,7 @@
         updateSelection();
       };
     };
+    if (restoreIndex != null) markers.get(tabIndexTarget)?.focus({ preventScroll: true });
   }
 
   function abortLibraryPicker() {
