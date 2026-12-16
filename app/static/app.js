@@ -2384,7 +2384,7 @@
   }
 
   const ZaoFocus = window.ZaoFocus;
-  const { focusProgrammatic, guardPanelHide } = ZaoFocus;
+  const { focusProgrammatic, guardPanelHide, isElementVisibleForFocus } = ZaoFocus;
 
   function activateTab(tabBtnId, options = {}) {
     const btn = $(tabBtnId);
@@ -4514,10 +4514,8 @@
     "btn-cancel-egmof-cif": ["btn-egmof-build-cif", "egmof-cif-log-box"],
   };
 
-  function isElementVisibleForFocus(el) {
-    if (!el || !el.isConnected) return false;
-    if (el.disabled) return false;
-    if (el.classList.contains("hidden") || el.closest(".hidden")) return false;
+  function isCancelFallbackVisible(el) {
+    if (!isElementVisibleForFocus(el)) return false;
     const panel = el.closest(".tab-panel");
     if (panel && !panel.classList.contains("active")) return false;
     return true;
@@ -4527,7 +4525,7 @@
     const preferredIds = CANCEL_BUTTON_FOCUS_FALLBACKS[btnEl.id] || [];
     for (const id of preferredIds) {
       const candidate = $(id);
-      if (isElementVisibleForFocus(candidate)) {
+      if (isCancelFallbackVisible(candidate)) {
         candidate.focus();
         return true;
       }
@@ -4537,7 +4535,7 @@
       const fallback = container.querySelector(
         '.btn-primary:not(.hidden):not(:disabled), .log-box[tabindex="0"]:not(.hidden), button:not(.hidden):not(:disabled)'
       );
-      if (isElementVisibleForFocus(fallback) && fallback !== btnEl) {
+      if (isCancelFallbackVisible(fallback) && fallback !== btnEl) {
         fallback.focus();
         return true;
       }
@@ -4547,7 +4545,7 @@
       const fallback = panel.querySelector(
         '.btn-primary:not(.hidden):not(:disabled), .log-box[tabindex="0"]:not(.hidden), button:not(.hidden):not(:disabled)'
       );
-      if (isElementVisibleForFocus(fallback) && fallback !== btnEl) {
+      if (isCancelFallbackVisible(fallback) && fallback !== btnEl) {
         fallback.focus();
         return true;
       }
