@@ -262,20 +262,27 @@
       "sv-conformers", "3Dmol.js · ETKDGv3", name || t("三维构象", "3D conformers"),
     );
     status.textContent = t("正在本机生成并优化构象…", "Generating and optimizing conformers locally…");
-    let data;
+    let data, lib;
     try {
-      const response = await fetch("/api/studio/conformers", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles, count: 8 }), signal,
-      });
-      data = await response.json();
-      if (!response.ok || !data.conformers?.length) {
-        status.textContent = typeof data.detail === "string" ? data.detail :
-          t("该结构无法生成三维构象。", "Could not generate conformers for this structure.");
-        return;
-      }
-    } catch {
-      status.textContent = t("本机计算服务暂不可用。", "Local calculation service unavailable.");
+      const conformers = (async () => {
+        const response = await fetch("/api/studio/conformers", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles, count: 8 }), signal,
+        });
+        const payload = await response.json();
+        if (!response.ok || !payload.conformers?.length) {
+          const message = typeof payload.detail === "string" ? payload.detail :
+            t("该结构无法生成三维构象。", "Could not generate conformers for this structure.");
+          throw Object.assign(new Error(message), { userMessage: message });
+        }
+        return payload;
+      })();
+      const bundle = import("/static/vendor/3dmol-3.0.0.js").catch(() => null);
+      [data, lib] = await Promise.all([conformers, bundle]);
+    } catch (error) {
+      if (!dialog.open) return;
+      status.textContent = typeof error?.userMessage === "string" ? error.userMessage :
+        t("本机计算服务暂不可用。", "Local calculation service unavailable.");
       return;
     }
     if (!dialog.open) return;
@@ -287,8 +294,7 @@
     const energy = node(footer, "output", "sv-energy");
     button(footer, t("导出全部构象 SDF", "Export all as SDF"), () => downloadSdf(name, data), true);
     try {
-      const lib = await import("/static/vendor/3dmol-3.0.0.js");
-      if (!dialog.open) return;
+      if (!lib) throw new Error();
       const background = () => getComputedStyle(stage).getPropertyValue("--viewer-bg").trim();
       const viewer = lib.createViewer(stage, { backgroundColor: background() });
       window.addEventListener("zao-theme-change", () => {

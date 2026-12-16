@@ -143,3 +143,96 @@ class ViewerBrowserTests(unittest.TestCase):
         expect(text).to_be_focused()
         self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
 
+    def test_open3d_loads_3dmol_in_parallel_with_conformers(self):
+        bundle_requested = False
+        held_conformers = []
+        payload = {"method": "MMFF94s", "conformers": [_conformer(1.42, 0), _conformer(1.47, 1.1)]}
+
+        def handle_conformers(route):
+            if bundle_requested:
+                route.fulfill(json=payload)
+            else:
+                held_conformers.append(route)
+
+        def handle_bundle(route):
+            nonlocal bundle_requested
+            bundle_requested = True
+            route.fulfill(path=VENDOR / "3dmol-3.0.0.js")
+            while held_conformers:
+                held_conformers.pop().fulfill(json=payload)
+
+        self.page.route("**/api/studio/conformers", handle_conformers)
+        self.page.route("**/static/vendor/3dmol-3.0.0.js", handle_bundle)
+        self.page.evaluate("StudioViewer.open3D({smiles:'CO',name:'Parallel'})")
+        expect(self.page.locator(".sv-stage canvas")).to_be_visible(timeout=15000)
+        self.assertTrue(bundle_requested)
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#sv-conformers")).to_have_count(0)
+
+    def test_open3d_close_during_concurrent_loading_aborts_cleanly(self):
+        held_conformers = []
+        held_bundle = []
+
+        self.page.evaluate("""() => {
+            const origFetch = window.fetch;
+            window._conformerSignalAborted = false;
+            window.fetch = (url, opts) => {
+                if (url === "/api/studio/conformers" && opts?.signal) {
+                    opts.signal.addEventListener("abort", () => { window._conformerSignalAborted = true; });
+                }
+                return origFetch(url, opts);
+            };
+        }""")
+        self.page.route("**/api/studio/conformers", lambda route: held_conformers.append(route))
+        self.page.route("**/static/vendor/3dmol-3.0.0.js", lambda route: held_bundle.append(route))
+        self.page.evaluate("void StudioViewer.open3D({smiles:'CO',name:'Aborted'})")
+        for _ in range(200):
+            if held_conformers and held_bundle:
+                break
+            self.page.wait_for_timeout(10)
+        self.assertEqual(len(held_conformers), 1)
+        self.assertEqual(len(held_bundle), 1)
+
+        self.page.get_by_role("button", name="Close").click()
+        expect(self.page.locator("#sv-conformers")).to_have_count(0)
+        self.assertTrue(self.page.evaluate("window._conformerSignalAborted"))
+        # Release any held routes (late rejection of the module import must not emit a pageerror).
+        for route in held_conformers + held_bundle:
+            try:
+                route.abort()
+            except Error:
+                pass
+        self.page.wait_for_timeout(100)
+        expect(self.page.locator(".sv-stage")).to_have_count(0)
+
+    def test_open3d_conformer_api_failure_exits_without_waiting_for_3dmol_or_pageerror(self):
+        held_bundle = []
+
+        self.page.route(
+            "**/api/studio/conformers",
+            lambda route: route.fulfill(status=400, json={"detail": "Invalid SMILES"}),
+        )
+        self.page.route("**/static/vendor/3dmol-3.0.0.js", lambda route: held_bundle.append(route))
+        self.page.evaluate("StudioViewer.open3D({smiles:'bad',name:'Broken'})")
+        # Error appears immediately while 3dmol-3.0.0.js is still in flight.
+        expect(self.page.locator(".sv-status")).to_have_text("Invalid SMILES")
+        self.assertEqual(len(held_bundle), 1)
+        # A subsequent bundle failure must not cause an unhandled rejection / pageerror.
+        held_bundle.pop().abort()
+        self.page.wait_for_timeout(100)
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#sv-conformers")).to_have_count(0)
+
+    def test_open3d_module_import_failure_preserves_sdf_export_fallback(self):
+        self.page.route("**/static/vendor/3dmol-3.0.0.js", lambda route: route.abort())
+        self.page.evaluate("StudioViewer.open3D({smiles:'CO',name:'Fallback'})")
+        expect(self.page.locator(".sv-status")).to_contain_text("WebGL preview unavailable")
+        expect(self.page.locator(".sv-stage")).to_have_count(0)
+        expect(self.page.locator(".sv-controls")).to_have_count(0)
+        with self.page.expect_download() as download:
+            self.page.get_by_role("button", name="Export all as SDF").click()
+        text = download.value.path().read_text(encoding="utf-8")
+        self.assertEqual(text.count("$$$$\n"), 2)
+        self.assertIn("Fallback 1\n", text)
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#sv-conformers")).to_have_count(0)
