@@ -539,3 +539,76 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
         expect(self.studio.locator("#picture .picture-loading")).to_have_count(0)
         expect(self.studio.locator("#picture")).to_have_attribute("aria-busy", "false")
+
+    def _assert_studio_focus_restoration(self, lang):
+        if lang == "zh":
+            self.page.goto("http://workbench.test/?lang=zh")
+            expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+            self.page.locator("#encode-smiles-input").fill(DRAFT)
+            self.page.locator("#btn-studio-encode").click()
+            self.studio = self.page.frame_locator("#studio-frame")
+            self.rows = self.studio.locator("#rows tr")
+            expect(self.rows).to_have_count(5)
+            expect(self.studio.locator("#picture img")).to_have_count(1)
+
+        # 1. #reference -> moves focus to #view (never BODY)
+        self.rows.filter(has_text="Near").click()
+        ref_btn = self.studio.locator("#reference")
+        expect(ref_btn).to_be_enabled()
+        ref_btn.focus()
+        ref_btn.press("Enter")
+        expect(ref_btn).to_be_disabled()
+        expect(self.studio.locator("#view")).to_be_focused()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 2. #none -> disables #none/#download/#send and moves focus to #pick (never BODY)
+        self.studio.locator("#all").check()
+        none_btn = self.studio.locator("#none")
+        expect(none_btn).to_be_enabled()
+        none_btn.focus()
+        none_btn.press("Enter")
+        expect(none_btn).to_be_disabled()
+        expect(self.studio.locator("#download")).to_be_disabled()
+        expect(self.studio.locator("#send")).to_be_disabled()
+        expect(self.studio.locator("#pick")).to_be_focused()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 3. #sv-draw Load -> keeps focus inside dialog on apply (valid) or draft (empty)
+        self.studio.locator("#draw").click()
+        dialog = self.studio.locator("#sv-draw")
+        expect(dialog).to_be_visible()
+        draft_input = dialog.get_by_role("textbox", name="SMILES")
+        load_label = "Load" if lang == "en" else "载入"
+        apply_label = "Use structure" if lang == "en" else "使用此结构"
+        load_btn = dialog.get_by_role("button", name=load_label)
+        apply_btn = dialog.get_by_role("button", name=apply_label)
+        expect(draft_input).to_be_enabled()
+
+        draft_input.fill("CCO")
+        expect(load_btn).to_be_enabled()
+        load_btn.focus()
+        load_btn.press("Enter")
+        expect(load_btn).to_be_disabled()
+        expect(apply_btn).to_be_enabled()
+        expect(apply_btn).to_be_focused()
+        self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+
+        draft_input.fill("")
+        expect(load_btn).to_be_enabled()
+        load_btn.focus()
+        load_btn.press("Enter")
+        expect(load_btn).to_be_disabled()
+        expect(apply_btn).to_be_disabled()
+        expect(draft_input).to_be_focused()
+        self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+
+        close_label = "Close" if lang == "en" else "关闭"
+        dialog.get_by_role("button", name=close_label).click()
+        expect(dialog).to_have_count(0)
+
+    def test_focus_restored_when_disabling_studio_controls_en_and_zh(self):
+        self._assert_studio_focus_restoration("en")
+        self._assert_studio_focus_restoration("zh")
+

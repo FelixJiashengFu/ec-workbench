@@ -67,6 +67,7 @@ class ViewerBrowserTests(unittest.TestCase):
         if source == "http://studio.test/":
             return route.fulfill(content_type="text/html", body="""<!doctype html><html lang="en"><meta charset="utf-8">
                 <link rel="stylesheet" href="/static/studio-viewer.css">
+                <script src="/static/focus.js"></script>
                 <script src="/static/studio-viewer.js"></script><body></body></html>""")
         if source.startswith("http://studio.test/static/"):
             return route.fulfill(path=STATIC / source.split("/static/")[1])
@@ -113,3 +114,32 @@ class ViewerBrowserTests(unittest.TestCase):
         self.assertIn("<RelativeEnergy_kcal_mol>\n1.1\n", text)
         self.page.keyboard.press("Escape")
         expect(self.page.locator("#sv-conformers")).to_have_count(0)
+
+    def test_load_button_keyboard_activation_keeps_focus_inside_draw_dialog(self):
+        self.page.evaluate("StudioViewer.draw({onApply: result => window.result = result})")
+        dialog = self.page.locator("#sv-draw")
+        text = self.page.get_by_role("textbox", name="SMILES")
+        load_btn = self.page.get_by_role("button", name="Load")
+        apply_btn = self.page.get_by_role("button", name="Use structure")
+        expect(text).to_be_enabled()
+
+        # Valid SMILES: activating Load via Enter moves focus to enabled "Use structure"
+        text.fill("CCO")
+        expect(load_btn).to_be_enabled()
+        load_btn.focus()
+        load_btn.press("Enter")
+        expect(load_btn).to_be_disabled()
+        expect(apply_btn).to_be_enabled()
+        expect(apply_btn).to_be_focused()
+        self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+
+        # Empty SMILES: apply stays disabled, so activating Load via Enter moves focus back to SMILES input
+        text.fill("")
+        expect(load_btn).to_be_enabled()
+        load_btn.focus()
+        load_btn.press("Enter")
+        expect(load_btn).to_be_disabled()
+        expect(apply_btn).to_be_disabled()
+        expect(text).to_be_focused()
+        self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+
