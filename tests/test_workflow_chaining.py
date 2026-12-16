@@ -923,7 +923,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.route("**/api/history**", history_handler)
         self.page.locator("#tab-btn-history").click()
         expect(self.page.locator('#history-list .history-item[data-id="pred_big_hist"]')).to_be_visible()
-        self.page.click('.history-item[data-id="pred_big_hist"] > summary')
+        self.page.click('.history-item[data-id="pred_big_hist"] summary')
         self.page.click('[data-replay-load="pred_big_hist"]')
 
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
