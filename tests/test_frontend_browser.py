@@ -53,6 +53,10 @@ class FrontendBrowserTests(unittest.TestCase):
         self.scaffold_handler = None
         self.predict_handler = None
         self.match_handler = None
+        self.system_handler = None
+        self.encode_handler = None
+        self.job_handler = None
+        self.cancel_handler = None
         self.system_models = []
         self.presets_response = {}
         self.libraries_response = None
@@ -79,6 +83,8 @@ class FrontendBrowserTests(unittest.TestCase):
         if path.startswith("/static/"):
             return route.fulfill(path=STATIC / path.removeprefix("/static/"))
         if path == "/api/system":
+            if self.system_handler:
+                return self.system_handler(route)
             return route.fulfill(json={"workbench_version": "0.6.0", "windows": {"zao": "0.1.0"},
                                        "ram": {"avail_gb": 8, "total_gb": 16}, "models": self.system_models})
         if path == "/api/system/telemetry":
@@ -159,6 +165,21 @@ class FrontendBrowserTests(unittest.TestCase):
         if path == "/api/search":
             self.search_inputs.append(route.request.post_data_json)
             return route.fulfill(status=409, json={"detail": "Search submission recorded by test"})
+        if path == "/api/encode":
+            payload = route.request.post_data_json
+            if self.encode_handler:
+                return self.encode_handler(route, payload)
+            return route.fulfill(status=404, json={"detail": "Absent in browser test"})
+        if path.startswith("/api/jobs/") and path.endswith("/cancel") and route.request.method == "POST":
+            job_id = path.removeprefix("/api/jobs/").removesuffix("/cancel")
+            if self.cancel_handler:
+                return self.cancel_handler(route, job_id)
+            return route.fulfill(json={"ok": True, "job_id": job_id, "status": "cancelling"})
+        if path.startswith("/api/jobs/") and self.job_handler:
+            job_id = path.removeprefix("/api/jobs/")
+            handled = self.job_handler(route, job_id)
+            if handled is not False:
+                return handled
         if path == "/api/jobs/fifo":
             return route.fulfill(json={"kind": "encode", "status": "running", "logs": ["One log line"]})
         if path == "/api/jobs/background":
@@ -1929,6 +1950,187 @@ class FrontendBrowserTests(unittest.TestCase):
         # Verify no cancel or delete job API calls were triggered
         new_paths = self.requested_paths[len(before_paths):]
         self.assertFalse(any("cancel" in p or "/api/history/" in p for p in new_paths))
+
+    def test_busy_buttons_stay_focusable_with_aria_disabled_click_guard_and_announcements(self):
+        # 1. System refresh button activated with Enter stays focused, blocks re-activation, announces status
+        self.page.locator("#tab-btn-system").click()
+        held_system = []
+        self.system_handler = lambda route: held_system.append(route)
+
+        refresh_btn = self.page.locator("#btn-refresh-system")
+        refresh_btn.focus()
+        self.page.keyboard.press("Enter")
+
+        expect(refresh_btn).to_have_attribute("aria-disabled", "true")
+        expect(refresh_btn).to_have_attribute("aria-busy", "true")
+        self.assertEqual(len(held_system), 1)
+
+        busy_state = self.page.evaluate(
+            """() => {
+                const btn = document.getElementById('btn-refresh-system');
+                const cs = getComputedStyle(btn);
+                return {
+                    activeId: document.activeElement?.id || null,
+                    nativeDisabled: btn.disabled,
+                    cursor: cs.cursor,
+                    pointerEvents: cs.pointerEvents,
+                    outlineStyle: cs.outlineStyle,
+                    outlineWidth: cs.outlineWidth,
+                };
+            }"""
+        )
+        self.assertEqual(busy_state["activeId"], "btn-refresh-system")
+        self.assertFalse(busy_state["nativeDisabled"])
+        self.assertEqual(busy_state["cursor"], "not-allowed")
+        self.assertNotEqual(busy_state["pointerEvents"], "none")
+        self.assertNotEqual(busy_state["outlineStyle"], "none")
+
+        # Capture-phase click guard blocks Enter, Space, and pointer/programmatic clicks
+        self.page.keyboard.press("Enter")
+        self.page.keyboard.press("Space")
+        self.page.evaluate("document.getElementById('btn-refresh-system').click()")
+        self.assertEqual(len(held_system), 1)
+
+        # Polite live region announced busy start without stealing focus
+        self.page.wait_for_function(
+            "() => (document.getElementById('a11y-status-announcer')?.textContent || '').trim().length > 0"
+        )
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-refresh-system")
+
+        # Complete refresh -> button stays focused, aria-disabled & aria-busy cleared, completion announced
+        held_system.pop().fulfill(
+            json={
+                "workbench_version": "0.6.0",
+                "windows": {"zao": "0.1.0"},
+                "ram": {"avail_gb": 8, "total_gb": 16},
+                "models": self.system_models,
+            }
+        )
+        expect(refresh_btn).not_to_have_attribute("aria-busy", "true")
+        expect(refresh_btn).not_to_have_attribute("aria-disabled", "true")
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-refresh-system")
+        self.page.wait_for_function(
+            "() => { const txt = (document.getElementById('a11y-status-announcer')?.textContent || ''); return txt.includes('finished') || txt.includes('已完成'); }"
+        )
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-refresh-system")
+
+        # 2. Scaffold analyze button activated with Space stays focused and preserves aria-disabled on #btn-scaffold-to-train
+        held_scaffold = []
+        self.scaffold_handler = lambda route, payload: held_scaffold.append((route, payload))
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("MolA,CCO\nMolB,c1ccccc1")
+
+        scaffold_btn = self.page.locator("#btn-run-scaffold")
+        scaffold_btn.focus()
+        self.page.keyboard.press("Space")
+
+        expect(scaffold_btn).to_have_attribute("aria-disabled", "true")
+        expect(scaffold_btn).to_have_attribute("aria-busy", "true")
+        self.assertEqual(len(held_scaffold), 1)
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-run-scaffold")
+
+        self.page.keyboard.press("Space")
+        self.page.keyboard.press("Enter")
+        self.page.evaluate("document.getElementById('btn-run-scaffold').click()")
+        self.assertEqual(len(held_scaffold), 1)
+
+        route, _ = held_scaffold.pop()
+        route.fulfill(
+            json={
+                "total_molecules": 2,
+                "unique_scaffolds": 2,
+                "max_cluster_count": 1,
+                "max_cluster_pct": 50.0,
+                "output_csv_name": "scaffold_test.csv",
+                "split_counts": {"train": 2},
+                "top_scaffolds": [
+                    {"label": "c1ccccc1", "count": 1, "svg": ""},
+                ],
+                "rows": [
+                    {"index": 0, "name": "MolA", "smiles": "CCO", "scaffold": "", "cluster_size": 1, "split": "train", "target": None},
+                    {"index": 1, "name": "MolB", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "cluster_size": 1, "split": "train", "target": None},
+                ],
+            }
+        )
+        expect(scaffold_btn).not_to_have_attribute("aria-busy", "true")
+        expect(scaffold_btn).not_to_have_attribute("aria-disabled", "true")
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-run-scaffold")
+        # Precondition unmet (no targets) -> #btn-scaffold-to-train stays aria-disabled="true"
+        expect(self.page.locator("#btn-scaffold-to-train")).to_have_attribute("aria-disabled", "true")
+
+    def test_cancel_button_stays_focusable_while_cancelling_and_restores_focus_when_hidden(self):
+        encode_posts = []
+        cancel_posts = []
+        held_cancel = []
+        job_state = {"status": "running", "logs": ["Encoding started"]}
+
+        def on_encode(route, payload):
+            encode_posts.append(payload)
+            return route.fulfill(json={"job_id": "enc-job-1"})
+
+        def on_job(route, job_id):
+            if job_id != "enc-job-1":
+                return False
+            return route.fulfill(
+                json={
+                    "job_id": job_id,
+                    "kind": "encode",
+                    "status": job_state["status"],
+                    "logs": job_state["logs"],
+                    "error": "Job cancelled" if job_state["status"] == "cancelled" else None,
+                }
+            )
+
+        def on_cancel(route, job_id):
+            cancel_posts.append(job_id)
+            held_cancel.append(route)
+
+        self.encode_handler = on_encode
+        self.job_handler = on_job
+        self.cancel_handler = on_cancel
+
+        self.page.locator("#encode-smiles-input").fill("MolA,CCO")
+        run_btn = self.page.locator("#btn-run-encode")
+        run_btn.focus()
+        self.page.keyboard.press("Enter")
+
+        expect(run_btn).to_have_attribute("aria-disabled", "true")
+        expect(run_btn).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-run-encode")
+        self.assertEqual(len(encode_posts), 1)
+
+        # Pressing Enter again on busy #btn-run-encode triggers no duplicate request
+        self.page.keyboard.press("Enter")
+        self.page.keyboard.press("Space")
+        self.page.evaluate("document.getElementById('btn-run-encode').click()")
+        self.assertEqual(len(encode_posts), 1)
+
+        # Focus #btn-cancel-encode and press Enter -> stays focusable with aria-disabled="true" & aria-busy="true"
+        cancel_btn = self.page.locator("#btn-cancel-encode")
+        expect(cancel_btn).to_be_visible()
+        cancel_btn.focus()
+        self.page.keyboard.press("Enter")
+
+        expect(cancel_btn).to_have_attribute("aria-disabled", "true")
+        expect(cancel_btn).to_have_attribute("aria-busy", "true")
+        self.assertEqual(len(cancel_posts), 1)
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-cancel-encode")
+        self.assertFalse(self.page.evaluate("document.getElementById('btn-cancel-encode').disabled"))
+
+        # Second Enter / Space / click while cancelling triggers no duplicate cancel request
+        self.page.keyboard.press("Enter")
+        self.page.keyboard.press("Space")
+        self.page.evaluate("document.getElementById('btn-cancel-encode').click()")
+        self.assertEqual(len(cancel_posts), 1)
+
+        # Complete cancellation -> cancel button hides and moves focus to #btn-run-encode (not BODY)
+        job_state["status"] = "cancelled"
+        held_cancel.pop().fulfill(json={"ok": True, "job_id": "enc-job-1", "status": "cancelling"})
+
+        expect(cancel_btn).to_be_hidden()
+        expect(run_btn).not_to_have_attribute("aria-busy", "true")
+        expect(run_btn).not_to_have_attribute("aria-disabled", "true")
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-run-encode")
 
 
 if __name__ == "__main__":
