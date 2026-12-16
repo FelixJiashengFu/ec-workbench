@@ -36,6 +36,8 @@ class PanelBridgeStaticTests(unittest.TestCase):
         for el_id in (
             "pred-sort-select",
             "pred-filter-exclude-nan",
+            "pred-filter-applicability",
+            "pred-applicability-th",
             "pred-filter-min",
             "pred-filter-max",
             "pred-filter-top-n",
@@ -48,6 +50,13 @@ class PanelBridgeStaticTests(unittest.TestCase):
             "btn-pred-to-scaffold",
             "btn-pred-to-cluster",
             "btn-pred-to-search",
+            "btn-pred-to-studio",
+            "btn-encode-to-studio",
+            "btn-scaffold-to-studio",
+            "btn-send-zao-studio",
+            "btn-search-to-studio",
+            "btn-cluster-to-studio",
+            "btn-cluster-member-to-studio",
             "pred-pagination",
             "btn-pred-prev",
             "pred-page-info",
@@ -734,7 +743,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
                 .filter(th => th.id !== 'pred-col-prediction')
                 .map(th => th.getAttribute('aria-sort'))"""
         )
-        self.assertEqual(other_sorts, [None] * 6)  # Includes both holdout columns.
+        self.assertEqual(other_sorts, [None] * 7)  # Includes applicability and both holdout columns.
 
         # Switching sort updates aria-sort and announces sort mode
         self.page.evaluate("window.__testStatusLog.length = 0")
@@ -1880,6 +1889,230 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-cluster").click()
         open_drawer()
         assert_all_bulk_buttons_idle()
+
+    def test_predict_applicability_badges_filtering_export_and_legacy_fallback(self):
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill(
+            "InDom,c1ccccc1\nNovelMol,c1ccncc1\nHeavyMol,CCCCCCCCCCCCCCCCCCCC"
+        )
+        pred_payload = {
+            "ok": True,
+            "engine": "windows",
+            "elapsed_sec": 0.12,
+            "output_csv_name": "pred_app.csv",
+            "rows": [
+                {"index": 0, "name": "InDom", "smiles": "c1ccccc1", "prediction": 2.4, "applicability": "in_domain", "novel_scaffold": False},
+                {"index": 1, "name": "NovelMol", "smiles": "c1ccncc1", "prediction": 3.9, "applicability": "novel_scaffold", "novel_scaffold": True},
+                {"index": 2, "name": "HeavyMol", "smiles": "CCCCCCCCCCCCCCCCCCCC", "prediction": 1.1, "applicability": "mw_out_of_range", "novel_scaffold": False},
+            ],
+        }
+        self.page.route(
+            "**/api/predict",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-app"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-pred-app",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-app", "status": "done", "result": pred_payload, "logs": []}),
+        )
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        # Verify per-row applicability badges render for all 3 statuses
+        expect(self.page.locator('#pred-result-tbody [data-applicability="in_domain"]')).to_have_count(1)
+        expect(self.page.locator('#pred-result-tbody [data-applicability="novel_scaffold"]')).to_have_count(1)
+        expect(self.page.locator('#pred-result-tbody [data-applicability="mw_out_of_range"]')).to_have_count(1)
+
+        # Filter to in_domain only
+        self.page.locator("#pred-filter-applicability").select_option("in_domain")
+        expect(self.page.locator("#pred-result-tbody tr")).to_have_count(1)
+        expect(self.page.locator("#pred-result-tbody")).to_contain_text("InDom")
+
+        # Export selected CSV while filtered to in_domain and verify applicability column is present
+        self.page.evaluate(
+            """() => {
+                window.__capturedBlob = null;
+                const origCreate = URL.createObjectURL;
+                URL.createObjectURL = (blob) => { window.__capturedBlob = blob; return origCreate.call(URL, blob); };
+            }"""
+        )
+        self.page.locator("#btn-pred-export-csv").click()
+        exported_csv = self.page.evaluate("async () => window.__capturedBlob ? await window.__capturedBlob.text() : ''")
+        self.assertIn("applicability", exported_csv.splitlines()[0])
+        self.assertIn("InDom", exported_csv)
+        self.assertIn("in_domain", exported_csv)
+        self.assertNotIn("NovelMol", exported_csv)
+
+        # Filter to novel_only
+        self.page.locator("#pred-filter-applicability").select_option("novel_only")
+        expect(self.page.locator("#pred-result-tbody tr")).to_have_count(1)
+        expect(self.page.locator("#pred-result-tbody")).to_contain_text("NovelMol")
+
+        # Legacy model without applicability metadata resets filter safely to all and renders unknown badge
+        legacy_payload = {
+            "ok": True,
+            "engine": "windows",
+            "elapsed_sec": 0.08,
+            "output_csv_name": "pred_legacy.csv",
+            "rows": [
+                {"index": 0, "name": "LegacyA", "smiles": "CCO", "prediction": 0.5},
+                {"index": 1, "name": "LegacyB", "smiles": "CCC", "prediction": 0.9},
+            ],
+        }
+        self.page.route(
+            "**/api/predict",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-legacy"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-pred-legacy",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-legacy", "status": "done", "result": legacy_payload, "logs": []}),
+        )
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-filter-applicability")).to_have_value("all")
+        expect(self.page.locator("#pred-result-tbody tr")).to_have_count(2)
+        expect(self.page.locator('#pred-result-tbody [data-applicability="unknown"]')).to_have_count(2)
+
+    def test_studio_handoff_across_result_bars_preserves_inputs_and_enforces_limits(self):
+        # Intercept studio.html inside the iframe with a lightweight handshake stub that records studio-start
+        stub_studio_html = """<!doctype html><html><body><script>
+            window.addEventListener("message", (event) => {
+                if (event.data && event.data.kind === "studio-start") {
+                    parent.__studioStartPayloads = parent.__studioStartPayloads || [];
+                    parent.__studioStartPayloads.push(event.data);
+                }
+            });
+            parent.postMessage({ kind: "studio-ready" }, location.origin);
+        </script></body></html>"""
+        self.page.route(
+            "**/static/studio.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=stub_studio_html),
+        )
+
+        # Seed distinct sentinel text in raw input textareas to verify Studio handoff never overwrites them
+        self.page.evaluate(
+            """() => {
+                document.getElementById('encode-smiles-input').value = 'SentEnc,CCO';
+                document.getElementById('pred-smiles-input').value = 'SentPred,CCC';
+                document.getElementById('scaffold-smiles-input').value = 'SentScaf,CCCC';
+            }"""
+        )
+
+        # 1. Predict result bar -> Studio (plus 0-selected and >200-selected guardrails)
+        self.page.locator("#tab-btn-train").click()
+        many_rows = [
+            {"index": i, "name": f"Mol_{i + 1}", "smiles": "c1ccccc1", "prediction": float(i), "applicability": "in_domain", "novel_scaffold": False}
+            for i in range(205)
+        ]
+        self.page.route(
+            "**/api/predict",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-pred-205"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-pred-205",
+            lambda route: route.fulfill(
+                status=200,
+                json={"job_id": "job-pred-205", "status": "done", "result": {"ok": True, "engine": "windows", "elapsed_sec": 0.1, "output_csv_name": "pred_205.csv", "rows": many_rows}, "logs": []},
+            ),
+        )
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        # >200 selected shows error toast and does NOT open studio-shell
+        self.page.locator("#btn-pred-to-studio").click()
+        expect(self.page.locator("#global-toast")).to_contain_text("200")
+        self.assertFalse(self.page.evaluate("() => document.getElementById('studio-shell').open"))
+
+        # 0 selected shows error toast and does NOT open studio-shell
+        self.page.locator("#btn-pred-clear").click()
+        self.page.locator("#btn-pred-to-studio").click()
+        expect(self.page.locator("#global-toast")).to_contain_text("Select at least 1 molecule")
+        self.assertFalse(self.page.evaluate("() => document.getElementById('studio-shell').open"))
+
+        # Select 2 molecules -> opens studio-shell with returnTarget='pred' and preserves textareas
+        self.page.locator("#pred-result-tbody .pred-row-check").nth(0).check()
+        self.page.locator("#pred-result-tbody .pred-row-check").nth(1).check()
+        self.page.locator("#btn-pred-to-studio").click()
+        self.page.wait_for_function("() => (window.__studioStartPayloads || []).length === 1")
+        payload_pred = self.page.evaluate("() => window.__studioStartPayloads[0]")
+        self.assertEqual(payload_pred["target"], "pred")
+        self.assertEqual([m["name"] for m in payload_pred["molecules"]], ["Mol_1", "Mol_2"])
+        self.page.evaluate("() => document.getElementById('studio-shell').close()")
+
+        # 2. Encode result bar -> Studio
+        self.page.locator("#tab-btn-encode").click()
+        self.page.route(
+            "**/api/encode",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-enc-studio"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-enc-studio",
+            lambda route: route.fulfill(
+                status=200,
+                json={
+                    "job_id": "job-enc-studio",
+                    "status": "done",
+                    "result": {
+                        "ok": True,
+                        "engine": "windows",
+                        "conformer_backend": "rdkit",
+                        "valid_count": 2,
+                        "total_count": 2,
+                        "dim": 4,
+                        "elapsed_sec": 0.1,
+                        "peak_vram_mib": 0,
+                        "output_npy_name": "enc_studio.npy",
+                        "output_csv_name": "enc_studio.csv",
+                        "rows": [
+                            {"index": 0, "name": "EncA", "smiles": "c1ccccc1", "ok": True, "norm": 1.0, "preview": [0.1, 0.2, 0.3, 0.4]},
+                            {"index": 1, "name": "EncB", "smiles": "CCO", "ok": True, "norm": 1.0, "preview": [0.1, 0.2, 0.3, 0.4]},
+                        ],
+                    },
+                    "logs": [],
+                },
+            ),
+        )
+        self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        self.page.locator("#btn-encode-to-studio").click()
+        self.page.wait_for_function("() => (window.__studioStartPayloads || []).length === 2")
+        payload_enc = self.page.evaluate("() => window.__studioStartPayloads[1]")
+        self.assertEqual(payload_enc["target"], "encode")
+        self.assertEqual([m["name"] for m in payload_enc["molecules"]], ["EncA", "EncB"])
+        self.page.evaluate("() => document.getElementById('studio-shell').close()")
+
+        # 3. Scaffold result bar -> Studio
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.route(
+            "**/api/scaffold",
+            lambda route: route.fulfill(
+                status=200,
+                json={
+                    "ok": True,
+                    "n_total": 2,
+                    "n_scaffolds": 2,
+                    "n_splits": 2,
+                    "leakage_count": 0,
+                    "split_counts": {"Train": 1, "Test": 1},
+                    "output_csv_name": "scaf_studio.csv",
+                    "rows": [
+                        {"index": 0, "name": "ScafA", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "split": "Train"},
+                        {"index": 1, "name": "ScafB", "smiles": "c1ccncc1", "scaffold": "c1ccncc1", "split": "Test"},
+                    ],
+                },
+            ),
+        )
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        self.page.locator("#btn-scaffold-to-studio").click()
+        self.page.wait_for_function("() => (window.__studioStartPayloads || []).length === 3")
+        payload_scaf = self.page.evaluate("() => window.__studioStartPayloads[2]")
+        self.assertEqual(payload_scaf["target"], "scaffold")
+        self.assertEqual([m["name"] for m in payload_scaf["molecules"]], ["ScafA", "ScafB"])
+        self.page.evaluate("() => document.getElementById('studio-shell').close()")
+
+        # Verify none of the raw input textareas were modified
+        self.assertEqual(self.page.locator("#encode-smiles-input").input_value(), "SentEnc,CCO")
+        self.assertEqual(self.page.locator("#pred-smiles-input").input_value(), "SentPred,CCC")
+        self.assertEqual(self.page.locator("#scaffold-smiles-input").input_value(), "SentScaf,CCCC")
 
 
 if __name__ == "__main__":

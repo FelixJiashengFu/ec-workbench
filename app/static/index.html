@@ -424,6 +424,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
               <div class="table-wrap" tabindex="0">
@@ -722,6 +723,14 @@
                     <label class="check-item"><input type="checkbox" id="pred-filter-exclude-nan" /> <span data-i18n="predict.exclude_nan">隐藏 NaN</span></label>
                   </div>
                   <div class="toolbar-group">
+                    <label for="pred-filter-applicability" class="inline-label" data-i18n="predict.filter_applicability">适用域</label>
+                    <select id="pred-filter-applicability" class="input-select input-sm">
+                      <option value="all" data-i18n="predict.applicability_all">全部</option>
+                      <option value="in_domain" data-i18n="predict.applicability_in_domain">仅域内</option>
+                      <option value="novel_only" data-i18n="predict.applicability_novel_only">仅新骨架</option>
+                    </select>
+                  </div>
+                  <div class="toolbar-group">
                     <label for="pred-filter-min" class="inline-label" data-i18n="predict.filter_min">最小</label>
                     <input id="pred-filter-min" type="number" step="any" class="input-text input-xs" placeholder="-∞" aria-label="最小预测值" data-i18n-aria-label="predict.filter_min_aria" />
                     <label for="pred-filter-max" class="inline-label" data-i18n="predict.filter_max">最大</label>
@@ -749,6 +758,7 @@
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-cluster" data-i18n="predict.encode_for_cluster">编码后聚类</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-search" data-i18n="handoff.send_search">送入相似检索</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                   </div>
                 </div>
                 <div class="pagination-row">
@@ -761,7 +771,7 @@
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
-                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
+                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-applicability-th" data-i18n="predict.col_applicability">适用域</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
 
                     <tbody id="pred-result-tbody"></tbody>
                   </table>
@@ -924,6 +934,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
               <div class="table-wrap" tabindex="0">
@@ -1190,6 +1201,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-predict" data-i18n="egmof.send_predict">送入「性质预测建模」(溶解度 / QSAR)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-scaffold" data-i18n="egmof.send_scaffold">送入「骨架划分工具」(Murcko 去重)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
 
@@ -1366,6 +1378,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
               <div class="hit-grid" id="search-hit-grid" style="margin-top: 16px;"></div>
@@ -1478,6 +1491,7 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
               </div>
             </div>
 
@@ -1552,6 +1566,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
               <div id="cluster-member-drawer-body" class="cluster-member-drawer-body" tabindex="0"></div>

@@ -124,6 +124,53 @@ class HoldoutHelperTests(unittest.TestCase):
         self.assertEqual(csv_rows[0], ["name", "smiles", "prediction", "actual", "residual"])
         self.assertEqual(csv_rows[3][3:], ["0", "1"])
 
+    def test_unlabeled_and_holdout_outputs_include_applicability_when_domain_meta_exists(self):
+        out_csv = self.tmp / "unlabeled_app.csv"
+        flags = [
+            {"applicability": "in_domain", "novel_scaffold": False},
+            {"applicability": "novel_scaffold", "novel_scaffold": True},
+            {"applicability": "mw_out_of_range", "novel_scaffold": False},
+        ]
+        res = build_predict_outputs(
+            ["MolA", "MolB", "MolC"],
+            ["c1ccccc1", "c1ccncc1", "CCCCCCCCCCCCCCCCCCCC"],
+            [1.2, 2.3, 3.4],
+            out_csv,
+            applicability=flags,
+        )
+        self.assertEqual([r["applicability"] for r in res["rows"]], ["in_domain", "novel_scaffold", "mw_out_of_range"])
+        self.assertEqual([r["novel_scaffold"] for r in res["rows"]], [False, True, False])
+        csv_rows = self._read_csv(out_csv)
+        self.assertEqual(csv_rows[0], ["name", "smiles", "prediction", "applicability"])
+        self.assertEqual(csv_rows[1][3], "in_domain")
+        self.assertEqual(csv_rows[2][3], "novel_scaffold")
+        self.assertEqual(csv_rows[3][3], "mw_out_of_range")
+
+        holdout_csv = self.tmp / "holdout_app.csv"
+        with mock.patch(
+            "app.holdout.evaluate_predict_applicability",
+            return_value=[
+                {"applicability": "in_domain", "novel_scaffold": False},
+                {"applicability": "novel_scaffold", "novel_scaffold": True},
+            ],
+        ):
+            hres = build_predict_outputs(
+                ["M1", "M2"],
+                ["c1ccccc1", "c1ccncc1"],
+                [1.5, 2.5],
+                holdout_csv,
+                targets=[1.0, 2.0],
+                target_col="logS",
+                task_type="regression",
+                model_meta={"training_scaffolds": ["c1ccccc1"], "mw_min": 50.0, "mw_max": 400.0},
+            )
+        self.assertEqual([r["applicability"] for r in hres["rows"]], ["in_domain", "novel_scaffold"])
+        self.assertEqual([r["novel_scaffold"] for r in hres["rows"]], [False, True])
+        h_csv_rows = self._read_csv(holdout_csv)
+        self.assertEqual(h_csv_rows[0], ["name", "smiles", "prediction", "actual", "residual", "applicability"])
+        self.assertEqual(h_csv_rows[1][5], "in_domain")
+        self.assertEqual(h_csv_rows[2][5], "novel_scaffold")
+
 
 class _StubRegressor:
     def predict(self, smiles):
