@@ -131,6 +131,31 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         if path == "/api/studio/conformers":
             smiles = (req.post_data_json or {}).get("smiles", "O")
             return route.fulfill(json=_conformer_payload(smiles))
+        if path == "/api/studio/preflight":
+            body = req.post_data_json or {}
+            basis = body.get("basis", "6-31g*")
+            ao_map = {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24}
+            rows = [
+                {
+                    "index": idx,
+                    "name": m.get("name", f"Mol_{idx + 1}"),
+                    "smiles": m.get("smiles", ""),
+                    "canonical": m.get("smiles", ""),
+                    "eligible": True,
+                    "atoms": 3,
+                    "electrons": 10,
+                    "charge": 0,
+                    "radical_electrons": 0,
+                    "unspecified_stereo": 0,
+                    "unsupported_elements": [],
+                    "ao_count": ao_map.get(basis, 18),
+                    "ao_by_basis": ao_map,
+                    "reasons": [],
+                    "error": None,
+                }
+                for idx, m in enumerate(body.get("molecules", []))
+            ]
+            return route.fulfill(json={"basis": basis, "rows": rows})
         if path == "/api/quantum/status":
             return route.fulfill(json={"configured": True})
         if path == "/api/quantum/calculate":
@@ -250,7 +275,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(p.locator("#studio-parked-pill")).to_be_hidden()
         expect(st.locator("#axis-y")).to_have_value("qm_gap")
-        expect(st.locator("#plot circle")).to_have_count(1)
+        expect(st.locator("#plot .plot-point[data-index]")).to_have_count(1)
         expect(st.locator("#clear-qm")).to_be_visible()
         expect(st.locator("#qm-notice")).to_be_hidden()
 
@@ -281,7 +306,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").click(timeout=60000)
         expect(p.locator("#studio-shell")).to_be_visible()
-        expect(st.locator("#plot circle")).to_have_count(1)
+        expect(st.locator("#plot .plot-point[data-index]")).to_have_count(1)
         expect(st.locator("#qm-notice")).to_be_hidden()
 
         # Second batch: Methane with HF (different method -> mixed-method notice)
@@ -295,7 +320,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
 
         # Both rows retain QM values!
         expect(p.locator("#studio-shell")).to_be_visible()
-        expect(st.locator("#plot circle")).to_have_count(2)
+        expect(st.locator("#plot .plot-point[data-index]")).to_have_count(2)
         expect(st.locator("#qm-notice")).to_be_visible()
         expect(st.locator("#qm-notice")).to_contain_text("Mixed QM sources")
 
