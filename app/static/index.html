@@ -1299,6 +1299,25 @@
               </div>
               <div class="control-stack span-2 hidden" id="search-query-new-wrap">
                 <label for="search-query-smiles" data-i18n="search.query_smiles_multi">查询 SMILES（每行一个，支持 名称,SMILES 批量检索）</label>
+                <div class="toolbar-row">
+                  <label for="search-file-input" class="btn btn-secondary btn-sm file-label">
+                    <span data-i18n="search.import_file">导入 .csv / .smi</span>
+                    <input type="file" id="search-file-input" accept=".csv,.smi,.txt" class="sr-only" />
+                  </label>
+                  <button type="button" id="btn-decimer-search" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="decimer-dialog" data-i18n="decimer.open">识别 PDF / 图片</button>
+                  <button type="button" id="btn-studio-search" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="studio-shell" data-i18n="studio.open">分子工作室</button>
+                  <span class="muted-text" id="search-file-status"></span>
+                </div>
+                <div id="search-csv-mapper" class="csv-mapper hidden">
+                  <span class="csv-mapper-field">
+                    <label for="search-csv-smiles-col" data-i18n="encode.csv_smiles_col">SMILES 列</label>
+                    <select id="search-csv-smiles-col" class="input-select input-sm"></select>
+                  </span>
+                  <span class="csv-mapper-field">
+                    <label for="search-csv-name-col" data-i18n="encode.csv_name_col">名称列</label>
+                    <select id="search-csv-name-col" class="input-select input-sm"></select>
+                  </span>
+                </div>
                 <textarea id="search-query-smiles" class="code-textarea" rows="3" placeholder="例如 CC(=O)Nc1ccc(O)cc1&#10;Aspirin,CC(=O)Oc1ccccc1C(=O)O" data-i18n-placeholder="search.query_smiles_multi_ph" spellcheck="false"></textarea>
                 <span class="lib-meta hidden" id="search-query-count" role="status" aria-live="polite"></span>
               </div>
