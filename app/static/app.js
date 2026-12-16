@@ -12259,6 +12259,7 @@
   state.historyTotal = 0;
   state.historySelected = new Map();
   let historyCompareReturnFocus = null;
+  let historyCompareRestoreOnClose = true;
 
   function historyItem(rec) {
     const [cls, label] = statusBadge(rec.status);
@@ -12557,7 +12558,8 @@
         </tbody>
       </table>`;
 
-    body.querySelectorAll("[data-compare-remove]").forEach((btn) =>
+    const removeButtons = Array.from(body.querySelectorAll("[data-compare-remove]"));
+    removeButtons.forEach((btn, idx) =>
       btn.addEventListener("click", () => {
         const id = btn.dataset.compareRemove;
         state.historySelected.delete(id);
@@ -12565,6 +12567,11 @@
         if (cb) cb.checked = false;
         updateHistoryCompareBar();
         renderHistoryCompareDrawer();
+        if (drawer.open || drawer.hasAttribute("open")) {
+          ZaoFocus.restoreFocusAfterRemoval(body, idx, $("btn-history-compare-close"), {
+            itemSelector: "[data-compare-remove]",
+          });
+        }
       })
     );
 
@@ -12602,28 +12609,68 @@
     );
   }
 
+  function handleHistoryCompareDrawerClose() {
+    const prev = historyCompareReturnFocus;
+    const shouldRestore = historyCompareRestoreOnClose;
+    historyCompareReturnFocus = null;
+    historyCompareRestoreOnClose = true;
+    if (!shouldRestore) return;
+    if (prev && prev.isConnected && isElementVisibleForFocus(prev)) {
+      ZaoFocus.focusProgrammatic(prev);
+      return;
+    }
+    const clearBtn = $("btn-history-clear-selection");
+    if (isElementVisibleForFocus(clearBtn)) {
+      ZaoFocus.focusProgrammatic(clearBtn);
+      return;
+    }
+    const firstCb = Array.from($("history-list")?.querySelectorAll(".history-select-cb") || []).find(
+      isElementVisibleForFocus
+    );
+    if (firstCb) {
+      ZaoFocus.focusProgrammatic(firstCb);
+      return;
+    }
+    const searchInput = $("history-search");
+    if (isElementVisibleForFocus(searchInput)) {
+      ZaoFocus.focusProgrammatic(searchInput);
+      return;
+    }
+    const panel = $("panel-history");
+    if (panel) {
+      ZaoFocus.focusProgrammatic(panel);
+    }
+  }
+
   function openHistoryCompareDrawer() {
     const drawer = $("history-compare-drawer");
-    if (!drawer) return;
+    if (!drawer || drawer.open || drawer.hasAttribute("open")) return;
     const runs = Array.from(state.historySelected.values());
     const kinds = new Set(runs.map((r) => r.kind));
     if (runs.length < 2 || kinds.size !== 1) return;
     historyCompareReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    drawer.classList.remove("hidden");
+    historyCompareRestoreOnClose = true;
     renderHistoryCompareDrawer();
+    if (typeof drawer.showModal === "function") {
+      drawer.showModal();
+    } else {
+      drawer.setAttribute("open", "");
+    }
     $("btn-history-compare-close")?.focus();
   }
 
   function closeHistoryCompareDrawer(opts) {
     const drawer = $("history-compare-drawer");
-    if (!drawer || drawer.classList.contains("hidden")) return;
+    if (!drawer || (!drawer.open && !drawer.hasAttribute("open"))) return;
     const restoreFocus =
       opts && typeof opts === "object" && "restoreFocus" in opts ? Boolean(opts.restoreFocus) : true;
-    drawer.classList.add("hidden");
-    if (restoreFocus && historyCompareReturnFocus && document.contains(historyCompareReturnFocus)) {
-      historyCompareReturnFocus.focus();
+    historyCompareRestoreOnClose = restoreFocus;
+    if (typeof drawer.close === "function") {
+      drawer.close();
+    } else {
+      drawer.removeAttribute("open");
+      handleHistoryCompareDrawerClose();
     }
-    historyCompareReturnFocus = null;
   }
 
   function parseCsvNameSmiles(csvText) {
@@ -13155,14 +13202,9 @@
   });
   $("btn-history-compare-close")?.addEventListener("click", closeHistoryCompareDrawer);
   $("history-compare-diff-only")?.addEventListener("change", renderHistoryCompareDrawer);
+  $("history-compare-drawer")?.addEventListener("close", handleHistoryCompareDrawerClose);
   $("history-compare-drawer")?.addEventListener("click", (e) => {
     if (e.target === $("history-compare-drawer")) closeHistoryCompareDrawer();
-  });
-  $("history-compare-drawer")?.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      closeHistoryCompareDrawer();
-    }
   });
   $("btn-refresh-history").addEventListener("click", () =>
     runPendingAction(
@@ -14037,7 +14079,15 @@
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.defaultPrevented || e.isComposing || $("decimer-dialog").open || studio.open) return;
+    if (
+      e.defaultPrevented ||
+      e.isComposing ||
+      $("decimer-dialog").open ||
+      $("history-compare-drawer")?.open ||
+      studio.open
+    ) {
+      return;
+    }
 
     const paletteOpen = Boolean(commandPalette.dialog?.open);
     const popover = $("shortcut-popover");

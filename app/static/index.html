@@ -1601,22 +1601,6 @@
               </div>
             </div>
           </div>
-
-          <div id="history-compare-drawer" class="compare-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-compare-title" tabindex="-1">
-            <div class="compare-drawer-panel">
-              <div class="compare-drawer-header">
-                <h3 id="history-compare-title"></h3>
-                <div class="control-row">
-                  <label class="compare-diff-toggle">
-                    <input type="checkbox" id="history-compare-diff-only" />
-                    <span data-i18n="history.compare_diff_only">仅看差异项</span>
-                  </label>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-close" data-i18n="history.compare_close">关闭对比</button>
-                </div>
-              </div>
-              <div id="history-compare-body" class="compare-drawer-body" tabindex="0"></div>
-            </div>
-          </div>
         </section>
 
         <section id="panel-wavelens" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-wavelens" tabindex="-1">
@@ -1732,6 +1716,22 @@
         <span><kbd>Enter</kbd> <span data-i18n="cmd.footer_run">执行</span></span>
         <span><kbd>Esc</kbd> <span data-i18n="cmd.footer_close">关闭</span></span>
       </div>
+    </div>
+  </dialog>
+
+  <dialog id="history-compare-drawer" class="compare-drawer-dialog" aria-labelledby="history-compare-title">
+    <div class="compare-drawer-panel">
+      <div class="compare-drawer-header">
+        <h3 id="history-compare-title"></h3>
+        <div class="control-row">
+          <label class="compare-diff-toggle">
+            <input type="checkbox" id="history-compare-diff-only" />
+            <span data-i18n="history.compare_diff_only">仅看差异项</span>
+          </label>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-close" data-i18n="history.compare_close">关闭对比</button>
+        </div>
+      </div>
+      <div id="history-compare-body" class="compare-drawer-body" tabindex="0"></div>
     </div>
   </dialog>
 

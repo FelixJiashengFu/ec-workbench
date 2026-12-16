@@ -667,6 +667,66 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
         expect(self.page.locator("#train-dataset-status")).to_contain_text("520")
 
+    def test_history_compare_drawer_dialog_focus_management(self):
+        self.page.click("#tab-btn-history")
+        expect(self.page.locator("#history-page-info")).to_contain_text("1-50 of 125")
+
+        self.page.check('.history-select-cb[data-select-id="train_000"]')
+        self.page.check('.history-select-cb[data-select-id="train_001"]')
+        self.page.check('.history-select-cb[data-select-id="train_002"]')
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+
+        self.assertTrue(self.page.evaluate("Boolean(document.getElementById('history-compare-drawer')?.open)"))
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-history-compare-close")
+
+        # Tab never enters inert background controls (native <dialog> wraps via browser chrome/body)
+        seen_in_drawer = set()
+        for _ in range(25):
+            self.page.keyboard.press("Tab")
+            info = self.page.evaluate(
+                """() => {
+                    const d = document.getElementById('history-compare-drawer');
+                    const a = document.activeElement;
+                    return {
+                        inside: Boolean(d && d.contains(a)),
+                        isBody: a === document.body,
+                        tag: a ? a.tagName : null,
+                        id: a ? a.id : null,
+                        outer: a ? a.outerHTML.slice(0, 120) : null,
+                    };
+                }"""
+            )
+            self.assertTrue(
+                info["inside"] or info["isBody"],
+                f"Focus escaped #history-compare-drawer to inert background element: {info['outer']}",
+            )
+            if info["inside"]:
+                seen_in_drawer.add((info["tag"], info["id"]))
+        self.assertGreaterEqual(len(seen_in_drawer), 3)
+
+        # Global shortcuts (Ctrl+K) do not fire while the drawer is open
+        self.page.keyboard.press("Control+k")
+        self.assertFalse(self.page.evaluate("Boolean(document.getElementById('command-palette')?.open)"))
+
+        # Escape closes the drawer from anywhere inside and restores focus to trigger button
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+        expect(self.page.locator("#btn-history-compare")).to_be_focused()
+
+        # Reopen with 3 runs; removing one focuses an adjacent [data-compare-remove] button
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+        self.page.click('[data-compare-remove="train_001"]')
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+        expect(self.page.locator('[data-compare-remove="train_002"]')).to_be_focused()
+
+        # Removing another leaves 1 run -> drawer auto-closes and focuses #btn-history-clear-selection (not BODY)
+        self.page.click('[data-compare-remove="train_002"]')
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+        expect(self.page.locator("#btn-history-compare")).to_be_disabled()
+        expect(self.page.locator("#btn-history-clear-selection")).to_be_focused()
+
     def test_model_dropdown_and_summary_strip(self):
         self.page.click("#tab-btn-train")
         opt_text = self.page.locator('#pred-model-select option[value="esol_v1"]').text_content()
