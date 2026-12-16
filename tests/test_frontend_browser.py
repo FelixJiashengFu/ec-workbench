@@ -544,7 +544,7 @@ class FrontendBrowserTests(unittest.TestCase):
             "replay": {"library": "second", "query_mode": "library", "query_index": 200},
         }]
         self.page.locator("#tab-btn-history").click()
-        self.page.locator("details[data-id='stored-search'] > summary").click()
+        self.page.locator(".history-item[data-id='stored-search'] summary").click()
         with self.page.expect_response(lambda response: response.url.endswith("/api/search")):
             self.page.locator("[data-replay-run='stored-search']").click()
         expect(select).to_have_value("200")
@@ -552,7 +552,7 @@ class FrontendBrowserTests(unittest.TestCase):
 
         self.records[0]["replay"]["library"] = "removed"
         self.page.locator("#tab-btn-history").click()
-        self.page.locator("details[data-id='stored-search'] > summary").click()
+        self.page.locator(".history-item[data-id='stored-search'] summary").click()
         self.page.locator("[data-replay-run='stored-search']").click()
         expect(self.page.locator("#global-toast")).to_have_text("Library unavailable: removed")
         self.assertEqual(len(self.search_inputs), 1)
@@ -735,7 +735,7 @@ class FrontendBrowserTests(unittest.TestCase):
         for jid, _, _, expected_panel in replay_cases:
             with self.subTest(job_id=jid):
                 self.page.locator("#tab-btn-history").click()
-                self.page.locator(f"details[data-id='{jid}'] > summary").click()
+                self.page.locator(f".history-item[data-id='{jid}'] summary").click()
                 self.page.locator(f"[data-replay-load='{jid}']").click()
                 expect(self.page.locator(f"#{expected_panel}")).to_be_focused()
 
@@ -760,12 +760,12 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-history").click()
 
         # Delete first row -> focus moves to replacement row at index 0 (row-2)
-        self.page.locator("details[data-id='row-1'] > summary").click()
+        self.page.locator(".history-item[data-id='row-1'] summary").click()
         self.page.locator("[data-del='row-1']").click()
         expect(self.page.locator("[data-del='row-2']")).to_be_focused()
 
         # Delete last row (row-3) -> focus moves to previous remaining row (row-2)
-        self.page.locator("details[data-id='row-3'] > summary").click()
+        self.page.locator(".history-item[data-id='row-3'] summary").click()
         self.page.locator("[data-del='row-3']").click()
         expect(self.page.locator("[data-del='row-2']")).to_be_focused()
 
@@ -1375,7 +1375,7 @@ class FrontendBrowserTests(unittest.TestCase):
             },
         ]
         self.page.locator("#tab-btn-history").click()
-        self.page.locator("details[data-id='replay-search-200'] > summary").click()
+        self.page.locator(".history-item[data-id='replay-search-200'] summary").click()
 
         self.requested_paths.clear()
         self.aborted_paths.clear()
@@ -1390,7 +1390,7 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertEqual(self.aborted_paths, [])
 
         self.page.locator("#tab-btn-history").click()
-        self.page.locator("details[data-id='replay-cluster-lib'] > summary").click()
+        self.page.locator(".history-item[data-id='replay-cluster-lib'] summary").click()
 
         self.requested_paths.clear()
         self.aborted_paths.clear()

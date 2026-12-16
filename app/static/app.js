@@ -2570,7 +2570,15 @@
   }
 
   const ZaoFocus = window.ZaoFocus;
-  const { focusProgrammatic, guardPanelHide, isElementVisibleForFocus } = ZaoFocus;
+  const {
+    focusProgrammatic,
+    guardPanelHide,
+    isElementVisibleForFocus,
+    captureFocusIntent,
+    restoreFocusFromIntent,
+    restoreFocusAfterRemoval,
+    getVisibleFocusables,
+  } = ZaoFocus;
 
   // ---------------------------------------------------------------------------
   // Shared inline clean-undo bar across Train, Predict, Encode, and Scaffold
@@ -2665,9 +2673,9 @@
     undoBtn.className = "btn btn-primary btn-sm";
     undoBtn.textContent = t("clean.undo");
     undoBtn.addEventListener("click", () => {
-      const intent = captureFocusIntent(undoBtn, cfg.getContainer());
+      const intent = ZaoFocus.captureFocusIntent(undoBtn, cfg.getContainer());
       cfg.onUndo();
-      restoreFocusFromIntent(intent, {
+      ZaoFocus.restoreFocusFromIntent(intent, {
         preferredEl: $(cfg.cleanBtnId),
         container: cfg.getContainer(),
         fallbackEl: cfg.getFallback(),
@@ -2680,9 +2688,9 @@
     dismissBtn.className = "btn btn-secondary btn-sm";
     dismissBtn.textContent = t("clean.dismiss");
     dismissBtn.addEventListener("click", () => {
-      const intent = captureFocusIntent(dismissBtn, cfg.getContainer());
+      const intent = ZaoFocus.captureFocusIntent(dismissBtn, cfg.getContainer());
       clearCleanUndo(panel);
-      restoreFocusFromIntent(intent, {
+      ZaoFocus.restoreFocusFromIntent(intent, {
         preferredEl: $(cfg.cleanBtnId),
         container: cfg.getContainer(),
         fallbackEl: cfg.getFallback(),

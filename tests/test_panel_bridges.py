@@ -644,7 +644,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.route("**/api/history?*", lambda route: route.fulfill(json={"stats": stats, "records": [record]}))
         self.page.route("**/api/history/sc1?restore_inputs=true", lambda route: route.fulfill(json={**record, "replay": restored}))
         self.page.locator("#tab-btn-history").click()
-        self.page.locator('details[data-id="sc1"] summary').click()
+        self.page.locator('.history-item[data-id="sc1"] summary').click()
         with self.page.expect_request(lambda request: request.url.endswith("/api/scaffold")):
             self.page.locator('[data-replay-run="sc1"]').click()
         expect(self.page.locator("#scaffold-results")).to_be_visible()
