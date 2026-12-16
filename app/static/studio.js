@@ -327,9 +327,16 @@
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
     plot();
   }
+  function syncActiveRow(tr, active) {
+    tr.classList.toggle("active", active);
+    const button = tr.querySelector("button");
+    if (!button) return;
+    if (active) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+  }
   function focus(index, scroll = false) {
     state.active = index;
-    for (const el of $("rows").children) el.classList.toggle("active",+el.dataset.index === index);
+    for (const el of $("rows").children) syncActiveRow(el, +el.dataset.index === index);
     if (scroll) $("entry-" + index)?.scrollIntoView({block:"nearest"});
     renderDetail();
     plot();
@@ -368,6 +375,7 @@
       const button = action((r.index === state.ref ? "◆ " : "") + r.name,() => focus(r.index));
       button.title = r.name + " · " + r.smiles;
       tr.insertCell().append(button);
+      syncActiveRow(tr, state.active === r.index);
       tr.onclick = e => { if (!e.target.closest("button,input")) focus(r.index); };
       tr.insertCell().textContent = num(r.similarity,3);
       for (const value of [num(r.cosine,3),num(r.gap,0)]) {
@@ -430,10 +438,12 @@
     function identifier(label, value) {
       if (!value) return;
       const group = node("div");
-      group.append(node("small",label),node("code",value),action(t("复制","Copy"),async () => {
+      const copy = action(t("复制","Copy"),async () => {
         try { await navigator.clipboard.writeText(value); status(t("已复制 ","Copied ") + label); }
         catch { status(t("请选中文字手动复制。","Select the text to copy manually."),true); }
-      }));
+      });
+      copy.setAttribute("aria-label", t("复制 ","Copy ") + label);
+      group.append(node("small",label),node("code",value),copy);
       $("strings").append(group);
     }
     if (!r.valid) {
