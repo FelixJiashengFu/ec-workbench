@@ -16,6 +16,9 @@ import {
     short,
     translate,
     initStatic,
+    disableWithFallback,
+    setBusy,
+    isBusy,
 } from "./ui.mjs";
 import { frontier, EV, check } from "./model.mjs";
 import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
@@ -140,7 +143,7 @@ function setControls() {
     if (!compare) $("assign").value = "A";
     for (const key of ["measure", "rotate", "style", "fit", "background"]) $(key).hidden = planar;
     if (planar) $("measurements").hidden = true;
-    $("remove").disabled = items.size < 2;
+    disableWithFallback($("remove"), items.size < 2, $("system"));
     $("style").querySelector('[value="hidden"]').disabled = !grid;
     if (!grid && $("style").value === "hidden") $("style").value = "ball";
     inspect(m, selectOrbital);
@@ -506,8 +509,8 @@ async function render() {
             render();
         } else {
             $("busy").hidden = !loading;
-            $("snapshot").disabled = !frame;
-            $("export").disabled = false;
+            setBusy($("snapshot"), !frame);
+            setBusy($("export"), false);
         }
     }
 }
@@ -518,7 +521,8 @@ function schedule(auto = false) {
     $("busy").hidden = false;
     $("busy").textContent = t("计算网格中…", "Evaluating…");
     $("stage-note").hidden = true;
-    $("export").disabled = $("snapshot").disabled = true;
+    setBusy($("export"), true);
+    setBusy($("snapshot"), true);
     render();
 }
 
@@ -545,11 +549,17 @@ function bind() {
     initSlice();
     initViewer();
     const ui = dialogs({ active, other, entries, renderFile, label, nameStem, frame: () => frame });
-    $("export").onclick = ui.exportMenu;
+    $("export").onclick = () => {
+        if (isBusy($("export"))) return;
+        ui.exportMenu();
+    };
     $("help").onclick = ui.help;
     $("send").onclick = ui.send;
     $("batch-send").onclick = ui.targets;
-    $("snapshot").onclick = () => savePicture(nameStem()).catch((e) => notice(e.message));
+    $("snapshot").onclick = () => {
+        if (isBusy($("snapshot"))) return;
+        savePicture(nameStem()).catch((e) => notice(e.message));
+    };
     $("open").onclick = () => $("files").click();
     $("files").onchange = (e) => {
         openFiles([...e.target.files]);

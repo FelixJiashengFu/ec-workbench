@@ -200,6 +200,124 @@ class WaveLensBrowserTests(BrowserCase):
         p.goto(self.base + "?lang=en")
         expect(p.locator("html")).to_have_attribute("data-theme", "dark")
 
+    def test_keyboard_focus_preserved_across_rebuilds_and_actions(self):
+        p = self.page
+
+        def active_info():
+            return p.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    return {
+                        tag: el?.tagName || "",
+                        id: el?.id || "",
+                        focusKey: el?.dataset?.focusKey || "",
+                        inEnergyList: Boolean(el && document.getElementById("energy-list")?.contains(el)),
+                        inLedger: Boolean(el && document.getElementById("ledger")?.contains(el)),
+                        inMeasurements: Boolean(el && document.getElementById("measurements")?.contains(el)),
+                        focusVisible: Boolean(el && el.matches(":focus-visible")),
+                    };
+                }"""
+            )
+
+        # 1. Orbital selection in #energy-list keeps focus on the activated orbital button.
+        orbital = p.locator('#energy-list button[aria-pressed="false"]').first
+        orbital_key = orbital.get_attribute("data-focus-key")
+        self.assertTrue(orbital_key and orbital_key.startswith("mo:"))
+        orbital.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        info = active_info()
+        self.assertTrue(info["inEnergyList"], info)
+        self.assertEqual(info["focusKey"], orbital_key)
+        self.assertTrue(info["focusVisible"], info)
+        expect(p.locator(f'#energy-list button[data-focus-key="{orbital_key}"]')).to_have_attribute(
+            "aria-pressed", "true"
+        )
+
+        # Toggling #all-levels keeps focus on #all-levels, and selecting an orbital in full list preserves focus.
+        all_levels = p.locator("#all-levels")
+        all_levels.focus()
+        p.keyboard.press("Enter")
+        self.assertEqual(active_info()["id"], "all-levels")
+        full_orbital = p.locator('#energy-list button[aria-pressed="false"]').first
+        full_key = full_orbital.get_attribute("data-focus-key")
+        full_orbital.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        info = active_info()
+        self.assertTrue(info["inEnergyList"], info)
+        self.assertEqual(info["focusKey"], full_key)
+        self.assertTrue(info["focusVisible"], info)
+
+        # 2. Switching systems in #ledger keeps focus on the activated system row button.
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Water").click()
+        self.ready()
+        row_btn = p.locator("#ledger button").filter(has_text="1,3-Butadiene").first
+        row_key = row_btn.get_attribute("data-focus-key")
+        self.assertTrue(row_key and row_key.startswith("row:"))
+        row_btn.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        info = active_info()
+        self.assertTrue(info["inLedger"], info)
+        self.assertEqual(info["focusKey"], row_key)
+        self.assertTrue(info["focusVisible"], info)
+
+        # 3. Removing the second-to-last dataset with #remove moves focus to #system instead of BODY.
+        remove_btn = p.locator("#remove")
+        expect(remove_btn).to_be_enabled()
+        remove_btn.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        expect(remove_btn).to_be_disabled()
+        info = active_info()
+        self.assertEqual(info["id"], "system", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # 4. #measurements atom selects and Clear button preserve focus inside #measurements.
+        p.locator("#measure").click()
+        sel0 = p.locator('#measurements select[data-focus-key="pick:0"]')
+        sel0.focus()
+        sel0.select_option("0")
+        info = active_info()
+        self.assertTrue(info["inMeasurements"], info)
+        self.assertEqual(info["focusKey"], "pick:0")
+
+        sel1 = p.locator('#measurements select[data-focus-key="pick:1"]')
+        sel1.focus()
+        sel1.select_option("1")
+        expect(p.locator("#measurements output")).to_contain_text("Å")
+        info = active_info()
+        self.assertTrue(info["inMeasurements"], info)
+        self.assertEqual(info["focusKey"], "pick:1")
+
+        clear_btn = p.locator('#measurements button[data-focus-key="clear"]')
+        clear_btn.focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#measurements output")).to_have_text("")
+        info = active_info()
+        self.assertTrue(info["inMeasurements"], info)
+        self.assertEqual(info["focusKey"], "clear")
+        self.assertTrue(info["focusVisible"], info)
+
+        # 5. Toolbar #snapshot and #export modal actions never drop focus to document.body.
+        snapshot_btn = p.locator("#snapshot")
+        snapshot_btn.focus()
+        with p.expect_download():
+            p.keyboard.press("Enter")
+        self.assertEqual(active_info()["id"], "snapshot")
+
+        export_btn = p.locator("#export")
+        export_btn.focus()
+        p.keyboard.press("Enter")
+        coords_btn = p.locator("#dialog-body button").filter(has_text="Coordinates")
+        coords_btn.focus()
+        with p.expect_download():
+            p.keyboard.press("Enter")
+        expect(p.locator("#dialog")).not_to_be_visible()
+        self.assertNotEqual(active_info()["tag"], "BODY")
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
@@ -245,7 +363,14 @@ class WaveLensStudioTests(BrowserCase):
         if path == "/api/quantum/calculate":
             self.submitted.append(req.post_data_json)
             return route.fulfill(status=202, json={"job_id": "water-" + str(len(self.submitted))})
+        if path.startswith("/api/jobs/water-") and path.endswith("/cancel"):
+            self.cancelled.append(path)
+            return route.fulfill(json={"status": "cancelled"})
         if path.startswith("/api/jobs/water-"):
+            if self.job_status == "running":
+                return route.fulfill(json={"status": "running", "progress": {"phase": "SCF", "percent": 40}})
+            if self.job_status == "cancelled":
+                return route.fulfill(json={"status": "cancelled"})
             data = json.loads((STATIC / "wavelens/samples/water.json").read_bytes())
             return route.fulfill(json={"status": "done", "result": data})
         if path == "/api/inspect":
@@ -258,6 +383,8 @@ class WaveLensStudioTests(BrowserCase):
     def setUp(self):
         super().setUp()
         self.submitted = []
+        self.cancelled = []
+        self.job_status = "done"
         p = self.page
         p.route("**/api/**", self.serve)
         p.goto(self.base + "?lang=en&theme=light")
@@ -343,3 +470,96 @@ class WaveLensStudioTests(BrowserCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["qm_gap"], rows[1]["qm_gap"])
         self.assertAlmostEqual(float(rows[0]["qm_gap"]), 10.6413, places=4)
+
+    def test_keyboard_focus_preserved_for_async_calculate_and_cancel(self):
+        st, wl = self.studio, self.lens
+        st.locator("#view").click()
+        st.get_by_role("button", name="Use this conformer in WaveLens").click()
+        run = wl.get_by_role("button", name="Run PySCF")
+        expect(run).to_be_enabled(timeout=60000)
+
+        frame = self.page.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+
+        # Install a controllable fetch gate inside WaveLens to verify in-flight aria-disabled focus & dedupe.
+        frame.evaluate(
+            """() => {
+                const orig = window.fetch.bind(window);
+                window.__gate = {
+                    counts: { conformers: 0, calculate: 0, cancel: 0 },
+                    pending: {},
+                    failNextCalculate: false,
+                    pause(kind) {
+                        let release;
+                        const promise = new Promise((r) => { release = r; });
+                        this.pending[kind] = { promise, release };
+                    },
+                    release(kind) {
+                        this.pending[kind]?.release();
+                        delete this.pending[kind];
+                    },
+                };
+                window.fetch = async (url, opts) => {
+                    const s = String(url);
+                    if (s.includes("/api/studio/conformers")) {
+                        window.__gate.counts.conformers++;
+                        if (window.__gate.pending.conformers) await window.__gate.pending.conformers.promise;
+                    } else if (s.includes("/api/quantum/calculate")) {
+                        window.__gate.counts.calculate++;
+                        if (window.__gate.pending.calculate) await window.__gate.pending.calculate.promise;
+                        if (window.__gate.failNextCalculate) {
+                            window.__gate.failNextCalculate = false;
+                            throw new Error("Simulated PySCF failure");
+                        }
+                    } else if (s.includes("/cancel")) {
+                        window.__gate.counts.cancel++;
+                        if (window.__gate.pending.cancel) await window.__gate.pending.cancel.promise;
+                    }
+                    return orig(url, opts);
+                };
+            }"""
+        )
+
+        # 1. Build conformers keeps focus during in-flight request, blocks duplicates, and retains focus after.
+        embed = wl.get_by_role("button", name="Build conformers")
+        frame.evaluate("() => window.__gate.pause('conformers')")
+        embed.focus()
+        self.page.keyboard.press("Enter")
+        expect(embed).to_have_attribute("aria-disabled", "true")
+        self.assertTrue(frame.evaluate("() => document.activeElement?.textContent === 'Build conformers'"))
+        self.page.keyboard.press("Enter")
+        self.assertEqual(frame.evaluate("() => window.__gate.counts.conformers"), 1)
+        frame.evaluate("() => window.__gate.release('conformers')")
+        expect(embed).not_to_have_attribute("aria-disabled", "true")
+        self.assertTrue(frame.evaluate("() => document.activeElement?.textContent === 'Build conformers'"))
+
+        # 2. Run PySCF keeps focus during in-flight request, blocks duplicates, and retains focus on error.
+        frame.evaluate("() => { window.__gate.failNextCalculate = true; window.__gate.pause('calculate'); }")
+        run.focus()
+        self.page.keyboard.press("Enter")
+        expect(run).to_have_attribute("aria-disabled", "true")
+        self.assertTrue(frame.evaluate("() => document.activeElement?.textContent === 'Run PySCF'"))
+        self.page.keyboard.press("Enter")
+        self.assertEqual(frame.evaluate("() => window.__gate.counts.calculate"), 1)
+        frame.evaluate("() => window.__gate.release('calculate')")
+        expect(run).not_to_have_attribute("aria-disabled", "true")
+        expect(wl.locator("#dialog-body .error")).to_contain_text("Simulated PySCF failure")
+        self.assertTrue(frame.evaluate("() => document.activeElement?.textContent === 'Run PySCF'"))
+
+        # 3. Submitting a running PySCF job and cancelling via #cancel-job uses aria-disabled then falls back to #compute.
+        self.job_status = "running"
+        run.focus()
+        self.page.keyboard.press("Enter")
+        cancel_btn = wl.locator("#cancel-job")
+        expect(cancel_btn).to_be_visible()
+        frame.evaluate("() => window.__gate.pause('cancel')")
+        cancel_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(cancel_btn).to_have_attribute("aria-disabled", "true")
+        self.assertEqual(frame.evaluate("() => document.activeElement?.id"), "cancel-job")
+        self.page.keyboard.press("Enter")
+        self.assertEqual(frame.evaluate("() => window.__gate.counts.cancel"), 1)
+        self.job_status = "cancelled"
+        frame.evaluate("() => window.__gate.release('cancel')")
+        expect(wl.locator("#job")).to_be_hidden(timeout=15000)
+        self.assertEqual(frame.evaluate("() => document.activeElement?.id"), "compute")

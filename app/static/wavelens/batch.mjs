@@ -1,6 +1,6 @@
 // Sequential, opt-in Studio single points. Only one queue ticket is outstanding.
 // Completed work is durable in ZAO history even if a tab closes during the batch.
-import { $, t, node, add, choose, button, emit, modal, api, notice, fmt } from "./ui.mjs";
+import { $, t, node, add, choose, button, emit, modal, api, notice, fmt, setBusy } from "./ui.mjs";
 import { EV, BOHR, symbols, check, frontier } from "./model.mjs";
 import { table } from "./inspect.mjs";
 import { readXYZ } from "./formats.mjs";
@@ -57,7 +57,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy }) {
         if (!state) return false;
         const active = state;
         active.stop = true;
-        $("cancel-job").disabled = true;
+        setBusy($("cancel-job"), true);
         if (active.job) {
             try {
                 await api("jobs/" + encodeURIComponent(active.job) + "/cancel", {});
