@@ -210,7 +210,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
         property.onchange = group.onchange = update;
         body.append(
             field(t("计算方法", "Method"), group),
-            field(t("目标性质", "Target"), property),
+            field(t("回归目标", "Target"), property),
             preview,
             info,
             node(

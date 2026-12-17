@@ -69,7 +69,7 @@ export function syncExpandButton(expanded = Boolean(document.body?.classList?.co
     const btn = $("expand");
     if (!btn) return;
     const isExpanded = Boolean(expanded);
-    const label = isExpanded ? t("退出放大视图", "Collapse view") : t("放大视图", "Expand view");
+    const label = isExpanded ? t("退出放大视图", "Collapse view") : t("放大视图", "Expand");
     btn.setAttribute("aria-pressed", String(isExpanded));
     btn.setAttribute("aria-label", label);
     btn.title = label;
@@ -258,9 +258,11 @@ export function translate() {
         el.dataset.zh ||= el.textContent;
         el.textContent = t(el.dataset.zh, el.dataset.en);
     }
-    for (const el of all("button[aria-label]")) {
-        const [zh, eng] = el.getAttribute("aria-label").split(" / ");
-        el.title = t(zh, eng || zh);
+    for (const el of all("[data-i18n-aria-label]")) {
+        el.dataset.ariaZh ||= el.getAttribute("aria-label") || "";
+        const label = t(el.dataset.ariaZh, el.dataset.i18nAriaLabel);
+        el.setAttribute("aria-label", label);
+        if (el.tagName === "BUTTON") el.title = label;
     }
     syncExpandButton();
     $("lang").textContent = t("EN", "中文");

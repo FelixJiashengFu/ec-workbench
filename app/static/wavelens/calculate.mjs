@@ -74,7 +74,7 @@ export function deck(atoms, charge, multiplicity, method, basis, program) {
     );
 }
 
-export function calculation({ active, load, entries, onResult, clearInactive }) {
+export function calculation({ active, load, entries, onResult, onBatchResults, clearInactive }) {
     let jobID = null,
         timer = null,
         failures = 0,
@@ -99,7 +99,15 @@ export function calculation({ active, load, entries, onResult, clearInactive }) 
         if (job) seen.set(job, m.id);
         return m;
     }
-    const batch = batches({ entries, restore, fromMolblock, setJob, busy: () => Boolean(jobID), clearInactive });
+    const batch = batches({
+        entries,
+        restore,
+        fromMolblock,
+        setJob,
+        busy: () => Boolean(jobID),
+        clearInactive,
+        onBatchResults,
+    });
     async function watch(id) {
         if (jobID === id) return;
         if (jobID) {

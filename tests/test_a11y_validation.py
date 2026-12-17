@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 INDEX_HTML = STATIC / "index.html"
 APP_JS = STATIC / "app.js"
+DECIMER_JS = STATIC / "decimer.js"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
 
@@ -53,6 +54,7 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = APP_JS.read_text(encoding="utf-8")
+        cls.decimer = DECIMER_JS.read_text(encoding="utf-8")
         cls.styles = STYLES_CSS.read_text(encoding="utf-8")
         cls.glass = GLASS_CSS.read_text(encoding="utf-8")
 
@@ -91,8 +93,29 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
         for name, css in (("styles.css", self.styles), ("glass.css", self.glass)):
             self.assertIn('[aria-invalid="true"]', css, f"Missing [aria-invalid='true'] selector in {name}")
             self.assertIn(".field-error", css, f"Missing .field-error rule in {name}")
+            self.assertIn(".decimer-dropzone.is-invalid", css, f"Missing .decimer-dropzone.is-invalid in {name}")
+            self.assertIn(
+                '.decimer-dropzone:has(input[aria-invalid="true"])',
+                css,
+                f"Missing .decimer-dropzone:has(input[aria-invalid='true']) in {name}",
+            )
             self.assertIn("var(--danger)", css, f"Missing var(--danger) usage in {name}")
             self.assertIn("var(--danger-soft)", css, f"Missing var(--danger-soft) usage in {name}")
+
+    def test_decimer_receives_and_uses_shared_field_error_helpers(self) -> None:
+        self.assertIn("options.errorEl", self.app)
+        self.assertIn("preserveElement", self.app)
+        self.assertRegex(
+            self.app,
+            r"window\.ZAO_DECIMER\?\.init\(\{[\s\S]*?setFieldError[\s\S]*?clearFieldError[\s\S]*?\}\)",
+        )
+        self.assertIn("setFieldError", self.decimer)
+        self.assertIn("clearFieldError", self.decimer)
+        self.assertIn('errorEl: $("status")', self.decimer)
+        self.assertIn("errorEl: row.check", self.decimer)
+        self.assertIn("check.id =", self.decimer)
+        self.assertIn("clearFieldError(file)", self.decimer)
+        self.assertIn("clearFieldError(row.input)", self.decimer)
 
 
 if __name__ == "__main__":
