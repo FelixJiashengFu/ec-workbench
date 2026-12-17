@@ -1029,7 +1029,8 @@ fieldset.checkbox-row {
   background: var(--bg-surface);
 }
 
-body:has(.compare-drawer-backdrop:not(.hidden)) #global-toast {
+dialog.compare-drawer-dialog[open] > #global-toast,
+body:has(dialog.compare-drawer-dialog[open]) #global-toast {
   position: fixed;
   top: 16px;
   left: 50%;

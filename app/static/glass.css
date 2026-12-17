@@ -2255,17 +2255,7 @@ input[type="range"].slider::-moz-range-thumb {
   font-size: var(--text-sm);
 }
 
-.compare-drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 950;
-  background: var(--backdrop);
-  backdrop-filter: blur(4px);
-  display: flex;
-  justify-content: flex-end;
-}
-
-#history-compare-drawer {
+.compare-drawer-dialog {
   margin: 0 0 0 auto;
   padding: 0;
   border: none;
@@ -2278,17 +2268,22 @@ input[type="range"].slider::-moz-range-thumb {
   overflow: hidden;
 }
 
-#history-compare-drawer[open] {
+.compare-drawer-dialog[open] {
   display: flex;
 }
 
-#history-compare-drawer::backdrop {
+.compare-drawer-dialog::backdrop {
   background: var(--backdrop);
   backdrop-filter: blur(4px);
 }
 
-#history-compare-drawer > .compare-drawer-panel {
+.compare-drawer-dialog > .compare-drawer-panel {
   width: 100%;
+}
+
+.cluster-member-drawer-dialog {
+  width: min(960px, 95vw);
+  max-width: 95vw;
 }
 
 .compare-drawer-panel {

@@ -1578,51 +1578,6 @@
               <div class="hit-grid" id="cluster-pick-grid"></div>
             </div>
           </div>
-
-          <div id="cluster-member-drawer" class="compare-drawer-backdrop cluster-member-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-member-drawer-title" tabindex="-1">
-            <div class="compare-drawer-panel cluster-member-drawer-panel">
-              <div class="compare-drawer-header">
-                <h3 id="cluster-member-drawer-title"></h3>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-close" data-i18n="cluster.drawer_close">关闭</button>
-              </div>
-              <div class="cluster-member-drawer-controls">
-                <input type="search" id="cluster-member-search" class="input-text" placeholder="按名称、SMILES 或编号筛选…" data-i18n-placeholder="cluster.drawer_search_placeholder" aria-label="筛选簇内分子" data-i18n-aria-label="cluster.drawer_search_aria" />
-                <label class="compare-diff-toggle">
-                  <input type="checkbox" id="cluster-member-svg-toggle" checked />
-                  <span data-i18n="cluster.drawer_show_svg">显示 2D 结构</span>
-                </label>
-              </div>
-              <div class="bridge-bar bridge-bar-accent cluster-member-bridge-bar" id="cluster-member-bridge-bar">
-                <div class="bridge-bar-left">
-                  <div class="bridge-bar-head">
-                    <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong id="cluster-member-sel-meta"></strong></span>
-                    <span class="bridge-sel-actions">
-                      <button type="button" class="bridge-link-btn" id="btn-cluster-member-select-all" data-i18n="handoff.select_all">全选</button>
-                      <span class="bridge-sep" aria-hidden="true">|</span>
-                      <button type="button" class="bridge-link-btn muted" id="btn-cluster-member-clear" data-i18n="handoff.clear_sel">清空</button>
-                    </span>
-                  </div>
-                </div>
-                <div class="toolbar-group">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-member-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
-                </div>
-              </div>
-              <div id="cluster-member-drawer-body" class="cluster-member-drawer-body" tabindex="0"></div>
-              <div class="cluster-member-drawer-footer">
-                <span class="muted-text" id="cluster-member-page-info"></span>
-                <div class="control-row">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-prev" data-i18n="history.prev_page">上一页</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-next" data-i18n="history.next_page">下一页</button>
-                </div>
-              </div>
-            </div>
-          </div>
         </section>
 
         <!-- TAB: Queue & run history -->
@@ -1835,6 +1790,51 @@
         </div>
       </div>
       <div id="history-compare-body" class="compare-drawer-body" tabindex="0"></div>
+    </div>
+  </dialog>
+
+  <dialog id="cluster-member-drawer" class="compare-drawer-dialog cluster-member-drawer-dialog" aria-labelledby="cluster-member-drawer-title">
+    <div class="compare-drawer-panel cluster-member-drawer-panel">
+      <div class="compare-drawer-header">
+        <h3 id="cluster-member-drawer-title"></h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-close" data-i18n="cluster.drawer_close">关闭</button>
+      </div>
+      <div class="cluster-member-drawer-controls">
+        <input type="search" id="cluster-member-search" class="input-text" placeholder="按名称、SMILES 或编号筛选…" data-i18n-placeholder="cluster.drawer_search_placeholder" aria-label="筛选簇内分子" data-i18n-aria-label="cluster.drawer_search_aria" />
+        <label class="compare-diff-toggle">
+          <input type="checkbox" id="cluster-member-svg-toggle" checked />
+          <span data-i18n="cluster.drawer_show_svg">显示 2D 结构</span>
+        </label>
+      </div>
+      <div class="bridge-bar bridge-bar-accent cluster-member-bridge-bar" id="cluster-member-bridge-bar">
+        <div class="bridge-bar-left">
+          <div class="bridge-bar-head">
+            <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong id="cluster-member-sel-meta"></strong></span>
+            <span class="bridge-sel-actions">
+              <button type="button" class="bridge-link-btn" id="btn-cluster-member-select-all" data-i18n="handoff.select_all">全选</button>
+              <span class="bridge-sep" aria-hidden="true">|</span>
+              <button type="button" class="bridge-link-btn muted" id="btn-cluster-member-clear" data-i18n="handoff.clear_sel">清空</button>
+            </span>
+          </div>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-member-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
+        </div>
+      </div>
+      <div id="cluster-member-drawer-body" class="cluster-member-drawer-body" tabindex="0"></div>
+      <div class="cluster-member-drawer-footer">
+        <span class="muted-text" id="cluster-member-page-info"></span>
+        <div class="control-row">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-prev" data-i18n="history.prev_page">上一页</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-next" data-i18n="history.next_page">下一页</button>
+        </div>
+      </div>
     </div>
   </dialog>
 

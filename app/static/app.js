@@ -366,7 +366,39 @@
     interactionBound: false,
     escBound: false,
     previousFocusEl: null,
+    homeParent: null,
+    homeNextSibling: null,
   };
+
+  function syncToastHost() {
+    const el = $("global-toast");
+    if (!el) return;
+    if (!toastState.homeParent && el.parentNode) {
+      toastState.homeParent = el.parentNode;
+      toastState.homeNextSibling = el.nextSibling;
+    }
+    const clusterDrawer = $("cluster-member-drawer");
+    const historyDrawer = $("history-compare-drawer");
+    const activeDrawer =
+      clusterDrawer && (clusterDrawer.open || clusterDrawer.hasAttribute("open"))
+        ? clusterDrawer
+        : historyDrawer && (historyDrawer.open || historyDrawer.hasAttribute("open"))
+          ? historyDrawer
+          : null;
+    if (activeDrawer) {
+      if (el.parentNode !== activeDrawer) {
+        activeDrawer.appendChild(el);
+      }
+      return;
+    }
+    if (toastState.homeParent && el.parentNode !== toastState.homeParent) {
+      const refNode =
+        toastState.homeNextSibling && toastState.homeNextSibling.parentNode === toastState.homeParent
+          ? toastState.homeNextSibling
+          : toastState.homeParent.firstChild;
+      toastState.homeParent.insertBefore(el, refNode);
+    }
+  }
 
   function hideToast({ restoreFocus = false } = {}) {
     const el = $("global-toast");
@@ -461,6 +493,7 @@
   function showToast(msg, type = "success", options = null) {
     const el = $("global-toast");
     if (!el) return;
+    syncToastHost();
     ensureToastListeners();
     clearTimeout(toastState.timer);
     toastState.timer = null;
@@ -9170,7 +9203,13 @@
       if (msg?.kind === "wl-jump" && Number.isInteger(msg.digit) && msg.digit >= 0 && msg.digit <= 9) {
         return activateTab(WORKFLOW_TAB_IDS[(msg.digit+9)%10], { focusTarget: "tab" });
       }
-      if (msg?.kind === "wl-shortcut" && !$("decimer-dialog").open && !$("history-compare-drawer")?.open && !studio.open) {
+      if (
+        msg?.kind === "wl-shortcut" &&
+        !$("decimer-dialog").open &&
+        !$("history-compare-drawer")?.open &&
+        !$("cluster-member-drawer")?.open &&
+        !studio.open
+      ) {
         const paletteOpen = Boolean(commandPalette.dialog?.open);
         const popover = $("shortcut-popover");
         const popoverOpen = Boolean(popover && !popover.classList.contains("hidden"));
@@ -14047,6 +14086,7 @@
     reqSeq: 0,
     searchTimer: null,
     returnFocus: null,
+    restoreOnClose: true,
     bulkActionBusy: false,
     bulkAbortController: null,
   };
@@ -14149,8 +14189,28 @@
     }
     const prevBtn = $("btn-cluster-member-prev");
     const nextBtn = $("btn-cluster-member-next");
-    if (prevBtn) prevBtn.disabled = offset <= 0;
-    if (nextBtn) nextBtn.disabled = offset + items.length >= total;
+    const closeBtn = $("btn-cluster-member-close");
+    const drawerEl = $("cluster-member-drawer");
+    const disablePrev = offset <= 0;
+    const disableNext = offset + items.length >= total;
+    if (prevBtn && !disablePrev) {
+      ZaoFocus.setControlDisabled(prevBtn, false, { container: drawerEl });
+    }
+    if (nextBtn && !disableNext) {
+      ZaoFocus.setControlDisabled(nextBtn, false, { container: drawerEl });
+    }
+    if (prevBtn && disablePrev) {
+      ZaoFocus.setControlDisabled(prevBtn, true, {
+        fallbacks: [!disableNext ? nextBtn : null, closeBtn].filter(Boolean),
+        container: drawerEl,
+      });
+    }
+    if (nextBtn && disableNext) {
+      ZaoFocus.setControlDisabled(nextBtn, true, {
+        fallbacks: [!disablePrev ? prevBtn : null, closeBtn].filter(Boolean),
+        container: drawerEl,
+      });
+    }
   }
 
   async function fetchClusterMembersPage({ resetSelection = false } = {}) {
@@ -14202,11 +14262,51 @@
     }
   }
 
+  function cleanupClusterMemberDrawerState() {
+    if (clusterMemberDrawer.open) {
+      clusterMemberDrawer.open = false;
+      clearTimeout(clusterMemberDrawer.searchTimer);
+      clusterMemberDrawer.reqSeq += 1;
+      abortClusterDrawerBulkAction();
+    }
+    syncToastHost();
+  }
+
+  function handleClusterMemberDrawerClose() {
+    cleanupClusterMemberDrawerState();
+    const prev = clusterMemberDrawer.returnFocus;
+    const shouldRestore = clusterMemberDrawer.restoreOnClose;
+    clusterMemberDrawer.returnFocus = null;
+    clusterMemberDrawer.restoreOnClose = true;
+    if (!shouldRestore) return;
+    if (prev && prev.isConnected && isElementVisibleForFocus(prev)) {
+      ZaoFocus.focusProgrammatic(prev);
+      return;
+    }
+    const firstInspect = Array.from($("cluster-list")?.querySelectorAll("[data-inspect-cluster]") || []).find(
+      isElementVisibleForFocus
+    );
+    if (firstInspect) {
+      ZaoFocus.focusProgrammatic(firstInspect);
+      return;
+    }
+    const legendInspect = $("btn-legend-inspect-cluster");
+    if (isElementVisibleForFocus(legendInspect)) {
+      ZaoFocus.focusProgrammatic(legendInspect);
+      return;
+    }
+    const panel = $("panel-cluster");
+    if (panel) {
+      ZaoFocus.focusProgrammatic(panel);
+    }
+  }
+
   function openClusterMemberDrawer(clusterId) {
     const res = state.lastClusterResult;
     const drawer = $("cluster-member-drawer");
-    if (!drawer || !res || !res.output_csv_name) return;
+    if (!drawer || drawer.open || drawer.hasAttribute("open") || !res || !res.output_csv_name) return;
     clusterMemberDrawer.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    clusterMemberDrawer.restoreOnClose = true;
     clusterMemberDrawer.open = true;
     clusterMemberDrawer.csvName = res.output_csv_name;
     clusterMemberDrawer.library = res.library || "";
@@ -14224,23 +14324,34 @@
 
     const searchInput = $("cluster-member-search");
     if (searchInput) searchInput.value = "";
-    drawer.classList.remove("hidden");
+    const titleEl = $("cluster-member-drawer-title");
+    if (titleEl) {
+      titleEl.innerHTML = `${catSwatchHtml(clusterMemberDrawer.clusterId)} ${escapeHtml(
+        clusterName(clusterMemberDrawer.clusterId)
+      )}`;
+    }
+    if (typeof drawer.showModal === "function") {
+      drawer.showModal();
+    } else {
+      drawer.setAttribute("open", "");
+    }
     $("btn-cluster-member-close")?.focus();
     fetchClusterMembersPage({ resetSelection: true });
   }
 
-  function closeClusterMemberDrawer() {
+  function closeClusterMemberDrawer(opts) {
     const drawer = $("cluster-member-drawer");
-    if (!drawer || drawer.classList.contains("hidden")) return;
-    clusterMemberDrawer.open = false;
-    clearTimeout(clusterMemberDrawer.searchTimer);
-    clusterMemberDrawer.reqSeq += 1;
-    abortClusterDrawerBulkAction();
-    drawer.classList.add("hidden");
-    if (clusterMemberDrawer.returnFocus && document.contains(clusterMemberDrawer.returnFocus)) {
-      clusterMemberDrawer.returnFocus.focus();
+    if (!drawer || (!drawer.open && !drawer.hasAttribute("open"))) return;
+    const restoreFocus =
+      opts && typeof opts === "object" && "restoreFocus" in opts ? Boolean(opts.restoreFocus) : true;
+    clusterMemberDrawer.restoreOnClose = restoreFocus;
+    if (typeof drawer.close === "function") {
+      drawer.close();
+      cleanupClusterMemberDrawerState();
+    } else {
+      drawer.removeAttribute("open");
+      handleClusterMemberDrawerClose();
     }
-    clusterMemberDrawer.returnFocus = null;
   }
 
   async function resolveSelectedClusterMembers({ signal } = {}) {
@@ -14335,14 +14446,21 @@
         return;
       }
       if (target === "studio") {
-        const opened = await handoffToPanel("studio", {
+        if (molecules.length > STUDIO_BATCH_LIMIT) {
+          showToast(
+            t("handoff.toast_studio_limit", { n: molecules.length, limit: STUDIO_BATCH_LIMIT }),
+            "error"
+          );
+          return;
+        }
+        closeClusterMemberDrawer({ restoreFocus: false });
+        await handoffToPanel("studio", {
           molecules,
           returnTarget: "encode",
         });
-        if (opened) closeClusterMemberDrawer();
         return;
       }
-      closeClusterMemberDrawer();
+      closeClusterMemberDrawer({ restoreFocus: false });
       handoffToPanel(target, {
         molecules,
         library: target === "predict" ? clusterMemberDrawer.library || undefined : undefined,
@@ -14374,7 +14492,7 @@
   $("cluster-member-drawer-body")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-card-action]");
     if (!btn) return;
-    closeClusterMemberDrawer();
+    closeClusterMemberDrawer({ restoreFocus: false });
     handleMoleculeCardAction(e);
   });
 
@@ -14508,14 +14626,9 @@
   );
 
   $("btn-cluster-member-close")?.addEventListener("click", closeClusterMemberDrawer);
+  $("cluster-member-drawer")?.addEventListener("close", handleClusterMemberDrawerClose);
   $("cluster-member-drawer")?.addEventListener("click", (e) => {
     if (e.target === $("cluster-member-drawer")) closeClusterMemberDrawer();
-  });
-  $("cluster-member-drawer")?.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      closeClusterMemberDrawer();
-    }
   });
 
   function attachClusterJob(jobId, initialJob = null) {
@@ -15360,6 +15473,7 @@
   }
 
   function handleHistoryCompareDrawerClose() {
+    syncToastHost();
     const prev = historyCompareReturnFocus;
     const shouldRestore = historyCompareRestoreOnClose;
     historyCompareReturnFocus = null;
@@ -16879,6 +16993,7 @@
       e.isComposing ||
       $("decimer-dialog").open ||
       $("history-compare-drawer")?.open ||
+      $("cluster-member-drawer")?.open ||
       studio.open
     ) {
       return;
