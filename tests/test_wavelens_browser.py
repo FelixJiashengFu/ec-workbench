@@ -318,6 +318,104 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#dialog")).not_to_be_visible()
         self.assertNotEqual(active_info()["tag"], "BODY")
 
+    def test_expanded_stage_inert_containment_sticky_footer_and_dialog_labels(self):
+        p = self.page
+        p.set_viewport_size({"width": 1280, "height": 800})
+        expand = p.locator("#expand")
+        regions = [
+            "header.top",
+            "#notice",
+            "#job",
+            "#batch-status",
+            ".ribbon",
+            ".modes",
+            ".controls",
+            "aside.inspector",
+            ".ledger",
+            "footer",
+        ]
+
+        # 1. Expanded stage sets aria-pressed/label/title, marks all background regions inert, and contains Tab/Shift+Tab.
+        expect(expand).to_have_attribute("aria-pressed", "false")
+        expect(expand).to_have_attribute("aria-label", "Expand view")
+        expect(expand).to_have_attribute("title", "Expand view")
+        expand.click()
+        expect(expand).to_have_attribute("aria-pressed", "true")
+        expect(expand).to_have_attribute("aria-label", "Collapse view")
+        expect(expand).to_have_attribute("title", "Collapse view")
+        inert_on = p.evaluate("(sels) => sels.map((s) => [s, Boolean(document.querySelector(s)?.inert)])", regions)
+        self.assertTrue(all(flag for _, flag in inert_on), inert_on)
+
+        for key in ("Tab",) * 8 + ("Shift+Tab",) * 8:
+            p.keyboard.press(key)
+            inside = p.evaluate("() => Boolean(document.getElementById('stage')?.contains(document.activeElement))")
+            self.assertTrue(inside, f"Focus left #stage on {key}")
+
+        # 2. Escape collapses stage, removes inert, resets aria-pressed/label, and restores focus to #expand.
+        p.keyboard.press("Escape")
+        expect(expand).to_have_attribute("aria-pressed", "false")
+        expect(expand).to_have_attribute("aria-label", "Expand view")
+        expect(expand).to_be_focused()
+        inert_off = p.evaluate("(sels) => sels.map((s) => [s, Boolean(document.querySelector(s)?.inert)])", regions)
+        self.assertTrue(all(not flag for _, flag in inert_off), inert_off)
+
+        # Language switch updates #expand accessible name and title in both collapsed and expanded states.
+        p.locator("#lang").click()
+        expect(expand).to_have_attribute("aria-label", "放大视图")
+        expect(expand).to_have_attribute("title", "放大视图")
+        expand.click()
+        expect(expand).to_have_attribute("aria-label", "退出放大视图")
+        expect(expand).to_have_attribute("title", "退出放大视图")
+        p.keyboard.press("Escape")
+        expect(expand).to_have_attribute("aria-label", "放大视图")
+        p.locator("#lang").click()
+
+        # 3. At 320x568, Calculate dialog has visible associated labels and zero sticky-footer overlap on Tab.
+        p.set_viewport_size({"width": 320, "height": 568})
+        p.locator("#compute").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        body = p.locator("#dialog-body")
+        for label_text in ("Engine", "Name", "XYZ · Å", "Method", "Basis", "Charge", "Multiplicity"):
+            ctrl = body.get_by_label(label_text)
+            expect(ctrl).to_be_visible()
+            self.assertEqual(
+                ctrl.evaluate("(el) => Boolean(el.labels?.length && el.labels[0].getBoundingClientRect().height > 0)"),
+                True,
+                f"Expected visible <label> for {label_text}",
+            )
+
+        p.locator("#dismiss").focus()
+        for _ in range(16):
+            p.keyboard.press("Tab")
+            overlap = p.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    const body = document.getElementById("dialog-body");
+                    const bar = document.querySelector("#dialog-body .actions.end");
+                    if (!el || !body || !body.contains(el) || !bar || bar.contains(el)) return 0;
+                    const r = el.getBoundingClientRect();
+                    const b = bar.getBoundingClientRect();
+                    return Math.max(0, Math.min(r.bottom, b.bottom) - Math.max(r.top, b.top));
+                }"""
+            )
+            self.assertEqual(overlap, 0, "Sticky dialog footer overlapped focused control")
+        p.locator("#dismiss").click()
+
+        # 4. Regression Targets dialog exposes visible associated labels in both English and Chinese modes.
+        p.set_viewport_size({"width": 1280, "height": 800})
+        p.evaluate("() => { document.getElementById('batch-send').hidden = false; document.getElementById('batch-send').click(); }")
+        expect(p.locator("#dialog")).to_be_visible()
+        expect(body.get_by_label("Method")).to_be_visible()
+        expect(body.get_by_label("Target")).to_be_visible()
+        p.locator("#dismiss").click()
+
+        p.locator("#lang").click()
+        p.evaluate("() => { document.getElementById('batch-send').hidden = false; document.getElementById('batch-send').click(); }")
+        expect(p.locator("#dialog")).to_be_visible()
+        expect(body.get_by_label("计算方法")).to_be_visible()
+        expect(body.get_by_label("目标性质")).to_be_visible()
+        p.locator("#dismiss").click()
+
     def test_progress_cancel_debounce_lru_cache_and_inplace_viewer(self):
         p = self.page
         p.add_init_script(
@@ -959,6 +1057,8 @@ class WaveLensStudioTests(BrowserCase):
         st.get_by_role("button", name="Use this conformer in WaveLens").click()
         run = wl.get_by_role("button", name="Run PySCF")
         expect(run).to_be_enabled(timeout=60000)
+        for label_text in ("Engine", "Name", "SMILES", "Conformer", "XYZ · Å", "Method", "Basis", "Charge", "Multiplicity"):
+            expect(wl.locator("#dialog-body").get_by_label(label_text)).to_be_visible()
         self.assertEqual(self.status_calls, 1)
         # Re-opening single-point dialog reuses cached quantum/status without extra request or unavailable flash
         wl.locator("#dismiss").click()

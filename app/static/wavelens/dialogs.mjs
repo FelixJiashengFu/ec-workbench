@@ -1,4 +1,4 @@
-import { $, t, node, button, add, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
+import { $, t, node, field, button, add, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
@@ -150,8 +150,6 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
         const body = modal(t("用量化结果作为回归目标", "Use calculated regression targets"));
         const property = node("select"),
             group = node("select");
-        property.setAttribute("aria-label", "Target");
-        group.setAttribute("aria-label", "Method");
         const options = [
             ["gap_eV", t("轨道能隙 / eV", "Orbital gap / eV")],
             ["HOMO_eV", "HOMO / eV"],
@@ -211,8 +209,8 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
         }
         property.onchange = group.onchange = update;
         body.append(
-            group,
-            property,
+            field(t("计算方法", "Method"), group),
+            field(t("目标性质", "Target"), property),
             preview,
             info,
             node(

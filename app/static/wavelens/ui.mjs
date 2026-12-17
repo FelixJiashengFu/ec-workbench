@@ -28,12 +28,64 @@ export function add(el, ...children) {
     el.append(...children);
     return el;
 }
+let fieldSeq = 0;
+export function field(labelText, control, { cls = "field", wrap = true } = {}) {
+    const label = node("label", null, cls);
+    if (control) {
+        if (!control.id) control.id = "wl-field-" + ++fieldSeq;
+        label.htmlFor = control.id;
+        if (labelText) control.setAttribute("aria-label", labelText);
+    }
+    if (wrap && control) {
+        label.append(node("span", labelText), control);
+    } else {
+        label.textContent = labelText;
+    }
+    return label;
+}
+const STAGE_BACKGROUND_REGIONS = [
+    "header.top",
+    "#notice",
+    "#job",
+    "#batch-status",
+    ".ribbon",
+    ".modes",
+    ".controls",
+    "aside.inspector",
+    ".ledger",
+    "footer",
+];
+export function setStageBackgroundInert(inert) {
+    const value = Boolean(inert);
+    for (const selector of STAGE_BACKGROUND_REGIONS) {
+        for (const el of all(selector)) {
+            el.inert = value;
+            if (value) el.setAttribute("inert", "");
+            else el.removeAttribute("inert");
+        }
+    }
+}
+export function syncExpandButton(expanded = Boolean(document.body?.classList?.contains("expanded"))) {
+    const btn = $("expand");
+    if (!btn) return;
+    const isExpanded = Boolean(expanded);
+    const label = isExpanded ? t("退出放大视图", "Collapse view") : t("放大视图", "Expand view");
+    btn.setAttribute("aria-pressed", String(isExpanded));
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+}
 function isVisibleForFocus(el) {
     if (!el || el.disabled || el.hidden) return false;
-    if (el.closest?.(".hidden, [hidden], [aria-hidden='true']")) return false;
+    if (el.closest?.(".hidden, [hidden], [aria-hidden='true'], [inert]")) return false;
     const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
     if (style && (style.display === "none" || style.visibility === "hidden")) return false;
     return true;
+}
+export function focusableIn(container) {
+    if (!container) return [];
+    const selector =
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return [...container.querySelectorAll(selector)].filter((el) => isVisibleForFocus(el));
 }
 export function focusControl(el) {
     if (!el || typeof el.focus !== "function" || !isVisibleForFocus(el)) return false;
@@ -210,6 +262,7 @@ export function translate() {
         const [zh, eng] = el.getAttribute("aria-label").split(" / ");
         el.title = t(zh, eng || zh);
     }
+    syncExpandButton();
     $("lang").textContent = t("EN", "中文");
     $("lang").setAttribute("aria-label", t("EN · Switch to English", "中文 · 切换为中文"));
     $("lang").title = $("lang").getAttribute("aria-label");

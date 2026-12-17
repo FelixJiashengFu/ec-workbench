@@ -2,6 +2,7 @@ import {
     $,
     node,
     add,
+    field,
     button,
     t,
     api,
@@ -21,9 +22,8 @@ import { title } from "./inspect.mjs";
 import { batches } from "./batch.mjs";
 import { evaluateCapability, peekQuantumStatus, fetchQuantumStatus } from "./capability.mjs";
 
-function controlled(tag, label, options, initial) {
+function control(tag, options, initial) {
     const el = node(tag);
-    el.setAttribute("aria-label", label);
     if (options) choose(el, options, initial);
     else el.value = initial;
     return el;
@@ -198,49 +198,46 @@ export function calculation({ active, load, entries, onResult, clearInactive }) 
         if (source?.batch) return batch.review(source.batch);
         const m = active();
         const body = modal(t("分子单点计算", "Molecular single point"));
-        const name = controlled("input", t("名称", "Name"), null, source?.name || title(m) || "Molecule");
+        const name = control("input", null, source?.name || title(m) || "Molecule");
         name.type = "text";
         name.maxLength = 128;
-        const xyzField = controlled(
+        const xyzField = control(
             "textarea",
-            "XYZ / Å",
             null,
             source ? "" : m?.atoms.length ? xyz(m.atoms, title(m)) : "",
         );
         xyzField.rows = 5;
         xyzField.spellcheck = false;
-        const choice = (label, arr, v) =>
-            controlled(
+        const choice = (arr, v) =>
+            control(
                 "select",
-                label,
                 arr.map((x) => [x, x]),
                 v,
             );
-        const method = choice(t("方法", "Method"), ["HF", "PBE0", "B3LYP"], local ? "PBE0" : "HF");
-        const basis = choice(t("基组", "Basis"), ["sto-3g", "6-31g*", "def2-svp"], local ? "6-31g*" : "sto-3g");
+        const method = choice(["HF", "PBE0", "B3LYP"], local ? "PBE0" : "HF");
+        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], local ? "6-31g*" : "sto-3g");
         const charge = choice(
-            t("电荷", "Charge"),
             [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5],
             source ? 0 : (m?.meta.charge ?? 0),
         );
         const mult = choice(
-            t("多重度", "Multiplicity"),
             [1, 2, 3, 4, 5, 6, 7],
             source ? 1 : (m?.meta.multiplicity ?? 1),
         );
-        const smiles = controlled("input", "SMILES", null, source?.smiles ?? m?.meta.smiles ?? "");
+        const smiles = control("input", null, source?.smiles ?? m?.meta.smiles ?? "");
         smiles.type = "text";
         smiles.placeholder = "SMILES";
         smiles.maxLength = 2048;
         let associated = source ? "" : m?.meta.smiles || "",
             geometry = source ? "" : m?.meta.geometry || "Cartesian · Å";
         let curConformers = null;
-        const conformer = controlled("select", t("构象", "Conformer"), [], 0);
+        const conformer = control("select", [], 0);
+        const conformerField = field(t("构象", "Conformer"), conformer);
         const details = node("p"),
             status = node("p"),
             error = node("div", null, "error");
         error.setAttribute("role", "alert");
-        conformer.hidden = true;
+        conformerField.hidden = true;
         const run = button("", submit, "primary");
         const modes = [
             ["browser", t("浏览器 · RHF / STO-3G", "Browser · RHF / STO-3G")],
@@ -250,7 +247,7 @@ export function calculation({ active, load, entries, onResult, clearInactive }) 
         const cachedStatus = local ? peekQuantumStatus() : null;
         let pyscfState = !local ? "unavailable" : cachedStatus ? (cachedStatus.configured ? "ready" : "unavailable") : "checking";
         const initialEngine = local && pyscfState !== "unavailable" ? "local" : "browser";
-        const engine = controlled("select", t("计算引擎", "Engine"), modes, initialEngine);
+        const engine = control("select", modes, initialEngine);
         let lastLocalMethod = method.value,
             lastLocalBasis = basis.value;
         const state = node("p");
@@ -461,7 +458,7 @@ export function calculation({ active, load, entries, onResult, clearInactive }) 
         }
         function populate(data, n = 0) {
             curConformers = data;
-            conformer.hidden = false;
+            conformerField.hidden = false;
             choose(
                 conformer,
                 data.conformers.map((c, i) => [
@@ -498,7 +495,7 @@ export function calculation({ active, load, entries, onResult, clearInactive }) 
         xyzField.oninput = () => {
             associated = "";
             geometry = "Edited XYZ · Å";
-            conformer.hidden = true;
+            conformerField.hidden = true;
             details.textContent = t(
                 "已修改坐标，取消与原 SMILES 的关联。",
                 "Coordinates edited. Original SMILES unlinked.",
@@ -508,7 +505,7 @@ export function calculation({ active, load, entries, onResult, clearInactive }) 
         smiles.oninput = () => {
             associated = "";
             geometry = "Cartesian · Å";
-            conformer.hidden = true;
+            conformerField.hidden = true;
             xyzField.value = "";
             name.value = "Molecule";
             preview();
@@ -583,14 +580,21 @@ export function calculation({ active, load, entries, onResult, clearInactive }) 
         }
         const opts = add(
             node("div", null, "inline"),
-            ...[method, basis, charge, mult].map((el) => add(node("label", el.getAttribute("aria-label")), el)),
+            field(t("方法", "Method"), method),
+            field(t("基组", "Basis"), basis),
+            field(t("电荷", "Charge"), charge),
+            field(t("多重度", "Multiplicity"), mult),
         );
-        body.append(engine, name);
+        body.append(field(t("计算引擎", "Engine"), engine), field(t("名称", "Name"), name));
         if (local)
-            body.append(add(node("div", null, "fields"), add(node("label", "SMILES"), smiles), embed), conformer);
+            body.append(add(node("div", null, "fields"), field("SMILES", smiles), embed), conformerField);
         body.append(
             details,
-            add(node("div", null, "titlebar"), node("h3", "XYZ · Å"), state),
+            add(
+                node("div", null, "titlebar"),
+                field("XYZ · Å", xyzField, { cls: "field-heading", wrap: false }),
+                state,
+            ),
             xyzField,
             opts,
             espChoice,
