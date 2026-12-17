@@ -811,6 +811,28 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         if path == "/api/jobs/search_job":
             last = self.search_payloads[-1]
             q_smiles = last.get("query_smiles_list") or []
+            if not q_smiles:
+                return route.fulfill(json={
+                    "id": "search_job",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "ok": True,
+                        "batch": False,
+                        "library": last["library"],
+                        "library_size": 10,
+                        "query_is_new": False,
+                        "query_name": "QueryMol",
+                        "query_smiles": "CCO",
+                        "returned": 2,
+                        "top_score": 0.96,
+                        "hits": [
+                            {"rank": 1, "index": 0, "name": "NeighborA", "smiles": "CCO", "score": 0.96, "svg": None},
+                            {"rank": 2, "index": 1, "name": "NeighborB", "smiles": "CCC", "score": 0.88, "svg": None},
+                        ],
+                        "output_csv_name": "search_lib_out.csv",
+                    },
+                })
             q_names = last.get("query_names") or [f"Query_{i + 1}" for i in range(len(q_smiles))]
             queries = []
             for i, (smi, nm) in enumerate(zip(q_smiles, q_names, strict=True)):
@@ -982,6 +1004,16 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
                     "n_samples": len(last.get("smiles") or []),
                     "parity": [],
                 },
+            })
+        if path == "/api/egmof/extract-linkers":
+            return route.fulfill(json={
+                "mofs": [],
+                "output_linkers_csv_name": "egmof_linkers.csv",
+                "summary": {"total_mofs": 1, "unique_linkers": 2, "known_linkers": 1, "novel_linkers": 1, "zao_eligible_count": 2},
+                "linkers": [
+                    {"index": 0, "linker_id": "L1", "is_novel": False, "cn": 2, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1ccc(C(=O)O)cc1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": True, "mw": 166.1, "reason": "OK"}},
+                    {"index": 1, "linker_id": "L2", "is_novel": True, "cn": 2, "caps_applied": "-COOH", "capped_smiles": "O=C(O)c1ccncc1", "mof_count": 1, "source_mofs": [], "inspection": {"eligible": True, "mw": 123.1, "reason": "OK"}},
+                ],
             })
         return route.fulfill(status=404, json={"detail": f"unhandled {path}"})
 
@@ -1234,7 +1266,9 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
 
         expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
         expect(self.page.locator("#cluster-results")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        expect(self.page.locator("#workflow-chain-steps")).to_contain_text("predict_cluster_20261212")
+        expect(self.page.locator("#workflow-chain-steps")).to_contain_text("cluster_out.csv")
         self.assertEqual(len(self.encode_payloads), 1)
         self.assertEqual(len(self.cluster_payloads), 1)
         self.assertEqual(self.cluster_payloads[0]["library"], "predict_cluster_20261212")
@@ -1315,7 +1349,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
 
         # Once slot clears, Retry Step runs the chained Cluster job with the encoded library
         self.page.locator("#btn-retry-chain").click()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         expect(self.page.locator("#cluster-results")).to_be_visible()
         self.assertEqual(len(self.cluster_payloads), 2)
         self.assertEqual(self.cluster_payloads[-1]["library"], "predict_cluster_20261212")
@@ -1455,7 +1489,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.hold_train_running = False
         expect(self.page.locator("#pred-results")).to_be_visible()
         expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
 
         self.assertEqual(len(self.train_payloads), 1)
         self.assertEqual(self.train_payloads[0]["task_type"], "classification")
@@ -1725,7 +1759,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.hold_encode_running = False
         expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
         expect(self.page.locator("#cluster-results")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         self.assertEqual(len(self.cluster_payloads), 1)
         self.assertEqual(self.cluster_payloads[0]["library"], "predict_cluster_20261212")
 
@@ -1749,7 +1783,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
         expect(self.page.locator("#pred-results")).to_be_visible()
         expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
 
         self.assertEqual(len(self.predict_payloads), 1)
         self.assertEqual(self.predict_payloads[0]["model_name"], self.train_payloads[0]["model_name"])
@@ -1774,7 +1808,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
 
         self.page.locator("#btn-scaffold-train-holdout").click()
         expect(self.page.locator("#pred-results")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         expect(self.page.locator("#pred-library-select")).to_have_value("demo_lib")
         self.assertEqual(self.train_payloads[-1]["library"], "demo_lib")
         self.assertEqual(self.predict_payloads[-1]["library"], "demo_lib")
@@ -1787,7 +1821,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#train-status-badge")).to_have_text("Training")
         self.hold_train_running = False
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         expect(self.page.locator("#pred-library-select")).to_have_value("")
         self.assertEqual(len(self.train_payloads), 2)
         self.assertEqual(len(self.predict_payloads), 2)
@@ -1839,7 +1873,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         # Clean tr-cv -> awaits preflight and submits recommended_cv=3
         self.page.locator("#btn-scaffold-train-holdout").click()
         expect(self.page.locator("#pred-results")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         self.assertEqual(self.train_payloads[-1]["cv"], 3)
 
         # Manual override of tr-cv (dirty) -> must be preserved instead of overwritten by recommended_cv=3
@@ -1851,7 +1885,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#train-status-badge")).to_have_text("Training")
         self.hold_train_running = False
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         self.assertEqual(len(self.train_payloads), 2)
         self.assertEqual(self.train_payloads[-1]["cv"], 4)
 
@@ -1908,7 +1942,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#btn-retry-chain").click()
         expect(self.page.locator("#pred-results")).to_be_visible()
         expect(self.page.locator("#pred-holdout-metrics")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         self.assertEqual(len(self.predict_payloads), 1)
         self.assertEqual(self.predict_payloads[0]["smiles"], ["CCO", "CCCO"])
         self.assertEqual(self.predict_payloads[0]["target_col"], "logS")
@@ -1941,6 +1975,236 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.wait_for_timeout(150)
         self.page.reload()
         expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+    def test_retry_paused_predict_preserves_edited_smiles_and_model(self):
+        self.models.append({"name": "alt_model", "task_type": "regression", "score_str": "R2=0.95"})
+
+        def preflight_reject_bad(route):
+            body = route.request.post_data_json
+            smiles = body["smiles"]
+            if any(s == "CCO" for s in smiles):
+                return route.fulfill(json={
+                    "evaluated_rows": len(smiles),
+                    "eligible_count": 0,
+                    "ineligible_count": len(smiles),
+                    "ineligible_indices": list(range(len(smiles))),
+                })
+            return route.fulfill(json={
+                "evaluated_rows": len(smiles),
+                "eligible_count": len(smiles),
+                "ineligible_count": 0,
+                "ineligible_indices": [],
+            })
+
+        self.page.route("**/api/preflight", preflight_reject_bad)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        self.assertEqual(len(self.predict_payloads), 0)
+
+        # User edits pred-smiles-input and switches pred-model-select before clicking Retry
+        self.page.locator("#pred-smiles-input").fill("FixedMol,c1ccccc1")
+        self.page.locator("#pred-model-select").select_option("alt_model")
+        self.page.locator("#btn-retry-chain").click()
+
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.assertEqual(len(self.predict_payloads), 1)
+        self.assertEqual(self.predict_payloads[0]["smiles"], ["c1ccccc1"])
+        self.assertEqual(self.predict_payloads[0]["model_name"], "alt_model")
+
+    def test_retry_paused_cluster_preserves_edited_library_and_k(self):
+        fail_cluster = {"active": True}
+
+        def flaky_cluster(route):
+            if fail_cluster["active"]:
+                return route.fulfill(status=500, json={"detail": "Cluster OOM"})
+            body = route.request.post_data_json
+            self.cluster_payloads.append(body)
+            return route.fulfill(json={"job_id": "cl_job"})
+
+        self.page.route("**/api/cluster", flaky_cluster)
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#cluster-library")).to_have_value("predict_cluster_20261212")
+
+        # User changes cluster-library and cluster-k before clicking Retry
+        fail_cluster["active"] = False
+        self.page.locator("#cluster-library").select_option("demo_lib")
+        self.page.locator("#cluster-k").fill("4")
+        self.page.locator("#btn-retry-chain").click()
+
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.assertEqual(len(self.cluster_payloads), 1)
+        self.assertEqual(self.cluster_payloads[0]["library"], "demo_lib")
+        self.assertEqual(self.cluster_payloads[0]["k"], 4)
+
+    def test_pause_between_steps_checkpoint_continue_command_palette_and_completion_links(self):
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        self.page.locator("#chain-pause-toggle").check()
+        expect(self.page.locator("#chain-pause-toggle")).to_be_checked()
+
+        # Finish Encode -> should pause in checkpoint state with Cluster populated and NOT auto-submitted
+        self.hold_encode_running = False
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-checkpoint")
+        expect(self.page.locator("#btn-continue-chain")).to_be_visible()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+        expect(self.page.locator("#cluster-library")).to_have_value("predict_cluster_20261212")
+        self.assertEqual(len(self.cluster_payloads), 0)
+
+        # Checkpoint state and pause preference survive reload
+        self.page.wait_for_timeout(150)
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-checkpoint")
+        expect(self.page.locator("#btn-continue-chain")).to_be_visible()
+        expect(self.page.locator("#chain-pause-toggle")).to_be_checked()
+
+        # Command Palette exposes Continue and Dismiss during checkpoint
+        self.page.keyboard.press("Control+k")
+        self.page.locator("#command-palette-input").fill("Continue")
+        expect(self.page.locator("#cmd-wf-continue-chain")).to_be_visible()
+        self.page.locator("#cmd-wf-continue-chain").click()
+
+        # Step 2 completes -> completed summary with clickable step links
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        step_links = self.page.locator("#workflow-chain-steps .workflow-chain-step-link")
+        expect(step_links).to_have_count(2)
+        expect(step_links.nth(0)).to_contain_text("predict_cluster_20261212")
+        expect(step_links.nth(1)).to_contain_text("cluster_out.csv")
+
+        # Clicking step 1 link navigates back to Encode panel
+        step_links.nth(0).click()
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+
+        # Completed banner persists across reload until Dismiss via Command Palette
+        self.page.wait_for_timeout(150)
+        self.page.reload()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.page.keyboard.press("Control+k")
+        self.page.locator("#command-palette-input").fill("Dismiss")
+        expect(self.page.locator("#cmd-wf-dismiss-chain")).to_be_visible()
+        self.page.locator("#cmd-wf-dismiss-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+    def test_registered_recipes_encode_search_train_predict_and_egmof_encode_predict(self):
+        # 1. Encode -> Similarity Search via panel button
+        self.page.locator("#tab-btn-encode").click()
+        self.page.locator("#encode-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-encode-chain-search").click()
+        expect(self.page.locator("#panel-search")).to_have_class("tab-panel active")
+        expect(self.page.locator("#search-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        expect(self.page.locator("#workflow-chain-steps")).to_contain_text("predict_cluster_20261212")
+        expect(self.page.locator("#workflow-chain-steps")).to_contain_text("search_lib_out.csv")
+        self.assertEqual(len(self.search_payloads), 1)
+        self.assertEqual(self.search_payloads[0]["library"], "predict_cluster_20261212")
+
+        # 2. Train -> Predict via panel button (empty pred-smiles enters checkpoint, then Continue runs Predict)
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("4")
+        self.page.locator("#pred-smiles-input").fill("")
+        self.page.locator("#btn-train-chain-predict").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-checkpoint")
+        expect(self.page.locator("#btn-continue-chain")).to_be_visible()
+
+        self.page.locator("#pred-smiles-input").fill("QueryA,c1ccccc1")
+        self.page.locator("#btn-continue-chain").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.assertEqual(self.predict_payloads[-1]["smiles"], ["c1ccccc1"])
+
+        # 3. EGMOF Linkers -> Encode -> Predict via panel button
+        self.page.locator("#tab-btn-egmof").click()
+        self.page.locator("#egmof-mof-input").fill("MOF1,Cu,c1ccccc1")
+        self.page.locator("#btn-extract-linkers").click()
+        expect(self.page.locator("#egmof-linker-results")).to_be_visible()
+        self.page.locator("#btn-send-zao-encode-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        expect(self.page.locator("#workflow-chain-steps")).to_contain_text("predict_cluster_20261212")
+        expect(self.page.locator("#workflow-chain-steps")).to_contain_text("pred_out.csv")
+        self.assertEqual(self.predict_payloads[-1]["library"], "predict_cluster_20261212")
+
+        # 4. Command Palette lists all 5 registered recipes and paused Retry action
+        self.page.keyboard.press("Control+k")
+        for recipe_id in (
+            "predict_encode_cluster",
+            "scaffold_train_holdout",
+            "encode_to_search",
+            "train_to_predict",
+            "egmof_encode_predict",
+        ):
+            self.page.locator("#command-palette-input").fill(recipe_id)
+            expect(self.page.locator(f"#cmd-recipe-{recipe_id}")).to_be_visible()
+        self.page.keyboard.press("Escape")
+
+    def test_hydrate_legacy_workflow_chain_snapshot_backward_compatible(self):
+        # Seed a legacy IndexedDB snapshot missing recipeId, pauseBetweenSteps, and stepResults
+        self.page.evaluate(
+            """() => new Promise((resolve, reject) => {
+                const req = indexedDB.open("zao-workbench-snapshots", 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains("snapshots")) {
+                        req.result.createObjectStore("snapshots");
+                    }
+                };
+                req.onerror = () => reject(req.error);
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const tx = db.transaction("snapshots", "readwrite");
+                    tx.objectStore("snapshots").put({
+                        chainId: "chain_legacy_1",
+                        steps: [{ target: "encode", autoRun: true }, { target: "cluster", autoRun: true }],
+                        currentIndex: 1,
+                        waitingForSlot: "cluster",
+                        activeJobId: null,
+                        pendingSubmission: false,
+                        status: "paused",
+                        pauseReason: "Legacy pause reason",
+                        pauseReasonI18n: null,
+                    }, "workflowChain");
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => reject(tx.error);
+                };
+            })"""
+        )
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#workflow-chain-text")).to_contain_text("Legacy pause reason")
+        # Command Palette exposes Retry & Dismiss when paused
+        self.page.keyboard.press("Control+k")
+        self.page.locator("#command-palette-input").fill("Retry")
+        expect(self.page.locator("#cmd-wf-retry-chain")).to_be_visible()
+        self.page.locator("#command-palette-input").fill("Dismiss")
+        expect(self.page.locator("#cmd-wf-dismiss-chain")).to_be_visible()
+        self.page.locator("#cmd-wf-dismiss-chain").click()
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
 
 
