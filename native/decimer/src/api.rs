@@ -4,10 +4,19 @@ use crate::{Result, progress};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, RequestBuilder, StatusCode, multipart, redirect};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::{sync::oneshot, time};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    task::JoinSet,
+    time,
+};
 
 const MIB: usize = 1024 * 1024;
+const MAX_CROP_BYTES: usize = 3 * MIB;
+const MAX_TOTAL_CROP_BYTES: usize = 12 * MIB;
+const MAX_TOTAL_CROP_PIXELS: u64 = 24_000_000;
+const CROP_CONCURRENCY: usize = 8;
 const INVALID: &str = "Invalid DECIMER response.";
 const CLEANUP: &str = "Could not confirm remote deletion. The service's retention policy applies.";
 
@@ -203,10 +212,6 @@ async fn review(client: &Client, url: &str, mut job: Job) -> Result<Review> {
     if job.results.len() > 20 || job.pages_processed > job.pages {
         return Err("Unexpected DECIMER limits. Use up to 20 structures per job.".into());
     }
-    // A mostly white drawing compresses extremely well. Limit decoded
-    // dimensions too, across all the previews shown in a single dialog.
-    let mut bytes_left = 12 * MIB;
-    let mut pixels_left = 24_000_000;
     job.results.sort_unstable_by_key(|item| item.index);
     for (n, item) in job.results.iter_mut().enumerate() {
         if item.index != n
@@ -217,21 +222,85 @@ async fn review(client: &Client, url: &str, mut job: Job) -> Result<Review> {
             return Err(INVALID.into());
         }
         item.page += 1;
-        progress("crops", n)?;
-        let request = client
-            .get(format!("{url}/media/crop-{n}.png"))
-            .timeout(Duration::from_secs(10));
-        if bytes_left > 0
-            && pixels_left > 0
-            && let Ok(png) = fetch(request, bytes_left.min(3 * MIB)).await
-            && let Some(pixels) = preview_pixels(&png)
-            && pixels <= pixels_left
-        {
-            bytes_left -= png.len();
-            pixels_left -= pixels;
-            item.crop = Some(format!("data:image/png;base64,{}", STANDARD.encode(png)));
+    }
+
+    let total = job.results.len();
+    if total > 0 {
+        progress("crops", 0)?;
+        // A mostly white drawing compresses extremely well. Limit decoded
+        // dimensions too, across all the previews shown in a single dialog.
+        let mut bytes_left = MAX_TOTAL_CROP_BYTES;
+        let mut pixels_left = MAX_TOTAL_CROP_PIXELS;
+        let sem = Arc::new(Semaphore::new(CROP_CONCURRENCY));
+        let mut tasks: JoinSet<(usize, Option<(Vec<u8>, u64)>, OwnedSemaphorePermit)> =
+            JoinSet::new();
+        let mut pending: Vec<Option<(Option<(Vec<u8>, u64)>, OwnedSemaphorePermit)>> =
+            (0..total).map(|_| None).collect();
+        let mut next_to_spawn = 0;
+        let mut next_to_commit = 0;
+        let mut completed = 0;
+
+        let spawn_ready = |tasks: &mut JoinSet<_>,
+                           next_to_spawn: &mut usize,
+                           bytes_left: usize,
+                           sem: &Arc<Semaphore>| {
+            while *next_to_spawn < total {
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    break;
+                };
+                let n = *next_to_spawn;
+                *next_to_spawn += 1;
+                let client = client.clone();
+                let crop_url = format!("{url}/media/crop-{n}.png");
+                let limit = bytes_left.min(MAX_CROP_BYTES);
+                tasks.spawn(async move {
+                    let request = client.get(crop_url).timeout(Duration::from_secs(10));
+                    let outcome = fetch(request, limit)
+                        .await
+                        .ok()
+                        .and_then(|png| preview_pixels(&png).map(|pixels| (png, pixels)));
+                    (n, outcome, permit)
+                });
+            }
+        };
+
+        spawn_ready(&mut tasks, &mut next_to_spawn, bytes_left, &sem);
+
+        'crops: while let Some(joined) = tasks.join_next().await {
+            let Ok((n, outcome, permit)) = joined else {
+                continue;
+            };
+            completed += 1;
+            progress("crops", completed)?;
+            pending[n] = Some((outcome, permit));
+
+            while next_to_commit < total {
+                let Some((outcome, _permit)) = pending[next_to_commit].take() else {
+                    break;
+                };
+                if bytes_left > 0
+                    && pixels_left > 0
+                    && let Some((png, pixels)) = outcome
+                    && png.len() <= bytes_left
+                    && pixels <= pixels_left
+                {
+                    bytes_left -= png.len();
+                    pixels_left -= pixels;
+                    job.results[next_to_commit].crop =
+                        Some(format!("data:image/png;base64,{}", STANDARD.encode(png)));
+                }
+                next_to_commit += 1;
+                if bytes_left == 0 || pixels_left == 0 {
+                    tasks.abort_all();
+                    pending.clear();
+                    break 'crops;
+                }
+            }
+
+            spawn_ready(&mut tasks, &mut next_to_spawn, bytes_left, &sem);
         }
     }
+
     Ok(Review {
         kind: "done",
         pages: job.pages,
