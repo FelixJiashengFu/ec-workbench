@@ -1,6 +1,24 @@
 // Sequential, opt-in Studio single points. Only one queue ticket is outstanding.
 // Completed work is durable in ZAO history even if a tab closes during the batch.
-import { $, t, node, add, choose, button, emit, modal, api, notice, fmt, setBusy } from "./ui.mjs";
+import {
+    $,
+    t,
+    node,
+    add,
+    choose,
+    button,
+    emit,
+    modal,
+    api,
+    notice,
+    fmt,
+    setBusy,
+    disableWithFallback,
+    hideWithFallback,
+    focusControl,
+    announceStatus,
+    announceAlert,
+} from "./ui.mjs";
 import { EV, BOHR, symbols, check, frontier } from "./model.mjs";
 import { table } from "./inspect.mjs";
 import { readXYZ } from "./formats.mjs";
@@ -38,62 +56,88 @@ function preflightReasonText(row, reason, ao) {
 }
 
 export function batches({ entries, restore, fromMolblock, setJob, busy, clearInactive }) {
-    let state = null;
+    let state = null,
+        statusView = null,
+        lastBatchAnnouncement = "",
+        lastBatchWorking = false;
     const area = $("batch-status");
     function describe(run, working = false) {
         area.hidden = false;
-        area.replaceChildren();
         const eligibleTotal = run.rows.filter((r) => !r.skipped).length;
-        const summary = add(
-            node("div", null, "titlebar"),
-            node(
-                "strong",
-                "PySCF · " +
-                    run.method +
-                    " / " +
-                    run.basis +
-                    " · " +
-                    run.results.length +
-                    " / " +
-                    eligibleTotal +
-                    (eligibleTotal < run.rows.length
-                        ? t(`（跳过 ${run.rows.length - eligibleTotal}）`, ` (${run.rows.length - eligibleTotal} skipped)`)
-                        : ""),
-            ),
-        );
-        const detail = add(node("details"), node("summary", t("查看各行结果", "Review rows")));
-        detail.append(
-            add(
-                node("div", null, "scroll"),
-                table(
-                    [t("名称", "Name"), "SMILES", t("状态或能隙", "Status or gap")],
-                    run.rows.map((r) => [r.name, r.smiles, r.status || "—"]),
-                ),
-            ),
-        );
-        if (!working) {
-            detail.open = run.results.length < run.rows.length;
+        const summaryStr =
+            "PySCF · " +
+            run.method +
+            " / " +
+            run.basis +
+            " · " +
+            run.results.length +
+            " / " +
+            eligibleTotal +
+            (eligibleTotal < run.rows.length
+                ? t(`（跳过 ${run.rows.length - eligibleTotal}）`, ` (${run.rows.length - eligibleTotal} skipped)`)
+                : "");
+
+        if (statusView?.run !== run || !statusView.summaryText.isConnected) {
+            const summaryText = node("strong", summaryStr);
             const actions = node("div", null, "actions");
-            if (run.results.length && !$("back-studio").hidden) {
-                const send = button(
-                    t("写回工作室散点图", "Plot in Studio"),
-                    () => {
-                        emit({ kind: "wl-properties", rows: run.results });
-                        area.hidden = true;
-                    },
-                    "primary",
-                );
-                send.id = "plot-in-studio";
-                actions.append(send);
-            }
-            actions.append(
-                button(t("收起", "Dismiss"), () => {
-                    area.hidden = true;
-                }),
+            const summary = add(node("div", null, "titlebar"), summaryText, actions);
+            const detail = add(node("details"), node("summary", t("查看各行结果", "Review rows")));
+            const head = add(
+                node("tr"),
+                ...[t("名称", "Name"), "SMILES", t("状态或能隙", "Status or gap")].map((h) => node("th", h)),
             );
-            summary.append(actions);
+            const tbody = node("tbody");
+            const statusCells = [];
+            for (const r of run.rows) {
+                const statusCell = node("td", r.status || "—");
+                statusCells.push(statusCell);
+                tbody.append(add(node("tr"), node("td", r.name), node("td", r.smiles), statusCell));
+            }
+            detail.append(add(node("div", null, "scroll"), add(node("table"), add(node("thead"), head), tbody)));
+            area.replaceChildren(summary, detail);
+            statusView = { run, summaryText, actions, detail, statusCells };
+            lastBatchAnnouncement = "";
+            lastBatchWorking = false;
+        } else {
+            statusView.summaryText.textContent = summaryStr;
+            for (let i = 0; i < run.rows.length; i++) {
+                statusView.statusCells[i].textContent = run.rows[i].status || "—";
+            }
         }
-        area.append(summary, detail);
+
+        const { actions, detail } = statusView;
+        if (working) {
+            if (actions.childElementCount) actions.replaceChildren();
+        } else {
+            if (run.results.length < run.rows.length) detail.open = true;
+            if (!actions.childElementCount) {
+                if (run.results.length && !$("back-studio").hidden) {
+                    const send = button(
+                        t("写回工作室散点图", "Plot in Studio"),
+                        () => {
+                            emit({ kind: "wl-properties", rows: run.results });
+                            hideWithFallback(area, true, [$("system"), $("open")]);
+                        },
+                        "primary",
+                    );
+                    send.id = "plot-in-studio";
+                    actions.append(send);
+                }
+                actions.append(
+                    button(t("收起", "Dismiss"), () => {
+                        hideWithFallback(area, true, [$("system"), $("open")]);
+                    }),
+                );
+            }
+        }
+
+        const announceMsg =
+            !working && lastBatchWorking ? summaryStr + " · " + t("批量计算已完成", "Batch complete") : summaryStr;
+        if (announceMsg !== lastBatchAnnouncement) {
+            lastBatchAnnouncement = announceMsg;
+            announceStatus(announceMsg);
+        }
+        lastBatchWorking = working;
     }
 
     async function cancel() {
@@ -235,8 +279,8 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         const tableWrap = node("div", null, "scroll");
         const hint = node("div", null, "advisor");
         hint.id = "batch-hint";
-        hint.setAttribute("role", "status");
         hint.hidden = true;
+        let lastHintAnnouncement = "";
         const launch = button(t("按顺序计算", "Start batch"), () => {
             const prepared = rows.map((r, i) => {
                 const info = preflightRows?.[i];
@@ -298,64 +342,61 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     (skipCount ? t(`，${skipCount} 项跳过`, `, ${skipCount} skipped`) : "");
             }
 
+            const showHint = (cls, msg, { alert = false } = {}) => {
+                hint.className = cls;
+                hint.hidden = false;
+                hint.append(node("p", msg));
+                if (msg !== lastHintAnnouncement) {
+                    lastHintAnnouncement = msg;
+                    if (alert) announceAlert(msg);
+                    else announceStatus(msg);
+                }
+            };
+
+            if (hint.contains(document.activeElement)) {
+                focusControl(launch) || focusControl(basis);
+            }
             hint.replaceChildren();
             hint.className = "advisor";
-            hint.hidden = true;
+            hideWithFallback(hint, true, [launch, basis]);
             const needed = preflightState === "done" ? readyCount : rows.length;
             const loaded = entries().length;
             const overCapacity = loaded + needed > 16;
 
             if (pyscfState === "checking" || preflightState === "checking") {
-                hint.hidden = false;
-                hint.append(
-                    node(
-                        "p",
-                        pyscfState === "checking"
-                            ? t("正在检测本机 PySCF 与分子预检…", "Checking local PySCF and running preflight…")
-                            : t("正在进行分子预检…", "Running RDKit preflight…"),
-                    ),
+                showHint(
+                    "advisor",
+                    pyscfState === "checking"
+                        ? t("正在检测本机 PySCF 与分子预检…", "Checking local PySCF and running preflight…")
+                        : t("正在进行分子预检…", "Running RDKit preflight…"),
                 );
                 launch.disabled = true;
                 return;
             }
             if (preflightState === "error") {
-                hint.className = "advisor error";
-                hint.hidden = false;
-                hint.append(node("p", preflightError || t("预检失败。", "Preflight failed.")));
+                showHint("advisor error", preflightError || t("预检失败。", "Preflight failed."), { alert: true });
                 launch.disabled = true;
                 return;
             }
             if (pyscfState !== "ready") {
-                hint.className = "advisor error";
-                hint.hidden = false;
-                hint.append(
-                    node("p", t("批量模式需要安装本机 PySCF。", "Install Desktop PySCF to enable batch runs.")),
-                );
+                showHint("advisor error", t("批量模式需要安装本机 PySCF。", "Install Desktop PySCF to enable batch runs."));
                 launch.disabled = true;
                 return;
             }
             if (readyCount === 0) {
-                hint.className = "advisor error";
-                hint.hidden = false;
-                hint.append(
-                    node(
-                        "p",
-                        t("没有符合批量条件的体系，请检查预检原因。", "No eligible systems to run. Review the preflight reasons above."),
-                    ),
+                showHint(
+                    "advisor error",
+                    t("没有符合批量条件的体系，请检查预检原因。", "No eligible systems to run. Review the preflight reasons above."),
                 );
                 launch.disabled = true;
                 return;
             }
             if (overCapacity) {
-                hint.className = "advisor warn";
-                hint.hidden = false;
-                hint.append(
-                    node(
-                        "p",
-                        t(
-                            `对照表最多 16 个体系（当前已载入 ${loaded} 个，本批将运行 ${readyCount} 个）。请清除非当前数据后再启动。`,
-                            `Workspace holds 16 datasets (${loaded} loaded, ${readyCount} eligible in batch). Clear inactive datasets to continue.`,
-                        ),
+                showHint(
+                    "advisor warn",
+                    t(
+                        `对照表最多 16 个体系（当前已载入 ${loaded} 个，本批将运行 ${readyCount} 个）。请清除非当前数据后再启动。`,
+                        `Workspace holds 16 datasets (${loaded} loaded, ${readyCount} eligible in batch). Clear inactive datasets to continue.`,
                     ),
                 );
                 if (clearInactive && loaded > 1) {
@@ -363,11 +404,15 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     const clearBtn = button(
                         t(`清除非当前数据（${inactiveCount}）`, `Clear inactive datasets (${inactiveCount})`),
                         async () => {
-                            clearBtn.disabled = true;
+                            const hadFocus = document.activeElement === clearBtn;
+                            disableWithFallback(clearBtn, true, [basis, method]);
                             try {
                                 await clearInactive();
                             } finally {
-                                if (launch.isConnected) renderReview();
+                                if (launch.isConnected) {
+                                    renderReview();
+                                    if (hadFocus) focusControl(launch) || focusControl(basis);
+                                }
                             }
                         },
                     );
@@ -382,6 +427,10 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     ? t(`开始计算（${readyCount}/${rows.length}）`, `Start batch (${readyCount}/${rows.length})`)
                     : t("按顺序计算", "Start batch");
             launch.disabled = false;
+            if (heading.textContent !== lastHintAnnouncement) {
+                lastHintAnnouncement = heading.textContent;
+                announceStatus(heading.textContent);
+            }
         }
 
         basis.onchange = renderReview;

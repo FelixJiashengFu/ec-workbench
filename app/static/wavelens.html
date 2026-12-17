@@ -51,9 +51,11 @@
         <button id="lang" class="standalone" aria-label="English / 中文">EN</button>
       </div>
     </header>
-    <div id="notice" role="alert" hidden><span></span><button data-en="Dismiss">知道了</button></div>
-    <div id="job" role="status" hidden>
-      <i data-icon="cpu"></i><span></span><progress max="100" value="0"></progress
+    <div id="wl-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="wl-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
+    <div id="notice" hidden><span></span><button data-en="Dismiss">知道了</button></div>
+    <div id="job" hidden>
+      <i data-icon="cpu"></i><span id="job-text">计算进度</span><progress max="100" value="0" aria-labelledby="job-text"></progress
       ><button id="cancel-job" data-en="Cancel job">取消计算</button>
     </div>
     <div id="batch-status" class="note" hidden></div>
@@ -111,12 +113,12 @@
               <button id="snapshot" aria-label="下载 PNG / Save PNG"><i data-icon="camera"></i></button>
               <button id="expand" aria-label="放大视图 / Expand"><i data-icon="expand"></i></button>
             </div>
-            <div class="stage-message" id="busy" role="status">
+            <div class="stage-message" id="busy">
               <span id="busy-text" data-en="Loading wavefunction…">正在载入波函数…</span>
-              <progress id="busy-progress" max="100" value="0" hidden></progress>
+              <progress id="busy-progress" max="100" value="0" aria-labelledby="busy-text" hidden></progress>
               <button id="cancel-render" type="button" hidden data-en="Cancel">取消</button>
             </div>
-            <span class="stage-message" id="stage-note" role="status" hidden></span>
+            <span class="stage-message" id="stage-note" hidden></span>
             <div class="stage-footer">
               <div id="legend"></div>
               <span id="grid-info"></span>
@@ -177,7 +179,7 @@
                 ></label
               >
             </div>
-            <div id="analysis-note" class="note" role="status" hidden></div>
+            <div id="analysis-note" class="note" hidden></div>
             <div id="reads" class="reads"></div>
             <div class="inline sub">
               <label id="resolution-label"

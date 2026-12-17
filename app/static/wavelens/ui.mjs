@@ -83,14 +83,87 @@ export function setBusy(el, busy) {
     if (busy) el.setAttribute("aria-disabled", "true");
     else el.removeAttribute("aria-disabled");
 }
+function resolveFallback(fallback, excluded = null) {
+    const items = Array.isArray(fallback) ? fallback : [fallback];
+    const candidates = [];
+    for (const item of items) {
+        if (!item) continue;
+        const resolved = typeof item === "function" ? item() : item;
+        if (Array.isArray(resolved)) {
+            for (const sub of resolved) if (sub) candidates.push(sub);
+        } else if (resolved) {
+            candidates.push(resolved);
+        }
+    }
+    return candidates.filter((el) => !excluded || (el !== excluded && !excluded.contains?.(el)));
+}
+function focusFallback(fallback, excluded = null) {
+    for (const candidate of resolveFallback(fallback, excluded)) {
+        if (focusControl(candidate)) return true;
+    }
+    return false;
+}
 export function disableWithFallback(el, disabled, fallbackEl) {
     if (!el) return;
     const shouldDisable = Boolean(disabled);
-    if (shouldDisable && document.activeElement === el) {
-        const target = typeof fallbackEl === "function" ? fallbackEl() : fallbackEl;
-        focusControl(target);
+    if (shouldDisable && typeof document !== "undefined" && document.activeElement === el) {
+        focusFallback(fallbackEl, el);
     }
     el.disabled = shouldDisable;
+}
+export function hideWithFallback(container, hidden, fallback) {
+    if (!container) return false;
+    const shouldHide = Boolean(hidden);
+    if (shouldHide && typeof document !== "undefined") {
+        const active = document.activeElement;
+        if (active && (active === container || container.contains?.(active))) {
+            focusFallback(fallback, container);
+        }
+    }
+    container.hidden = shouldHide;
+    return true;
+}
+export function removeWithFallback(el, fallback) {
+    if (!el) return false;
+    if (typeof document !== "undefined") {
+        const active = document.activeElement;
+        if (active && (active === el || el.contains?.(active))) {
+            focusFallback(fallback, el);
+        }
+    }
+    el.remove();
+    return true;
+}
+
+const announceFrames = new Map();
+function scheduleAnnounceFrame(fn) {
+    if (typeof requestAnimationFrame === "function") return { raf: true, id: requestAnimationFrame(fn) };
+    return { raf: false, id: setTimeout(fn, 0) };
+}
+function cancelAnnounceFrame(handle) {
+    if (!handle) return;
+    if (handle.raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle.id);
+    else clearTimeout(handle.id);
+}
+function announceTo(id, msg) {
+    const el = typeof document !== "undefined" ? $(id) : null;
+    if (!el) return;
+    const text = msg == null ? "" : String(msg).trim();
+    if (!text) return;
+    const prev = announceFrames.get(el);
+    if (prev) cancelAnnounceFrame(prev);
+    el.textContent = "";
+    const handle = scheduleAnnounceFrame(() => {
+        announceFrames.delete(el);
+        el.textContent = text;
+    });
+    announceFrames.set(el, handle);
+}
+export function announceStatus(text) {
+    announceTo("wl-status-announcer", text);
+}
+export function announceAlert(text) {
+    announceTo("wl-alert-announcer", text);
 }
 export function button(text, fn, cls = "") {
     const btn = node("button", text, cls);
@@ -108,9 +181,26 @@ export function choose(el, options, value) {
     el.replaceChildren(...options.map(([key, label]) => new Option(label, String(key))));
     if (value != null && options.some(([key]) => String(value) === String(key))) el.value = String(value);
 }
+let noticeTrigger = null;
 export function notice(text = "") {
-    $("notice").hidden = !text;
-    $("notice").firstElementChild.textContent = text;
+    const box = $("notice");
+    if (!box) return;
+    if (text) {
+        if (box.hidden && typeof document !== "undefined") {
+            const active = document.activeElement;
+            if (active && active !== document.body && active !== document.documentElement && !box.contains(active)) {
+                noticeTrigger = active;
+            }
+        }
+        box.firstElementChild.textContent = text;
+        box.hidden = false;
+        announceAlert(text);
+        return;
+    }
+    const trigger = noticeTrigger;
+    noticeTrigger = null;
+    hideWithFallback(box, true, [trigger, $("system")]);
+    box.firstElementChild.textContent = "";
 }
 export function modal(title) {
     $("dialog-title").textContent = title;
@@ -222,5 +312,6 @@ export function translate() {
               "浏览器本地分析 · 文件不会上传。刷新前请导出所需结果。",
               "Browser analysis · No file uploads. Export before reloading.",
           );
+    if ($("job")?.hidden && $("job-text")) $("job-text").textContent = t("计算进度", "Calculation progress");
     document.title = t("WaveLens · ZAO 波函数分析", "WaveLens · ZAO Workbench");
 }

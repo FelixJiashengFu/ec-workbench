@@ -17,6 +17,10 @@ import {
     translate,
     initStatic,
     disableWithFallback,
+    hideWithFallback,
+    removeWithFallback,
+    announceStatus,
+    announceAlert,
     setBusy,
     isBusy,
 } from "./ui.mjs";
@@ -41,6 +45,9 @@ let worker,
     activeRenderRpcId = null,
     isoTimer = null,
     busyState = null,
+    lastBusyKind = null,
+    lastBusyQuartile = -1,
+    suppressBusyComplete = false,
     loading = 0,
     studioParked = false;
 const ISO_DEBOUNCE_MS = 120;
@@ -65,24 +72,35 @@ function renderBusy() {
         bar = $("busy-progress"),
         cancelBtn = $("cancel-render");
     const hideCancel = () => {
-        if (document.activeElement === cancelBtn) {
-            const fallback = !$("iso")?.hidden ? $("iso") : $("system");
-            fallback?.focus?.();
-        }
-        cancelBtn.hidden = true;
+        hideWithFallback(cancelBtn, true, [$("iso"), $("system")]);
         setBusy(cancelBtn, false);
     };
     if (!busyState) {
-        box.hidden = true;
+        hideWithFallback(box, true, [$("iso"), $("system")]);
         bar.hidden = true;
-        hideCancel();
+        cancelBtn.hidden = true;
+        setBusy(cancelBtn, false);
+        if (lastBusyKind && !suppressBusyComplete) {
+            if (lastBusyKind === "cancelling") announceStatus(t("已取消渲染。", "Render cancelled."));
+            else if (lastBusyKind === "evaluating") announceStatus(t("渲染完成。", "Render complete."));
+            else if (lastBusyKind === "loading") announceStatus(t("载入完成。", "Loading complete."));
+        }
+        lastBusyKind = null;
+        lastBusyQuartile = -1;
+        suppressBusyComplete = false;
         return;
     }
+    suppressBusyComplete = false;
     box.hidden = false;
     if (busyState.kind === "loading") {
         text.textContent = t("正在解析…", "Reading…");
         bar.hidden = true;
         hideCancel();
+        if (lastBusyKind !== "loading") {
+            announceStatus(text.textContent);
+            lastBusyKind = "loading";
+            lastBusyQuartile = -1;
+        }
         return;
     }
     const pct = Math.max(0, Math.min(100, Math.round((busyState.ratio || 0) * 100)));
@@ -92,9 +110,19 @@ function renderBusy() {
     if (busyState.kind === "cancelling") {
         text.textContent = t("正在取消…", "Cancelling…");
         setBusy(cancelBtn, true);
+        if (lastBusyKind !== "cancelling") {
+            announceStatus(text.textContent);
+            lastBusyKind = "cancelling";
+        }
     } else {
         text.textContent = t("计算网格中… ", "Evaluating… ") + pct + "%";
         setBusy(cancelBtn, false);
+        const quartile = Math.floor(pct / 25);
+        if (lastBusyKind !== "evaluating" || quartile > lastBusyQuartile) {
+            announceStatus(text.textContent);
+            lastBusyKind = "evaluating";
+            lastBusyQuartile = quartile;
+        }
     }
 }
 function setStageBusy(state) {
@@ -161,7 +189,10 @@ function singleStudioPayload(m) {
 function syncStudioPlot() {
     const btn = $("plot-single-studio");
     if (!btn) return;
-    btn.hidden = !(embedded && local && studioParked && Boolean(singleStudioPayload(active())));
+    hideWithFallback(btn, !(embedded && local && studioParked && Boolean(singleStudioPayload(active()))), [
+        $("system"),
+        $("open"),
+    ]);
 }
 function available(m) {
     return !!(m?.grid || m?.hasBasis);
@@ -579,8 +610,12 @@ function readings() {
                 ),
             );
     }
-    $("analysis-note").hidden = !notes.length;
-    $("analysis-note").textContent = notes.join(" ");
+    const noteEl = $("analysis-note");
+    const noteText = notes.join(" ");
+    const changed = Boolean(noteText) && (noteEl.hidden || noteEl.textContent !== noteText);
+    noteEl.hidden = !notes.length;
+    noteEl.textContent = noteText;
+    if (changed) announceStatus(noteText);
 }
 async function repaint(reset = false) {
     if (!frame || !active()) return;
@@ -596,11 +631,13 @@ async function repaint(reset = false) {
         await display({ items: mode === "split" ? [active(), other()] : [active()], meshes: frame.meshes }, reset);
     } catch (e) {
         clearModels();
-        $("stage-note").hidden = false;
-        $("stage-note").textContent = t(
+        const msg = t(
             "三维预览不可用，请启用 WebGL，或使用切片与数据导出。",
             "3D preview unavailable. Enable WebGL or use slices and data export.",
         );
+        $("stage-note").hidden = false;
+        $("stage-note").textContent = msg;
+        announceAlert(msg);
         console.warn("WaveLens WebGL", e);
     }
 }
@@ -650,9 +687,11 @@ async function render() {
         clearModels();
         $("reads").replaceChildren();
         $("legend").replaceChildren();
+        suppressBusyComplete = true;
         $("analysis-note").hidden = true;
         $("stage-note").hidden = false;
         $("stage-note").textContent = e.message;
+        announceAlert(e.message);
         $("grid-info").textContent = "";
         $("caption-a").replaceChildren();
         $("caption-b").replaceChildren();
@@ -840,8 +879,13 @@ function bind() {
             try {
                 if (msg?.kind === "wl-settings") {
                     studioParked = Boolean(msg.studioParked);
-                    $("back-studio").hidden = !studioParked;
-                    if (!studioParked && $("plot-in-studio")) $("plot-in-studio").remove();
+                    hideWithFallback($("back-studio"), !studioParked, [$("system"), $("open")]);
+                    if (!studioParked && $("plot-in-studio")) {
+                        removeWithFallback($("plot-in-studio"), [
+                            () => $("batch-status")?.querySelector("button:not(#plot-in-studio)"),
+                            $("system"),
+                        ]);
+                    }
                     syncStudioPlot();
                     if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
                 }

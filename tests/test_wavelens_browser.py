@@ -576,6 +576,107 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#calc-advisor")).to_contain_text("36")
         p.locator("#dismiss").click()
 
+    def test_live_announcers_progress_names_and_standalone_focus_helpers(self):
+        p = self.page
+        # 1. Permanent .sr-only live regions exist at initial load and never use hidden / display: none.
+        for sel, expected_role, expected_live in (
+            ("#wl-status-announcer", "status", "polite"),
+            ("#wl-alert-announcer", "alert", "assertive"),
+        ):
+            el = p.locator(sel)
+            expect(el).to_have_count(1)
+            expect(el).to_have_attribute("role", expected_role)
+            expect(el).to_have_attribute("aria-live", expected_live)
+            expect(el).to_have_attribute("aria-atomic", "true")
+            info = el.evaluate("e => ({ hidden: e.hidden, display: getComputedStyle(e).display })")
+            self.assertFalse(info["hidden"])
+            self.assertNotEqual(info["display"], "none")
+
+        # 2. Visual containers that toggle hidden or wrap buttons do not carry live roles.
+        for sel in ("#notice", "#job", "#busy", "#stage-note", "#analysis-note", "#batch-status"):
+            role = p.locator(sel).get_attribute("role")
+            self.assertNotIn(role, ("status", "alert"), f"{sel} must not have role={role!r}")
+
+        # 3. Both <progress> bars expose non-empty accessible names in English and Chinese modes.
+        def progress_names():
+            return p.evaluate(
+                """() => {
+                    const nameOf = (el) => {
+                        const labelledBy = el.getAttribute("aria-labelledby");
+                        if (labelledBy) {
+                            return labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.textContent?.trim() || "").join(" ").trim();
+                        }
+                        return (el.getAttribute("aria-label") || "").trim();
+                    };
+                    return {
+                        job: nameOf(document.querySelector("#job progress")),
+                        busy: nameOf(document.getElementById("busy-progress")),
+                    };
+                }"""
+            )
+
+        en_names = progress_names()
+        self.assertTrue(en_names["job"], en_names)
+        self.assertTrue(en_names["busy"], en_names)
+        self.assertIn("Calculation", en_names["job"])
+        p.locator("#lang").click()
+        zh_names = progress_names()
+        self.assertTrue(zh_names["job"], zh_names)
+        self.assertTrue(zh_names["busy"], zh_names)
+        self.assertNotEqual(zh_names["job"], en_names["job"])
+        p.locator("#lang").click()
+
+        # 4. Dismissing #notice announces via #wl-alert-announcer and restores focus (never document.body).
+        p.locator("#open").focus()
+        p.locator("#files").set_input_files({"name": "bad.cube", "mimeType": "text/plain", "buffer": b"truncated"})
+        expect(p.locator("#notice")).to_be_visible()
+        expect(p.locator("#wl-alert-announcer")).to_contain_text("bad.cube")
+        dismiss_btn = p.locator("#notice button")
+        dismiss_btn.focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#notice")).to_be_hidden()
+        active_after_notice = p.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertNotEqual(active_after_notice["tag"], "BODY", active_after_notice)
+        self.assertIn(active_after_notice["id"], ("open", "system"), active_after_notice)
+
+        # 5. Cancelling #cancel-render in slice mode (where #iso-options is hidden) falls back to #system
+        #    and renderBusy() throttles polite status announcements instead of announcing every 1% tick.
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Pyridine").click()
+        self.ready()
+        self.mode("slice")
+        expect(p.locator("#iso-options")).to_be_hidden()
+
+        p.evaluate(
+            """() => {
+                window.__wlStatusLog = [];
+                const el = document.getElementById("wl-status-announcer");
+                const obs = new MutationObserver(() => {
+                    const txt = el.textContent.trim();
+                    if (txt) window.__wlStatusLog.push(txt);
+                });
+                obs.observe(el, { childList: true, characterData: true, subtree: true });
+                window.__wlStatusObs = obs;
+            }"""
+        )
+        p.locator("#field-a").select_option("rho")
+        self.ready()
+        p.evaluate("() => { window.__wlStatusLog = []; }")
+        p.locator("#resolution").select_option("128")
+        cancel_btn = p.locator("#cancel-render")
+        expect(cancel_btn).to_be_visible(timeout=10000)
+        p.wait_for_function("() => document.getElementById('busy-progress').value > 0", timeout=15000)
+        cancel_btn.focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#busy")).to_be_hidden(timeout=15000)
+        active_after_cancel = p.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertEqual(active_after_cancel["id"], "system", active_after_cancel)
+        expect(p.locator("#wl-status-announcer")).to_contain_text("Render cancelled")
+        log = p.evaluate("() => { window.__wlStatusObs?.disconnect(); return window.__wlStatusLog; }")
+        eval_msgs = [m for m in log if m.startswith("Evaluating")]
+        self.assertLessEqual(len(eval_msgs), 5, f"Expected throttled quartile announcements, got: {log}")
+        self.assertTrue(any("Cancelling" in m or "Render cancelled" in m for m in log), log)
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
@@ -1021,3 +1122,142 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#start-batch")).to_be_enabled()
         expect(wl.locator("#total")).to_have_text("· 1")
         wl.locator("#dismiss").click()
+
+    def test_advisor_batch_inplace_and_embedded_focus_helpers(self):
+        p, st, wl = self.page, self.studio, self.lens
+        frame = None
+
+        # 1. Open single-point dialog and verify #calc-advisor has no role="status" and action buttons restore focus.
+        st.locator("#view").click()
+        st.get_by_role("button", name="Use this conformer in WaveLens").click()
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        frame = self.page.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+        self.assertNotIn(wl.locator("#calc-advisor").get_attribute("role"), ("status", "alert"))
+
+        # Switch to Browser RHF on an 8-carbon chain (40 STO-3G AOs > 36) -> "Switch to Desktop PySCF" button appears.
+        engine_sel = wl.locator('#dialog select[aria-label="Engine"]')
+        basis_sel = wl.locator('#dialog select[aria-label="Basis"]')
+        engine_sel.select_option("browser")
+        c8_xyz = "\n".join(["8", "C8"] + [f"C {i * 1.5:.2f} 0 0" for i in range(8)]) + "\n"
+        wl.locator("#dialog textarea").fill(c8_xyz)
+        switch_btn = wl.locator("#calc-advisor button").filter(has_text="Switch to Desktop PySCF")
+        expect(switch_btn).to_be_visible()
+        expect(wl.locator("#wl-status-announcer")).to_contain_text("Desktop PySCF")
+        switch_btn.focus()
+        p.keyboard.press("Enter")
+        expect(engine_sel).to_have_value("local")
+        active_engine = frame.evaluate("() => ({ tag: document.activeElement?.tagName, label: document.activeElement?.getAttribute('aria-label') })")
+        self.assertEqual(active_engine["tag"], "SELECT", active_engine)
+        self.assertEqual(active_engine["label"], "Engine", active_engine)
+
+        # 30 boron atoms (150 e <= 160) at 6-31g* exceeds 400 AOs (420 > 400) -> "Use sto-3g" button appears.
+        b30_xyz = "\n".join(["30", "B30"] + [f"B {i * 1.5:.2f} 0 0" for i in range(30)]) + "\n"
+        wl.locator("#dialog textarea").fill(b30_xyz)
+        use_sto_btn = wl.locator("#calc-advisor button").filter(has_text="Use sto-3g")
+        expect(use_sto_btn).to_be_visible()
+        use_sto_btn.focus()
+        p.keyboard.press("Enter")
+        expect(basis_sel).to_have_value("sto-3g")
+        active_basis = frame.evaluate("() => ({ tag: document.activeElement?.tagName, label: document.activeElement?.getAttribute('aria-label') })")
+        self.assertEqual(active_basis["tag"], "SELECT", active_basis)
+        self.assertEqual(active_basis["label"], "Basis", active_basis)
+        wl.locator("#dismiss").click()
+
+        # 2. Batch preflight: #batch-hint has no role="status", and #clear-inactive-batch restores focus to #start-batch.
+        wl.locator("#examples").click()
+        wl.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(wl.locator("#total")).to_have_text("· 5", timeout=30000)
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#sv-conformers").press("Escape")
+        expect(st.locator("#sv-conformers")).to_have_count(0)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-encode").click()
+        twelve = "\n".join(f"M{i},{'C' * (i + 1)}" for i in range(12))
+        self.draft.fill(twelve)
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(12)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        clear_btn = wl.locator("#clear-inactive-batch")
+        expect(clear_btn).to_be_visible(timeout=60000)
+        self.assertNotIn(wl.locator("#batch-hint").get_attribute("role"), ("status", "alert"))
+        clear_btn.focus()
+        p.keyboard.press("Enter")
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        active_after_clear = frame.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertEqual(active_after_clear["id"], "start-batch", active_after_clear)
+        wl.locator("#dismiss").click()
+
+        # 3. Batch run updates #batch-status in place without collapsing <details> or dropping focus,
+        #    and wl-settings removing #plot-in-studio + Dismiss button both restore focus cleanly.
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("Water,O\nMethane,C")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        # Gate the second job poll so we can open <details> and focus <summary> mid-batch.
+        frame.evaluate(
+            """() => {
+                const orig = window.fetch.bind(window);
+                let jobPolls = 0;
+                let releaseSecond;
+                window.__batchSecondPoll = new Promise((r) => { releaseSecond = r; });
+                window.__releaseBatchSecond = () => releaseSecond();
+                window.fetch = async (url, opts) => {
+                    const s = String(url);
+                    if (s.includes("/api/jobs/")) {
+                        jobPolls++;
+                        if (jobPolls === 2) await window.__batchSecondPoll;
+                    }
+                    return orig(url, opts);
+                };
+            }"""
+        )
+        wl.locator("#start-batch").click()
+        summary_el = wl.locator("#batch-status details summary")
+        expect(summary_el).to_be_visible(timeout=15000)
+        summary_el.click()
+        summary_el.focus()
+        self.assertTrue(frame.evaluate("() => document.querySelector('#batch-status details').open"))
+        self.assertEqual(frame.evaluate("() => document.activeElement?.tagName"), "SUMMARY")
+
+        # Release the second row; batch completes and updates #batch-status in place.
+        frame.evaluate("() => window.__releaseBatchSecond()")
+        plot_btn = wl.locator("#plot-in-studio")
+        expect(plot_btn).to_be_visible(timeout=60000)
+        expect(wl.locator("#wl-status-announcer")).to_contain_text("Batch complete")
+        self.assertTrue(frame.evaluate("() => document.querySelector('#batch-status details').open"))
+        self.assertEqual(frame.evaluate("() => document.activeElement?.tagName"), "SUMMARY")
+
+        # Focusing #plot-in-studio and receiving wl-settings { studioParked: false } removes it without dropping to BODY.
+        plot_btn.focus()
+        self.assertEqual(frame.evaluate("() => document.activeElement?.id"), "plot-in-studio")
+        p.evaluate(
+            """() => {
+                const f = document.getElementById("wavelens-frame");
+                f.contentWindow.postMessage({ kind: "wl-settings", studioParked: false }, location.origin);
+            }"""
+        )
+        expect(plot_btn).to_have_count(0)
+        active_after_remove = frame.evaluate("() => ({ tag: document.activeElement?.tagName, text: document.activeElement?.textContent })")
+        self.assertNotEqual(active_after_remove["tag"], "BODY", active_after_remove)
+
+        # Pressing Enter on #batch-status Dismiss hides #batch-status and restores focus (never BODY).
+        dismiss_batch = wl.locator("#batch-status button").filter(has_text="Dismiss")
+        dismiss_batch.focus()
+        p.keyboard.press("Enter")
+        expect(wl.locator("#batch-status")).to_be_hidden()
+        active_after_dismiss = frame.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertNotEqual(active_after_dismiss["tag"], "BODY", active_after_dismiss)
+        self.assertEqual(active_after_dismiss["id"], "system", active_after_dismiss)
