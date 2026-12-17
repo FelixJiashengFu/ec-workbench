@@ -535,6 +535,93 @@ class WaveLensBrowserTests(BrowserCase):
         persisted_rgb = p.evaluate(sample_corner)
         self.assertGreater(persisted_rgb[0], 220, persisted_rgb)
 
+    def test_stage_focus_and_accent_tokens_keep_contrast_across_polarity_combinations(self):
+        p = self.page
+
+        def parse_color(value: str) -> tuple[float, float, float, float]:
+            s = value.strip().lower()
+            if s.startswith("#"):
+                h = s[1:]
+                if len(h) == 3:
+                    h = "".join(c * 2 for c in h)
+                r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+                a = int(h[6:8], 16) / 255.0 if len(h) == 8 else 1.0
+                return (float(r), float(g), float(b), a)
+            m = re.match(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)", s)
+            self.assertIsNotNone(m, f"Unsupported CSS color: {value!r}")
+            return (
+                float(m.group(1)),
+                float(m.group(2)),
+                float(m.group(3)),
+                float(m.group(4)) if m.group(4) is not None else 1.0,
+            )
+
+        def composite(fg: tuple[float, float, float, float], bg: tuple[float, float, float]) -> tuple[float, float, float]:
+            r, g, b, a = fg
+            return (r * a + bg[0] * (1.0 - a), g * a + bg[1] * (1.0 - a), b * a + bg[2] * (1.0 - a))
+
+        def rel_luminance(rgb: tuple[float, float, float]) -> float:
+            def ch(v: float) -> float:
+                s = v / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+            return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2])
+
+        def contrast(fg: tuple[float, float, float], bg: tuple[float, float, float]) -> float:
+            l1, l2 = rel_luminance(fg), rel_luminance(bg)
+            hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+            return (hi + 0.05) / (lo + 0.05)
+
+        read_stage = """() => {
+            const stage = document.getElementById("stage");
+            const cs = getComputedStyle(stage);
+            const btn = document.getElementById("background");
+            const btnCs = getComputedStyle(btn);
+            return {
+                theme: document.documentElement.dataset.theme,
+                paper: stage.classList.contains("paper"),
+                focusRing: cs.getPropertyValue("--focus-ring").trim(),
+                accent: cs.getPropertyValue("--accent").trim(),
+                stageBg: cs.getPropertyValue("--stage-bg").trim(),
+                panel: cs.getPropertyValue("--panel").trim(),
+                outlineColor: btnCs.outlineColor,
+            };
+        }"""
+
+        for theme in ("light", "dark"):
+            p.goto(f"{self.base}?lang=en&theme={theme}")
+            expect(p.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+            self.ready()
+            expect(p.locator("html")).to_have_attribute("data-theme", theme)
+
+            for toggled in (False, True):
+                if toggled:
+                    p.locator("#background").click()
+                # Focus via keyboard so :focus-visible outline is active on a stage control
+                p.locator("#background").focus()
+                p.keyboard.press("Tab")
+                p.keyboard.press("Shift+Tab")
+
+                for contrast_mode in ("no-preference", "more"):
+                    p.emulate_media(contrast=contrast_mode)
+                    info = p.evaluate(read_stage)
+                    stage_bg = parse_color(info["stageBg"])[:3]
+                    panel_bg = composite(parse_color(info["panel"]), stage_bg)
+                    focus_rgb = parse_color(info["focusRing"])[:3]
+                    accent_rgb = parse_color(info["accent"])[:3]
+                    outline_rgb = parse_color(info["outlineColor"])[:3]
+
+                    self.assertEqual(outline_rgb, focus_rgb, info)
+                    for token_name, fg_rgb in (("--focus-ring", focus_rgb), ("--accent", accent_rgb)):
+                        for surface_name, bg_rgb in (("--stage-bg", stage_bg), ("--panel", panel_bg)):
+                            ratio = contrast(fg_rgb, bg_rgb)
+                            self.assertGreaterEqual(
+                                ratio,
+                                3.0,
+                                f"{theme=} paper={info['paper']} {contrast_mode=} {token_name} on {surface_name}: {ratio:.2f}:1 ({info})",
+                            )
+                p.emulate_media(contrast="no-preference")
+
     def test_advisor_limits_and_bulk_cleanup_controls(self):
         p = self.page
         # Load all 5 examples -> toolbar Clear inactive and per-row remove become active
