@@ -214,6 +214,7 @@
     "egmof-dedup",
     "egmof-only-eligible",
     "search-exclude-self",
+    "scaf-stratify",
   ];
   const PERSISTED_TEXTAREA_IDS = [
     "encode-smiles-input",
@@ -366,7 +367,39 @@
     interactionBound: false,
     escBound: false,
     previousFocusEl: null,
+    homeParent: null,
+    homeNextSibling: null,
   };
+
+  function syncToastHost() {
+    const el = $("global-toast");
+    if (!el) return;
+    if (!toastState.homeParent && el.parentNode) {
+      toastState.homeParent = el.parentNode;
+      toastState.homeNextSibling = el.nextSibling;
+    }
+    const clusterDrawer = $("cluster-member-drawer");
+    const historyDrawer = $("history-compare-drawer");
+    const activeDrawer =
+      clusterDrawer && (clusterDrawer.open || clusterDrawer.hasAttribute("open"))
+        ? clusterDrawer
+        : historyDrawer && (historyDrawer.open || historyDrawer.hasAttribute("open"))
+          ? historyDrawer
+          : null;
+    if (activeDrawer) {
+      if (el.parentNode !== activeDrawer) {
+        activeDrawer.appendChild(el);
+      }
+      return;
+    }
+    if (toastState.homeParent && el.parentNode !== toastState.homeParent) {
+      const refNode =
+        toastState.homeNextSibling && toastState.homeNextSibling.parentNode === toastState.homeParent
+          ? toastState.homeNextSibling
+          : toastState.homeParent.firstChild;
+      toastState.homeParent.insertBefore(el, refNode);
+    }
+  }
 
   function hideToast({ restoreFocus = false } = {}) {
     const el = $("global-toast");
@@ -461,6 +494,7 @@
   function showToast(msg, type = "success", options = null) {
     const el = $("global-toast");
     if (!el) return;
+    syncToastHost();
     ensureToastListeners();
     clearTimeout(toastState.timer);
     toastState.timer = null;
@@ -577,8 +611,10 @@
     control.removeAttribute("aria-invalid");
     if (errorId) {
       updateDescribedByToken(control, errorId, false);
-      const existing = document.getElementById(errorId);
-      if (existing) existing.remove();
+      if (!entry || !entry.preserveElement) {
+        const existing = document.getElementById(errorId);
+        if (existing) existing.remove();
+      }
     }
     if (entry) {
       if (entry.visualTarget) entry.visualTarget.classList.remove("is-invalid");
@@ -594,7 +630,10 @@
     const i18nVars = options.i18nVars || null;
     const text = message || (i18nKey ? t(i18nKey, i18nVars || undefined) : "");
     const existingEntry = activeFieldErrors.get(control);
+    const externalErrorEl = options.errorEl || null;
+    const preserveElement = Boolean(externalErrorEl);
     const errorId =
+      (externalErrorEl && externalErrorEl.id) ||
       options.errorId ||
       (existingEntry && existingEntry.errorId) ||
       (control.id ? `${control.id}-error` : `field-error-${++fieldErrorSeq}`);
@@ -602,26 +641,31 @@
     const visualTarget = options.visualTarget || null;
     const statusTarget = options.statusTarget || null;
 
-    let errorEl = document.getElementById(errorId);
-    if (!errorEl) {
-      errorEl = document.createElement("div");
-      errorEl.className = "field-error";
-      errorEl.id = errorId;
-      errorEl.innerHTML = `${FIELD_ERROR_ICON_SVG}<span class="field-error-text"></span>`;
-      if (anchor && anchor.parentNode) {
+    let errorEl = externalErrorEl;
+    if (errorEl) {
+      if (!errorEl.id) errorEl.id = errorId;
+    } else {
+      errorEl = document.getElementById(errorId);
+      if (!errorEl) {
+        errorEl = document.createElement("div");
+        errorEl.className = "field-error";
+        errorEl.id = errorId;
+        errorEl.innerHTML = `${FIELD_ERROR_ICON_SVG}<span class="field-error-text"></span>`;
+        if (anchor && anchor.parentNode) {
+          anchor.insertAdjacentElement("afterend", errorEl);
+        }
+      } else if (anchor && anchor.nextElementSibling !== errorEl && anchor.parentNode) {
         anchor.insertAdjacentElement("afterend", errorEl);
       }
-    } else if (anchor && anchor.nextElementSibling !== errorEl && anchor.parentNode) {
-      anchor.insertAdjacentElement("afterend", errorEl);
-    }
 
-    const textSpan = errorEl.querySelector(".field-error-text");
-    if (textSpan) {
-      textSpan.textContent = text;
-      if (i18nKey && !i18nVars) {
-        textSpan.setAttribute("data-i18n", i18nKey);
-      } else {
-        textSpan.removeAttribute("data-i18n");
+      const textSpan = errorEl.querySelector(".field-error-text");
+      if (textSpan) {
+        textSpan.textContent = text;
+        if (i18nKey && !i18nVars) {
+          textSpan.setAttribute("data-i18n", i18nKey);
+        } else {
+          textSpan.removeAttribute("data-i18n");
+        }
       }
     }
 
@@ -642,9 +686,10 @@
       i18nVars,
       visualTarget,
       statusTarget,
+      preserveElement,
     });
 
-    if (!fieldErrorListenersBound.has(control)) {
+    if (options.autoClear !== false && !preserveElement && !fieldErrorListenersBound.has(control)) {
       fieldErrorListenersBound.add(control);
       const onEdit = () => clearFieldError(control);
       control.addEventListener("input", onEdit);
@@ -1817,6 +1862,8 @@
   const queueRunner = createLatestRunner("queue");
   const queueLogRunner = createLatestRunner("queue-log");
   const trainPreflightRunner = createLatestRunner("train-preflight");
+  const trainAutoMatchRunner = createLatestRunner("train-auto-match");
+  const predictAutoMatchRunner = createLatestRunner("predict-auto-match");
 
   // ---------------------------------------------------------------------------
   // Navigation, Engine Switcher & Workbench Persistence
@@ -1833,10 +1880,55 @@
     "panel-system",
   ];
 
+  const PANEL_SNAPSHOT_KEYS = {
+    "panel-encode": ["encodeResult"],
+    "panel-train": ["trainDataset", "trainResult", "predictResult", "predictHoldout"],
+    "panel-scaffold": ["scaffoldResult"],
+    "panel-search": ["searchResult"],
+    "panel-cluster": ["clusterResult"],
+    "panel-egmof": ["egmofResult"],
+  };
+
+  const SNAPSHOT_KEY_TO_PANEL = Object.fromEntries(
+    Object.entries(PANEL_SNAPSHOT_KEYS).flatMap(([panelId, keys]) => keys.map((key) => [key, panelId]))
+  );
+
+  const pendingSnapshotKeysByPanel = new Map(
+    Object.entries(PANEL_SNAPSHOT_KEYS).map(([panelId, keys]) => [panelId, new Set(keys)])
+  );
+  const snapshotHydrationInFlight = new Map();
+  let snapshotHydrationReady = false;
+  let snapshotHydrationEpoch = 0;
+
   const dirtyTabs = {
     lang: new Set(),
     theme: new Set(),
+    snapshot: new Set(Object.keys(PANEL_SNAPSHOT_KEYS)),
   };
+
+  function getPendingSnapshotKeys(panelId) {
+    const pending = pendingSnapshotKeysByPanel.get(panelId);
+    return pending ? Array.from(pending) : [];
+  }
+
+  function markSnapshotKeyHydrated(key) {
+    const panelId = SNAPSHOT_KEY_TO_PANEL[key];
+    if (!panelId) return;
+    const pending = pendingSnapshotKeysByPanel.get(panelId);
+    if (pending) {
+      pending.delete(key);
+      if (!pending.size) {
+        dirtyTabs.snapshot.delete(panelId);
+      }
+    }
+  }
+
+  function clearPendingSnapshotHydration() {
+    snapshotHydrationEpoch += 1;
+    dirtyTabs.snapshot.clear();
+    pendingSnapshotKeysByPanel.forEach((set) => set.clear());
+    snapshotHydrationInFlight.clear();
+  }
 
   function activePanelId() {
     return document.querySelector(".tab-panel.active")?.id || "panel-encode";
@@ -2232,6 +2324,7 @@
   }
 
   async function clearAllSnapshots() {
+    clearPendingSnapshotHydration();
     cancelScheduledSnapshotFlush();
     snapshotClearGeneration += 1;
     pendingSnapshotWrites.forEach((entry) => {
@@ -2371,6 +2464,14 @@
   }
 
   function saveSnapshot(key, value) {
+    markSnapshotKeyHydrated(key);
+    if (value === null || value === undefined) {
+      state.snapshotOmittedKeys.delete(key);
+      return deleteSnapshot(key).then(() => {
+        updateSessionStatusIndicator();
+        return true;
+      });
+    }
     const seq = (snapshotWriteSeq.get(key) || 0) + 1;
     snapshotWriteSeq.set(key, seq);
     const existing = pendingSnapshotWrites.get(key);
@@ -2407,7 +2508,9 @@
     });
   }
 
-  async function loadAllSnapshots() {
+  async function loadSnapshotsByKeys(keys) {
+    const keyList = Array.from(new Set(Array.isArray(keys) ? keys.filter(Boolean) : []));
+    if (!keyList.length) return {};
     const db = await openSnapshotDb();
     if (!db) return null;
     return new Promise((resolve) => {
@@ -2415,24 +2518,31 @@
         const tx = db.transaction(SNAPSHOT_STORE_NAME, "readonly");
         const store = tx.objectStore(SNAPSHOT_STORE_NAME);
         const result = {};
-        const req = store.openCursor();
-        req.onsuccess = () => {
-          const cursor = req.result;
-          if (cursor) {
-            result[cursor.key] = decodeSnapshotRecord(cursor.value);
-            cursor.continue();
-          }
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
         };
-        tx.oncomplete = () => resolve(result);
+        keyList.forEach((key) => {
+          const req = store.get(key);
+          req.onsuccess = () => {
+            const val = req.result;
+            if (val !== undefined) {
+              result[key] = decodeSnapshotRecord(val);
+            }
+          };
+        });
+        tx.oncomplete = () => finish(result);
         tx.onerror = () => {
           state.snapshotStorageAvailable = false;
           updateSessionStatusIndicator();
-          resolve(null);
+          finish(null);
         };
         tx.onabort = () => {
           state.snapshotStorageAvailable = false;
           updateSessionStatusIndicator();
-          resolve(null);
+          finish(null);
         };
       } catch (_) {
         state.snapshotStorageAvailable = false;
@@ -2638,7 +2748,8 @@
     }
     const seedWrap = $("scaf-seed-wrap");
     if (seedWrap) {
-      seedWrap.classList.toggle("hidden", isKfold);
+      const stratifyChecked = Boolean($("scaf-stratify")?.checked);
+      seedWrap.classList.toggle("hidden", isKfold && !stratifyChecked);
     }
   }
 
@@ -2754,6 +2865,7 @@
     restoreFocusFromIntent,
     restoreFocusAfterRemoval,
     getVisibleFocusables,
+    setElementHidden,
   } = ZaoFocus;
 
   // ---------------------------------------------------------------------------
@@ -2903,6 +3015,366 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Shared pre-clean preview & confirmation modal across all four clean flows
+  // ---------------------------------------------------------------------------
+  const CLEAN_PREVIEW_MAX_ROWS = 200;
+  const CLEAN_REASON_I18N = {
+    empty_smiles: "clean.reason_empty_smiles",
+    invalid_smiles: "clean.reason_invalid_smiles",
+    mw_out_of_range: "clean.reason_mw_out_of_range",
+    atoms_gt_100: "clean.reason_atoms_gt_100",
+    missing_mmff94: "clean.reason_missing_mmff94",
+    standardize_failed: "clean.reason_standardize_failed",
+    duplicate_salt: "clean.reason_duplicate_salt",
+    ineligible: "clean.reason_ineligible",
+  };
+  let activeCleanPreviewResolver = null;
+
+  function cleanReasonLabel(reason) {
+    const key = CLEAN_REASON_I18N[reason];
+    return key ? t(key) : String(reason || t("clean.reason_ineligible"));
+  }
+
+  function openCleanPreviewModal(panel, payload = {}) {
+    const dialog = $("clean-preview-dialog");
+    if (!dialog) {
+      return Promise.resolve(true);
+    }
+    if (typeof activeCleanPreviewResolver === "function") {
+      activeCleanPreviewResolver(false);
+    }
+
+    const res = payload.res || {};
+    const smiles = Array.isArray(payload.smiles) ? payload.smiles : [];
+    const names = Array.isArray(payload.names) ? payload.names : [];
+    const removedIndices = Array.isArray(payload.removedIndices) ? payload.removedIndices : [];
+    const mode = payload.mode === "rdkit_only" ? "rdkit_only" : "zao";
+    const removalTotal = removedIndices.length;
+    const dupTotal = Math.max(0, Number(payload.duplicateCount) || 0);
+    const totalRemoved = removalTotal + dupTotal;
+    const remainCount = Math.max(0, Number(payload.remainCount) || 0);
+
+    // Build bounded removal preview rows (fallback if API mock omitted removal_preview)
+    let removalItems = [];
+    if (removalTotal > 0) {
+      if (Array.isArray(res.removal_preview) && res.removal_preview.length > 0) {
+        removalItems = res.removal_preview.slice(0, CLEAN_PREVIEW_MAX_ROWS);
+      } else {
+        const defaultReason = mode === "rdkit_only" ? "invalid_smiles" : "ineligible";
+        removalItems = removedIndices.slice(0, CLEAN_PREVIEW_MAX_ROWS).map((idx) => ({
+          index: idx,
+          name: (names[idx] != null && String(names[idx]).trim()) || `Mol_${idx + 1}`,
+          smiles: smiles[idx] != null ? String(smiles[idx]) : "",
+          reason: defaultReason,
+        }));
+      }
+    }
+
+    // Build bounded duplicate preview rows for Train (fallback if API mock omitted duplicate_preview)
+    let dupItems = [];
+    if (dupTotal > 0) {
+      if (Array.isArray(res.duplicate_preview) && res.duplicate_preview.length > 0) {
+        dupItems = res.duplicate_preview.slice(0, CLEAN_PREVIEW_MAX_ROWS);
+      } else {
+        const removedSet = new Set(removedIndices);
+        const dedupSet = new Set(Array.isArray(res.dedup_indices) ? res.dedup_indices : []);
+        for (let idx = 0; idx < smiles.length && dupItems.length < CLEAN_PREVIEW_MAX_ROWS; idx++) {
+          if (removedSet.has(idx) || dedupSet.has(idx)) continue;
+          dupItems.push({
+            index: idx,
+            name: (names[idx] != null && String(names[idx]).trim()) || `Mol_${idx + 1}`,
+            smiles: smiles[idx] != null ? String(smiles[idx]) : "",
+            parent_smiles: "",
+            kept_name: "",
+          });
+        }
+      }
+    }
+
+    const titleEl = $("clean-preview-title");
+    if (titleEl) {
+      const panelTitleKey = `clean.preview_title_${panel}`;
+      const panelTitle = t(panelTitleKey);
+      titleEl.textContent = panelTitle !== panelTitleKey ? panelTitle : t("clean.preview_title");
+    }
+
+    const summaryEl = $("clean-preview-summary");
+    if (summaryEl) {
+      summaryEl.textContent =
+        panel === "train"
+          ? t("clean.preview_summary_train", {
+              total: totalRemoved,
+              invalid: removalTotal,
+              dup: dupTotal,
+              remain: remainCount,
+            })
+          : t("clean.preview_summary", {
+              removed: totalRemoved,
+              remain: remainCount,
+            });
+    }
+
+    const scopeNoteEl = $("clean-preview-scope-note");
+    if (scopeNoteEl) {
+      if (mode === "rdkit_only") {
+        scopeNoteEl.textContent = t("clean.preview_scope_rdkit");
+        scopeNoteEl.classList.remove("hidden");
+      } else {
+        scopeNoteEl.textContent = "";
+        scopeNoteEl.classList.add("hidden");
+      }
+    }
+
+    // Render reason-code breakdown badges via textContent
+    const badgesEl = $("clean-preview-badges");
+    if (badgesEl) {
+      badgesEl.textContent = "";
+      const breakdown = res.failure_breakdown && typeof res.failure_breakdown === "object"
+        ? res.failure_breakdown
+        : {};
+      const reasonEntries = [];
+      for (const [reason, rawCnt] of Object.entries(breakdown)) {
+        const cnt = Number(rawCnt) || 0;
+        if (cnt <= 0) continue;
+        if (mode === "rdkit_only" && reason !== "empty_smiles" && reason !== "invalid_smiles") {
+          continue;
+        }
+        reasonEntries.push([reason, cnt]);
+      }
+      if (reasonEntries.length === 0 && removalTotal > 0) {
+        const counts = new Map();
+        for (const item of removalItems) {
+          const r = item.reason || (mode === "rdkit_only" ? "invalid_smiles" : "ineligible");
+          counts.set(r, (counts.get(r) || 0) + 1);
+        }
+        if (counts.size === 1) {
+          const [onlyReason] = counts.keys();
+          reasonEntries.push([onlyReason, removalTotal]);
+        } else {
+          for (const [r, cnt] of counts.entries()) {
+            reasonEntries.push([r, cnt]);
+          }
+        }
+      }
+      for (const [reason, cnt] of reasonEntries) {
+        const badge = document.createElement("span");
+        badge.className = "clean-preview-badge is-invalid";
+        badge.dataset.reason = reason;
+        badge.textContent = `${cleanReasonLabel(reason)}: ${cnt}`;
+        badgesEl.appendChild(badge);
+      }
+      if (dupTotal > 0) {
+        const dupBadge = document.createElement("span");
+        dupBadge.className = "clean-preview-badge is-dup";
+        dupBadge.dataset.reason = "duplicate_salt";
+        dupBadge.textContent = `${cleanReasonLabel("duplicate_salt")}: ${dupTotal}`;
+        badgesEl.appendChild(dupBadge);
+      }
+    }
+
+    // Render ineligible / invalid rows table via textContent
+    const removalSection = $("clean-preview-removal-section");
+    const removalHeading = $("clean-preview-removal-heading");
+    const removalTbody = $("clean-preview-removal-tbody");
+    const removalTrunc = $("clean-preview-removal-truncated");
+    if (removalSection && removalTbody) {
+      removalTbody.textContent = "";
+      if (removalTotal > 0) {
+        if (removalHeading) {
+          removalHeading.textContent = t("clean.preview_removal_heading", { count: removalTotal });
+        }
+        const frag = document.createDocumentFragment();
+        for (const item of removalItems) {
+          const tr = document.createElement("tr");
+
+          const tdRow = document.createElement("td");
+          tdRow.className = "clean-preview-cell-row";
+          tdRow.textContent = String((Number(item.index) || 0) + 1);
+
+          const tdName = document.createElement("td");
+          tdName.className = "clean-preview-cell-name";
+          tdName.textContent = String(item.name || "");
+
+          const tdSmi = document.createElement("td");
+          tdSmi.className = "clean-preview-cell-smiles";
+          tdSmi.textContent = String(item.smiles || "");
+
+          const tdReason = document.createElement("td");
+          tdReason.className = "clean-preview-cell-reason";
+          tdReason.textContent = cleanReasonLabel(item.reason);
+
+          tr.appendChild(tdRow);
+          tr.appendChild(tdName);
+          tr.appendChild(tdSmi);
+          tr.appendChild(tdReason);
+          frag.appendChild(tr);
+        }
+        removalTbody.appendChild(frag);
+        removalSection.classList.remove("hidden");
+        if (removalTrunc) {
+          if (removalTotal > removalItems.length) {
+            removalTrunc.textContent = t("clean.preview_truncated", {
+              shown: removalItems.length,
+              total: removalTotal,
+            });
+            removalTrunc.classList.remove("hidden");
+          } else {
+            removalTrunc.textContent = "";
+            removalTrunc.classList.add("hidden");
+          }
+        }
+      } else {
+        removalSection.classList.add("hidden");
+        if (removalTrunc) {
+          removalTrunc.textContent = "";
+          removalTrunc.classList.add("hidden");
+        }
+      }
+    }
+
+    // Render duplicate salt-parent rows table via textContent
+    const dupSection = $("clean-preview-duplicate-section");
+    const dupHeading = $("clean-preview-duplicate-heading");
+    const dupTbody = $("clean-preview-duplicate-tbody");
+    const dupTrunc = $("clean-preview-duplicate-truncated");
+    if (dupSection && dupTbody) {
+      dupTbody.textContent = "";
+      if (dupTotal > 0) {
+        if (dupHeading) {
+          dupHeading.textContent = t("clean.preview_dup_heading", { count: dupTotal });
+        }
+        const frag = document.createDocumentFragment();
+        for (const item of dupItems) {
+          const tr = document.createElement("tr");
+
+          const tdRow = document.createElement("td");
+          tdRow.className = "clean-preview-cell-row";
+          tdRow.textContent = String((Number(item.index) || 0) + 1);
+
+          const tdName = document.createElement("td");
+          tdName.className = "clean-preview-cell-name";
+          tdName.textContent = String(item.name || "");
+
+          const tdSmi = document.createElement("td");
+          tdSmi.className = "clean-preview-cell-smiles";
+          tdSmi.textContent = String(item.smiles || "");
+
+          const tdParent = document.createElement("td");
+          tdParent.className = "clean-preview-cell-parent";
+          if (item.parent_smiles) {
+            const parentSpan = document.createElement("span");
+            parentSpan.className = "clean-preview-parent-smiles";
+            parentSpan.textContent = String(item.parent_smiles);
+            tdParent.appendChild(parentSpan);
+          }
+          if (item.kept_name) {
+            const keptSpan = document.createElement("span");
+            keptSpan.className = "clean-preview-kept-ref";
+            keptSpan.textContent = t("clean.preview_kept_ref", { kept: String(item.kept_name) });
+            tdParent.appendChild(keptSpan);
+          }
+
+          tr.appendChild(tdRow);
+          tr.appendChild(tdName);
+          tr.appendChild(tdSmi);
+          tr.appendChild(tdParent);
+          frag.appendChild(tr);
+        }
+        dupTbody.appendChild(frag);
+        dupSection.classList.remove("hidden");
+        if (dupTrunc) {
+          if (dupTotal > dupItems.length) {
+            dupTrunc.textContent = t("clean.preview_truncated", {
+              shown: dupItems.length,
+              total: dupTotal,
+            });
+            dupTrunc.classList.remove("hidden");
+          } else {
+            dupTrunc.textContent = "";
+            dupTrunc.classList.add("hidden");
+          }
+        }
+      } else {
+        dupSection.classList.add("hidden");
+        if (dupTrunc) {
+          dupTrunc.textContent = "";
+          dupTrunc.classList.add("hidden");
+        }
+      }
+    }
+
+    const confirmBtn = $("clean-preview-confirm");
+    const cancelBtn = $("clean-preview-cancel");
+    const closeBtn = $("clean-preview-close");
+    if (confirmBtn) {
+      confirmBtn.textContent = t("clean.preview_confirm_count", { count: totalRemoved });
+    }
+
+    const bodyEl = $("clean-preview-body");
+    if (bodyEl) bodyEl.scrollTop = 0;
+
+    return new Promise((resolve) => {
+      let settled = false;
+
+      const finish = (confirmed) => {
+        if (settled) return;
+        settled = true;
+        if (activeCleanPreviewResolver === finish) {
+          activeCleanPreviewResolver = null;
+        }
+        confirmBtn?.removeEventListener("click", onConfirm);
+        cancelBtn?.removeEventListener("click", onCancel);
+        closeBtn?.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onDialogCancel);
+        dialog.removeEventListener("click", onBackdropClick);
+        if (dialog.open) {
+          dialog.close(confirmed ? "confirm" : "cancel");
+        }
+        if (!confirmed) {
+          if (pendingCleanFocusIntents[panel] === payload.focusIntent) {
+            pendingCleanFocusIntents[panel] = null;
+          }
+          if (payload.focusIntent) {
+            ZaoFocus.restoreFocusFromIntent(payload.focusIntent, {
+              preferredEl: payload.triggerEl,
+              container: payload.container,
+              fallbackEl: payload.fallbackEl || payload.triggerEl,
+              force: true,
+            });
+          } else if (payload.triggerEl) {
+            ZaoFocus.focusProgrammatic(payload.triggerEl);
+          }
+        }
+        resolve(Boolean(confirmed));
+      };
+
+      const onConfirm = () => finish(true);
+      const onCancel = () => finish(false);
+      const onDialogCancel = (e) => {
+        e.preventDefault();
+        finish(false);
+      };
+      const onBackdropClick = (e) => {
+        if (e.target === dialog) {
+          finish(false);
+        }
+      };
+
+      activeCleanPreviewResolver = finish;
+      confirmBtn?.addEventListener("click", onConfirm);
+      cancelBtn?.addEventListener("click", onCancel);
+      closeBtn?.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onDialogCancel);
+      dialog.addEventListener("click", onBackdropClick);
+
+      dialog.showModal();
+      if (confirmBtn) {
+        ZaoFocus.focusProgrammatic(confirmBtn);
+      }
+    });
+  }
+
   function activateTab(tabBtnId, options = {}) {
     const btn = $(tabBtnId);
     if (!btn) return;
@@ -2944,6 +3416,10 @@
           renderClusterScatter(state.lastClusterResult, { preserveLegend: true });
         }
       }
+    }
+
+    if (snapshotHydrationReady && dirtyTabs.snapshot.has(panelId)) {
+      void hydratePanelSnapshots(panelId);
     }
 
     state.activeTab = tabBtnId;
@@ -3364,7 +3840,11 @@
       state.dismissedRecs.train ||
       (!hw && !tp && !pf && !libRec && !state.trainPreflightLoading && !state.trainPreflightError)
     ) {
-      if (card) card.classList.add("hidden");
+      if (card) {
+        ZaoFocus.setElementHidden(card, true, {
+          fallbacks: [$("panel-train"), $("main-content")],
+        });
+      }
       return;
     }
 
@@ -3474,7 +3954,9 @@
     }
 
     if (!bullets.length && !libRec && !hasCleanUndo("train")) {
-      card.classList.add("hidden");
+      ZaoFocus.setElementHidden(card, true, {
+        fallbacks: [$("panel-train"), $("main-content")],
+      });
       return;
     }
     setRecBullets("train-rec-bullets", bullets);
@@ -3544,10 +4026,12 @@
     if (libBar && libSummary) {
       if (libRec) {
         libSummary.textContent = formatLibrarySuggestionText(libRec);
-        libBar.classList.remove("hidden");
+        ZaoFocus.setElementHidden(libBar, false);
       } else {
         libSummary.textContent = "";
-        libBar.classList.add("hidden");
+        ZaoFocus.setElementHidden(libBar, true, {
+          container: card,
+        });
       }
     }
     card.classList.remove("hidden");
@@ -3667,8 +4151,7 @@
       const ds = state.trainDataset;
       if (!ds || !ds.smiles || !ds.smiles.length) return;
       const focusIntent = ZaoFocus.captureFocusIntent(btnCleanTrain, $("train-rec-card"));
-      pendingCleanFocusIntents.train = focusIntent;
-      let shouldRerenderRecs = false;
+      let auditOutcome = null;
       await runPendingAction(
         btnCleanTrain,
         async () => {
@@ -3693,97 +4176,123 @@
             }
             if (dedup.length >= ds.smiles.length) {
               state.trainPreflight = res;
-              shouldRerenderRecs = true;
+              renderTrainRecommendations();
               showToast(t("clean.toast_already_clean"), "info");
               return;
             }
+            const ineligibleIndices = Array.isArray(res.ineligible_indices) ? res.ineligible_indices : [];
             const ineligibleCount = Array.isArray(res.ineligible_indices)
-              ? res.ineligible_indices.length
+              ? ineligibleIndices.length
               : Math.max(0, ds.smiles.length - (res.eligible_count ?? dedup.length));
             const dupCount = Math.max(0, ds.smiles.length - dedup.length - ineligibleCount);
-            const summaryVars = {
-              invalid: ineligibleCount,
-              dup: dupCount,
-              remain: dedup.length,
-            };
-            state.cleanSnapshots.train = {
-              dataset: {
-                smiles: ds.smiles.slice(),
-                y: ds.y.slice(),
-                names: ds.names.slice(),
-              },
-              datasetInfo: state.lastTrainDatasetInfo ? { ...state.lastTrainDatasetInfo } : null,
-              targetProfile: state.trainTargetProfile,
-              preflight: state.trainPreflight,
-              wasCleaned: state.trainDatasetCleaned,
-              summaryKey: "clean.train_done",
-              summaryVars,
-            };
-            state.trainDataset = {
-              smiles: dedup.map((i) => ds.smiles[i]),
-              y: dedup.map((i) => ds.y[i]),
-              names: dedup.map((i) => ds.names[i]),
-            };
-            state.trainDatasetCleaned = true;
-            if (state.lastTrainDatasetInfo) {
-              state.lastTrainDatasetInfo = {
-                ...state.lastTrainDatasetInfo,
-                count: state.trainDataset.smiles.length,
-              };
-            }
-            const cleanCount = dedup.length;
-            trainPreflightRunner.abort();
-            state.trainPreflightLoading = false;
-            state.trainPreflightError = null;
-            state.trainPreflight = {
-              total_rows: cleanCount,
-              evaluated_rows: cleanCount,
-              sampled: false,
-              valid_rdkit: cleanCount,
-              eligible_count: cleanCount,
-              pass_rate: 100,
-              failure_breakdown: {},
-              unique_parents: cleanCount,
-              salt_collision_groups: 0,
-              salt_collision_rows: 0,
-              salt_collision_examples: [],
-              target_conflicts: 0,
-              generic_scaffolds: res.generic_scaffolds ?? 0,
-              murcko_scaffolds: res.murcko_scaffolds ?? 0,
-              max_scaffold_count: res.max_scaffold_count ?? 0,
-              max_scaffold_pct: res.max_scaffold_pct ?? 0,
-              dominant_scaffold_warning: Boolean(res.dominant_scaffold_warning),
-              recommended_cv: res.recommended_cv ?? 0,
-              cv_feasible: Boolean(res.cv_feasible),
-              elapsed_ms: res.elapsed_ms ?? 0,
-            };
-            if (!state.trainTargetProfile && res.target_profile) {
-              state.trainTargetProfile = res.target_profile;
-            }
-            shouldRerenderRecs = true;
-            renderTrainDatasetStatus();
-            renderCleanUndoBar("train");
-            saveWorkbenchState();
-            saveTrainDatasetSnapshot();
-            const doneMsg = t("clean.train_done", summaryVars);
-            showToast(doneMsg, "success", {
-              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
-            });
+            auditOutcome = { res, dedup, ineligibleIndices, ineligibleCount, dupCount };
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
-      if (shouldRerenderRecs) {
-        renderTrainRecommendations();
+      if (!auditOutcome) {
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: btnCleanTrain,
+          container: $("train-rec-card"),
+          fallbackEl: $("train-rec-card") || $("panel-train"),
+        });
+        return;
       }
+
+      const { res, dedup, ineligibleIndices, ineligibleCount, dupCount } = auditOutcome;
+      const confirmed = await openCleanPreviewModal("train", {
+        res,
+        smiles: ds.smiles,
+        names: ds.names,
+        removedIndices: ineligibleIndices,
+        duplicateCount: dupCount,
+        remainCount: dedup.length,
+        mode: "zao",
+        focusIntent,
+        triggerEl: btnCleanTrain,
+        container: $("train-rec-card"),
+        fallbackEl: $("train-rec-card") || $("panel-train"),
+      });
+      if (!confirmed) return;
+
+      pendingCleanFocusIntents.train = focusIntent;
+      const summaryVars = {
+        invalid: ineligibleCount,
+        dup: dupCount,
+        remain: dedup.length,
+      };
+      state.cleanSnapshots.train = {
+        dataset: {
+          smiles: ds.smiles.slice(),
+          y: ds.y.slice(),
+          names: ds.names.slice(),
+        },
+        datasetInfo: state.lastTrainDatasetInfo ? { ...state.lastTrainDatasetInfo } : null,
+        targetProfile: state.trainTargetProfile,
+        preflight: state.trainPreflight,
+        wasCleaned: state.trainDatasetCleaned,
+        summaryKey: "clean.train_done",
+        summaryVars,
+      };
+      state.trainDataset = {
+        smiles: dedup.map((i) => ds.smiles[i]),
+        y: dedup.map((i) => ds.y[i]),
+        names: dedup.map((i) => ds.names[i]),
+      };
+      state.trainDatasetCleaned = true;
+      if (state.lastTrainDatasetInfo) {
+        state.lastTrainDatasetInfo = {
+          ...state.lastTrainDatasetInfo,
+          count: state.trainDataset.smiles.length,
+        };
+      }
+      const cleanCount = dedup.length;
+      trainPreflightRunner.abort();
+      state.trainPreflightLoading = false;
+      state.trainPreflightError = null;
+      state.trainPreflight = {
+        total_rows: cleanCount,
+        evaluated_rows: cleanCount,
+        sampled: false,
+        valid_rdkit: cleanCount,
+        eligible_count: cleanCount,
+        pass_rate: 100,
+        failure_breakdown: {},
+        unique_parents: cleanCount,
+        salt_collision_groups: 0,
+        salt_collision_rows: 0,
+        salt_collision_examples: [],
+        target_conflicts: 0,
+        generic_scaffolds: res.generic_scaffolds ?? 0,
+        murcko_scaffolds: res.murcko_scaffolds ?? 0,
+        max_scaffold_count: res.max_scaffold_count ?? 0,
+        max_scaffold_pct: res.max_scaffold_pct ?? 0,
+        dominant_scaffold_warning: Boolean(res.dominant_scaffold_warning),
+        recommended_cv: res.recommended_cv ?? 0,
+        cv_feasible: Boolean(res.cv_feasible),
+        elapsed_ms: res.elapsed_ms ?? 0,
+      };
+      if (!state.trainTargetProfile && res.target_profile) {
+        state.trainTargetProfile = res.target_profile;
+      }
+      renderTrainDatasetStatus();
+      renderCleanUndoBar("train");
+      saveWorkbenchState();
+      saveTrainDatasetSnapshot();
+      const doneMsg = t("clean.train_done", summaryVars);
+      showToast(doneMsg, "success", {
+        announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+      });
+      renderTrainRecommendations();
       if (pendingCleanFocusIntents.train === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.train = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("train"),
           container: $("train-rec-card"),
           fallbackEl: $("train-rec-card") || $("panel-train"),
+          force: true,
         });
       }
     });
@@ -3891,7 +4400,9 @@
       state.dismissedRecs.predict ||
       (!pf && !libRec && !state.predictPreflightLoading && !state.predictPreflightError && !hasCleanUndo("predict"))
     ) {
-      card.classList.add("hidden");
+      ZaoFocus.setElementHidden(card, true, {
+        fallbacks: [card.closest(".tab-panel"), $("panel-train"), $("main-content")],
+      });
       return;
     }
     const modelName = $("pred-model-select")?.value;
@@ -3949,7 +4460,9 @@
     }
 
     if (!bullets.length && !libRec && !hasCleanUndo("predict")) {
-      card.classList.add("hidden");
+      ZaoFocus.setElementHidden(card, true, {
+        fallbacks: [card.closest(".tab-panel"), $("panel-train"), $("main-content")],
+      });
       return;
     }
     setRecBullets("predict-rec-bullets", bullets);
@@ -3984,10 +4497,12 @@
     if (libBar && libSummary) {
       if (libRec) {
         libSummary.textContent = formatLibrarySuggestionText(libRec);
-        libBar.classList.remove("hidden");
+        ZaoFocus.setElementHidden(libBar, false);
       } else {
         libSummary.textContent = "";
-        libBar.classList.add("hidden");
+        ZaoFocus.setElementHidden(libBar, true, {
+          container: card,
+        });
       }
     }
     card.classList.remove("hidden");
@@ -4120,7 +4635,7 @@
       const { smiles, names } = parseSmilesLines(rawText);
       if (!smiles.length) return;
       const focusIntent = ZaoFocus.captureFocusIntent(btnExcludePredEl, $("predict-rec-card"));
-      pendingCleanFocusIntents.predict = focusIntent;
+      let auditOutcome = null;
       await runPendingAction(
         btnExcludePredEl,
         async () => {
@@ -4148,37 +4663,68 @@
               showToast(t("clean.toast_none_eligible"), "info");
               return;
             }
-            const prevPreflight = state.predictPreflight;
-            if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) return;
-            const summaryVars = {
-              removed: ineligible.length,
-              remain: smiles.length - ineligible.length,
-            };
-            state.cleanSnapshots.predict.summaryKey = "rec.predict_excluded_toast";
-            state.cleanSnapshots.predict.summaryVars = summaryVars;
-            state.cleanSnapshots.predict.preflight = prevPreflight;
-            renderPredictHoldoutBadge();
-            savePredictHoldoutSnapshot();
-            updatePredictLibraryMatch();
-            renderCleanUndoBar("predict");
-            saveWorkbenchState();
-            schedulePredictPreflight(0);
-            const doneMsg = t("rec.predict_excluded_toast", summaryVars);
-            showToast(doneMsg, "success", {
-              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
-            });
+            auditOutcome = { res, ineligible };
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
+      if (!auditOutcome) {
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: btnExcludePredEl,
+          container: $("predict-rec-card"),
+          fallbackEl: $("predict-rec-card") || $("pred-smiles-input"),
+        });
+        return;
+      }
+
+      const { res, ineligible } = auditOutcome;
+      const confirmed = await openCleanPreviewModal("predict", {
+        res,
+        smiles,
+        names,
+        removedIndices: ineligible,
+        duplicateCount: 0,
+        remainCount: smiles.length - ineligible.length,
+        mode: "zao",
+        focusIntent,
+        triggerEl: btnExcludePredEl,
+        container: $("predict-rec-card"),
+        fallbackEl: $("predict-rec-card") || $("pred-smiles-input"),
+      });
+      if (!confirmed) return;
+
+      pendingCleanFocusIntents.predict = focusIntent;
+      const prevPreflight = state.predictPreflight;
+      if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) {
+        pendingCleanFocusIntents.predict = null;
+        return;
+      }
+      const summaryVars = {
+        removed: ineligible.length,
+        remain: smiles.length - ineligible.length,
+      };
+      state.cleanSnapshots.predict.summaryKey = "rec.predict_excluded_toast";
+      state.cleanSnapshots.predict.summaryVars = summaryVars;
+      state.cleanSnapshots.predict.preflight = prevPreflight;
+      renderPredictHoldoutBadge();
+      savePredictHoldoutSnapshot();
+      updatePredictLibraryMatch();
+      renderCleanUndoBar("predict");
+      saveWorkbenchState();
+      schedulePredictPreflight(0);
+      const doneMsg = t("rec.predict_excluded_toast", summaryVars);
+      showToast(doneMsg, "success", {
+        announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+      });
       if (pendingCleanFocusIntents.predict === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.predict = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("predict"),
           container: $("predict-rec-card"),
           fallbackEl: $("predict-rec-card") || $("pred-smiles-input"),
+          force: true,
         });
       }
     });
@@ -4972,8 +5518,8 @@
     }
     inspectRunner.abort();
     trainPreflightRunner.abort();
-    trainBestMatchSeq += 1;
-    predBestMatchSeq += 1;
+    cancelTrainAutoMatch();
+    cancelPredictAutoMatch();
     predictHandoffSeq += 1;
     state.trainLibrarySuggestion = state.predictLibrarySuggestion = null;
     state.manualLibraryLock = { train: null, predict: null };
@@ -5682,7 +6228,7 @@
       clearFieldError($("encode-smiles-input"));
       const encodeCard = btnCleanEncode.closest(".card") || $("panel-encode");
       const focusIntent = ZaoFocus.captureFocusIntent(btnCleanEncode, encodeCard);
-      pendingCleanFocusIntents.encode = focusIntent;
+      let auditOutcome = null;
       await runPendingAction(
         btnCleanEncode,
         async () => {
@@ -5711,35 +6257,63 @@
               showToast(t("clean.toast_none_eligible"), "info");
               return;
             }
-            const summaryVars = {
-              removed: ineligible.length,
-              remain: smiles.length - ineligible.length,
-            };
-            state.cleanSnapshots.encode = {
-              text: rawText,
-              summaryKey: "clean.encode_done",
-              summaryVars,
-            };
-            $("encode-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
-            renderCleanUndoBar("encode");
-            saveWorkbenchState();
-            runInspect();
-            const doneMsg = t("clean.encode_done", summaryVars);
-            showToast(doneMsg, "success", {
-              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
-            });
+            auditOutcome = { res, ineligible };
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
+      if (!auditOutcome) {
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: btnCleanEncode,
+          container: encodeCard,
+          fallbackEl: encodeCard || $("encode-smiles-input"),
+        });
+        return;
+      }
+
+      const { res, ineligible } = auditOutcome;
+      const confirmed = await openCleanPreviewModal("encode", {
+        res,
+        smiles,
+        names,
+        removedIndices: ineligible,
+        duplicateCount: 0,
+        remainCount: smiles.length - ineligible.length,
+        mode: "zao",
+        focusIntent,
+        triggerEl: btnCleanEncode,
+        container: encodeCard,
+        fallbackEl: encodeCard || $("encode-smiles-input"),
+      });
+      if (!confirmed) return;
+
+      pendingCleanFocusIntents.encode = focusIntent;
+      const summaryVars = {
+        removed: ineligible.length,
+        remain: smiles.length - ineligible.length,
+      };
+      state.cleanSnapshots.encode = {
+        text: rawText,
+        summaryKey: "clean.encode_done",
+        summaryVars,
+      };
+      $("encode-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
+      renderCleanUndoBar("encode");
+      saveWorkbenchState();
+      runInspect();
+      const doneMsg = t("clean.encode_done", summaryVars);
+      showToast(doneMsg, "success", {
+        announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+      });
       if (pendingCleanFocusIntents.encode === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.encode = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("encode"),
           container: encodeCard,
           fallbackEl: encodeCard || $("encode-smiles-input"),
+          force: true,
         });
       }
     });
@@ -6674,10 +7248,39 @@
 
   let trainLibMatchSeq = 0;
   let predLibMatchSeq = 0;
-  let trainBestMatchSeq = 0;
-  let predBestMatchSeq = 0;
+  let trainAutoMatchPromise = null;
+  let predAutoMatchPromise = null;
   let predictHandoffSeq = 0;
   let predLibMatchTimer = null;
+  const AUTO_MATCH_SUBMIT_WAIT_MS = 1500;
+
+  function cancelTrainAutoMatch() {
+    trainAutoMatchRunner.abort();
+    trainAutoMatchPromise = null;
+  }
+
+  function cancelPredictAutoMatch() {
+    predictAutoMatchRunner.abort();
+    predAutoMatchPromise = null;
+  }
+
+  async function awaitPendingAutoMatch(panel, timeoutMs = AUTO_MATCH_SUBMIT_WAIT_MS) {
+    const isTrain = panel === "train";
+    const runner = isTrain ? trainAutoMatchRunner : predictAutoMatchRunner;
+    const activePromise = isTrain ? trainAutoMatchPromise : predAutoMatchPromise;
+    if (!runner.isPending() || !activePromise) return { waited: false, timedOut: false };
+    let timedOut = false;
+    await Promise.race([
+      activePromise.catch(() => null),
+      new Promise((resolve) => {
+        setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
+      }),
+    ]);
+    return { waited: true, timedOut: timedOut && runner.isPending() };
+  }
 
   function computeSmilesInputSig(smiles) {
     if (!Array.isArray(smiles) || !smiles.length) return "";
@@ -6705,9 +7308,10 @@
   async function maybeAutoMatchTrainLibrary() {
     const useZao = $("tr-use-zao")?.checked ?? true;
     const sel = $("tr-library-select");
+    const statusEl = $("tr-library-match-status");
     const smiles = state.trainDataset?.smiles || [];
     if (!useZao || !sel || sel.value || !smiles.length) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       if (state.trainLibrarySuggestion) {
         state.trainLibrarySuggestion = null;
         renderTrainRecommendations();
@@ -6716,7 +7320,7 @@
     }
     const sig = computeSmilesInputSig(smiles);
     if (state.dismissedLibrarySuggestions.train === sig || state.manualLibraryLock.train === sig) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       if (state.trainLibrarySuggestion) {
         state.trainLibrarySuggestion = null;
         renderTrainRecommendations();
@@ -6727,53 +7331,91 @@
       renderTrainRecommendations();
       return;
     }
-    const seq = ++trainBestMatchSeq;
-    try {
-      const res = await apiJson("/api/libraries/best-match", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles }),
-      });
-      if (seq !== trainBestMatchSeq) return;
-      if (!($("tr-use-zao")?.checked ?? true)) return;
-      if ($("tr-library-select")?.value) return;
-      const currentSig = computeSmilesInputSig(state.trainDataset?.smiles || []);
-      if (
-        currentSig !== sig ||
-        state.dismissedLibrarySuggestions.train === sig ||
-        state.manualLibraryLock.train === sig
-      ) {
-        return;
-      }
-      if (res && res.library && Number(res.matched || 0) > 0) {
-        state.trainLibrarySuggestion = {
-          library: res.library,
-          matched: Number(res.matched),
-          total: Number(res.total || smiles.length),
-          unmatched: Number(res.unmatched || 0),
-          coverage: Number(res.coverage || 0),
-          dim: res.dim || 2048,
-          inputSig: sig,
-        };
-        state.dismissedRecs.train = false;
-      } else {
-        state.trainLibrarySuggestion = null;
-      }
-      renderTrainRecommendations();
-    } catch {
-      if (seq !== trainBestMatchSeq) return;
-      if (state.trainLibrarySuggestion) {
-        state.trainLibrarySuggestion = null;
+    applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+      key: "train.reuse_library_checking",
+      cls: "is-checking",
+    });
+    const runPromise = (async () => {
+      try {
+        const outcome = await trainAutoMatchRunner.run(({ signal }) =>
+          apiJson("/api/libraries/best-match", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ smiles }),
+            signal,
+          })
+        );
+        if (outcome.stale || outcome.aborted) return;
+        const res = outcome.result;
+        if (!($("tr-use-zao")?.checked ?? true)) return;
+        if ($("tr-library-select")?.value) return;
+        const currentSig = computeSmilesInputSig(state.trainDataset?.smiles || []);
+        if (
+          currentSig !== sig ||
+          state.dismissedLibrarySuggestions.train === sig ||
+          state.manualLibraryLock.train === sig
+        ) {
+          return;
+        }
+        const truncated = Boolean(res?.truncated);
+        if (res && res.library && Number(res.matched || 0) > 0) {
+          const matched = Number(res.matched);
+          const total = Number(res.total || smiles.length);
+          state.trainLibrarySuggestion = {
+            library: res.library,
+            matched,
+            total,
+            unmatched: Number(res.unmatched || 0),
+            coverage: Number(res.coverage || 0),
+            dim: res.dim || 2048,
+            truncated,
+            inputSig: sig,
+          };
+          state.dismissedRecs.train = false;
+          applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+            key: truncated ? "train.reuse_library_auto_found_truncated" : "train.reuse_library_auto_found",
+            vars: { library: res.library, matched, total },
+            cls: truncated ? "is-partial" : "is-matched",
+          });
+        } else {
+          state.trainLibrarySuggestion = null;
+          applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+            key: truncated ? "train.reuse_library_auto_truncated" : "train.reuse_library_hint",
+            cls: truncated ? "is-partial" : null,
+          });
+        }
         renderTrainRecommendations();
+      } catch (err) {
+        if (!($("tr-use-zao")?.checked ?? true) || $("tr-library-select")?.value) return;
+        const currentSig = computeSmilesInputSig(state.trainDataset?.smiles || []);
+        if (currentSig !== sig) return;
+        if (state.trainLibrarySuggestion) {
+          state.trainLibrarySuggestion = null;
+          renderTrainRecommendations();
+        }
+        applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+          key: "train.reuse_library_error",
+          rawMsg: err?.message || "",
+          cls: "is-error",
+        });
+      }
+    })();
+    trainAutoMatchPromise = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      if (trainAutoMatchPromise === runPromise) {
+        trainAutoMatchPromise = null;
       }
     }
   }
 
   async function maybeAutoMatchPredictLibrary() {
     const sel = $("pred-library-select");
+    const statusEl = $("pred-library-match-status");
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     if (!sel || sel.value || !smiles.length) {
-      predBestMatchSeq += 1;
+      cancelPredictAutoMatch();
       if (state.predictLibrarySuggestion) {
         state.predictLibrarySuggestion = null;
         renderPredictRecommendations();
@@ -6782,7 +7424,7 @@
     }
     const sig = computeSmilesInputSig(smiles);
     if (state.dismissedLibrarySuggestions.predict === sig || state.manualLibraryLock.predict === sig) {
-      predBestMatchSeq += 1;
+      cancelPredictAutoMatch();
       if (state.predictLibrarySuggestion) {
         state.predictLibrarySuggestion = null;
         renderPredictRecommendations();
@@ -6793,44 +7435,81 @@
       renderPredictRecommendations();
       return;
     }
-    const seq = ++predBestMatchSeq;
-    try {
-      const res = await apiJson("/api/libraries/best-match", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles }),
-      });
-      if (seq !== predBestMatchSeq) return;
-      if ($("pred-library-select")?.value) return;
-      const currentSmiles = parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
-      const currentSig = computeSmilesInputSig(currentSmiles);
-      if (
-        currentSig !== sig ||
-        state.dismissedLibrarySuggestions.predict === sig ||
-        state.manualLibraryLock.predict === sig
-      ) {
-        return;
-      }
-      if (res && res.library && Number(res.matched || 0) > 0) {
-        state.predictLibrarySuggestion = {
-          library: res.library,
-          matched: Number(res.matched),
-          total: Number(res.total || smiles.length),
-          unmatched: Number(res.unmatched || 0),
-          coverage: Number(res.coverage || 0),
-          dim: res.dim || 2048,
-          inputSig: sig,
-        };
-        state.dismissedRecs.predict = false;
-      } else {
-        state.predictLibrarySuggestion = null;
-      }
-      renderPredictRecommendations();
-    } catch {
-      if (seq !== predBestMatchSeq) return;
-      if (state.predictLibrarySuggestion) {
-        state.predictLibrarySuggestion = null;
+    applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+      key: "predict.reuse_library_checking",
+      cls: "is-checking",
+    });
+    const runPromise = (async () => {
+      try {
+        const outcome = await predictAutoMatchRunner.run(({ signal }) =>
+          apiJson("/api/libraries/best-match", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ smiles }),
+            signal,
+          })
+        );
+        if (outcome.stale || outcome.aborted) return;
+        const res = outcome.result;
+        if ($("pred-library-select")?.value) return;
+        const currentSmiles = parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
+        const currentSig = computeSmilesInputSig(currentSmiles);
+        if (
+          currentSig !== sig ||
+          state.dismissedLibrarySuggestions.predict === sig ||
+          state.manualLibraryLock.predict === sig
+        ) {
+          return;
+        }
+        const truncated = Boolean(res?.truncated);
+        if (res && res.library && Number(res.matched || 0) > 0) {
+          const matched = Number(res.matched);
+          const total = Number(res.total || smiles.length);
+          state.predictLibrarySuggestion = {
+            library: res.library,
+            matched,
+            total,
+            unmatched: Number(res.unmatched || 0),
+            coverage: Number(res.coverage || 0),
+            dim: res.dim || 2048,
+            truncated,
+            inputSig: sig,
+          };
+          state.dismissedRecs.predict = false;
+          applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+            key: truncated ? "predict.reuse_library_auto_found_truncated" : "predict.reuse_library_auto_found",
+            vars: { library: res.library, matched, total },
+            cls: truncated ? "is-partial" : "is-matched",
+          });
+        } else {
+          state.predictLibrarySuggestion = null;
+          applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+            key: truncated ? "predict.reuse_library_auto_truncated" : "predict.reuse_library_hint",
+            cls: truncated ? "is-partial" : null,
+          });
+        }
         renderPredictRecommendations();
+      } catch (err) {
+        if ($("pred-library-select")?.value) return;
+        const currentSmiles = parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
+        if (computeSmilesInputSig(currentSmiles) !== sig) return;
+        if (state.predictLibrarySuggestion) {
+          state.predictLibrarySuggestion = null;
+          renderPredictRecommendations();
+        }
+        applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+          key: "predict.reuse_library_error",
+          rawMsg: err?.message || "",
+          cls: "is-error",
+        });
+      }
+    })();
+    predAutoMatchPromise = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      if (predAutoMatchPromise === runPromise) {
+        predAutoMatchPromise = null;
       }
     }
   }
@@ -6840,6 +7519,10 @@
     const suggestion = isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion;
     const sel = $(isTrain ? "tr-library-select" : "pred-library-select");
     if (!suggestion || !suggestion.library || !sel) return;
+    const triggerBtn = $(isTrain ? "btn-apply-train-lib-rec" : "btn-apply-predict-lib-rec");
+    const card = $(isTrain ? "train-rec-card" : "predict-rec-card");
+    const panelEl = card?.closest(".tab-panel") || $("panel-train");
+    const focusIntent = ZaoFocus.captureFocusIntent(triggerBtn, card || panelEl);
     const stem = suggestion.library;
     await ensureLibrariesLoaded({ loadMolecules: false });
     if (!Array.from(sel.options).some((o) => o.value === stem)) {
@@ -6851,13 +7534,18 @@
         suggestion !== (isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion)) return;
     sel.value = stem;
     saveWorkbenchState();
+    ZaoFocus.restoreFocusFromIntent(focusIntent, {
+      preferredEl: sel,
+      container: card || panelEl,
+      fallbackEl: panelEl || $("main-content"),
+    });
     if (isTrain) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       state.trainLibrarySuggestion = null;
       renderTrainRecommendations();
       updateTrainLibraryMatch();
     } else {
-      predBestMatchSeq += 1;
+      cancelPredictAutoMatch();
       state.predictLibrarySuggestion = null;
       renderPredictRecommendations();
       updatePredictLibraryMatch();
@@ -6871,12 +7559,12 @@
       : parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
     const sig = computeSmilesInputSig(smiles);
     if (isTrain) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       state.dismissedLibrarySuggestions.train = sig;
       state.trainLibrarySuggestion = null;
       renderTrainRecommendations();
     } else {
-      predBestMatchSeq += 1;
+      cancelPredictAutoMatch();
       state.dismissedLibrarySuggestions.predict = sig;
       state.predictLibrarySuggestion = null;
       renderPredictRecommendations();
@@ -6941,7 +7629,7 @@
     sel.disabled = !useZao;
     const seq = ++trainLibMatchSeq;
     if (!useZao) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       if (state.trainLibrarySuggestion) {
         state.trainLibrarySuggestion = null;
         renderTrainRecommendations();
@@ -6962,7 +7650,7 @@
       if (!stem && smiles.length) {
         maybeAutoMatchTrainLibrary();
       } else {
-        trainBestMatchSeq += 1;
+        cancelTrainAutoMatch();
         if (state.trainLibrarySuggestion) {
           state.trainLibrarySuggestion = null;
           renderTrainRecommendations();
@@ -6970,7 +7658,7 @@
       }
       return;
     }
-    trainBestMatchSeq += 1;
+    cancelTrainAutoMatch();
     if (state.trainLibrarySuggestion) {
       state.trainLibrarySuggestion = null;
       renderTrainRecommendations();
@@ -7030,7 +7718,7 @@
       if (!stem && smiles.length) {
         maybeAutoMatchPredictLibrary();
       } else {
-        predBestMatchSeq += 1;
+        cancelPredictAutoMatch();
         if (state.predictLibrarySuggestion) {
           state.predictLibrarySuggestion = null;
           renderPredictRecommendations();
@@ -7038,7 +7726,7 @@
       }
       return;
     }
-    predBestMatchSeq += 1;
+    cancelPredictAutoMatch();
     if (state.predictLibrarySuggestion) {
       state.predictLibrarySuggestion = null;
       renderPredictRecommendations();
@@ -7087,7 +7775,7 @@
     state.savedTrainLibrary = null;
     state.manualLibraryLock.train = computeSmilesInputSig(state.trainDataset?.smiles || []);
     state.trainLibrarySuggestion = null;
-    trainBestMatchSeq += 1;
+    cancelTrainAutoMatch();
     renderTrainRecommendations();
     updateTrainLibraryMatch();
   });
@@ -7098,14 +7786,18 @@
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     state.manualLibraryLock.predict = computeSmilesInputSig(smiles);
     state.predictLibrarySuggestion = null;
-    predBestMatchSeq += 1;
+    cancelPredictAutoMatch();
     renderPredictRecommendations();
     updatePredictLibraryMatch();
   });
   $("pred-smiles-input")?.addEventListener("input", () => {
     predictHandoffSeq += 1;
+    cancelPredictAutoMatch();
     clearTimeout(predLibMatchTimer);
-    predLibMatchTimer = setTimeout(() => updatePredictLibraryMatch(), 250);
+    predLibMatchTimer = setTimeout(() => {
+      predLibMatchTimer = null;
+      updatePredictLibraryMatch();
+    }, 250);
   });
   $("btn-apply-train-lib-rec")?.addEventListener("click", () => applyLibrarySuggestion("train"));
   $("btn-dismiss-train-lib-rec")?.addEventListener("click", () => dismissLibrarySuggestion("train"));
@@ -7547,6 +8239,27 @@
     }
     clearFieldError($("train-file-input"));
     const btn = $("btn-run-train");
+    const useZaoNow = $("tr-use-zao").checked;
+    if (useZaoNow && !$("tr-library-select")?.value && trainAutoMatchRunner.isPending()) {
+      setControlBusy(btn, true, { busyKey: "pending.checking" });
+      const waitInfo = await awaitPendingAutoMatch("train", AUTO_MATCH_SUBMIT_WAIT_MS);
+      if (fromChain && !isChainActive(chainId)) {
+        setControlBusy(btn, false);
+        return null;
+      }
+      if (waitInfo.timedOut) {
+        applyLibraryMatchStatus($("tr-library-match-status"), "trainLibraryMatchState", {
+          key: "train.reuse_library_auto_timeout",
+          cls: "is-partial",
+        });
+      } else if (
+        !$("tr-library-select")?.value &&
+        state.trainLibrarySuggestion &&
+        state.trainLibrarySuggestion.matched > 0
+      ) {
+        await applyLibrarySuggestion("train");
+      }
+    }
     setControlBusy(btn, true, { busyKey: "pending.running" });
     const scoringVal = $("tr-scoring").value;
     const trainLibrary = $("tr-use-zao").checked ? ($("tr-library-select")?.value || null) : null;
@@ -7614,9 +8327,286 @@
 
   $("btn-run-train").addEventListener("click", () => submitTrainJob());
 
-  function renderParityPlot(parity) {
+  const MAX_CLF_MATRIX_CLASSES = 8;
+
+  function truncateSmilesLabel(smi, maxLen = 32) {
+    const s = String(smi || "").trim();
+    if (!s) return "";
+    return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+  }
+
+  function formatParityPointTip(p) {
+    const actual = Number(p.actual);
+    const pred = Number(p.predicted);
+    const resid = pred - actual;
+    const residStr = `${resid >= 0 ? "+" : ""}${resid.toFixed(2)}`;
+    const smi = truncateSmilesLabel(p.smiles);
+    if (smi) {
+      return t("train.parity_tip_smiles", {
+        smiles: smi,
+        actual: actual.toFixed(2),
+        pred: pred.toFixed(2),
+        resid: residStr,
+      });
+    }
+    return t("train.parity_tip_resid", {
+      actual: actual.toFixed(2),
+      pred: pred.toFixed(2),
+      resid: residStr,
+    });
+  }
+
+  function renderParityPointActions(point) {
+    const bar = $("parity-point-actions");
+    if (!bar) return;
+    const smi = String(point?.smiles || "").trim();
+    if (!smi) {
+      bar.innerHTML = "";
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.innerHTML = `
+      <span class="parity-point-smiles" title="${escapeHtml(smi)}">${escapeHtml(truncateSmilesLabel(smi, 40))}</span>
+      <button type="button" class="btn btn-secondary btn-xs" data-parity-action="copy">${escapeHtml(t("train.parity_action_copy"))}</button>
+      <button type="button" class="btn btn-secondary btn-xs" data-parity-action="studio">${escapeHtml(t("train.parity_action_studio"))}</button>
+      <button type="button" class="btn btn-secondary btn-xs" data-parity-action="search">${escapeHtml(t("train.parity_action_search"))}</button>
+    `;
+    bar.classList.remove("hidden");
+    bar.querySelector('[data-parity-action="copy"]')?.addEventListener("click", async () => {
+      await copyTextToClipboard(smi);
+      showToast(t("train.parity_copied", { smiles: truncateSmilesLabel(smi, 28) }), "ok");
+    });
+    bar.querySelector('[data-parity-action="studio"]')?.addEventListener("click", () => {
+      handoffToPanel("studio", {
+        molecules: [{ name: truncateSmilesLabel(smi, 24), smiles: smi }],
+      });
+    });
+    bar.querySelector('[data-parity-action="search"]')?.addEventListener("click", () => {
+      handoffToPanel("search", {
+        molecules: [{ name: truncateSmilesLabel(smi, 24), smiles: smi }],
+        querySmiles: smi,
+        queryName: truncateSmilesLabel(smi, 24),
+      });
+    });
+  }
+
+  async function handleParityPointSelect(point, label) {
+    const parityInfo = $("parity-hover-info");
+    if (parityInfo && label) parityInfo.textContent = label;
+    renderParityPointActions(point);
+    const smi = String(point?.smiles || "").trim();
+    if (smi) {
+      try {
+        await copyTextToClipboard(smi);
+        showToast(t("train.parity_copied", { smiles: truncateSmilesLabel(smi, 28) }), "ok");
+      } catch {
+        // Clipboard may be unavailable in restricted contexts; action bar remains usable.
+      }
+    }
+  }
+
+  function renderClassificationSummaryHtml(summary, { maxClasses = MAX_CLF_MATRIX_CLASSES } = {}) {
+    if (!summary || !Array.isArray(summary.labels) || !summary.labels.length || !Array.isArray(summary.confusion_matrix)) {
+      return "";
+    }
+    const allLabels = summary.labels;
+    const allMatrix = summary.confusion_matrix;
+    const allPerClass = Array.isArray(summary.per_class) ? summary.per_class : [];
+    const totalClasses = allLabels.length;
+
+    let selectedIdx = allLabels.map((_, idx) => idx);
+    let capped = false;
+    if (totalClasses > maxClasses) {
+      capped = true;
+      const bySupport = selectedIdx
+        .map((idx) => ({
+          idx,
+          support: Number(allPerClass[idx]?.support ?? (allMatrix[idx] || []).reduce((acc, v) => acc + Number(v || 0), 0)),
+        }))
+        .sort((a, b) => (b.support !== a.support ? b.support - a.support : a.idx - b.idx))
+        .slice(0, maxClasses)
+        .map((item) => item.idx)
+        .sort((a, b) => a - b);
+      selectedIdx = bySupport;
+    }
+
+    const shownLabels = selectedIdx.map((i) => String(allLabels[i]));
+    const matrixHeaders = shownLabels.map((lbl) => `<th scope="col">${escapeHtml(lbl)}</th>`).join("");
+    const matrixRows = selectedIdx
+      .map((rIdx, pos) => {
+        const rowVals = selectedIdx.map((cIdx) => Number(allMatrix[rIdx]?.[cIdx] ?? 0));
+        const rowSum = rowVals.reduce((acc, v) => acc + v, 0);
+        const cells = rowVals
+          .map((cnt, cPos) => {
+            const isDiag = cPos === pos;
+            const ratio = rowSum > 0 ? cnt / rowSum : 0;
+            let cls = "clf-cell-zero";
+            let style = "";
+            if (cnt > 0) {
+              cls = isDiag ? "clf-cell-diag" : "clf-cell-off";
+              const pct = Math.round(12 + ratio * 34);
+              const colorVar = isDiag ? "var(--accent)" : "var(--warn)";
+              style = ` style="background: color-mix(in srgb, ${colorVar} ${pct}%, transparent);"`;
+            }
+            return `<td class="${cls}"${style}>${cnt}</td>`;
+          })
+          .join("");
+        return `<tr><th scope="row">${escapeHtml(shownLabels[pos])}</th>${cells}</tr>`;
+      })
+      .join("");
+
+    const perClassRows = selectedIdx
+      .map((idx, pos) => {
+        const item = allPerClass[idx] || {};
+        const prec = item.precision !== undefined ? Number(item.precision).toFixed(3) : "-";
+        const rec = item.recall !== undefined ? Number(item.recall).toFixed(3) : "-";
+        const f1 = item.f1 !== undefined ? Number(item.f1).toFixed(3) : "-";
+        const sup = item.support !== undefined ? Number(item.support) : "-";
+        return `<tr>
+          <th scope="row">${escapeHtml(shownLabels[pos])}</th>
+          <td>${prec}</td>
+          <td>${rec}</td>
+          <td>${f1}</td>
+          <td>${sup}</td>
+        </tr>`;
+      })
+      .join("");
+
+    const capNote = capped
+      ? `<div class="clf-cap-note">${escapeHtml(t("train.clf_matrix_capped", { shown: selectedIdx.length, total: totalClasses }))}</div>`
+      : "";
+
+    return `
+      <div class="clf-summary-wrap" data-clf-summary="true">
+        <div>
+          <div class="clf-section-title">${escapeHtml(t("train.clf_matrix_title"))}</div>
+          <div class="clf-table-scroll">
+            <table class="clf-matrix-table">
+              <caption class="sr-only">${escapeHtml(t("train.clf_matrix_caption"))}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">${escapeHtml(t("train.clf_matrix_axis"))}</th>
+                  ${matrixHeaders}
+                </tr>
+              </thead>
+              <tbody>${matrixRows}</tbody>
+            </table>
+          </div>
+          ${capNote}
+        </div>
+        <div>
+          <div class="clf-section-title">${escapeHtml(t("train.clf_per_class_title"))}</div>
+          <div class="clf-table-scroll">
+            <table class="clf-metrics-table">
+              <caption class="sr-only">${escapeHtml(t("train.clf_per_class_caption"))}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">${escapeHtml(t("train.clf_col_class"))}</th>
+                  <th scope="col">${escapeHtml(t("train.clf_col_precision"))}</th>
+                  <th scope="col">${escapeHtml(t("train.clf_col_recall"))}</th>
+                  <th scope="col">${escapeHtml(t("train.clf_col_f1"))}</th>
+                  <th scope="col">${escapeHtml(t("train.clf_col_support"))}</th>
+                </tr>
+              </thead>
+              <tbody>${perClassRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function detectTrainOverfitting(res) {
+    if (!res || !res.metrics || !res.cv_scores) return null;
+    const cvVals = Object.values(res.cv_scores)
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v));
+    if (!cvVals.length) return null;
+    const bestCv = Math.max(...cvVals);
+    const taskType = res.task_type || (res.metrics.r2 !== undefined ? "regression" : "classification");
+
+    if (taskType === "classification") {
+      const inSample = Number(res.metrics.f1_weighted ?? res.metrics.accuracy);
+      if (!Number.isFinite(inSample) || bestCv < 0 || bestCv > 1.05) return null;
+      const gap = inSample - bestCv;
+      if (gap >= 0.12) {
+        return {
+          descKey: "train.overfit_desc_clf",
+          vars: { train: inSample.toFixed(3), cv: bestCv.toFixed(3), gap: gap.toFixed(3) },
+        };
+      }
+      return null;
+    }
+
+    if (bestCv < 0) {
+      const cvErr = Math.abs(bestCv);
+      const inSampleErr = Number(res.metrics.rmse ?? res.metrics.mae);
+      if (Number.isFinite(inSampleErr) && inSampleErr >= 0 && cvErr > 0) {
+        const ratio = inSampleErr > 1e-9 ? cvErr / inSampleErr : Infinity;
+        if (ratio >= 1.5 && cvErr - inSampleErr >= 0.05) {
+          return {
+            descKey: "train.overfit_desc_err",
+            vars: { train: inSampleErr.toFixed(3), cv: cvErr.toFixed(3) },
+          };
+        }
+      }
+      return null;
+    }
+
+    const inSampleR2 = Number(res.metrics.r2);
+    if (Number.isFinite(inSampleR2) && bestCv <= 1.05) {
+      const gap = inSampleR2 - bestCv;
+      if (gap >= 0.15) {
+        return {
+          descKey: "train.overfit_desc_r2",
+          vars: { train: inSampleR2.toFixed(3), cv: bestCv.toFixed(3), gap: gap.toFixed(3) },
+        };
+      }
+    }
+    return null;
+  }
+
+  function renderTrainDiagnostics(res) {
+    const wrap = $("train-diagnostics-wrap");
+    if (!wrap) return;
+    const overfit = detectTrainOverfitting(res);
+    if (!overfit) {
+      wrap.innerHTML = "";
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.innerHTML = `
+      <div class="callout callout-warn" role="status">
+        <strong>${escapeHtml(t("train.overfit_title"))}</strong>
+        <div>${escapeHtml(t(overfit.descKey, overfit.vars))}</div>
+        <div class="muted-text" style="margin-top: 4px;">${escapeHtml(t("train.overfit_next_steps"))}</div>
+        <div class="train-diag-actions">
+          <button type="button" class="btn btn-secondary btn-xs" data-train-diag-action="predict">${escapeHtml(t("train.overfit_action_predict"))}</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-train-diag-action="cv">${escapeHtml(t("train.overfit_action_cv"))}</button>
+        </div>
+      </div>
+    `;
+    wrap.classList.remove("hidden");
+    wrap.querySelector('[data-train-diag-action="predict"]')?.addEventListener("click", () => {
+      $("btn-train-to-predict")?.click();
+    });
+    wrap.querySelector('[data-train-diag-action="cv"]')?.addEventListener("click", () => {
+      const cvEl = $("tr-cv");
+      if (cvEl) {
+        cvEl.focus();
+        cvEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+  }
+
+  function renderParityPlot(parity, res = state.lastTrainResult) {
     const wrap = $("parity-svg-wrap");
     const parityInfo = $("parity-hover-info");
+    const pointActions = $("parity-point-actions");
+    if (pointActions) {
+      pointActions.innerHTML = "";
+      pointActions.classList.add("hidden");
+    }
     if (parity && parity.length) {
       const pts = parity;
       const w = 380;
@@ -7648,12 +8638,13 @@
           ringMode: "dot",
           getPointBox: (idx) => ({ x: coords[idx].x, y: coords[idx].y, r: dotR }),
           hitTest: (lx, ly) => queryPointSpatialIndex(spatialIndex, lx, ly, Math.max(9, dotR + 5)),
-          getLabel: (idx) => {
-            const p = pts[idx];
-            return t("train.parity_tip", { actual: p.actual.toFixed(2), pred: p.predicted.toFixed(2) });
-          },
+          getLabel: (idx) => formatParityPointTip(pts[idx]),
           onActivate: (_idx, _anchor, label) => {
             if (parityInfo) parityInfo.textContent = label;
+          },
+          onSelect: (idx) => {
+            const p = pts[idx];
+            if (p) handleParityPointSelect(p, formatParityPointTip(p));
           },
         });
         if (!ctx) return;
@@ -7699,9 +8690,9 @@
       }
 
       const dots = pts
-        .map((p) => {
-          const tipText = t("train.parity_tip", { actual: p.actual.toFixed(2), pred: p.predicted.toFixed(2) });
-          return `<circle cx="${mx(p.actual).toFixed(1)}" cy="${my(p.predicted).toFixed(1)}" r="4.5" class="chart-dot soft" data-tip="${escapeHtml(tipText)}"><title>${escapeHtml(tipText)}</title></circle>`;
+        .map((p, idx) => {
+          const tipText = formatParityPointTip(p);
+          return `<circle cx="${mx(p.actual).toFixed(1)}" cy="${my(p.predicted).toFixed(1)}" r="4.5" class="chart-dot soft" data-idx="${idx}" data-tip="${escapeHtml(tipText)}"><title>${escapeHtml(tipText)}</title></circle>`;
         })
         .join("");
 
@@ -7721,7 +8712,14 @@
         onActivate: (c) => {
           if (parityInfo) parityInfo.textContent = c.dataset.tip;
         },
+        onSelect: (c) => {
+          const p = pts[Number(c.dataset.idx)];
+          if (p) handleParityPointSelect(p, c.dataset.tip);
+        },
       });
+    } else if (res?.classification_summary) {
+      if (parityInfo) parityInfo.classList.add("hidden");
+      wrap.innerHTML = renderClassificationSummaryHtml(res.classification_summary);
     } else {
       if (parityInfo) parityInfo.classList.add("hidden");
       wrap.innerHTML = `<div class="muted-text">${escapeHtml(t("train.clf_done"))}</div>`;
@@ -7745,6 +8743,8 @@
     });
     $("train-metrics-strip").innerHTML = metricItems.join("");
 
+    renderTrainDiagnostics(res);
+
     const blockLines = Object.entries(res.blocks || {}).map(([learner, list]) =>
       t("train.blocks_selected", {
         learner: escapeHtml(learner),
@@ -7753,7 +8753,7 @@
     );
     $("train-blocks-wrap").innerHTML = blockLines.join("<br>");
 
-    renderParityPlot(res.parity);
+    renderParityPlot(res.parity, res);
   }
 
   const PREDICT_FILTER_DEBOUNCE_MS = 150;
@@ -7769,6 +8769,8 @@
     if (!res || res._predMetaReady) return;
     const rows = res.rows || [];
     let sortedByIndex = true;
+    const absResids = [];
+    let hasActual = false;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       const nan = isPredictNaN(r.prediction);
@@ -7776,11 +8778,31 @@
       const num = nan ? NaN : Number(r.prediction);
       r._num = num;
       r._isNum = !nan && Number.isFinite(num);
+      if (r.actual !== undefined) hasActual = true;
+      const hasResid = r.residual !== null && r.residual !== undefined && r.residual !== "" && Number.isFinite(Number(r.residual));
+      r._hasResid = hasResid;
+      r._residNum = hasResid ? Number(r.residual) : NaN;
+      r._residAbs = hasResid ? Math.abs(r._residNum) : NaN;
+      if (hasResid) absResids.push(r._residAbs);
       if (i > 0 && r.index < rows[i - 1].index) {
         sortedByIndex = false;
       }
     }
     res._isSortedByIndex = sortedByIndex;
+    res._hasHoldout = Boolean(res.target_col || hasActual);
+    if (res.task_type !== "classification") {
+      const metricThresh = Number(res.metrics?.rmse ?? res.metrics?.mae);
+      if (Number.isFinite(metricThresh) && metricThresh > 0) {
+        res._defaultHighResid = metricThresh;
+      } else if (absResids.length) {
+        const sortedAbs = absResids.slice().sort((a, b) => a - b);
+        res._defaultHighResid = sortedAbs[Math.floor(sortedAbs.length * 0.75)] || 0;
+      } else {
+        res._defaultHighResid = 0;
+      }
+    } else {
+      res._defaultHighResid = 1;
+    }
     res._predMetaReady = true;
   }
 
@@ -7790,6 +8812,8 @@
     const sortMode = $("pred-sort-select")?.value || "raw";
     const excludeNaN = Boolean($("pred-filter-exclude-nan")?.checked);
     const applicabilityFilter = $("pred-filter-applicability")?.value || "all";
+    const errorFilter = $("pred-filter-error")?.value || "all";
+    const rawResidMin = ($("pred-filter-resid-min")?.value ?? "").trim();
     const rawMin = ($("pred-filter-min")?.value ?? "").trim();
     const rawMax = ($("pred-filter-max")?.value ?? "").trim();
     const rawTopN = ($("pred-filter-top-n")?.value ?? "").trim();
@@ -7800,6 +8824,8 @@
       predictVisibleCache.sortMode === sortMode &&
       predictVisibleCache.excludeNaN === excludeNaN &&
       predictVisibleCache.applicabilityFilter === applicabilityFilter &&
+      predictVisibleCache.errorFilter === errorFilter &&
+      predictVisibleCache.rawResidMin === rawResidMin &&
       predictVisibleCache.rawMin === rawMin &&
       predictVisibleCache.rawMax === rawMax &&
       predictVisibleCache.rawTopN === rawTopN
@@ -7809,14 +8835,22 @@
 
     if (res) ensurePredictRowMeta(res);
 
+    const hasHoldout = Boolean(res?._hasHoldout);
+    const isClf = res?.task_type === "classification";
+    const residMinVal =
+      hasHoldout && !isClf && rawResidMin !== "" && Number.isFinite(Number(rawResidMin))
+        ? Math.max(0, Number(rawResidMin))
+        : null;
     const minVal = rawMin !== "" && Number.isFinite(Number(rawMin)) ? Number(rawMin) : null;
     const maxVal = rawMax !== "" && Number.isFinite(Number(rawMax)) ? Number(rawMax) : null;
     const topNVal = rawTopN !== "" && Number.isFinite(Number(rawTopN)) && Math.floor(Number(rawTopN)) > 0
       ? Math.floor(Number(rawTopN))
       : null;
 
+    const activeErrorFilter = hasHoldout && (errorFilter === "errors_only" || residMinVal !== null);
+
     let filtered;
-    if (!excludeNaN && applicabilityFilter === "all" && minVal === null && maxVal === null) {
+    if (!excludeNaN && applicabilityFilter === "all" && !activeErrorFilter && minVal === null && maxVal === null) {
       filtered = rows;
     } else {
       filtered = rows.filter((r) => {
@@ -7826,6 +8860,15 @@
           if (r.applicability !== "in_domain") return false;
         } else if (applicabilityFilter === "novel_only") {
           if (r.applicability !== "novel_scaffold" && r.novel_scaffold !== true) return false;
+        }
+        if (activeErrorFilter) {
+          if (!r._hasResid) return false;
+          if (isClf) {
+            if (r._residNum === 0) return false;
+          } else {
+            const thresh = residMinVal !== null ? residMinVal : Number(res?._defaultHighResid || 0);
+            if (r._residAbs < thresh) return false;
+          }
         }
         if (minVal !== null || maxVal !== null) {
           if (nan) return false;
@@ -7854,6 +8897,15 @@
         const cmp = String(a.prediction).localeCompare(String(b.prediction));
         return cmp !== 0 ? cmp * dir : a.index - b.index;
       });
+    } else if (hasHoldout && (sortMode === "resid_abs_desc" || sortMode === "resid_abs_asc")) {
+      const dir = sortMode === "resid_abs_desc" ? -1 : 1;
+      filtered = filtered.slice().sort((a, b) => {
+        if (!a._hasResid && !b._hasResid) return a.index - b.index;
+        if (!a._hasResid) return 1;
+        if (!b._hasResid) return -1;
+        if (a._residAbs !== b._residAbs) return (a._residAbs - b._residAbs) * dir;
+        return a.index - b.index;
+      });
     } else if (!res?._isSortedByIndex) {
       filtered = filtered.slice().sort((a, b) => a.index - b.index);
     }
@@ -7867,6 +8919,8 @@
       sortMode,
       excludeNaN,
       applicabilityFilter,
+      errorFilter,
+      rawResidMin,
       rawMin,
       rawMax,
       rawTopN,
@@ -7881,7 +8935,11 @@
         ? "predict.sort_desc"
         : sortMode === "pred_asc"
           ? "predict.sort_asc"
-          : "predict.sort_raw";
+          : sortMode === "resid_abs_desc"
+            ? "predict.sort_resid_desc"
+            : sortMode === "resid_abs_asc"
+              ? "predict.sort_resid_asc"
+              : "predict.sort_raw";
     return t("predict.sort_announced", { mode: t(labelKey) });
   }
 
@@ -7974,9 +9032,17 @@
 
   function drawPredictTable({ slice, items: visibleRows }, { announce = true, announceSort = false } = {}) {
     const sortMode = $("pred-sort-select")?.value || "raw";
-    const sortDir = sortMode === "pred_desc" ? "descending" : sortMode === "pred_asc" ? "ascending" : "none";
+    const isResidSort = sortMode === "resid_abs_desc" || sortMode === "resid_abs_asc";
+    const sortDir =
+      sortMode === "pred_desc" || sortMode === "resid_abs_desc"
+        ? "descending"
+        : sortMode === "pred_asc" || sortMode === "resid_abs_asc"
+          ? "ascending"
+          : "none";
     const predTable = $("pred-results")?.querySelector("table");
-    const predTh = $("pred-col-prediction") || predTable?.querySelector("thead th:last-child");
+    const predTh = isResidSort
+      ? $("pred-residual-th")
+      : ($("pred-col-prediction") || predTable?.querySelector("thead th:last-child"));
     syncTableAriaSort(predTable, predTh, sortDir);
 
     const res = state.lastPredictResult;
@@ -8063,6 +9129,42 @@
     $("dl-pred-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
     $("dl-pred-csv").classList.remove("hidden");
 
+    const hasHoldout = Boolean(res?._hasHoldout);
+    const isClf = res?.task_type === "classification";
+    const sortSelectEl = $("pred-sort-select");
+    if (sortSelectEl) {
+      sortSelectEl.querySelectorAll('option[data-holdout-only="true"]').forEach((opt) => {
+        opt.hidden = !hasHoldout;
+        opt.disabled = !hasHoldout;
+      });
+      if (!hasHoldout && (sortSelectEl.value === "resid_abs_desc" || sortSelectEl.value === "resid_abs_asc")) {
+        sortSelectEl.value = "raw";
+      }
+    }
+    const holdoutFilterGroup = $("pred-holdout-filter-group");
+    const errorSelectEl = $("pred-filter-error");
+    const residMinEl = $("pred-filter-resid-min");
+    if (holdoutFilterGroup) {
+      holdoutFilterGroup.classList.toggle("hidden", !hasHoldout);
+    }
+    if (errorSelectEl) {
+      if (!hasHoldout) {
+        errorSelectEl.value = "all";
+      }
+      const errOpt = errorSelectEl.querySelector('option[value="errors_only"]');
+      if (errOpt) {
+        errOpt.textContent = hasHoldout
+          ? t(isClf ? "predict.filter_error_misclassified" : "predict.filter_error_high_resid")
+          : t("predict.filter_error_only");
+      }
+    }
+    if (residMinEl) {
+      residMinEl.classList.toggle("hidden", !hasHoldout || isClf);
+      if (!hasHoldout || isClf) {
+        residMinEl.value = "";
+      }
+    }
+
     const metricsStrip = $("pred-holdout-metrics");
     if (metricsStrip) {
       if (res.metrics && Object.keys(res.metrics).length) {
@@ -8080,6 +9182,16 @@
       } else {
         metricsStrip.innerHTML = "";
         metricsStrip.classList.add("hidden");
+      }
+    }
+    const clfSummaryWrap = $("pred-holdout-clf-summary");
+    if (clfSummaryWrap) {
+      if (res.classification_summary) {
+        clfSummaryWrap.innerHTML = renderClassificationSummaryHtml(res.classification_summary);
+        clfSummaryWrap.classList.remove("hidden");
+      } else {
+        clfSummaryWrap.innerHTML = "";
+        clfSummaryWrap.classList.add("hidden");
       }
     }
     renderPredictTable({ announce: false });
@@ -8134,10 +9246,10 @@
     renderPredictTable({ announce: true, announceSort: event?.target.id === "pred-sort-select" });
   }
 
-  ["pred-sort-select", "pred-filter-exclude-nan", "pred-filter-applicability"].forEach((id) => {
+  ["pred-sort-select", "pred-filter-exclude-nan", "pred-filter-applicability", "pred-filter-error"].forEach((id) => {
     $(id)?.addEventListener("change", applyPredictFilterNow);
   });
-  ["pred-filter-min", "pred-filter-max", "pred-filter-top-n"].forEach((id) => {
+  ["pred-filter-min", "pred-filter-max", "pred-filter-top-n", "pred-filter-resid-min"].forEach((id) => {
     const el = $(id);
     el?.addEventListener("input", () => {
       if (!state.lastPredictResult) return;
@@ -8386,6 +9498,33 @@
       reqBody.targets = targetPayload.targets;
       reqBody.target_col = targetPayload.target_col;
     }
+    if (!$("pred-library-select")?.value) {
+      if (predLibMatchTimer) {
+        clearTimeout(predLibMatchTimer);
+        predLibMatchTimer = null;
+        maybeAutoMatchPredictLibrary();
+      }
+      if (predictAutoMatchRunner.isPending()) {
+        setControlBusy(btn, true, { busyKey: "pending.checking" });
+        const waitInfo = await awaitPendingAutoMatch("predict", AUTO_MATCH_SUBMIT_WAIT_MS);
+        if ((fromChain && !isChainActive(chainId)) || $("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) {
+          setControlBusy(btn, false);
+          return null;
+        }
+        if (waitInfo.timedOut) {
+          applyLibraryMatchStatus($("pred-library-match-status"), "predictLibraryMatchState", {
+            key: "predict.reuse_library_auto_timeout",
+            cls: "is-partial",
+          });
+        } else if (
+          !$("pred-library-select")?.value &&
+          state.predictLibrarySuggestion &&
+          state.predictLibrarySuggestion.matched > 0
+        ) {
+          await applyLibrarySuggestion("predict");
+        }
+      }
+    }
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastPredictStatus = "queued";
     $("pred-progress-wrap").classList.remove("hidden");
@@ -8565,14 +9704,14 @@
     for (let i = 0; i < limit; i++) out.push(items[Math.round(i * step)]);
     return out;
   }
-  function openStudioModal({ target, molecules, subset = null, fullMolecules = null }) {
+  function openStudioModal({ target, molecules, subset = null, fullMolecules = null, pendingQmRows = null }) {
     if (studioParked) {
       studioParked = false;
       syncStudioParkedUi();
       syncLens();
     }
     studioFullMolecules = fullMolecules;
-    studioSource = { target, molecules, subset };
+    studioSource = { target, molecules, subset, ...(pendingQmRows ? { pendingQmRows } : {}) };
     const params = new URLSearchParams({
       lang: document.documentElement.dataset.lang,
     });
@@ -8692,6 +9831,36 @@
     syncLens();
     studio.showModal();
   }
+  function normalizeWaveLensQmRows(rows) {
+    if (!Array.isArray(rows) || !rows.length || rows.length > 12) return null;
+    const normalized = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || typeof r !== "object") return null;
+      const smiles = typeof r.smiles === "string" ? r.smiles.trim() : "";
+      const qmSource = typeof r.qm_source === "string" ? r.qm_source.trim() : "";
+      if (
+        !/^[^,\s\x00-\x1f]{1,2048}$/.test(smiles) ||
+        !qmSource ||
+        qmSource.length > 512 ||
+        !Number.isFinite(r.qm_homo) ||
+        !Number.isFinite(r.qm_lumo) ||
+        !Number.isFinite(r.qm_gap)
+      ) {
+        return null;
+      }
+      const rawName = typeof r.name === "string" ? r.name.replace(/[\r\n\0]/g, " ").trim().slice(0, 128) : "";
+      normalized.push({
+        name: rawName || `Mol_${i + 1}`,
+        smiles,
+        qm_source: qmSource,
+        qm_homo: r.qm_homo,
+        qm_lumo: r.qm_lumo,
+        qm_gap: r.qm_gap,
+      });
+    }
+    return normalized;
+  }
   function openStudio(target, molecules) {
     if (!studioPanels.includes(target) || !Array.isArray(molecules)) return;
     if (molecules.length > STUDIO_BATCH_LIMIT) {
@@ -8720,14 +9889,34 @@
       refreshQueue();
     } else if (state.activeTab === "tab-btn-wavelens" && !studio.open) {
       if (msg?.kind === "wl-back") return resumeStudio();
-      if (msg?.kind === "wl-properties" && studioParked) {
-        studioFrame.contentWindow.postMessage({kind:"studio-properties",rows:msg.rows},location.origin);
-        return resumeStudio();
+      if (msg?.kind === "wl-properties") {
+        const qmRows = normalizeWaveLensQmRows(msg.rows);
+        if (!qmRows) return;
+        if (studioParked) {
+          studioFrame.contentWindow.postMessage({ kind: "studio-properties", rows: qmRows }, location.origin);
+          return resumeStudio();
+        }
+        const molecules = qmRows.map((r, i) => ({
+          name: r.name || `Mol_${i + 1}`,
+          smiles: r.smiles,
+        }));
+        openStudioModal({
+          target: "encode",
+          molecules,
+          pendingQmRows: qmRows,
+        });
+        return;
       }
       if (msg?.kind === "wl-jump" && Number.isInteger(msg.digit) && msg.digit >= 0 && msg.digit <= 9) {
         return activateTab(WORKFLOW_TAB_IDS[(msg.digit+9)%10], { focusTarget: "tab" });
       }
-      if (msg?.kind === "wl-shortcut" && !$("decimer-dialog").open && !$("history-compare-drawer")?.open && !studio.open) {
+      if (
+        msg?.kind === "wl-shortcut" &&
+        !$("decimer-dialog").open &&
+        !$("history-compare-drawer")?.open &&
+        !$("cluster-member-drawer")?.open &&
+        !studio.open
+      ) {
         const paletteOpen = Boolean(commandPalette.dialog?.open);
         const popover = $("shortcut-popover");
         const popoverOpen = Boolean(popover && !popover.classList.contains("hidden"));
@@ -8772,34 +9961,52 @@
     if (target === "search" && state.searchMode !== "new") setSearchMode("new", { persist: false });
     getPanelSmilesTextarea(target)?.focus();
   }
+  function requestOpenStudio(target, molecules) {
+    if (!studioPanels.includes(target) || !Array.isArray(molecules)) return false;
+    if (studioParked) {
+      if (parkedStudioMatchesPanel(target, molecules)) {
+        resumeStudio();
+        return true;
+      }
+      if (studioParkedDialog) {
+        studioParkedPending = { target, molecules };
+        const parkedCount = getParkedStudioMolecules().length;
+        $("studio-parked-summary").textContent = t("studio.parked_prompt_summary", {
+          parked: parkedCount,
+          panel: studioPanelLabel(target),
+          n: molecules.length,
+        });
+        $("studio-parked-opt-replace-desc").textContent = t("studio.parked_opt_replace_desc", {
+          n: molecules.length,
+        });
+        studioParkedDialog.showModal();
+        return true;
+      }
+      resumeStudio();
+      return true;
+    }
+    openStudio(target, molecules);
+    return true;
+  }
   studioPanels.forEach(target => {
     $("btn-studio-" + target).addEventListener("click", () => {
       const textarea = getPanelSmilesTextarea(target);
       const { names, smiles } = parseSmilesLines(textarea ? textarea.value : "");
       const panelMolecules = smiles.map((value, i) => ({ name: names[i], smiles: value }));
-      if (studioParked) {
-        if (parkedStudioMatchesPanel(target, panelMolecules)) return resumeStudio();
-        if (studioParkedDialog) {
-          studioParkedPending = { target, molecules: panelMolecules };
-          const parkedCount = getParkedStudioMolecules().length;
-          $("studio-parked-summary").textContent = t("studio.parked_prompt_summary", {
-            parked: parkedCount,
-            panel: studioPanelLabel(target),
-            n: panelMolecules.length,
-          });
-          $("studio-parked-opt-replace-desc").textContent = t("studio.parked_opt_replace_desc", {
-            n: panelMolecules.length,
-          });
-          studioParkedDialog.showModal();
-          return;
-        }
-        return resumeStudio();
-      }
-      openStudio(target, panelMolecules);
+      requestOpenStudio(target, panelMolecules);
     });
   });
 
-  window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed, openStudio });
+  window.ZAO_DECIMER?.init({
+    apiJson,
+    createLatestRunner,
+    t,
+    tx,
+    append: appendReviewed,
+    openStudio,
+    setFieldError,
+    clearFieldError,
+  });
   studio.addEventListener("close", () => {
     if (studioParked || studio.open) return;
     studioSource = null;
@@ -8811,6 +10018,7 @@
     const message = event.data;
     if (message?.kind === "studio-ready") {
       event.source.postMessage({kind: "studio-start", ...studioSource}, location.origin);
+      if (studioSource?.pendingQmRows) studioSource = { ...studioSource, pendingQmRows: null };
     } else if (message?.kind === "studio-chunk") {
       if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return;
       const total = studioFullMolecules.length;
@@ -8851,6 +10059,11 @@
 
   $("scaf-param").addEventListener("input", () => {
     renderScaffoldRecommendations();
+  });
+
+  $("scaf-stratify")?.addEventListener("change", () => {
+    syncScaffoldParamBounds();
+    saveWorkbenchState();
   });
 
   $("scaffold-smiles-input").addEventListener("input", () => {
@@ -9187,6 +10400,9 @@
     const card = $("scaffold-diagnostics-card");
     const badgeEl = $("scaffold-diag-badge");
     const bannerEl = $("scaffold-warnings-banner");
+    const recoveryEl = $("scaffold-diag-recovery");
+    const recoverBtn = $("btn-scaffold-stratify-recover");
+    const stratifyNoteEl = $("scaffold-stratify-note");
     const theadEl = $("scaffold-split-stats-thead");
     const tbodyEl = $("scaffold-split-stats-tbody");
     if (!card || !theadEl || !tbodyEl) return null;
@@ -9198,6 +10414,15 @@
         bannerEl.classList.add("hidden");
         bannerEl.innerHTML = "";
       }
+      if (recoveryEl) {
+        recoveryEl.classList.add("hidden");
+        recoveryEl.classList.remove("is-success", "is-warn");
+      }
+      if (recoverBtn) recoverBtn.classList.add("hidden");
+      if (stratifyNoteEl) {
+        stratifyNoteEl.classList.add("hidden");
+        stratifyNoteEl.textContent = "";
+      }
       theadEl.innerHTML = "";
       tbodyEl.innerHTML = "";
       return null;
@@ -9207,10 +10432,14 @@
     const profile = diag.target_profile || {};
     const isClf = profile.inferred_task === "classification";
     const colName = res.target_col || profile.column || "target";
+    const isStratified = Boolean(res.stratified);
     if (badgeEl) {
-      badgeEl.textContent = isClf
+      const baseBadge = isClf
         ? t("scaffold.diag_task_clf", { col: colName })
         : t("scaffold.diag_task_reg", { col: colName });
+      badgeEl.textContent = isStratified
+        ? `${baseBadge} · ${t("scaffold.diag_badge_stratified")}`
+        : baseBadge;
     }
 
     const warnings = diag.warnings || [];
@@ -9240,6 +10469,51 @@
         bannerEl.classList.remove("has-error");
         bannerEl.innerHTML = "";
       }
+    }
+
+    if (recoveryEl) {
+      const showRecoverBtn = warnings.length > 0 && !isStratified;
+      const stratStatus = String(res.stratification_status || "");
+      let noteText = "";
+      let toneClass = "";
+      if (showRecoverBtn) {
+        noteText = t("scaffold.stratify_recover_hint");
+      } else if (isStratified && warnings.length === 0) {
+        noteText = t("scaffold.stratify_applied_ok");
+        toneClass = "is-success";
+      } else if (isStratified && warnings.length > 0) {
+        noteText = t("scaffold.stratify_applied_residual");
+        toneClass = "is-warn";
+      } else if (stratStatus.startsWith("fallback_")) {
+        toneClass = "is-warn";
+        if (stratStatus === "fallback_no_targets") {
+          noteText = t("scaffold.stratify_fallback_no_targets");
+        } else if (stratStatus === "fallback_unlabeled") {
+          noteText = t("scaffold.stratify_fallback_unlabeled");
+        } else if (
+          stratStatus === "fallback_insufficient_classes" ||
+          stratStatus === "fallback_insufficient_bins"
+        ) {
+          noteText = t("scaffold.stratify_fallback_insufficient");
+        } else {
+          noteText = t("scaffold.stratify_fallback_generic");
+        }
+      }
+
+      recoveryEl.classList.remove("is-success", "is-warn");
+      if (toneClass) recoveryEl.classList.add(toneClass);
+
+      if (stratifyNoteEl) {
+        stratifyNoteEl.textContent = noteText;
+        stratifyNoteEl.classList.toggle("hidden", !noteText);
+      }
+      if (recoverBtn) {
+        if (!activePendingControls.has(recoverBtn)) {
+          recoverBtn.textContent = t("scaffold.stratify_recover_btn");
+        }
+        recoverBtn.classList.toggle("hidden", !showRecoverBtn);
+      }
+      recoveryEl.classList.toggle("hidden", !showRecoverBtn && !noteText);
     }
 
     const fmtNum = (val) => (typeof val === "number" && Number.isFinite(val) ? Number(val.toFixed(3)).toString() : "-");
@@ -9737,8 +11011,8 @@
     if (fromActionToast) {
       focusIntent.hadFocus = true;
     }
-    pendingCleanFocusIntents.scaffold = focusIntent;
-    const doClean = async () => {
+    let auditOutcome = null;
+    const doAudit = async () => {
       try {
         const res = await apiJson("/api/preflight", {
           method: "POST",
@@ -9746,50 +11020,86 @@
           body: JSON.stringify({
             smiles,
             names,
+            mode: "rdkit_only",
             include_indices: true,
             include_groups: false,
             scaffolds: [],
             full_audit: true,
           }),
         });
-        const ineligible = Array.isArray(res.ineligible_indices) ? res.ineligible_indices : [];
-        if (ineligible.length === 0) {
+        const rdkitInvalid = Array.isArray(res.rdkit_invalid_indices)
+          ? res.rdkit_invalid_indices
+          : Array.isArray(res.ineligible_indices)
+            ? res.ineligible_indices
+            : [];
+        if (rdkitInvalid.length === 0) {
           showToast(t("clean.toast_already_clean"), "info");
           return;
         }
-        if (ineligible.length >= smiles.length) {
+        if (rdkitInvalid.length >= smiles.length) {
           showToast(t("clean.toast_none_eligible"), "info");
           return;
         }
-        if (!cleanLabeledRows("scaffold", $("scaffold-smiles-input"), scaffoldImporter, rawText, ineligible)) return;
-        const summaryVars = {
-          removed: ineligible.length,
-          remain: smiles.length - ineligible.length,
-        };
-        state.cleanSnapshots.scaffold.summaryKey = "clean.scaffold_done";
-        state.cleanSnapshots.scaffold.summaryVars = summaryVars;
-        renderCleanUndoBar("scaffold");
-        saveWorkbenchState();
-        scheduleScaffoldPreflight(0);
-        const doneMsg = t("clean.scaffold_done", summaryVars);
-        showToast(doneMsg, "success", {
-          announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
-        });
+        auditOutcome = { res, rdkitInvalid };
       } catch (err) {
         showToast(err.message, "error");
       }
     };
     if (btnCleanScaffold) {
-      await runPendingAction(btnCleanScaffold, doClean, { busyKey: "pending.cleaning" });
+      await runPendingAction(btnCleanScaffold, doAudit, { busyKey: "pending.cleaning" });
     } else {
-      await doClean();
+      await doAudit();
     }
+    if (!auditOutcome) {
+      ZaoFocus.restoreFocusFromIntent(focusIntent, {
+        preferredEl: btnCleanScaffold,
+        container: toolbar,
+        fallbackEl: btnCleanScaffold || $("scaffold-smiles-input"),
+      });
+      return;
+    }
+
+    const { res, rdkitInvalid } = auditOutcome;
+    const confirmed = await openCleanPreviewModal("scaffold", {
+      res,
+      smiles,
+      names,
+      removedIndices: rdkitInvalid,
+      duplicateCount: 0,
+      remainCount: smiles.length - rdkitInvalid.length,
+      mode: "rdkit_only",
+      focusIntent,
+      triggerEl: btnCleanScaffold,
+      container: toolbar,
+      fallbackEl: btnCleanScaffold || $("scaffold-smiles-input"),
+    });
+    if (!confirmed) return;
+
+    pendingCleanFocusIntents.scaffold = focusIntent;
+    if (!cleanLabeledRows("scaffold", $("scaffold-smiles-input"), scaffoldImporter, rawText, rdkitInvalid)) {
+      pendingCleanFocusIntents.scaffold = null;
+      return;
+    }
+    const summaryVars = {
+      removed: rdkitInvalid.length,
+      remain: smiles.length - rdkitInvalid.length,
+    };
+    state.cleanSnapshots.scaffold.summaryKey = "clean.scaffold_done";
+    state.cleanSnapshots.scaffold.summaryVars = summaryVars;
+    renderCleanUndoBar("scaffold");
+    saveWorkbenchState();
+    scheduleScaffoldPreflight(0);
+    const doneMsg = t("clean.scaffold_done", summaryVars);
+    showToast(doneMsg, "success", {
+      announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+    });
     if (pendingCleanFocusIntents.scaffold === focusIntent && !focusIntent.consumed) {
       pendingCleanFocusIntents.scaffold = null;
       ZaoFocus.restoreFocusFromIntent(focusIntent, {
         preferredEl: getCleanUndoButton("scaffold"),
         container: toolbar,
         fallbackEl: btnCleanScaffold || $("scaffold-smiles-input"),
+        force: true,
       });
     }
   }
@@ -9799,7 +11109,7 @@
     btnCleanScaffoldEl.addEventListener("click", () => cleanScaffoldInvalidSmiles());
   }
 
-  $("btn-run-scaffold").addEventListener("click", () => {
+  function runScaffoldSplit({ controlEl = $("btn-run-scaffold"), fromRecovery = false } = {}) {
     const rawText = $("scaffold-smiles-input").value;
     const { smiles, names } = parseSmilesLines(rawText);
     if (!smiles.length) {
@@ -9811,6 +11121,7 @@
     clearFieldError($("scaffold-smiles-input"));
     const mode = $("scaf-mode").value;
     const paramVal = Number($("scaf-param").value);
+    const stratifyTargets = Boolean($("scaf-stratify")?.checked);
     const targetPayload = scaffoldImporter.getTargetPayload(rawText);
     const reqBody = {
       smiles,
@@ -9819,8 +11130,9 @@
       split_mode: mode,
       n_splits: mode === "kfold" ? Math.round(paramVal) : 5,
       test_size: mode === "shuffle" ? paramVal : 0.2,
+      stratify_targets: stratifyTargets,
     };
-    if (mode === "shuffle") {
+    if (mode === "shuffle" || stratifyTargets) {
       const rawSeed = Number($("scaf-seed")?.value);
       reqBody.seed = Number.isInteger(rawSeed) && rawSeed >= 0 ? rawSeed : 42;
     }
@@ -9829,7 +11141,7 @@
       reqBody.target_col = targetPayload.target_col;
     }
     return runPendingAction(
-      $("btn-run-scaffold"),
+      controlEl,
       async () => {
         try {
           const res = await apiJson("/api/scaffold", {
@@ -9838,7 +11150,15 @@
             body: JSON.stringify(reqBody),
           });
           renderScaffoldResults(res);
-          showToast(t("scaffold.toast_done", { total: res.total_molecules, unique: res.unique_scaffolds }));
+          if (fromRecovery && res.stratified) {
+            const cleared = !Array.isArray(res.warnings) || res.warnings.length === 0;
+            showToast(
+              t(cleared ? "scaffold.toast_stratified_recovered" : "scaffold.toast_stratified_residual"),
+              cleared ? "success" : "info"
+            );
+          } else {
+            showToast(t("scaffold.toast_done", { total: res.total_molecules, unique: res.unique_scaffolds }));
+          }
           refreshSystem();
         } catch (err) {
           if (err && err.status === 400) {
@@ -9853,6 +11173,20 @@
       },
       { busyKey: "pending.splitting" }
     );
+  }
+
+  $("btn-run-scaffold").addEventListener("click", () => {
+    return runScaffoldSplit({ controlEl: $("btn-run-scaffold") });
+  });
+
+  $("btn-scaffold-stratify-recover")?.addEventListener("click", () => {
+    const cb = $("scaf-stratify");
+    if (cb) {
+      cb.checked = true;
+      syncScaffoldParamBounds();
+      saveWorkbenchState();
+    }
+    return runScaffoldSplit({ controlEl: $("btn-scaffold-stratify-recover"), fromRecovery: true });
   });
 
   // ---------------------------------------------------------------------------
@@ -10674,7 +12008,9 @@
     const cancelBtn = $("btn-cancel-chain");
     if (!banner || !textEl) return;
     if (!state.workflowChain) {
-      banner.classList.add("hidden");
+      ZaoFocus.setElementHidden(banner, true, {
+        fallbacks: [document.querySelector(".tab-panel.active"), $("main-content")],
+      });
       banner.classList.remove("is-paused");
       textEl.textContent = "";
       if (retryBtn) retryBtn.classList.add("hidden");
@@ -10686,14 +12022,34 @@
     const isPaused = status === "paused";
     const active = chainStepLabel(steps[currentIndex]?.target || "");
     const nextStep = steps[currentIndex + 1];
+    const activePanel = document.querySelector(".tab-panel.active");
     banner.classList.toggle("is-paused", isPaused);
     if (badgeEl) {
       badgeEl.className = isPaused ? "badge badge-warn" : "badge badge-info";
       badgeEl.textContent = isPaused ? t("chain.badge_paused") : t("chain.badge");
     }
-    if (retryBtn) retryBtn.classList.toggle("hidden", !isPaused);
-    if (dismissBtn) dismissBtn.classList.toggle("hidden", !isPaused);
-    if (cancelBtn) cancelBtn.classList.toggle("hidden", isPaused);
+    ZaoFocus.setElementHidden(banner, false);
+    if (isPaused) {
+      if (retryBtn) ZaoFocus.setElementHidden(retryBtn, false);
+      if (dismissBtn) ZaoFocus.setElementHidden(dismissBtn, false);
+      if (cancelBtn) {
+        ZaoFocus.setElementHidden(cancelBtn, true, {
+          fallbacks: [retryBtn, dismissBtn, activePanel, $("main-content")],
+        });
+      }
+    } else {
+      if (cancelBtn) ZaoFocus.setElementHidden(cancelBtn, false);
+      if (retryBtn) {
+        ZaoFocus.setElementHidden(retryBtn, true, {
+          fallbacks: [cancelBtn, activePanel, $("main-content")],
+        });
+      }
+      if (dismissBtn) {
+        ZaoFocus.setElementHidden(dismissBtn, true, {
+          fallbacks: [cancelBtn, activePanel, $("main-content")],
+        });
+      }
+    }
     if (isPaused) {
       textEl.textContent = t("chain.paused_text", {
         current: currentIndex + 1,
@@ -10715,7 +12071,6 @@
             active,
           });
     }
-    banner.classList.remove("hidden");
   }
 
   function clearWorkflowChain({ notify = false, toastKey = "chain.toast_cancelled" } = {}) {
@@ -11182,7 +12537,7 @@
           }
         }
         state.predictLibrarySuggestion = null;
-        predBestMatchSeq += 1;
+        cancelPredictAutoMatch();
         renderPredictRecommendations();
         updatePredictLibraryMatch();
         saveWorkbenchState();
@@ -11495,14 +12850,13 @@
         return false;
       }
       const returnTarget = studioPanels.includes(payload.returnTarget) ? payload.returnTarget : "encode";
-      openStudioModal({
-        target: returnTarget,
-        molecules: molecules.map((m, i) => ({
+      return requestOpenStudio(
+        returnTarget,
+        molecules.map((m, i) => ({
           name: (m.name && String(m.name).trim()) || `Mol_${i + 1}`,
           smiles: String(m.smiles).trim(),
-        })),
-      });
-      return true;
+        }))
+      );
     }
 
     return false;
@@ -12232,6 +13586,7 @@
         </div>`;
       $("search-result-meta").textContent = res.top_score !== null && res.top_score !== undefined ? t("search.top_score", { score: fmtScore(res.top_score) }) : "";
       updateSearchBridgeBar({ announce: false });
+      const svgByIndex = res.svg_by_index && typeof res.svg_by_index === "object" ? res.svg_by_index : null;
       let selCursor = 0;
       gridEl.innerHTML = res.queries
         .map((q) => {
@@ -12248,7 +13603,15 @@
             ? `<div class="hit-grid">${qHits
                 .map((h) => {
                   const idx = selCursor++;
-                  return hitCard(h, {
+                  const resolvedSvg =
+                    h.svg ||
+                    (svgByIndex &&
+                    h.index !== undefined &&
+                    h.index !== null &&
+                    Object.prototype.hasOwnProperty.call(svgByIndex, String(h.index))
+                      ? svgByIndex[String(h.index)]
+                      : null);
+                  return hitCard(resolvedSvg === h.svg ? h : { ...h, svg: resolvedSvg }, {
                     library: res.library,
                     selectable: Boolean(h.smiles),
                     checkClass: "search-hit-check",
@@ -13467,6 +14830,7 @@
     reqSeq: 0,
     searchTimer: null,
     returnFocus: null,
+    restoreOnClose: true,
     bulkActionBusy: false,
     bulkAbortController: null,
   };
@@ -13569,8 +14933,28 @@
     }
     const prevBtn = $("btn-cluster-member-prev");
     const nextBtn = $("btn-cluster-member-next");
-    if (prevBtn) prevBtn.disabled = offset <= 0;
-    if (nextBtn) nextBtn.disabled = offset + items.length >= total;
+    const closeBtn = $("btn-cluster-member-close");
+    const drawerEl = $("cluster-member-drawer");
+    const disablePrev = offset <= 0;
+    const disableNext = offset + items.length >= total;
+    if (prevBtn && !disablePrev) {
+      ZaoFocus.setControlDisabled(prevBtn, false, { container: drawerEl });
+    }
+    if (nextBtn && !disableNext) {
+      ZaoFocus.setControlDisabled(nextBtn, false, { container: drawerEl });
+    }
+    if (prevBtn && disablePrev) {
+      ZaoFocus.setControlDisabled(prevBtn, true, {
+        fallbacks: [!disableNext ? nextBtn : null, closeBtn].filter(Boolean),
+        container: drawerEl,
+      });
+    }
+    if (nextBtn && disableNext) {
+      ZaoFocus.setControlDisabled(nextBtn, true, {
+        fallbacks: [!disablePrev ? prevBtn : null, closeBtn].filter(Boolean),
+        container: drawerEl,
+      });
+    }
   }
 
   async function fetchClusterMembersPage({ resetSelection = false } = {}) {
@@ -13622,11 +15006,51 @@
     }
   }
 
+  function cleanupClusterMemberDrawerState() {
+    if (clusterMemberDrawer.open) {
+      clusterMemberDrawer.open = false;
+      clearTimeout(clusterMemberDrawer.searchTimer);
+      clusterMemberDrawer.reqSeq += 1;
+      abortClusterDrawerBulkAction();
+    }
+    syncToastHost();
+  }
+
+  function handleClusterMemberDrawerClose() {
+    cleanupClusterMemberDrawerState();
+    const prev = clusterMemberDrawer.returnFocus;
+    const shouldRestore = clusterMemberDrawer.restoreOnClose;
+    clusterMemberDrawer.returnFocus = null;
+    clusterMemberDrawer.restoreOnClose = true;
+    if (!shouldRestore) return;
+    if (prev && prev.isConnected && isElementVisibleForFocus(prev)) {
+      ZaoFocus.focusProgrammatic(prev);
+      return;
+    }
+    const firstInspect = Array.from($("cluster-list")?.querySelectorAll("[data-inspect-cluster]") || []).find(
+      isElementVisibleForFocus
+    );
+    if (firstInspect) {
+      ZaoFocus.focusProgrammatic(firstInspect);
+      return;
+    }
+    const legendInspect = $("btn-legend-inspect-cluster");
+    if (isElementVisibleForFocus(legendInspect)) {
+      ZaoFocus.focusProgrammatic(legendInspect);
+      return;
+    }
+    const panel = $("panel-cluster");
+    if (panel) {
+      ZaoFocus.focusProgrammatic(panel);
+    }
+  }
+
   function openClusterMemberDrawer(clusterId) {
     const res = state.lastClusterResult;
     const drawer = $("cluster-member-drawer");
-    if (!drawer || !res || !res.output_csv_name) return;
+    if (!drawer || drawer.open || drawer.hasAttribute("open") || !res || !res.output_csv_name) return;
     clusterMemberDrawer.returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    clusterMemberDrawer.restoreOnClose = true;
     clusterMemberDrawer.open = true;
     clusterMemberDrawer.csvName = res.output_csv_name;
     clusterMemberDrawer.library = res.library || "";
@@ -13644,23 +15068,34 @@
 
     const searchInput = $("cluster-member-search");
     if (searchInput) searchInput.value = "";
-    drawer.classList.remove("hidden");
+    const titleEl = $("cluster-member-drawer-title");
+    if (titleEl) {
+      titleEl.innerHTML = `${catSwatchHtml(clusterMemberDrawer.clusterId)} ${escapeHtml(
+        clusterName(clusterMemberDrawer.clusterId)
+      )}`;
+    }
+    if (typeof drawer.showModal === "function") {
+      drawer.showModal();
+    } else {
+      drawer.setAttribute("open", "");
+    }
     $("btn-cluster-member-close")?.focus();
     fetchClusterMembersPage({ resetSelection: true });
   }
 
-  function closeClusterMemberDrawer() {
+  function closeClusterMemberDrawer(opts) {
     const drawer = $("cluster-member-drawer");
-    if (!drawer || drawer.classList.contains("hidden")) return;
-    clusterMemberDrawer.open = false;
-    clearTimeout(clusterMemberDrawer.searchTimer);
-    clusterMemberDrawer.reqSeq += 1;
-    abortClusterDrawerBulkAction();
-    drawer.classList.add("hidden");
-    if (clusterMemberDrawer.returnFocus && document.contains(clusterMemberDrawer.returnFocus)) {
-      clusterMemberDrawer.returnFocus.focus();
+    if (!drawer || (!drawer.open && !drawer.hasAttribute("open"))) return;
+    const restoreFocus =
+      opts && typeof opts === "object" && "restoreFocus" in opts ? Boolean(opts.restoreFocus) : true;
+    clusterMemberDrawer.restoreOnClose = restoreFocus;
+    if (typeof drawer.close === "function") {
+      drawer.close();
+      cleanupClusterMemberDrawerState();
+    } else {
+      drawer.removeAttribute("open");
+      handleClusterMemberDrawerClose();
     }
-    clusterMemberDrawer.returnFocus = null;
   }
 
   async function resolveSelectedClusterMembers({ signal } = {}) {
@@ -13755,14 +15190,21 @@
         return;
       }
       if (target === "studio") {
-        const opened = await handoffToPanel("studio", {
+        if (molecules.length > STUDIO_BATCH_LIMIT) {
+          showToast(
+            t("handoff.toast_studio_limit", { n: molecules.length, limit: STUDIO_BATCH_LIMIT }),
+            "error"
+          );
+          return;
+        }
+        closeClusterMemberDrawer({ restoreFocus: false });
+        await handoffToPanel("studio", {
           molecules,
           returnTarget: "encode",
         });
-        if (opened) closeClusterMemberDrawer();
         return;
       }
-      closeClusterMemberDrawer();
+      closeClusterMemberDrawer({ restoreFocus: false });
       handoffToPanel(target, {
         molecules,
         library: target === "predict" ? clusterMemberDrawer.library || undefined : undefined,
@@ -13794,7 +15236,7 @@
   $("cluster-member-drawer-body")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-card-action]");
     if (!btn) return;
-    closeClusterMemberDrawer();
+    closeClusterMemberDrawer({ restoreFocus: false });
     handleMoleculeCardAction(e);
   });
 
@@ -13928,14 +15370,9 @@
   );
 
   $("btn-cluster-member-close")?.addEventListener("click", closeClusterMemberDrawer);
+  $("cluster-member-drawer")?.addEventListener("close", handleClusterMemberDrawerClose);
   $("cluster-member-drawer")?.addEventListener("click", (e) => {
     if (e.target === $("cluster-member-drawer")) closeClusterMemberDrawer();
-  });
-  $("cluster-member-drawer")?.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      closeClusterMemberDrawer();
-    }
   });
 
   function attachClusterJob(jobId, initialJob = null) {
@@ -14424,6 +15861,11 @@
   let historyCompareReturnFocus = null;
   let historyCompareRestoreOnClose = true;
 
+  function recordHasReplay(rec) {
+    if (!rec || typeof rec !== "object") return false;
+    return Boolean(rec.has_replay) || Boolean(rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length);
+  }
+
   function historyItem(rec) {
     const [cls, label] = statusBadge(rec.status);
     const summary = Object.entries(rec.summary || {})
@@ -14435,7 +15877,7 @@
     const files = (rec.outputs || [])
       .map((o) => `<a class="btn btn-secondary btn-sm" href="/api/download/${encodeURIComponent(o.folder)}/${encodeURIComponent(o.name)}" download>${escapeHtml(o.name)}</a>`)
       .join("");
-    const hasReplay = Boolean(rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length);
+    const hasReplay = recordHasReplay(rec);
     const canViewResult = rec.status === "done";
     const viewResultBtn = canViewResult
       ? `<button type="button" class="btn btn-secondary btn-sm" data-view-result="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.view_results"))}</button>`
@@ -14640,7 +16082,7 @@
     const colHeaders = runs
       .map((r, idx) => {
         const isBaseline = idx === 0;
-        const hasReplay = Boolean(r.replay && typeof r.replay === "object" && Object.keys(r.replay).length);
+        const hasReplay = recordHasReplay(r);
         const canViewResult = r.status === "done";
         const baselineEl = isBaseline
           ? `<span class="compare-baseline-badge">${escapeHtml(t("history.compare_baseline"))}</span>`
@@ -14775,6 +16217,7 @@
   }
 
   function handleHistoryCompareDrawerClose() {
+    syncToastHost();
     const prev = historyCompareReturnFocus;
     const shouldRestore = historyCompareRestoreOnClose;
     historyCompareReturnFocus = null;
@@ -14902,6 +16345,19 @@
   async function replayHistoryRecord(rec, opts = {}) {
     const autoRun = Boolean(opts.autoRun);
     let replay = rec?.replay;
+    if ((!replay || typeof replay !== "object" || !Object.keys(replay).length) && rec?.has_replay && rec?.job_id) {
+      try {
+        const detail = await apiJson(`/api/history/${encodeURIComponent(rec.job_id)}`);
+        if (detail?.replay && typeof detail.replay === "object") {
+          replay = detail.replay;
+        }
+      } catch (err) {
+        if (!isAbortError(err)) {
+          showToast(err?.message || t("common.job_failed"), "error");
+        }
+        return;
+      }
+    }
     if (!replay || typeof replay !== "object") return;
     const kind = rec.kind;
     const panelName = kindLabel(kind);
@@ -15049,6 +16505,10 @@
         $("scaf-param").value = String(replay.test_size);
       } else if (replay.n_splits !== undefined) {
         $("scaf-param").value = String(replay.n_splits);
+      }
+      if ($("scaf-stratify")) {
+        $("scaf-stratify").checked = Boolean(replay.stratify_targets);
+        syncScaffoldParamBounds();
       }
       if (replay.seed !== undefined && $("scaf-seed")) {
         $("scaf-seed").value = String(replay.seed);
@@ -15306,6 +16766,7 @@
     const params = new URLSearchParams({
       limit: String(state.historyLimit),
       offset: String(state.historyOffset),
+      include_replay: "false",
     });
     if (state.historyKind) params.set("kind", state.historyKind);
     if ($("history-status").value) params.set("status", $("history-status").value);
@@ -16053,16 +17514,20 @@
     }
 
     // 4. Recent replayable runs from state.lastHistory.records
-    const historyRecords = (state.lastHistory?.records || []).filter(
-      (rec) => rec && rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length
-    );
+    const historyRecords = (state.lastHistory?.records || []).filter((rec) => recordHasReplay(rec));
     const historyGroup = t("cmd.group_history");
     historyRecords.forEach((rec, idx) => {
       const kind = kindLabel(rec.kind || rec.kind_label);
       const detail =
-        rec.replay.model_name ||
-        rec.replay.save_prefix ||
-        rec.replay.library ||
+        rec.replay?.model_name ||
+        rec.replay?.save_prefix ||
+        rec.replay?.library ||
+        rec.params?.["模型"] ||
+        rec.params?.model_name ||
+        rec.params?.["前缀"] ||
+        rec.params?.save_prefix ||
+        rec.params?.["特征库"] ||
+        rec.params?.library ||
         rec.job_id ||
         "";
       const label = detail ? `${kind} · ${detail}` : kind;
@@ -16273,6 +17738,7 @@
       e.isComposing ||
       $("decimer-dialog").open ||
       $("history-compare-drawer")?.open ||
+      $("cluster-member-drawer")?.open ||
       studio.open
     ) {
       return;
@@ -16511,99 +17977,178 @@
     );
   }
 
-  async function hydrateSnapshots() {
-    const snapshots = await loadAllSnapshots();
+  function applyPanelSnapshots(panelId, snapshots) {
     if (!snapshots || typeof snapshots !== "object") return;
 
-    const td = snapshots.trainDataset;
-    if (td && typeof td === "object" && !state.trainDataset && !state.trainCsvData) {
-      if (td.trainCsvData && Array.isArray(td.trainCsvData.columns)) {
-        state.trainCsvData = td.trainCsvData;
-        const smilesSel = $("train-smiles-col");
-        const targetSel = $("train-target-col");
-        if (smilesSel && targetSel) {
-          const optsHtml = td.trainCsvData.columns
-            .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
-            .join("");
-          smilesSel.innerHTML = optsHtml;
-          targetSel.innerHTML = optsHtml;
-          if (td.smilesCol && td.trainCsvData.columns.includes(td.smilesCol)) {
-            smilesSel.value = td.smilesCol;
-          } else if (td.trainCsvData.smiles_col) {
-            smilesSel.value = td.trainCsvData.smiles_col;
-          }
-          if (td.targetCol && td.trainCsvData.columns.includes(td.targetCol)) {
-            targetSel.value = td.targetCol;
-          } else if (Array.isArray(td.trainCsvData.target_candidates) && td.trainCsvData.target_candidates.length) {
-            targetSel.value = td.trainCsvData.target_candidates[0];
-          }
-        }
-        $("train-csv-mapper")?.classList.remove("hidden");
+    if (panelId === "panel-encode") {
+      if (snapshots.encodeResult && !activeJobIds.encode && !state.lastEncodeResult) {
+        renderEncodeResults(snapshots.encodeResult, { resetPage: true, refreshLibraries: false, persist: false });
       }
-      if (td.trainDataset && Array.isArray(td.trainDataset.smiles)) {
-        state.trainDataset = td.trainDataset;
-        state.trainDatasetCleaned = Boolean(td.trainDatasetCleaned);
-      } else if (state.trainCsvData && Array.isArray(state.trainCsvData.rows)) {
-        const sCol = $("train-smiles-col")?.value || td.smilesCol || state.trainCsvData.smiles_col;
-        const tCol = $("train-target-col")?.value || td.targetCol || state.trainCsvData.target_candidates?.[0];
-        const taskType = $("tr-task-type")?.value || "regression";
-        state.trainDataset = buildTrainDatasetFromCsv(state.trainCsvData, sCol, tCol, taskType).dataset;
-        state.trainDatasetCleaned = false;
-      }
-      if (td.trainCsvFileName) state.trainCsvFileName = td.trainCsvFileName;
-      if (td.trainTargetProfile) state.trainTargetProfile = td.trainTargetProfile;
-      if (td.lastTrainDatasetInfo) {
-        state.lastTrainDatasetInfo = td.lastTrainDatasetInfo;
-        renderTrainDatasetStatus({ refreshMatch: false });
-      }
-      if (state.trainDataset) {
-        renderTrainRecommendations();
-        if (state.trainDataset.smiles.length) {
-          runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
-        }
-        updateTrainLibraryMatch();
-      }
+      return;
     }
 
-    if (snapshots.encodeResult && !activeJobIds.encode && !state.lastEncodeResult) {
-      renderEncodeResults(snapshots.encodeResult, { resetPage: true, refreshLibraries: false, persist: false });
+    if (panelId === "panel-train") {
+      const td = snapshots.trainDataset;
+      if (td && typeof td === "object" && !state.trainDataset && !state.trainCsvData) {
+        if (td.trainCsvData && Array.isArray(td.trainCsvData.columns)) {
+          state.trainCsvData = td.trainCsvData;
+          const smilesSel = $("train-smiles-col");
+          const targetSel = $("train-target-col");
+          if (smilesSel && targetSel) {
+            const optsHtml = td.trainCsvData.columns
+              .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
+              .join("");
+            smilesSel.innerHTML = optsHtml;
+            targetSel.innerHTML = optsHtml;
+            if (td.smilesCol && td.trainCsvData.columns.includes(td.smilesCol)) {
+              smilesSel.value = td.smilesCol;
+            } else if (td.trainCsvData.smiles_col) {
+              smilesSel.value = td.trainCsvData.smiles_col;
+            }
+            if (td.targetCol && td.trainCsvData.columns.includes(td.targetCol)) {
+              targetSel.value = td.targetCol;
+            } else if (Array.isArray(td.trainCsvData.target_candidates) && td.trainCsvData.target_candidates.length) {
+              targetSel.value = td.trainCsvData.target_candidates[0];
+            }
+          }
+          $("train-csv-mapper")?.classList.remove("hidden");
+        }
+        if (td.trainDataset && Array.isArray(td.trainDataset.smiles)) {
+          state.trainDataset = td.trainDataset;
+          state.trainDatasetCleaned = Boolean(td.trainDatasetCleaned);
+        } else if (state.trainCsvData && Array.isArray(state.trainCsvData.rows)) {
+          const sCol = $("train-smiles-col")?.value || td.smilesCol || state.trainCsvData.smiles_col;
+          const tCol = $("train-target-col")?.value || td.targetCol || state.trainCsvData.target_candidates?.[0];
+          const taskType = $("tr-task-type")?.value || "regression";
+          state.trainDataset = buildTrainDatasetFromCsv(state.trainCsvData, sCol, tCol, taskType).dataset;
+          state.trainDatasetCleaned = false;
+        }
+        if (td.trainCsvFileName) state.trainCsvFileName = td.trainCsvFileName;
+        if (td.trainTargetProfile) state.trainTargetProfile = td.trainTargetProfile;
+        if (td.lastTrainDatasetInfo) {
+          state.lastTrainDatasetInfo = td.lastTrainDatasetInfo;
+          renderTrainDatasetStatus({ refreshMatch: false });
+        }
+        if (state.trainDataset) {
+          renderTrainRecommendations();
+          if (state.trainDataset.smiles.length) {
+            runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
+          }
+          updateTrainLibraryMatch();
+        }
+      }
+      if (snapshots.trainResult && !activeJobIds.train && !state.lastTrainResult) {
+        renderTrainResults(snapshots.trainResult, { persist: false });
+      }
+      if (snapshots.predictResult && !activeJobIds.predict && !state.lastPredictResult) {
+        renderPredictResults(snapshots.predictResult, { persist: false });
+      }
+      const ph = snapshots.predictHoldout;
+      if (
+        ph &&
+        typeof ph === "object" &&
+        typeof ph.targetCol === "string" &&
+        ph.targetCol &&
+        Array.isArray(ph.entries) &&
+        ph.entries.length &&
+        !predictImporter.exportTargetSnapshot()
+      ) {
+        predictImporter.restoreTargets(ph.targetCol, null, ph.entries);
+        renderPredictHoldoutBadge();
+      }
+      return;
     }
-    if (snapshots.trainResult && !activeJobIds.train && !state.lastTrainResult) {
-      renderTrainResults(snapshots.trainResult, { persist: false });
+
+    if (panelId === "panel-scaffold") {
+      if (snapshots.scaffoldResult && !activeJobIds.scaffold && !state.lastScaffoldResult) {
+        renderScaffoldResults(snapshots.scaffoldResult, { persist: false });
+      }
+      return;
     }
-    if (snapshots.predictResult && !activeJobIds.predict && !state.lastPredictResult) {
-      renderPredictResults(snapshots.predictResult, { persist: false });
+
+    if (panelId === "panel-search") {
+      if (snapshots.searchResult && !activeJobIds.search && !state.lastSearchResult) {
+        renderSearchResults(snapshots.searchResult, { persist: false });
+      }
+      return;
     }
-    const ph = snapshots.predictHoldout;
-    if (
-      ph &&
-      typeof ph === "object" &&
-      typeof ph.targetCol === "string" &&
-      ph.targetCol &&
-      Array.isArray(ph.entries) &&
-      ph.entries.length &&
-      !predictImporter.exportTargetSnapshot()
-    ) {
-      predictImporter.restoreTargets(ph.targetCol, null, ph.entries);
-      renderPredictHoldoutBadge();
+
+    if (panelId === "panel-cluster") {
+      if (snapshots.clusterResult && !activeJobIds.cluster && !state.lastClusterResult) {
+        renderClusterResults(snapshots.clusterResult, { persist: false });
+      }
+      return;
     }
-    if (snapshots.scaffoldResult && !activeJobIds.scaffold && !state.lastScaffoldResult) {
-      renderScaffoldResults(snapshots.scaffoldResult, { persist: false });
-    }
-    if (snapshots.searchResult && !activeJobIds.search && !state.lastSearchResult) {
-      renderSearchResults(snapshots.searchResult, { persist: false });
-    }
-    if (snapshots.clusterResult && !activeJobIds.cluster && !state.lastClusterResult) {
-      renderClusterResults(snapshots.clusterResult, { persist: false });
-    }
-    const eg = snapshots.egmofResult;
-    if (eg && typeof eg === "object" && !activeJobIds.egmof_generate && !state.egmofExtracted && !state.egmofMofs.length) {
-      if (eg.egmofExtracted) {
-        renderEgmofExtraction(eg.egmofExtracted, eg.lastEgmofMetrics || null, eg.egmofMofCsvName || null, { persist: false });
-      } else if (Array.isArray(eg.egmofMofs) && eg.egmofMofs.length) {
-        renderEgmofMofs(eg.egmofMofs, eg.lastEgmofMetrics || null, eg.egmofMofCsvName || null, { persist: false });
+
+    if (panelId === "panel-egmof") {
+      const eg = snapshots.egmofResult;
+      if (eg && typeof eg === "object" && !activeJobIds.egmof_generate && !state.egmofExtracted && !state.egmofMofs.length) {
+        if (eg.egmofExtracted) {
+          renderEgmofExtraction(eg.egmofExtracted, eg.lastEgmofMetrics || null, eg.egmofMofCsvName || null, { persist: false });
+        } else if (Array.isArray(eg.egmofMofs) && eg.egmofMofs.length) {
+          renderEgmofMofs(eg.egmofMofs, eg.lastEgmofMetrics || null, eg.egmofMofCsvName || null, { persist: false });
+        }
       }
     }
+  }
+
+  function hydratePanelSnapshots(panelId, { prefetchedPromise = null } = {}) {
+    if (!panelId || !PANEL_SNAPSHOT_KEYS[panelId]) return Promise.resolve();
+    if (!dirtyTabs.snapshot.has(panelId)) return Promise.resolve();
+    const existing = snapshotHydrationInFlight.get(panelId);
+    if (existing) return existing;
+
+    const keys = getPendingSnapshotKeys(panelId);
+    if (!keys.length) {
+      dirtyTabs.snapshot.delete(panelId);
+      return Promise.resolve();
+    }
+
+    const epoch = snapshotHydrationEpoch;
+    const task = (async () => {
+      let snapshots = null;
+      try {
+        snapshots = prefetchedPromise ? await prefetchedPromise : await loadSnapshotsByKeys(keys);
+      } catch (_) {
+        snapshots = null;
+      }
+      if (epoch !== snapshotHydrationEpoch) return;
+      const pending = pendingSnapshotKeysByPanel.get(panelId);
+      const filtered = {};
+      if (snapshots && typeof snapshots === "object" && pending) {
+        for (const key of pending) {
+          if (key in snapshots) {
+            filtered[key] = snapshots[key];
+          }
+        }
+      }
+      dirtyTabs.snapshot.delete(panelId);
+      if (pending) pending.clear();
+      if (snapshots && typeof snapshots === "object") {
+        applyPanelSnapshots(panelId, filtered);
+        if (panelId === activePanelId()) {
+          dirtyTabs.lang.delete(panelId);
+          dirtyTabs.theme.delete(panelId);
+        }
+      }
+    })().finally(() => {
+      if (snapshotHydrationInFlight.get(panelId) === task) {
+        snapshotHydrationInFlight.delete(panelId);
+      }
+    });
+
+    snapshotHydrationInFlight.set(panelId, task);
+    return task;
+  }
+
+  async function hydrateSnapshots({ prefetchedPanelId = null, prefetchedPromise = null } = {}) {
+    snapshotHydrationReady = true;
+    const currentPanelId = activePanelId();
+    if (!PANEL_SNAPSHOT_KEYS[currentPanelId]) return;
+    const usePrefetched = prefetchedPromise && prefetchedPanelId === currentPanelId;
+    await hydratePanelSnapshots(currentPanelId, {
+      prefetchedPromise: usePrefetched ? prefetchedPromise : null,
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -16662,10 +18207,19 @@
       startPolling();
       bootTasks.push(refreshQueue());
     }
+    const initialPanelId = activePanelId();
+    const initialSnapshotKeys = getPendingSnapshotKeys(initialPanelId);
+    const initialSnapshotRead = initialSnapshotKeys.length
+      ? loadSnapshotsByKeys(initialSnapshotKeys).catch(() => null)
+      : null;
+
     await Promise.allSettled(bootTasks);
     await hydrateWorkflowChain();
     await reattachActiveJobs(state.lastQueue);
-    await hydrateSnapshots();
+    await hydrateSnapshots({
+      prefetchedPanelId: initialPanelId,
+      prefetchedPromise: initialSnapshotRead,
+    });
     if ($("pred-smiles-input")?.value.trim() && !state.predictPreflightLoading && !state.predictPreflight) {
       schedulePredictPreflight(0);
     }

@@ -129,6 +129,66 @@ def _compute_regression_metrics(y_true: list[float], y_pred: list[float]) -> dic
         }
 
 
+def _sort_class_labels(labels: set[str]) -> list[str]:
+    if not labels:
+        return []
+    parsed: list[tuple[float, str]] = []
+    for lbl in labels:
+        num = _to_finite_float(lbl)
+        if num is None:
+            return sorted(labels)
+        parsed.append((num, lbl))
+    parsed.sort(key=lambda item: (item[0], item[1]))
+    return [lbl for _, lbl in parsed]
+
+
+def compute_classification_summary(
+    y_true: list[Any],
+    y_pred: list[Any],
+) -> dict[str, Any] | None:
+    """Compute ordered labels, confusion matrix counts, and per-class P/R/F1/support."""
+    pairs: list[tuple[str, str]] = []
+    for a, b in zip(y_true, y_pred, strict=True):
+        t_lbl = _normalize_class_label(a)
+        p_lbl = _normalize_class_label(b)
+        if t_lbl and p_lbl:
+            pairs.append((t_lbl, p_lbl))
+    if not pairs:
+        return None
+
+    labels = _sort_class_labels({a for a, _ in pairs} | {b for _, b in pairs})
+    idx_map = {lbl: i for i, lbl in enumerate(labels)}
+    k = len(labels)
+    matrix: list[list[int]] = [[0] * k for _ in range(k)]
+    for t_lbl, p_lbl in pairs:
+        matrix[idx_map[t_lbl]][idx_map[p_lbl]] += 1
+
+    per_class: list[dict[str, Any]] = []
+    for i, lbl in enumerate(labels):
+        tp = matrix[i][i]
+        support = sum(matrix[i])
+        pred_total = sum(matrix[r][i] for r in range(k))
+        precision = (tp / pred_total) if pred_total > 0 else 0.0
+        recall = (tp / support) if support > 0 else 0.0
+        f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+        per_class.append(
+            {
+                "label": lbl,
+                "precision": round(precision, 4),
+                "recall": round(recall, 4),
+                "f1": round(f1, 4),
+                "support": int(support),
+            }
+        )
+
+    return {
+        "labels": labels,
+        "confusion_matrix": matrix,
+        "per_class": per_class,
+        "total": len(pairs),
+    }
+
+
 def _compute_classification_metrics(y_true: list[str], y_pred: list[str]) -> dict[str, float]:
     if not y_true:
         return {}
@@ -298,17 +358,22 @@ def build_predict_outputs(
             writer.writerow(sanitize_csv_row(csv_row))
             rows.append(row_dict)
 
+    classification_summary: dict[str, Any] | None = None
     if resolved_task == "regression":
         metrics: dict[str, Any] = _compute_regression_metrics(y_true_reg, y_pred_reg)
         n_evaluated = len(y_true_reg)
     else:
         metrics = _compute_classification_metrics(y_true_clf, y_pred_clf)
+        classification_summary = compute_classification_summary(y_true_clf, y_pred_clf)
         n_evaluated = len(y_true_clf)
 
-    return {
+    result: dict[str, Any] = {
         "rows": rows,
         "target_col": (target_col or "").strip() or "target",
         "task_type": resolved_task,
         "n_evaluated": n_evaluated,
         "metrics": metrics,
     }
+    if classification_summary is not None:
+        result["classification_summary"] = classification_summary
+    return result

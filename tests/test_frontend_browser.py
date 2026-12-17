@@ -300,10 +300,19 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertEqual(self.uploads[0].post_data_buffer, b"%PDF-1.4\n%%EOF")
         expect(rows.first.locator("img.crop")).to_be_visible()
         expect(rows.last.get_by_role("checkbox")).to_be_disabled()  # Incomplete, despite upstream valid=True.
+        last_input = rows.last.locator('input[type="text"]')
+        last_check_id = rows.last.locator(".decimer-check").get_attribute("id")
+        self.assertTrue(last_check_id)
+        expect(last_input).to_have_attribute("aria-invalid", "true")
+        expect(last_input).to_have_attribute("aria-describedby", last_check_id)
         choose = rows.first.get_by_role("checkbox")
         expect(choose).not_to_be_checked()
         choose.check()
         editor = rows.first.locator('input[type="text"]')
+        first_check_id = rows.first.locator(".decimer-check").get_attribute("id")
+        self.assertTrue(first_check_id)
+        self.assertNotEqual(first_check_id, last_check_id)
+        expect(editor).not_to_have_attribute("aria-invalid", "true")
         with self.page.expect_response(
             lambda r: r.url.endswith("/api/inspect") and "BAD" in r.request.post_data_json["smiles"]
         ):
@@ -311,14 +320,110 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(choose).not_to_be_checked()
         expect(choose).to_be_disabled()
         expect(rows.first.locator(".decimer-check")).to_have_class(re.compile(r"\berror\b"))
+        expect(editor).to_have_attribute("aria-invalid", "true")
+        expect(editor).to_have_attribute("aria-describedby", first_check_id)
         expect(self.page.locator("#decimer-apply")).to_be_disabled()
         expect(draft).to_have_value("Existing,CCO")
         editor.fill("CC(=O)Oc1ccccc1C(=O)O")
         expect(choose).to_be_enabled()
         expect(choose).to_be_checked()
+        expect(editor).not_to_have_attribute("aria-invalid", "true")
+        expect(editor).not_to_have_attribute("aria-describedby", re.compile(r".+"))
         self.page.locator("#decimer-apply").click()
         expect(draft).to_have_value("Existing,CCO\nDECIMER_p1_1,CC(=O)Oc1ccccc1C(=O)O")
         self.assertEqual(len(self.uploads), 1)  # All edits are local.
+
+    def test_decimer_file_and_row_validation_exposes_aria_errors_and_clears(self):
+        self._mock_decimer()
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_be_visible()
+
+        file_input = self.page.locator("#decimer-file")
+        dropzone = self.page.locator("#decimer-dropzone")
+        status = self.page.locator("#decimer-status")
+
+        # Rejected file marks #decimer-file invalid, links #decimer-status, and styles dropzone.
+        file_input.set_input_files({
+            "name": "notes.txt", "mimeType": "text/plain", "buffer": b"not an image",
+        })
+        expect(file_input).to_have_attribute("aria-invalid", "true")
+        expect(file_input).to_have_attribute("aria-describedby", "decimer-drop-hint decimer-limits decimer-status")
+        expect(dropzone).to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(status).to_have_class(re.compile(r"\berror\b"))
+
+        # Repeated invalid file selection keeps aria-invalid and dropzone invalid styling.
+        file_input.set_input_files({
+            "name": "second.csv", "mimeType": "text/csv", "buffer": b"a,b\n1,2\n",
+        })
+        expect(file_input).to_have_attribute("aria-invalid", "true")
+        expect(file_input).to_have_attribute("aria-describedby", "decimer-drop-hint decimer-limits decimer-status")
+        expect(dropzone).to_have_class(re.compile(r"\bis-invalid\b"))
+
+        # Valid file clears ARIA error state while preserving #decimer-status and static hints.
+        file_input.set_input_files({
+            "name": "paper.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(file_input).not_to_have_attribute("aria-invalid", "true")
+        expect(file_input).to_have_attribute("aria-describedby", "decimer-drop-hint decimer-limits")
+        expect(dropzone).not_to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(status).to_be_attached()
+
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+        rows = self.page.locator("#decimer-results .decimer-row")
+        expect(rows).to_have_count(2)
+
+        editor = rows.first.locator('input[type="text"]')
+        check = rows.first.locator(".decimer-check")
+        check_id = check.get_attribute("id")
+        self.assertTrue(check_id)
+
+        # Client-side invalid SMILES (whitespace) sets aria-invalid and links .decimer-check.
+        editor.fill("bad smiles")
+        expect(editor).to_have_attribute("aria-invalid", "true")
+        expect(editor).to_have_attribute("aria-describedby", check_id)
+        editor.blur()
+        expect(editor).to_have_attribute("aria-invalid", "true")
+
+        # Non-blocking warning (eligible=False, valid canonical_smiles) clears aria-invalid.
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {"smiles": smi, "canonical_smiles": smi, "eligible": False, "reason": "Heavy metal", "svg": ""}
+                for smi in payload["smiles"]
+            ],
+        })
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            editor.fill("CC")
+        expect(check).to_have_class(re.compile(r"\bwarning\b"))
+        expect(editor).not_to_have_attribute("aria-invalid", "true")
+        expect(editor).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+
+        # Request failure (/api/inspect HTTP 500) sets aria-invalid and links .decimer-check.
+        self.inspect_handler = lambda route, payload: route.fulfill(
+            status=500, json={"detail": "RDKit busy"}
+        )
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            editor.fill("CCC")
+        expect(check).to_have_class(re.compile(r"\berror\b"))
+        expect(editor).to_have_attribute("aria-invalid", "true")
+        expect(editor).to_have_attribute("aria-describedby", check_id)
+        expect(self.page.locator("#decimer-retry")).to_be_visible()
+
+        # Recovery clears error and preserves persistent .decimer-check element.
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {"smiles": smi, "canonical_smiles": smi, "eligible": True, "reason": "OK", "svg": ""}
+                for smi in payload["smiles"]
+            ],
+        })
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            self.page.locator("#decimer-retry").click()
+        expect(check).to_have_class(re.compile(r"\beligible\b"))
+        expect(check).to_be_attached()
+        expect(editor).not_to_have_attribute("aria-invalid", "true")
+        expect(editor).not_to_have_attribute("aria-describedby", re.compile(r".+"))
 
     def test_decimer_missing_helper_preserves_manual_import(self):
         self.page.route("**/api/decimer/status", lambda route: route.fulfill(json={
@@ -806,21 +911,50 @@ class FrontendBrowserTests(unittest.TestCase):
 
     def _mock_preflight_eval(self, payload):
         smiles = payload.get("smiles") or []
+        names = payload.get("names") or []
+        mode = payload.get("mode") or "zao"
         ineligible = []
+        rdkit_invalid = []
+        removal_preview = []
+        duplicate_preview = []
         dedup = []
         dedup_parents = []
-        seen = set()
+        seen = {}
         collisions = {}
+        breakdown = {}
         for idx, smi in enumerate(smiles):
-            if smi.startswith("BAD"):
+            nm = (names[idx] if idx < len(names) and names[idx] else f"Mol_{idx + 1}")
+            reason = None
+            if not (smi or "").strip():
+                reason = "empty_smiles"
+            elif smi.startswith("BAD"):
+                reason = "invalid_smiles"
+            elif mode != "rdkit_only" and smi.startswith("SMALL_MW"):
+                reason = "mw_out_of_range"
+            elif mode != "rdkit_only" and smi.startswith("NO_MMFF94"):
+                reason = "missing_mmff94"
+            if reason is not None:
                 ineligible.append(idx)
+                breakdown[reason] = breakdown.get(reason, 0) + 1
+                if reason in ("empty_smiles", "invalid_smiles"):
+                    rdkit_invalid.append(idx)
+                if len(removal_preview) < 200:
+                    removal_preview.append({"index": idx, "name": nm, "smiles": smi, "reason": reason})
                 continue
             parent = smi.split(".")[0]
             collisions.setdefault(parent, []).append(idx)
             if parent not in seen:
-                seen.add(parent)
+                seen[parent] = nm
                 dedup.append(idx)
                 dedup_parents.append(parent)
+            elif len(duplicate_preview) < 200:
+                duplicate_preview.append({
+                    "index": idx,
+                    "name": nm,
+                    "smiles": smi,
+                    "parent_smiles": parent,
+                    "kept_name": seen[parent],
+                })
         coll_groups = {p: idxs for p, idxs in collisions.items() if len(idxs) > 1}
         eligible = len(smiles) - len(ineligible)
         scaffolds = payload.get("scaffolds")
@@ -832,10 +966,10 @@ class FrontendBrowserTests(unittest.TestCase):
             "total_rows": len(smiles),
             "evaluated_rows": len(smiles),
             "sampled": False,
-            "valid_rdkit": eligible,
+            "valid_rdkit": len(smiles) - len(rdkit_invalid),
             "eligible_count": eligible,
             "pass_rate": round(100.0 * eligible / len(smiles), 1) if smiles else 0.0,
-            "failure_breakdown": {"invalid_smiles": len(ineligible)} if ineligible else {},
+            "failure_breakdown": breakdown,
             "unique_parents": len(dedup),
             "salt_collision_groups": len(coll_groups),
             "salt_collision_rows": sum(len(v) for v in coll_groups.values()),
@@ -853,6 +987,10 @@ class FrontendBrowserTests(unittest.TestCase):
         if payload.get("include_indices") or payload.get("include_groups"):
             res["dedup_indices"] = dedup
             res["ineligible_indices"] = ineligible
+            res["rdkit_invalid_indices"] = rdkit_invalid
+        if payload.get("include_indices"):
+            res["removal_preview"] = removal_preview
+            res["duplicate_preview"] = duplicate_preview
         if payload.get("include_groups"):
             res["dedup_parents"] = dedup_parents
             res["gen_groups"] = [f"G{i}" for i in range(len(dedup))] if "generic" in scaffolds else []
@@ -896,6 +1034,14 @@ class FrontendBrowserTests(unittest.TestCase):
 
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             clean_btn.click()
+
+        preview = self.page.locator("#clean-preview-dialog")
+        expect(preview).to_be_visible()
+        expect(self.page.locator("#clean-preview-removal-section")).to_be_visible()
+        expect(self.page.locator("#clean-preview-duplicate-section")).to_be_visible()
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("5 valid")
+        self.page.locator("#clean-preview-confirm").click()
+        expect(preview).to_be_hidden()
 
         # Train Clean reuses full-audit generic scaffold stats without firing a second /api/preflight.
         self.assertEqual(len(self.preflight_inputs), 2)
@@ -952,6 +1098,11 @@ class FrontendBrowserTests(unittest.TestCase):
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             clean_btn.click()
 
+        preview = self.page.locator("#clean-preview-dialog")
+        expect(preview).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
+        expect(preview).to_be_hidden()
+
         self.assertTrue(self.preflight_inputs[-1].get("full_audit"))
         self.assertTrue(self.preflight_inputs[-1].get("include_indices"))
         self.assertFalse(self.preflight_inputs[-1].get("include_groups"))
@@ -1006,7 +1157,13 @@ class FrontendBrowserTests(unittest.TestCase):
         with self.page.expect_response(is_cleanup_audit) as audit:
             recovery_btn.click()
 
+        preview = self.page.locator("#clean-preview-dialog")
+        expect(preview).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
+        expect(preview).to_be_hidden()
+
         request = audit.value.request.post_data_json
+        self.assertEqual(request.get("mode"), "rdkit_only")
         self.assertTrue(request.get("full_audit"))
         self.assertTrue(request.get("include_indices"))
         self.assertFalse(request.get("include_groups"))
@@ -1023,6 +1180,9 @@ class FrontendBrowserTests(unittest.TestCase):
         textarea.fill(original)
         with self.page.expect_response(is_cleanup_audit):
             self.page.locator("#btn-clean-scaffold").click()
+        expect(preview).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
+        expect(preview).to_be_hidden()
         expect(textarea).to_have_value("Good1,CCO\nGood2,CCC")
         undo_btn = self.page.locator("#btn-undo-scaffold-clean")
         expect(undo_btn).to_be_visible()
@@ -1030,11 +1190,12 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(textarea).to_have_value(original)
         expect(self.page.locator("#scaffold-clean-undo-bar")).to_be_hidden()
 
-        # Guardrail: zero eligible molecules blocks cleaning
+        # Guardrail: zero eligible molecules blocks cleaning without opening modal
         all_bad = "Bad1,BAD_1\nBad2,BAD_2"
         textarea.fill(all_bad)
         with self.page.expect_response(is_cleanup_audit):
             self.page.locator("#btn-clean-scaffold").click()
+        expect(preview).to_be_hidden()
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
 
@@ -1080,6 +1241,8 @@ class FrontendBrowserTests(unittest.TestCase):
         clean_encode.focus()
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
 
         encode_undo = self.page.locator("#btn-undo-encode-clean")
         expect(encode_undo).to_be_visible()
@@ -1104,6 +1267,8 @@ class FrontendBrowserTests(unittest.TestCase):
         clean_encode.focus()
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
         expect(encode_undo).to_be_visible()
         encode_ta.fill("Good1,CCO")
         expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
@@ -1121,6 +1286,8 @@ class FrontendBrowserTests(unittest.TestCase):
         clean_train.focus()
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
 
         train_undo = self.page.locator("#btn-undo-train-clean")
         expect(train_undo).to_be_visible()
@@ -1145,6 +1312,8 @@ class FrontendBrowserTests(unittest.TestCase):
         exclude_btn.focus()
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
 
         pred_undo = self.page.locator("#btn-undo-predict-clean")
         expect(pred_undo).to_be_visible()
@@ -1168,6 +1337,8 @@ class FrontendBrowserTests(unittest.TestCase):
             lambda r: r.url.endswith("/api/preflight") and r.request.post_data_json.get("full_audit") is True
         ):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
 
         scaf_undo = self.page.locator("#btn-undo-scaffold-clean")
         expect(scaf_undo).to_be_visible()
@@ -1178,6 +1349,130 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.locator("#btn-lang-toggle").click()
         expect(scaf_undo).to_have_text("撤销")
         expect(self.page.locator("#btn-dismiss-scaffold-clean-undo")).to_have_text("关闭")
+
+    def test_clean_preview_modal_cancel_escape_xss_and_truncation(self):
+        self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "total_received": len(payload["smiles"]),
+            "inspected": min(36, len(payload["smiles"])),
+            "items": [
+                {
+                    "name": (payload.get("names") or [])[i] if i < len(payload.get("names") or []) else f"Mol_{i+1}",
+                    "smiles": smi,
+                    "eligible": not smi.startswith("BAD"),
+                    "mw": None if smi.startswith("BAD") else 180.0,
+                    "atoms_with_h": 0 if smi.startswith("BAD") else 21,
+                    "reason": "无效 SMILES" if smi.startswith("BAD") else "通过",
+                    "svg": "",
+                }
+                for i, smi in enumerate(payload["smiles"][:36])
+            ],
+        })
+
+        # 1. XSS safety + Cancel button + Escape key preserve data and restore focus
+        xss_name = '<img src=x onerror="window.__xss=1">'
+        xss_smi = "BAD_<script>window.__xss=2</script>"
+        original = f"Good1,CCO\n{xss_name},{xss_smi}\nGood2,CCC"
+        encode_ta = self.page.locator("#encode-smiles-input")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            encode_ta.fill(original)
+        clean_btn = self.page.locator("#btn-clean-encode")
+        expect(clean_btn).to_be_visible()
+
+        clean_btn.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            clean_btn.click()
+        dialog = self.page.locator("#clean-preview-dialog")
+        expect(dialog).to_be_visible()
+        # No HTML injection inside preview table
+        self.assertEqual(dialog.locator("img").count(), 0)
+        self.assertEqual(dialog.locator("script").count(), 0)
+        self.assertIsNone(self.page.evaluate("window.__xss || null"))
+        expect(self.page.locator("#clean-preview-removal-tbody")).to_contain_text(xss_name)
+        expect(self.page.locator("#clean-preview-removal-tbody")).to_contain_text(xss_smi)
+
+        # Cancel leaves textarea untouched and restores focus to trigger button
+        self.page.locator("#clean-preview-cancel").click()
+        expect(dialog).to_be_hidden()
+        expect(encode_ta).to_have_value(original)
+        expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("document.activeElement && document.activeElement.id"), "btn-clean-encode")
+
+        # Escape also leaves textarea untouched and restores focus to trigger button
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            clean_btn.click()
+        expect(dialog).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        expect(encode_ta).to_have_value(original)
+        self.assertEqual(self.page.evaluate("document.activeElement && document.activeElement.id"), "btn-clean-encode")
+
+        # 2. Truncation notice when >200 rows are affected
+        big_lines = [f"Bad_{i},BAD_{i}" for i in range(215)] + ["Good_0,CCO", "Good_1,CCC"]
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            encode_ta.fill("\n".join(big_lines))
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            clean_btn.click()
+        expect(dialog).to_be_visible()
+        self.assertEqual(self.page.locator("#clean-preview-removal-tbody tr").count(), 200)
+        expect(self.page.locator("#clean-preview-removal-truncated")).to_be_visible()
+        expect(self.page.locator("#clean-preview-removal-truncated")).to_contain_text("200")
+        expect(self.page.locator("#clean-preview-removal-truncated")).to_contain_text("215")
+        self.page.locator("#clean-preview-cancel").click()
+        expect(dialog).to_be_hidden()
+
+    def test_scaffold_clean_rdkit_only_preserves_non_zao_molecules(self):
+        self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
+
+        def handle_scaffold(route, payload):
+            if any(s.startswith("BAD") for s in payload["smiles"]):
+                return route.fulfill(status=400, json={"detail": "SMILES parse failed"})
+            return route.fulfill(json={
+                "total_molecules": len(payload["smiles"]),
+                "unique_scaffolds": len(payload["smiles"]),
+                "max_cluster_count": 1,
+                "max_cluster_pct": 25.0,
+                "top_scaffolds": [],
+                "rows": [],
+                "csv_download": "",
+            })
+
+        self.scaffold_handler = handle_scaffold
+        self.page.locator("#tab-btn-scaffold").click()
+        scaf_ta = self.page.locator("#scaffold-smiles-input")
+        mixed = "SmallMol,SMALL_MW_1\nBoronMol,NO_MMFF94_1\nBroken,BAD_1\nAspirin,CC(=O)Oc1ccccc1C(=O)O"
+        scaf_ta.fill(mixed)
+
+        with self.page.expect_response(
+            lambda r: r.url.endswith("/api/preflight") and r.request.post_data_json.get("full_audit") is True
+        ) as audit:
+            self.page.locator("#btn-clean-scaffold").click()
+
+        req = audit.value.request.post_data_json
+        self.assertEqual(req.get("mode"), "rdkit_only")
+        self.assertTrue(req.get("include_indices"))
+
+        dialog = self.page.locator("#clean-preview-dialog")
+        expect(dialog).to_be_visible()
+        expect(self.page.locator("#clean-preview-scope-note")).to_be_visible()
+        # Only the 1 invalid SMILES row is previewed; SMALL_MW and NO_MMFF94 are preserved
+        self.assertEqual(self.page.locator("#clean-preview-removal-tbody tr").count(), 1)
+        expect(self.page.locator("#clean-preview-removal-tbody")).to_contain_text("Broken")
+        expect(self.page.locator("#clean-preview-removal-tbody")).not_to_contain_text("SmallMol")
+        expect(self.page.locator("#clean-preview-removal-tbody")).not_to_contain_text("BoronMol")
+
+        self.page.locator("#clean-preview-confirm").click()
+        expect(dialog).to_be_hidden()
+        expect(scaf_ta).to_have_value("SmallMol,SMALL_MW_1\nBoronMol,NO_MMFF94_1\nAspirin,CC(=O)Oc1ccccc1C(=O)O")
+        expect(self.page.locator("#btn-undo-scaffold-clean")).to_be_visible()
+
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        self.assertEqual(
+            self.scaffold_inputs[-1]["smiles"],
+            ["SMALL_MW_1", "NO_MMFF94_1", "CC(=O)Oc1ccccc1C(=O)O"],
+        )
 
     def test_actionable_toast_persists_with_dismiss_and_escape(self):
         self.scaffold_handler = lambda route, payload: route.fulfill(
@@ -2653,6 +2948,8 @@ class FrontendBrowserTests(unittest.TestCase):
         # Clean the dataset -> now trainDataset MUST be persisted directly
         expect(self.page.locator("#btn-clean-train-dataset")).to_be_visible()
         self.page.locator("#btn-clean-train-dataset").click()
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
         expect(self.page.locator("#train-dataset-status")).to_contain_text("2")
         raw_cleaned = self._wait_for_snapshot_record(
             "trainDataset",
@@ -2668,6 +2965,235 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.reload()
         expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
         expect(self.page.locator("#train-dataset-status")).to_contain_text("2")
+
+    def test_decimer_toolbar_focus_and_empty_filter_live_region(self):
+        self._mock_decimer()
+        self.decimer_event = {
+            "type": "done",
+            "pages": 1,
+            "pages_processed": 1,
+            "truncated": False,
+            "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {
+                    "page": 1,
+                    "index": 0,
+                    "smiles": "OC(=O)c1ccccc1",
+                    "confidence": 0.96,
+                    "is_structure": True,
+                    "incomplete": False,
+                    "valid": True,
+                    "crop": None,
+                }
+            ],
+        }
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(1)
+        expect(self.page.locator("#decimer-toolbar")).to_be_visible()
+
+        # Select valid molecule so #decimer-clear-selection is enabled, then activate Clear selection.
+        self.page.locator("#decimer-select-valid").click()
+        clear_btn = self.page.locator("#decimer-clear-selection")
+        expect(clear_btn).to_be_enabled()
+        clear_btn.focus()
+        expect(clear_btn).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(clear_btn).to_be_disabled()
+        # Focus must move to an enabled sibling inside #decimer-toolbar, never document.body.
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertIn(active_id, ("decimer-select-valid", "decimer-select-high", "decimer-filter-flagged", "decimer-toolbar"))
+        expect(self.page.locator("#decimer-select-valid")).to_be_focused()
+
+        # Toggle #decimer-filter-flagged with 0 flagged rows: live region announces empty state and focus stays on button.
+        flagged_btn = self.page.locator("#decimer-filter-flagged")
+        filter_empty = self.page.locator("#decimer-filter-empty")
+        expect(filter_empty).to_have_attribute("role", "status")
+        expect(filter_empty).to_have_attribute("aria-live", "polite")
+        expect(filter_empty).to_have_attribute("aria-atomic", "true")
+        expect(filter_empty).to_be_hidden()
+
+        flagged_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(flagged_btn).to_have_attribute("aria-pressed", "true")
+        expect(flagged_btn).to_be_focused()
+        expect(filter_empty).to_be_visible()
+        expect(filter_empty).to_contain_text("No flagged structures need manual review.")
+
+        # Toggling off hides and clears text; toggling back on refreshes text for re-announcement.
+        self.page.keyboard.press("Enter")
+        expect(filter_empty).to_be_hidden()
+        self.assertEqual(self.page.evaluate("document.getElementById('decimer-filter-empty').textContent"), "")
+        self.page.keyboard.press("Enter")
+        expect(filter_empty).to_be_visible()
+        expect(filter_empty).to_contain_text("No flagged structures need manual review.")
+        expect(flagged_btn).to_be_focused()
+
+    def test_workflow_chain_banner_focus_on_retry_cancel_and_dismiss(self):
+        paused_snapshot = {
+            "chainId": "chain_focus_1",
+            "steps": [{"target": "cluster", "payload": {"library": "first", "validCount": 4}}],
+            "currentIndex": 0,
+            "waitingForSlot": "cluster",
+            "activeJobId": None,
+            "pendingSubmission": False,
+            "status": "paused",
+            "pauseReason": "Cluster slot busy",
+            "pauseReasonI18n": None,
+        }
+
+        def seed_paused_chain():
+            self.page.evaluate(
+                """(snap) => new Promise((resolve, reject) => {
+                    const req = indexedDB.open('zao-workbench-snapshots', 1);
+                    req.onupgradeneeded = () => {
+                        if (!req.result.objectStoreNames.contains('snapshots')) {
+                            req.result.createObjectStore('snapshots');
+                        }
+                    };
+                    req.onsuccess = () => {
+                        const db = req.result;
+                        const tx = db.transaction('snapshots', 'readwrite');
+                        tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: snap }, 'workflowChain');
+                        tx.oncomplete = () => { db.close(); resolve(); };
+                        tx.onerror = () => reject(tx.error);
+                    };
+                    req.onerror = () => reject(req.error);
+                })""",
+                paused_snapshot,
+            )
+
+        seed_paused_chain()
+        self.page.route("**/api/cluster", lambda route: route.fulfill(json={"job_id": "job_cluster_1"}))
+        self.page.route(
+            "**/api/jobs/job_cluster_1",
+            lambda route: route.fulfill(
+                json={"job_id": "job_cluster_1", "kind": "cluster", "status": "running", "progress": 0.5, "logs": []}
+            ),
+        )
+        self.page.route("**/api/jobs/job_cluster_1/cancel", lambda route: route.fulfill(json={"cancelled": True}))
+        self.page.reload()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+
+        # Activating #btn-retry-chain moves focus to #btn-cancel-chain before #btn-retry-chain hides (never BODY).
+        self.page.evaluate("""() => {
+            window.__focusTrail = [];
+            document.addEventListener('focusin', (e) => {
+                window.__focusTrail.push(e.target?.id || e.target?.tagName);
+            });
+        }""")
+        self.page.locator("#btn-retry-chain").focus()
+        expect(self.page.locator("#btn-retry-chain")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#btn-retry-chain")).to_be_hidden()
+        expect(self.page.locator("#btn-cancel-chain")).to_be_visible()
+        trail = self.page.evaluate("window.__focusTrail")
+        self.assertIn("btn-cancel-chain", trail, f"expected focus to move to #btn-cancel-chain, got {trail}")
+        self.assertNotIn("BODY", trail)
+
+        # Activating #btn-cancel-chain hides #workflow-chain-banner and moves focus to active tab panel or #main-content.
+        self.page.locator("#btn-cancel-chain").focus()
+        expect(self.page.locator("#btn-cancel-chain")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertIn(active_id, ("panel-cluster", "panel-encode", "main-content"))
+        self.assertNotEqual(active_id, "BODY")
+
+        # Seed paused chain again and activate #btn-dismiss-chain -> focus moves to active tab panel or #main-content.
+        seed_paused_chain()
+        self.page.reload()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+        self.page.locator("#btn-dismiss-chain").focus()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertIn(active_id, ("panel-cluster", "panel-encode", "main-content"))
+        self.assertNotEqual(active_id, "BODY")
+
+    def test_library_recommendation_bars_focus_on_apply_and_dismiss(self):
+        self.presets_response = {
+            "train_demo_esol": [
+                {"name": "Ethanol", "smiles": "CCO", "logS": -0.5},
+                {"name": "Methanol", "smiles": "CO", "logS": -0.2},
+            ]
+        }
+        self.page.route(
+            "**/api/libraries/best-match",
+            lambda route: route.fulfill(
+                json={
+                    "library": "first",
+                    "matched": 2,
+                    "total": 2,
+                    "coverage": 1.0,
+                }
+            ),
+        )
+        self.page.reload()
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-select option[value='first']")).to_have_count(1)
+
+        # Predict: paste SMILES so #predict-lib-rec-bar is the only content in #predict-rec-card.
+        self.page.fill("#pred-smiles-input", "Ethanol,CCO\nMethanol,CO")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_visible()
+
+        # Dismissing #predict-lib-rec-bar when card hides moves focus to enclosing #panel-train (not BODY).
+        self.page.locator("#btn-dismiss-predict-lib-rec").focus()
+        expect(self.page.locator("#btn-dismiss-predict-lib-rec")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#predict-rec-card")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertEqual(active_id, "panel-train")
+
+        # Change Predict input to surface #predict-lib-rec-bar again, then Apply -> focus moves to #pred-library-select.
+        self.page.fill("#pred-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O\nCaffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_visible()
+        self.page.locator("#btn-apply-predict-lib-rec").focus()
+        expect(self.page.locator("#btn-apply-predict-lib-rec")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#pred-library-select")).to_have_value("first")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_hidden()
+        expect(self.page.locator("#pred-library-select")).to_be_focused()
+
+        # Train: load ESOL demo so #train-rec-card has bullets + #train-lib-rec-bar.
+        with self.page.expect_response("**/api/libraries/best-match"):
+            self.page.locator("#btn-load-esol-demo").click()
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_visible()
+
+        # Dismissing #train-lib-rec-bar while #train-rec-card stays visible keeps focus inside #train-rec-card.
+        self.page.locator("#btn-dismiss-train-lib-rec").focus()
+        expect(self.page.locator("#btn-dismiss-train-lib-rec")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_hidden()
+        expect(self.page.locator("#train-rec-card")).to_be_visible()
+        in_card = self.page.evaluate(
+            "Boolean(document.getElementById('train-rec-card')?.contains(document.activeElement))"
+        )
+        self.assertTrue(in_card, "focus must remain inside #train-rec-card when lib bar hides")
+
+        # Reload with a clean snapshot and different Train preset to re-surface #train-lib-rec-bar, then Apply -> focus moves to #tr-library-select.
+        self.presets_response = {
+            "train_demo_esol": [
+                {"name": "Benzene", "smiles": "c1ccccc1", "logS": -2.1},
+                {"name": "Toluene", "smiles": "Cc1ccccc1", "logS": -2.5},
+            ]
+        }
+        self.page.evaluate("localStorage.removeItem('zao-workbench-state')")
+        with self.page.expect_response("**/api/presets"):
+            self.page.reload()
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-select option[value='first']")).to_have_count(1)
+        with self.page.expect_response("**/api/libraries/best-match"):
+            self.page.locator("#btn-load-esol-demo").click()
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_visible()
+        self.page.locator("#btn-apply-train-lib-rec").focus()
+        expect(self.page.locator("#btn-apply-train-lib-rec")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#tr-library-select")).to_have_value("first")
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_hidden()
+        expect(self.page.locator("#tr-library-select")).to_be_focused()
 
 
 if __name__ == "__main__":

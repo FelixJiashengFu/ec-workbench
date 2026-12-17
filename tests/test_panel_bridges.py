@@ -328,6 +328,185 @@ class ScaffoldTargetApiTests(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 400)
 
+    def test_scaffold_stratify_targets_kfold_and_shuffle_with_replay(self):
+        # 12 distinct scaffolds (2 molecules each): first 6 scaffolds class 0, next 6 class 1
+        smiles = [f"C{'C' * (i // 2)}O" for i in range(24)]
+        names = [f"Mol_{i}" for i in range(24)]
+        groups = [f"scaf_{i // 2}" for i in range(24)]
+        clf_targets = ["0"] * 12 + ["1"] * 12
+        reg_targets = [1.0 + (i // 2) * 2.0 for i in range(24)]
+
+        def _assert_isolated(rows):
+            seen = {}
+            for r in rows:
+                sc = r["scaffold"]
+                if sc in seen:
+                    self.assertEqual(seen[sc], r["split"])
+                else:
+                    seen[sc] = r["split"]
+
+        with mock.patch.object(self.server, "scaffold_groups", return_value=groups):
+            # K-Fold classification stratified
+            r_kf_clf = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": clf_targets,
+                    "target_col": "active",
+                    "split_mode": "kfold",
+                    "n_splits": 3,
+                    "seed": 11,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_kf_clf.status_code, 200, r_kf_clf.text)
+            d_kf_clf = r_kf_clf.json()
+            self.assertTrue(d_kf_clf["stratified"])
+            self.assertEqual(d_kf_clf["strategy"], "stratified_group_kfold")
+            self.assertTrue(d_kf_clf["warnings_cleared"])
+            self.assertEqual(d_kf_clf["warnings"], [])
+            _assert_isolated(d_kf_clf["rows"])
+
+            # Verify history replay stores stratify_targets and seed and reproduces identical split
+            records = self.client.get("/api/history?kind=scaffold").json()["records"]
+            rec = next(r for r in records if r["replay"]["source_csv"] == d_kf_clf["output_csv_name"])
+            self.assertTrue(rec["replay"]["stratify_targets"])
+            self.assertEqual(rec["replay"]["seed"], 11)
+            r_kf_replay = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": rec["replay"]["smiles"],
+                    "names": rec["replay"]["names"],
+                    "targets": rec["replay"]["targets"],
+                    "target_col": rec["replay"]["target_col"],
+                    "split_mode": rec["replay"]["split_mode"],
+                    "n_splits": rec["replay"]["n_splits"],
+                    "seed": rec["replay"]["seed"],
+                    "stratify_targets": rec["replay"]["stratify_targets"],
+                },
+            )
+            self.assertEqual(
+                [r["split"] for r in r_kf_replay.json()["rows"]],
+                [r["split"] for r in d_kf_clf["rows"]],
+            )
+
+            # K-Fold regression stratified (quantile binning)
+            r_kf_reg = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": reg_targets,
+                    "target_col": "logS",
+                    "split_mode": "kfold",
+                    "n_splits": 3,
+                    "seed": 11,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_kf_reg.status_code, 200, r_kf_reg.text)
+            d_kf_reg = r_kf_reg.json()
+            self.assertTrue(d_kf_reg["stratified"])
+            self.assertEqual(d_kf_reg["strategy"], "quantile_stratified_group_kfold")
+            self.assertTrue(d_kf_reg["warnings_cleared"])
+            _assert_isolated(d_kf_reg["rows"])
+
+            # Shuffle classification stratified
+            r_sh_clf = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": clf_targets,
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.25,
+                    "seed": 19,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_sh_clf.status_code, 200, r_sh_clf.text)
+            d_sh_clf = r_sh_clf.json()
+            self.assertTrue(d_sh_clf["stratified"])
+            self.assertEqual(d_sh_clf["strategy"], "stratified_group_shuffle")
+            self.assertTrue(d_sh_clf["warnings_cleared"])
+            _assert_isolated(d_sh_clf["rows"])
+
+            # Shuffle regression stratified
+            r_sh_reg = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": reg_targets,
+                    "target_col": "logS",
+                    "split_mode": "shuffle",
+                    "test_size": 0.25,
+                    "seed": 19,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_sh_reg.status_code, 200, r_sh_reg.text)
+            d_sh_reg = r_sh_reg.json()
+            self.assertTrue(d_sh_reg["stratified"])
+            self.assertEqual(d_sh_reg["strategy"], "regression_balanced_group_shuffle")
+            self.assertTrue(d_sh_reg["warnings_cleared"])
+            _assert_isolated(d_sh_reg["rows"])
+
+    def test_scaffold_stratify_fallbacks_and_dominant_scaffold_residual_warning(self):
+        smiles = ["CCO", "CCCO", "c1ccccc1", "c1ccccc1C", "c1ccncc1", "c1ccncc1C"]
+        groups = ["s1", "s1", "s2", "s3", "s4", "s5"]
+        with mock.patch.object(self.server, "scaffold_groups", return_value=groups):
+            # Missing targets -> fallback cleanly
+            r_no_t = self.client.post(
+                "/api/scaffold",
+                json={"smiles": smiles, "split_mode": "shuffle", "test_size": 0.34, "stratify_targets": True},
+            )
+            self.assertEqual(r_no_t.status_code, 200, r_no_t.text)
+            d_no_t = r_no_t.json()
+            self.assertFalse(d_no_t["stratified"])
+            self.assertEqual(d_no_t["stratification_status"], "fallback_no_targets")
+            self.assertTrue(d_no_t["stratification_note"])
+
+            # All blank targets -> fallback cleanly
+            r_unlbl = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "targets": ["", None, "NaN", "NA", "", ""],
+                    "split_mode": "kfold",
+                    "n_splits": 3,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_unlbl.status_code, 200, r_unlbl.text)
+            d_unlbl = r_unlbl.json()
+            self.assertFalse(d_unlbl["stratified"])
+            self.assertEqual(d_unlbl["stratification_status"], "fallback_unlabeled")
+
+            # Dominant scaffold holding all minority class "1" samples -> residual warning with explanation
+            r_dom = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "targets": ["1", "1", "0", "0", "0", "0"],
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_dom.status_code, 200, r_dom.text)
+            d_dom = r_dom.json()
+            self.assertTrue(d_dom["stratified"])
+            self.assertFalse(d_dom["warnings_cleared"])
+            self.assertEqual(d_dom["stratification_status"], "applied_with_residual_warnings")
+            self.assertTrue(d_dom["stratification_note"])
+            # Dominant scaffold s1 stays together in one split
+            s1_splits = {r["split"] for r in d_dom["rows"] if r["scaffold"] == "s1"}
+            self.assertEqual(len(s1_splits), 1)
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class PanelBridgeBrowserTests(unittest.TestCase):
@@ -2113,6 +2292,189 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator("#encode-smiles-input").input_value(), "SentEnc,CCO")
         self.assertEqual(self.page.locator("#pred-smiles-input").input_value(), "SentPred,CCC")
         self.assertEqual(self.page.locator("#scaffold-smiles-input").input_value(), "SentScaf,CCCC")
+
+    def test_cluster_member_drawer_dialog_accessibility_and_focus_management(self):
+        cluster_payload = {
+            "ok": True,
+            "library": "demo_lib",
+            "library_size": 30,
+            "n_molecules": 30,
+            "k": 1,
+            "inertia": 1.0,
+            "silhouette": 0.52,
+            "pick_spread": {"min_distance": 0.25, "mean_distance": 0.4},
+            "output_csv_name": "cluster_a11y.csv",
+            "clusters": [
+                {
+                    "id": 0,
+                    "size": 30,
+                    "share": 1.0,
+                    "mean_similarity": 0.88,
+                    "representative": {"index": 0, "name": "A11y_Mol_1", "smiles": "c1ccccc1"},
+                }
+            ],
+            "picked": [
+                {"rank": 1, "index": 0, "cluster": 0, "name": "A11y_Mol_1", "smiles": "c1ccccc1"},
+            ],
+            "n_picked": 1,
+            "pca": {
+                "explained_ratio": [0.6, 0.3],
+                "points": [
+                    {"x": 0.1, "y": 0.2, "c": 0, "name": "A11y_Mol_1", "smiles": "c1ccccc1", "index": 0, "rep": True, "pick": True},
+                ],
+            },
+        }
+        members_all = [
+            {
+                "index": i,
+                "name": f"A11y_Mol_{i + 1}",
+                "smiles": "c1ccccc1" if i % 2 == 0 else "CCO",
+                "cluster": 0,
+                "is_representative": i == 0,
+                "is_maxmin_pick": i == 0,
+                "svg": "",
+            }
+            for i in range(30)
+        ]
+
+        self.page.route(
+            "**/api/cluster",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-cluster-a11y"}),
+        )
+        self.page.route(
+            "**/api/jobs/job-cluster-a11y",
+            lambda route: route.fulfill(
+                status=200,
+                json={"job_id": "job-cluster-a11y", "status": "done", "result": cluster_payload, "logs": []},
+            ),
+        )
+
+        # Wrap fetch for /api/cluster/members so we can observe the loading state and simulate an error
+        self.page.evaluate(
+            """(membersAll) => {
+                window.__memberReqs = [];
+                window.__memberMode = "defer";
+                const origFetch = window.fetch.bind(window);
+                window.fetch = (input, init) => {
+                    const url = typeof input === "string" ? input : (input && input.url) || "";
+                    if (url.includes("/api/cluster/members")) {
+                        const parsed = new URL(url, window.location.origin);
+                        const offset = Number(parsed.searchParams.get("offset") || "0");
+                        const limit = Number(parsed.searchParams.get("limit") || "24");
+                        const q = (parsed.searchParams.get("q") || "").trim().toLowerCase();
+                        const filtered = q
+                            ? membersAll.filter((m) => m.name.toLowerCase().includes(q) || m.smiles.toLowerCase().includes(q))
+                            : membersAll;
+                        const makeResponse = () => new Response(JSON.stringify({
+                            ok: true,
+                            cluster_id: 0,
+                            total: filtered.length,
+                            cluster_total: membersAll.length,
+                            offset,
+                            limit,
+                            has_more: offset + limit < filtered.length,
+                            items: filtered.slice(offset, offset + limit),
+                        }), { status: 200, headers: { "Content-Type": "application/json" } });
+                        if (window.__memberMode === "immediate") {
+                            return Promise.resolve(makeResponse());
+                        }
+                        return new Promise((resolve, reject) => {
+                            window.__memberReqs.push({
+                                resolveOk: () => resolve(makeResponse()),
+                                rejectErr: (msg) => reject(new Error(msg || "Members fetch failed")),
+                            });
+                        });
+                    }
+                    return origFetch(input, init);
+                };
+            }""",
+            members_all,
+        )
+
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+
+        trigger = self.page.locator('#cluster-list .cluster-inspect-btn[data-inspect-cluster="0"]')
+        trigger.focus()
+        trigger.click()
+
+        # 1. Immediate accessible name while request is still pending (SC 4.1.2)
+        expect(self.page.locator("#cluster-member-drawer")).to_be_visible()
+        self.assertTrue(self.page.evaluate("Boolean(document.getElementById('cluster-member-drawer')?.open)"))
+        self.assertEqual(self.page.evaluate("document.activeElement?.id"), "btn-cluster-member-close")
+        expect(self.page.locator("#cluster-member-drawer-title")).to_contain_text("Cluster 1")
+
+        # 2. Title remains populated when /api/cluster/members fails, and Escape restores focus to trigger
+        self.page.evaluate("() => window.__memberReqs.shift().rejectErr('Simulated member load failure')")
+        expect(self.page.locator("#cluster-member-drawer-body")).to_contain_text("Simulated member load failure")
+        expect(self.page.locator("#cluster-member-drawer-title")).to_contain_text("Cluster 1")
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        expect(trigger).to_be_focused()
+
+        # 3. Reopen with immediate responses -> Tab focus containment + global shortcut suppression
+        self.page.evaluate("() => { window.__memberMode = 'immediate'; }")
+        trigger.click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_visible()
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(24)
+        expect(self.page.locator("#cluster-member-drawer-title")).to_contain_text("Cluster 1 Members · 30")
+
+        seen_in_drawer = set()
+        for _ in range(30):
+            self.page.keyboard.press("Tab")
+            info = self.page.evaluate(
+                """() => {
+                    const d = document.getElementById('cluster-member-drawer');
+                    const a = document.activeElement;
+                    return {
+                        inside: Boolean(d && d.contains(a)),
+                        isBody: a === document.body,
+                        tag: a ? a.tagName : null,
+                        id: a ? a.id : null,
+                        outer: a ? a.outerHTML.slice(0, 120) : null,
+                    };
+                }"""
+            )
+            self.assertTrue(
+                info["inside"] or info["isBody"],
+                f"Focus escaped #cluster-member-drawer to inert background element: {info['outer']}",
+            )
+            if info["inside"]:
+                seen_in_drawer.add((info["tag"], info["id"]))
+        self.assertGreaterEqual(len(seen_in_drawer), 4)
+
+        self.page.keyboard.press("Control+k")
+        self.assertFalse(self.page.evaluate("Boolean(document.getElementById('command-palette')?.open)"))
+
+        # 4. Pagination boundary focus handoff (never drops focus to document.body)
+        next_btn = self.page.locator("#btn-cluster-member-next")
+        prev_btn = self.page.locator("#btn-cluster-member-prev")
+        close_btn = self.page.locator("#btn-cluster-member-close")
+
+        next_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(6)
+        expect(next_btn).to_be_disabled()
+        expect(prev_btn).to_be_focused()
+
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(24)
+        expect(prev_btn).to_be_disabled()
+        expect(next_btn).to_be_focused()
+
+        # Filtering down to 1 page while next_btn is focused hands focus off to close_btn
+        self.page.locator("#cluster-member-search").fill("A11y_Mol_10")
+        next_btn.focus()
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(1)
+        expect(prev_btn).to_be_disabled()
+        expect(next_btn).to_be_disabled()
+        expect(close_btn).to_be_focused()
+
+        # 5. Escape closes the native dialog and returns focus to trigger
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        expect(trigger).to_be_focused()
 
 
 if __name__ == "__main__":

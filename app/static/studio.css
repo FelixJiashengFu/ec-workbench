@@ -113,12 +113,14 @@ body { background: var(--app-background); background-attachment: fixed; }
 .subset-banner { display:inline-flex; align-items:center; flex-wrap:wrap; gap:8px; }
 .subset-banner .subset-pill { padding:2px 9px; border-radius:999px; background:var(--accent-soft); color:var(--accent); font-weight:600; }
 #studio .subset-banner button { padding:3px 9px; font-size:var(--text-xs); border-radius:8px; }
-.library-picker-list { max-height:220px; overflow:auto; border:1px solid var(--border-strong); border-radius:var(--radius-control); background:var(--glass); display:grid; }
+.library-picker-list { max-height:220px; overflow:auto; border:1px solid var(--control-border); border-radius:var(--radius-control); background:var(--glass); display:grid; }
+.library-picker-list:focus-visible { outline:2px solid var(--focus-ring); outline-offset:2px; }
 .library-picker-empty { padding:14px 12px; font-size:var(--text-sm); color:var(--text-secondary); text-align:center; }
 #source .library-mol-row { display:flex; align-items:center; gap:8px; width:100%; text-align:left; border:0; border-bottom:1px solid var(--border-default); border-radius:0; background:transparent; padding:8px 10px; font-size:var(--text-sm); font-weight:500; }
 #source .library-mol-row:last-child { border-bottom:0; }
 #source .library-mol-row:enabled:hover { background:var(--glass-inset); color:var(--text-primary); border-color:var(--border-default); }
 #source .library-mol-row.active { background:var(--accent-soft); color:var(--accent); }
+#source .library-mol-row:focus-visible { outline-offset:-2px; }
 #source .library-mol-row:disabled { opacity:.55; cursor:not-allowed; }
 .library-mol-idx { font-family:var(--font-mono); color:var(--text-secondary); flex:none; min-width:3.2em; }
 .library-mol-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -162,4 +164,8 @@ body { background: var(--app-background); background-attachment: fixed; }
 @media (max-width:800px) {
   #studio .detail {scroll-margin-top:5px;}
   #studio .explore {scroll-margin-top:5px;}
+}
+@media (forced-colors: active) {
+  .library-picker-list { border:1px solid CanvasText; }
+  .library-picker-list:focus-visible { outline:2px solid Highlight; outline-offset:2px; }
 }

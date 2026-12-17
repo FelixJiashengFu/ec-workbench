@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import math
 import os
+import random
 import statistics
 import time
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from functools import lru_cache
 from typing import Any, Callable, Sequence
@@ -488,6 +490,476 @@ def compute_scaffold_split_diagnostics(
     }
 
 
+def build_regression_quantile_bins(
+    targets: Sequence[Any],
+    n_bins: int = 5,
+) -> tuple[list[str | None], int]:
+    """Bin finite numeric targets into monotonic quantile labels without external deps.
+
+    Returns ``(bin_labels, unique_bin_count)`` where blank / non-finite rows map
+    to ``None``. Identical numeric values always map to the same bin.
+    """
+    parsed: list[float | None] = []
+    finite_vals: list[float] = []
+    for raw in targets:
+        cleaned = _clean_target_value(raw)
+        num = _parse_finite_float(cleaned) if cleaned is not None else None
+        parsed.append(num)
+        if num is not None:
+            finite_vals.append(num)
+
+    distinct_vals = set(finite_vals)
+    if len(distinct_vals) < 2:
+        return ([None] * len(targets), len(distinct_vals))
+
+    sorted_vals = sorted(finite_vals)
+    min_val = sorted_vals[0]
+    max_val = sorted_vals[-1]
+    m = len(sorted_vals)
+    k = max(2, min(int(n_bins), len(distinct_vals)))
+    raw_edges = [sorted_vals[int(i * m / k)] for i in range(1, k)]
+    edges = sorted({e for e in raw_edges if e > min_val}) or [max_val]
+
+    labels: list[str | None] = []
+    used_bins: set[str] = set()
+    for num in parsed:
+        if num is None:
+            labels.append(None)
+        else:
+            b_idx = bisect_right(edges, num)
+            b_label = f"q{b_idx}"
+            labels.append(b_label)
+            used_bins.add(b_label)
+    return (labels, len(used_bins))
+
+
+def stratified_scaffold_train_test_split(
+    groups: Sequence[str],
+    targets: Sequence[Any],
+    *,
+    test_size: float = 0.2,
+    seed: int = 42,
+    column: str = "",
+) -> dict[str, Any]:
+    """Partition whole scaffold groups into Train/Test with target-aware bin-packing.
+
+    Strictly preserves scaffold isolation (every molecule sharing a scaffold string
+    lands in the same split) and uses ``seed`` for deterministic tie-breaking.
+    Falls back cleanly (``applied=False``) when labels are missing or degenerate.
+    """
+    n = len(groups)
+    if n != len(targets):
+        raise ValueError(f"groups length ({n}) != targets length ({len(targets)})")
+
+    scaffold_to_indices: dict[str, list[int]] = defaultdict(list)
+    for idx, g in enumerate(groups):
+        scaffold_to_indices[str(g)].append(idx)
+
+    if len(scaffold_to_indices) < 2:
+        return {
+            "applied": False,
+            "assignments": None,
+            "strategy": "group_shuffle",
+            "status": "fallback_insufficient_groups",
+            "note": "Fewer than two unique scaffolds; falling back to unstratified split.",
+        }
+
+    profile = infer_target_profile(targets, column=column)
+    task = profile["inferred_task"]
+    group_keys = sorted(scaffold_to_indices.keys())
+    rng = random.Random(int(seed))
+    tie_breaker = {g: rng.random() for g in group_keys}
+
+    if task == "classification":
+        cleaned_targets = [_clean_target_value(v) for v in targets]
+        all_counts = Counter(c for c in cleaned_targets if c is not None)
+        total_labeled = sum(all_counts.values())
+        if total_labeled == 0:
+            return {
+                "applied": False,
+                "assignments": None,
+                "strategy": "group_shuffle",
+                "status": "fallback_unlabeled",
+                "note": "No labeled target values found; falling back to unstratified split.",
+            }
+        classes = _sort_class_labels(list(all_counts.keys()))
+        if len(classes) < 2:
+            return {
+                "applied": False,
+                "assignments": None,
+                "strategy": "group_shuffle",
+                "status": "fallback_insufficient_classes",
+                "note": "Fewer than two unique target classes; falling back to unstratified split.",
+            }
+
+        dataset_props = {cls: all_counts[cls] / total_labeled for cls in classes}
+        group_info: dict[str, dict[str, Any]] = {}
+        for g in group_keys:
+            idxs = scaffold_to_indices[g]
+            cls_cnt = Counter(cleaned_targets[i] for i in idxs if cleaned_targets[i] is not None)
+            group_info[g] = {
+                "size": len(idxs),
+                "labeled": sum(cls_cnt.values()),
+                "counts": cls_cnt,
+            }
+
+        ordered_groups = sorted(
+            group_keys,
+            key=lambda g: (-group_info[g]["labeled"], -group_info[g]["size"], tie_breaker[g]),
+        )
+
+        def _clf_penalty(
+            tr_n: int,
+            te_n: int,
+            tr_g: int,
+            te_g: int,
+            tr_lbl: int,
+            te_lbl: int,
+            tr_cls: dict[str, int],
+            te_cls: dict[str, int],
+            *,
+            final: bool,
+        ) -> float:
+            if final and (tr_g == 0 or te_g == 0):
+                return float("inf")
+            placed_n = tr_n + te_n
+            if placed_n <= 0:
+                return 0.0
+            actual_test_ratio = te_n / placed_n
+            size_diff = actual_test_ratio - test_size
+            penalty = 8.0 * (size_diff * size_diff)
+            if final:
+                excess = max(0.0, abs(size_diff) - 0.15)
+                penalty += 80.0 * (excess * excess)
+
+            if tr_lbl > 0:
+                tr_present = sum(1 for c in classes if tr_cls[c] > 0)
+                tr_missing = len(classes) - tr_present
+                if tr_present < 2:
+                    penalty += 1200.0 if final else 120.0
+                penalty += (250.0 if final else 35.0) * tr_missing
+                tr_err = sum(((tr_cls[c] / tr_lbl) - dataset_props[c]) ** 2 for c in classes)
+                penalty += 30.0 * tr_err
+                if tr_present >= 2:
+                    present_vals = [tr_cls[c] for c in classes if tr_cls[c] > 0]
+                    ratio = min(present_vals) / max(present_vals)
+                    if ratio < IMBALANCE_RATIO_THRESHOLD:
+                        penalty += (45.0 if final else 10.0) * (IMBALANCE_RATIO_THRESHOLD - ratio)
+            elif final:
+                penalty += 1500.0
+
+            if te_lbl > 0:
+                te_present = sum(1 for c in classes if te_cls[c] > 0)
+                te_missing = len(classes) - te_present
+                if te_present < 2:
+                    penalty += 300.0 if final else 40.0
+                penalty += (180.0 if final else 25.0) * te_missing
+                te_err = sum(((te_cls[c] / te_lbl) - dataset_props[c]) ** 2 for c in classes)
+                penalty += 30.0 * te_err
+                if te_present >= 2:
+                    present_vals = [te_cls[c] for c in classes if te_cls[c] > 0]
+                    ratio = min(present_vals) / max(present_vals)
+                    if ratio < IMBALANCE_RATIO_THRESHOLD:
+                        penalty += (30.0 if final else 8.0) * (IMBALANCE_RATIO_THRESHOLD - ratio)
+            elif final:
+                penalty += 600.0
+
+            return penalty
+
+        group_split: dict[str, str] = {}
+        tr_n = te_n = tr_g = te_g = tr_lbl = te_lbl = 0
+        tr_cls = {c: 0 for c in classes}
+        te_cls = {c: 0 for c in classes}
+
+        for idx_pos, g in enumerate(ordered_groups):
+            info = group_info[g]
+            remaining = len(ordered_groups) - idx_pos - 1
+            if remaining == 0 and tr_g == 0:
+                choice = "Train"
+            elif remaining == 0 and te_g == 0:
+                choice = "Test"
+            else:
+                tr_cls_cand = {c: tr_cls[c] + info["counts"].get(c, 0) for c in classes}
+                te_cls_cand = {c: te_cls[c] + info["counts"].get(c, 0) for c in classes}
+                pen_tr = _clf_penalty(
+                    tr_n + info["size"], te_n, tr_g + 1, te_g, tr_lbl + info["labeled"], te_lbl, tr_cls_cand, te_cls, final=False
+                )
+                pen_te = _clf_penalty(
+                    tr_n, te_n + info["size"], tr_g, te_g + 1, tr_lbl, te_lbl + info["labeled"], tr_cls, te_cls_cand, final=False
+                )
+                if math.isclose(pen_tr, pen_te, rel_tol=1e-12, abs_tol=1e-12):
+                    choice = "Test" if tie_breaker[g] < test_size else "Train"
+                else:
+                    choice = "Train" if pen_tr < pen_te else "Test"
+
+            group_split[g] = choice
+            if choice == "Train":
+                tr_n += info["size"]
+                tr_g += 1
+                tr_lbl += info["labeled"]
+                for c, cnt in info["counts"].items():
+                    tr_cls[c] += cnt
+            else:
+                te_n += info["size"]
+                te_g += 1
+                te_lbl += info["labeled"]
+                for c, cnt in info["counts"].items():
+                    te_cls[c] += cnt
+
+        # Deterministic local 1-group move refinement against exact final objective
+        cur_pen = _clf_penalty(tr_n, te_n, tr_g, te_g, tr_lbl, te_lbl, tr_cls, te_cls, final=True)
+        refine_order = list(ordered_groups)
+        rng.shuffle(refine_order)
+        for _ in range(12):
+            improved = False
+            for g in refine_order:
+                info = group_info[g]
+                cur_side = group_split[g]
+                if cur_side == "Train":
+                    if tr_g <= 1:
+                        continue
+                    tr_cls_new = {c: tr_cls[c] - info["counts"].get(c, 0) for c in classes}
+                    te_cls_new = {c: te_cls[c] + info["counts"].get(c, 0) for c in classes}
+                    new_pen = _clf_penalty(
+                        tr_n - info["size"], te_n + info["size"], tr_g - 1, te_g + 1,
+                        tr_lbl - info["labeled"], te_lbl + info["labeled"], tr_cls_new, te_cls_new, final=True
+                    )
+                    if new_pen + 1e-12 < cur_pen:
+                        group_split[g] = "Test"
+                        tr_n -= info["size"]
+                        te_n += info["size"]
+                        tr_g -= 1
+                        te_g += 1
+                        tr_lbl -= info["labeled"]
+                        te_lbl += info["labeled"]
+                        tr_cls, te_cls = tr_cls_new, te_cls_new
+                        cur_pen = new_pen
+                        improved = True
+                else:
+                    if te_g <= 1:
+                        continue
+                    tr_cls_new = {c: tr_cls[c] + info["counts"].get(c, 0) for c in classes}
+                    te_cls_new = {c: te_cls[c] - info["counts"].get(c, 0) for c in classes}
+                    new_pen = _clf_penalty(
+                        tr_n + info["size"], te_n - info["size"], tr_g + 1, te_g - 1,
+                        tr_lbl + info["labeled"], te_lbl - info["labeled"], tr_cls_new, te_cls_new, final=True
+                    )
+                    if new_pen + 1e-12 < cur_pen:
+                        group_split[g] = "Train"
+                        tr_n += info["size"]
+                        te_n -= info["size"]
+                        tr_g += 1
+                        te_g -= 1
+                        tr_lbl += info["labeled"]
+                        te_lbl -= info["labeled"]
+                        tr_cls, te_cls = tr_cls_new, te_cls_new
+                        cur_pen = new_pen
+                        improved = True
+            if not improved:
+                break
+
+        assignments = [""] * n
+        for g, idxs in scaffold_to_indices.items():
+            side = group_split[g]
+            for i in idxs:
+                assignments[i] = side
+        return {
+            "applied": True,
+            "assignments": assignments,
+            "strategy": "stratified_group_shuffle",
+            "status": "applied",
+            "note": None,
+        }
+
+    # Regression branch
+    parsed_nums: list[float | None] = []
+    all_nums: list[float] = []
+    for v in targets:
+        c = _clean_target_value(v)
+        num = _parse_finite_float(c) if c is not None else None
+        parsed_nums.append(num)
+        if num is not None:
+            all_nums.append(num)
+
+    if not all_nums:
+        return {
+            "applied": False,
+            "assignments": None,
+            "strategy": "group_shuffle",
+            "status": "fallback_unlabeled",
+            "note": "No finite numeric target values found; falling back to unstratified split.",
+        }
+    if len(set(all_nums)) < 2:
+        return {
+            "applied": False,
+            "assignments": None,
+            "strategy": "group_shuffle",
+            "status": "fallback_insufficient_bins",
+            "note": "Fewer than two distinct numeric target values; falling back to unstratified split.",
+        }
+
+    dataset_mean = sum(all_nums) / len(all_nums)
+    dataset_std = statistics.pstdev(all_nums)
+    denom_std = dataset_std if dataset_std > 0 else 1.0
+
+    group_info_reg: dict[str, dict[str, Any]] = {}
+    for g in group_keys:
+        idxs = scaffold_to_indices[g]
+        vals = [parsed_nums[i] for i in idxs if parsed_nums[i] is not None]
+        g_sum = sum(vals)
+        g_lbl = len(vals)
+        g_dev = abs((g_sum / g_lbl) - dataset_mean) / denom_std if g_lbl > 0 else 0.0
+        group_info_reg[g] = {
+            "size": len(idxs),
+            "labeled": g_lbl,
+            "sum": g_sum,
+            "dev": g_dev,
+        }
+
+    ordered_groups = sorted(
+        group_keys,
+        key=lambda g: (-group_info_reg[g]["labeled"], -group_info_reg[g]["dev"], -group_info_reg[g]["size"], tie_breaker[g]),
+    )
+
+    def _reg_penalty(
+        tr_n: int,
+        te_n: int,
+        tr_g: int,
+        te_g: int,
+        tr_lbl: int,
+        te_lbl: int,
+        tr_sum: float,
+        te_sum: float,
+        *,
+        final: bool,
+    ) -> float:
+        if final and (tr_g == 0 or te_g == 0):
+            return float("inf")
+        placed_n = tr_n + te_n
+        if placed_n <= 0:
+            return 0.0
+        size_diff = (te_n / placed_n) - test_size
+        penalty = 8.0 * (size_diff * size_diff)
+        if final:
+            excess = max(0.0, abs(size_diff) - 0.15)
+            penalty += 80.0 * (excess * excess)
+
+        if tr_lbl > 0:
+            z_tr = abs((tr_sum / tr_lbl) - dataset_mean) / denom_std
+            penalty += 25.0 * (z_tr * z_tr)
+            if z_tr >= REGRESSION_MEAN_SHIFT_THRESHOLD:
+                penalty += (200.0 if final else 30.0) * (1.0 + z_tr - REGRESSION_MEAN_SHIFT_THRESHOLD)
+        elif final:
+            penalty += 500.0
+
+        if te_lbl > 0:
+            z_te = abs((te_sum / te_lbl) - dataset_mean) / denom_std
+            penalty += 25.0 * (z_te * z_te)
+            if z_te >= REGRESSION_MEAN_SHIFT_THRESHOLD:
+                penalty += (200.0 if final else 30.0) * (1.0 + z_te - REGRESSION_MEAN_SHIFT_THRESHOLD)
+        elif final:
+            penalty += 500.0
+
+        return penalty
+
+    group_split_reg: dict[str, str] = {}
+    tr_n = te_n = tr_g = te_g = tr_lbl = te_lbl = 0
+    tr_sum = te_sum = 0.0
+
+    for idx_pos, g in enumerate(ordered_groups):
+        info = group_info_reg[g]
+        remaining = len(ordered_groups) - idx_pos - 1
+        if remaining == 0 and tr_g == 0:
+            choice = "Train"
+        elif remaining == 0 and te_g == 0:
+            choice = "Test"
+        else:
+            pen_tr = _reg_penalty(
+                tr_n + info["size"], te_n, tr_g + 1, te_g, tr_lbl + info["labeled"], te_lbl, tr_sum + info["sum"], te_sum, final=False
+            )
+            pen_te = _reg_penalty(
+                tr_n, te_n + info["size"], tr_g, te_g + 1, tr_lbl, te_lbl + info["labeled"], tr_sum, te_sum + info["sum"], final=False
+            )
+            if math.isclose(pen_tr, pen_te, rel_tol=1e-12, abs_tol=1e-12):
+                choice = "Test" if tie_breaker[g] < test_size else "Train"
+            else:
+                choice = "Train" if pen_tr < pen_te else "Test"
+
+        group_split_reg[g] = choice
+        if choice == "Train":
+            tr_n += info["size"]
+            tr_g += 1
+            tr_lbl += info["labeled"]
+            tr_sum += info["sum"]
+        else:
+            te_n += info["size"]
+            te_g += 1
+            te_lbl += info["labeled"]
+            te_sum += info["sum"]
+
+    cur_pen = _reg_penalty(tr_n, te_n, tr_g, te_g, tr_lbl, te_lbl, tr_sum, te_sum, final=True)
+    refine_order = list(ordered_groups)
+    rng.shuffle(refine_order)
+    for _ in range(12):
+        improved = False
+        for g in refine_order:
+            info = group_info_reg[g]
+            cur_side = group_split_reg[g]
+            if cur_side == "Train":
+                if tr_g <= 1:
+                    continue
+                new_pen = _reg_penalty(
+                    tr_n - info["size"], te_n + info["size"], tr_g - 1, te_g + 1,
+                    tr_lbl - info["labeled"], te_lbl + info["labeled"], tr_sum - info["sum"], te_sum + info["sum"], final=True
+                )
+                if new_pen + 1e-12 < cur_pen:
+                    group_split_reg[g] = "Test"
+                    tr_n -= info["size"]
+                    te_n += info["size"]
+                    tr_g -= 1
+                    te_g += 1
+                    tr_lbl -= info["labeled"]
+                    te_lbl += info["labeled"]
+                    tr_sum -= info["sum"]
+                    te_sum += info["sum"]
+                    cur_pen = new_pen
+                    improved = True
+            else:
+                if te_g <= 1:
+                    continue
+                new_pen = _reg_penalty(
+                    tr_n + info["size"], te_n - info["size"], tr_g + 1, te_g - 1,
+                    tr_lbl + info["labeled"], te_lbl - info["labeled"], tr_sum + info["sum"], te_sum - info["sum"], final=True
+                )
+                if new_pen + 1e-12 < cur_pen:
+                    group_split_reg[g] = "Train"
+                    tr_n += info["size"]
+                    te_n -= info["size"]
+                    tr_g += 1
+                    te_g -= 1
+                    tr_lbl += info["labeled"]
+                    te_lbl -= info["labeled"]
+                    tr_sum += info["sum"]
+                    te_sum -= info["sum"]
+                    cur_pen = new_pen
+                    improved = True
+        if not improved:
+            break
+
+    assignments = [""] * n
+    for g, idxs in scaffold_to_indices.items():
+        side = group_split_reg[g]
+        for i in idxs:
+            assignments[i] = side
+    return {
+        "applied": True,
+        "assignments": assignments,
+        "strategy": "regression_balanced_group_shuffle",
+        "status": "applied",
+        "note": None,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Cluster parameter recommendations
 # ---------------------------------------------------------------------------
@@ -524,6 +996,17 @@ def recommend_cluster_params(n_molecules: int) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+CLEAN_PREVIEW_LIMIT = 200
+RDKIT_INVALID_REASONS = frozenset({"empty_smiles", "invalid_smiles"})
+
+
+@lru_cache(maxsize=1)
+def _get_rdkit_chem():
+    from rdkit import Chem
+
+    return Chem
+
+
 @lru_cache(maxsize=1)
 def _get_eligibility_deps():
     from rdkit import Chem
@@ -531,6 +1014,18 @@ def _get_eligibility_deps():
     from zao.preprocess.standardize import standardize_smiles
 
     return Chem, AllChem, Descriptors, standardize_smiles
+
+
+def inspect_smiles_rdkit_only(smi: str) -> tuple[bool, str, str | None]:
+    """Return ``(valid, reason_code, canonical_smiles)`` using only RDKit SMILES parsing."""
+    if not smi:
+        return False, "empty_smiles", None
+
+    Chem = _get_rdkit_chem()
+    raw_mol = Chem.MolFromSmiles(smi)
+    if raw_mol is None:
+        return False, "invalid_smiles", None
+    return True, "ok", Chem.MolToSmiles(raw_mol, canonical=True)
 
 
 def inspect_smiles_eligibility(smi: str) -> tuple[bool, str, str | None]:
@@ -585,6 +1080,7 @@ def audit_dataset(
     names: Sequence[str | None] | None = None,
     targets: Sequence[Any] | None = None,
     *,
+    mode: str = "zao",
     max_rows: int | None = None,
     max_seconds: float | None = None,
     include_groups: bool = False,
@@ -603,16 +1099,22 @@ def audit_dataset(
         Optional display names aligned with ``smiles``.
     targets:
         Optional target values aligned with ``smiles`` for duplicate label conflict detection.
+    mode:
+        Inspection mode: ``"zao"`` (default, full ZAO encoder eligibility) or
+        ``"rdkit_only"`` (checks only RDKit parse validity and skips ZAO MW, atom-count,
+        MMFF94, and standardization checks).
     max_rows:
         Optional cap on evaluated rows (for responsive API feedback on huge CSVs).
         Pass ``None`` to audit every row (used by ``examples/preflight_check.py``).
     max_seconds:
         Optional wall-clock budget in seconds for the per-row inspection loop.
     include_groups:
-        When ``True``, return ``dedup_indices``, ``ineligible_indices``, ``dedup_parents``,
-        ``gen_groups``, and ``mur_groups`` for CLI clean export.
+        When ``True``, return ``dedup_indices``, ``ineligible_indices``,
+        ``rdkit_invalid_indices``, ``dedup_parents``, ``gen_groups``, and ``mur_groups``
+        for CLI clean export.
     include_indices:
-        When ``True``, return ``dedup_indices`` and ``ineligible_indices`` without
+        When ``True``, return ``dedup_indices``, ``ineligible_indices``,
+        ``rdkit_invalid_indices``, ``removal_preview``, and ``duplicate_preview`` without
         serializing SMILES group arrays (unless ``include_groups`` is also ``True``).
     scaffolds:
         Scaffold types to compute (subset of ``("generic", "murcko")``). Pass ``()``
@@ -624,16 +1126,25 @@ def audit_dataset(
     total = len(smiles)
     if total == 0:
         raise ValueError("No records provided for preflight audit.")
+    if mode not in ("zao", "rdkit_only"):
+        raise ValueError(f"Unsupported preflight mode: {mode!r}")
 
-    row_inspector = inspect_fn or inspect_smiles_eligibility
+    if inspect_fn is not None:
+        row_inspector = inspect_fn
+    elif mode == "rdkit_only":
+        row_inspector = inspect_smiles_rdkit_only
+    else:
+        row_inspector = inspect_smiles_eligibility
     scaf_runner = scaffold_fn or _default_scaffold_groups
 
     indices = _select_sample_indices(total, max_rows)
     sampled = len(indices) < total
 
     reasons: Counter[str] = Counter()
-    eligible_entries: list[tuple[int, str]] = []
+    eligible_entries: list[tuple[int, str, str, str]] = []
     ineligible_indices: list[int] = []
+    rdkit_invalid_indices: list[int] = []
+    removal_preview: list[dict[str, Any]] = []
     parent_groups: dict[str, list[tuple[int, str, str | None]]] = defaultdict(list)
 
     evaluated = 0
@@ -648,13 +1159,28 @@ def audit_dataset(
         tgt = str(raw_tgt).strip() if raw_tgt is not None else None
 
         ok, reason, std = row_inspector(smi)
+        if mode == "rdkit_only" and reason not in RDKIT_INVALID_REASONS:
+            ok = True
+            reason = "ok"
+            std = std or smi
         reasons[reason] += 1
         evaluated += 1
         if ok and std is not None:
             parent_groups[std].append((idx, nm, tgt))
-            eligible_entries.append((idx, std))
+            eligible_entries.append((idx, nm, smi, std))
         else:
             ineligible_indices.append(idx)
+            if reason in RDKIT_INVALID_REASONS:
+                rdkit_invalid_indices.append(idx)
+            if include_indices and len(removal_preview) < CLEAN_PREVIEW_LIMIT:
+                removal_preview.append(
+                    {
+                        "index": idx,
+                        "name": nm,
+                        "smiles": smi,
+                        "reason": reason,
+                    }
+                )
 
     valid_rdkit = evaluated - reasons["empty_smiles"] - reasons["invalid_smiles"]
     n_eligible = reasons["ok"]
@@ -673,12 +1199,23 @@ def audit_dataset(
     collisions = {p: items for p, items in parent_groups.items() if len(items) > 1}
     dedup_indices: list[int] = []
     dedup_parents: list[str] = []
-    seen_parents: set[str] = set()
-    for orig_idx, std in eligible_entries:
+    duplicate_preview: list[dict[str, Any]] = []
+    seen_parents: dict[str, str] = {}
+    for orig_idx, nm, smi, std in eligible_entries:
         if std not in seen_parents:
-            seen_parents.add(std)
+            seen_parents[std] = nm
             dedup_indices.append(orig_idx)
             dedup_parents.append(std)
+        elif include_indices and len(duplicate_preview) < CLEAN_PREVIEW_LIMIT:
+            duplicate_preview.append(
+                {
+                    "index": orig_idx,
+                    "name": nm,
+                    "smiles": smi,
+                    "parent_smiles": std,
+                    "kept_name": seen_parents[std],
+                }
+            )
 
     conflict_count = 0
     collision_examples: list[str] = []
@@ -739,6 +1276,10 @@ def audit_dataset(
     if include_indices or include_groups:
         result["dedup_indices"] = dedup_indices
         result["ineligible_indices"] = ineligible_indices
+        result["rdkit_invalid_indices"] = rdkit_invalid_indices
+    if include_indices:
+        result["removal_preview"] = removal_preview
+        result["duplicate_preview"] = duplicate_preview
     if include_groups:
         result["dedup_parents"] = dedup_parents
         result["gen_groups"] = gen_groups

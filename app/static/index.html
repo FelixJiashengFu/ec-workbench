@@ -596,6 +596,7 @@
 
               <div id="train-results" class="hidden" style="margin-top: 14px;">
                 <div class="metrics-strip compact" id="train-metrics-strip"></div>
+                <div id="train-diagnostics-wrap" class="hidden"></div>
                 <div class="bridge-bar" id="train-bridge-bar" style="margin-top: 12px;">
                   <div class="bridge-bar-left">
                     <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong data-i18n="train.bridge_title">模型已就绪</strong></span>
@@ -607,8 +608,9 @@
                 </div>
                 <div id="train-blocks-wrap" class="blocks-wrap"></div>
                 <div class="card-header-row" style="margin-top: 8px;">
-                  <span class="muted-text" id="parity-hover-info" aria-live="polite" aria-atomic="true" data-i18n="train.parity_hover">悬停或聚焦散点查看实测与预测值</span>
+                  <span class="muted-text" id="parity-hover-info" aria-live="polite" aria-atomic="true" data-i18n="train.parity_hover">悬停或聚焦散点查看实测与预测值，点击或按 Enter 可复制 SMILES</span>
                 </div>
+                <div id="parity-point-actions" class="parity-point-actions hidden"></div>
                 <div id="parity-svg-wrap" class="viz-wrap"></div>
               </div>
             </div>
@@ -716,6 +718,7 @@
 
               <div id="pred-results" class="hidden" style="margin-top: 12px;">
                 <div id="pred-holdout-metrics" class="metrics-strip hidden" style="margin-bottom: 12px;"></div>
+                <div id="pred-holdout-clf-summary" class="hidden" style="margin-bottom: 12px;"></div>
                 <div class="result-filter-bar" id="pred-filter-bar">
                   <div class="toolbar-group">
                     <label for="pred-sort-select" class="inline-label" data-i18n="predict.sort_label">排序</label>
@@ -723,8 +726,18 @@
                       <option value="raw" data-i18n="predict.sort_raw">输入顺序</option>
                       <option value="pred_desc" data-i18n="predict.sort_desc">预测值：从高到低</option>
                       <option value="pred_asc" data-i18n="predict.sort_asc">预测值：从低到高</option>
+                      <option value="resid_abs_desc" data-holdout-only="true" data-i18n="predict.sort_resid_desc" hidden disabled>残差绝对值：从大到小</option>
+                      <option value="resid_abs_asc" data-holdout-only="true" data-i18n="predict.sort_resid_asc" hidden disabled>残差绝对值：从小到大</option>
                     </select>
                     <label class="check-item"><input type="checkbox" id="pred-filter-exclude-nan" /> <span data-i18n="predict.exclude_nan">隐藏 NaN</span></label>
+                  </div>
+                  <div class="toolbar-group hidden" id="pred-holdout-filter-group">
+                    <label for="pred-filter-error" class="inline-label" data-i18n="predict.filter_error_label">误差筛选</label>
+                    <select id="pred-filter-error" class="input-select input-sm">
+                      <option value="all" data-i18n="predict.filter_error_all">全部样本</option>
+                      <option value="errors_only" data-i18n="predict.filter_error_only">仅误分类 / 高残差</option>
+                    </select>
+                    <input id="pred-filter-resid-min" type="number" min="0" step="any" class="input-text input-xs hidden" placeholder="|r| ≥" aria-label="最小绝对残差阈值" data-i18n-aria-label="predict.filter_resid_min_aria" />
                   </div>
                   <div class="toolbar-group">
                     <label for="pred-filter-applicability" class="inline-label" data-i18n="predict.filter_applicability">适用域</label>
@@ -826,6 +839,10 @@
                   <label for="scaf-seed" data-i18n="scaffold.seed_label">随机种子</label>
                   <input id="scaf-seed" type="number" min="0" max="2147483647" step="1" value="42" class="input-text input-xs" />
                 </span>
+                <label class="check-item" id="scaf-stratify-wrap">
+                  <input type="checkbox" id="scaf-stratify" />
+                  <span data-i18n="scaffold.stratify_label">目标分层划分</span>
+                </label>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-run-scaffold"><span data-i18n="scaffold.run_btn">执行划分</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>
               </div>
             </div>
@@ -882,6 +899,10 @@
                 <span id="scaffold-diag-badge" class="badge badge-info"></span>
               </div>
               <div id="scaffold-warnings-banner" class="scaffold-warnings-banner hidden" role="status" aria-live="polite"></div>
+              <div id="scaffold-diag-recovery" class="scaffold-diag-recovery hidden">
+                <p id="scaffold-stratify-note" class="scaffold-stratify-note hidden" role="status" aria-live="polite"></p>
+                <button type="button" class="btn btn-primary btn-sm hidden" id="btn-scaffold-stratify-recover" data-i18n="scaffold.stratify_recover_btn">一键目标分层重划</button>
+              </div>
               <div class="table-wrap" tabindex="0">
                 <table class="data-table compact" id="scaffold-split-stats-table">
                   <caption class="sr-only" data-i18n="scaffold.diag_caption">各数据集划分的目标分布统计与告警摘要</caption>
@@ -1557,51 +1578,6 @@
               <div class="hit-grid" id="cluster-pick-grid"></div>
             </div>
           </div>
-
-          <div id="cluster-member-drawer" class="compare-drawer-backdrop cluster-member-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-member-drawer-title" tabindex="-1">
-            <div class="compare-drawer-panel cluster-member-drawer-panel">
-              <div class="compare-drawer-header">
-                <h3 id="cluster-member-drawer-title"></h3>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-close" data-i18n="cluster.drawer_close">关闭</button>
-              </div>
-              <div class="cluster-member-drawer-controls">
-                <input type="search" id="cluster-member-search" class="input-text" placeholder="按名称、SMILES 或编号筛选…" data-i18n-placeholder="cluster.drawer_search_placeholder" aria-label="筛选簇内分子" data-i18n-aria-label="cluster.drawer_search_aria" />
-                <label class="compare-diff-toggle">
-                  <input type="checkbox" id="cluster-member-svg-toggle" checked />
-                  <span data-i18n="cluster.drawer_show_svg">显示 2D 结构</span>
-                </label>
-              </div>
-              <div class="bridge-bar bridge-bar-accent cluster-member-bridge-bar" id="cluster-member-bridge-bar">
-                <div class="bridge-bar-left">
-                  <div class="bridge-bar-head">
-                    <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong id="cluster-member-sel-meta"></strong></span>
-                    <span class="bridge-sel-actions">
-                      <button type="button" class="bridge-link-btn" id="btn-cluster-member-select-all" data-i18n="handoff.select_all">全选</button>
-                      <span class="bridge-sep" aria-hidden="true">|</span>
-                      <button type="button" class="bridge-link-btn muted" id="btn-cluster-member-clear" data-i18n="handoff.clear_sel">清空</button>
-                    </span>
-                  </div>
-                </div>
-                <div class="toolbar-group">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-member-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
-                </div>
-              </div>
-              <div id="cluster-member-drawer-body" class="cluster-member-drawer-body" tabindex="0"></div>
-              <div class="cluster-member-drawer-footer">
-                <span class="muted-text" id="cluster-member-page-info"></span>
-                <div class="control-row">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-prev" data-i18n="history.prev_page">上一页</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-next" data-i18n="history.next_page">下一页</button>
-                </div>
-              </div>
-            </div>
-          </div>
         </section>
 
         <!-- TAB: Queue & run history -->
@@ -1686,7 +1662,7 @@
         </section>
 
         <section id="panel-wavelens" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-wavelens" tabindex="-1">
-          <iframe id="wavelens-frame" title="ZAO WaveLens · 波函数分析" allow="fullscreen"></iframe>
+          <iframe id="wavelens-frame" title="ZAO WaveLens · 波函数分析" data-i18n-title="wavelens.frame_title" allow="fullscreen"></iframe>
         </section>
         <!-- TAB 5: Theory & Formulas (offline MathML, rendered by theory.js) -->
         <section id="panel-theory" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-theory" tabindex="-1">
@@ -1817,6 +1793,51 @@
     </div>
   </dialog>
 
+  <dialog id="cluster-member-drawer" class="compare-drawer-dialog cluster-member-drawer-dialog" aria-labelledby="cluster-member-drawer-title">
+    <div class="compare-drawer-panel cluster-member-drawer-panel">
+      <div class="compare-drawer-header">
+        <h3 id="cluster-member-drawer-title"></h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-close" data-i18n="cluster.drawer_close">关闭</button>
+      </div>
+      <div class="cluster-member-drawer-controls">
+        <input type="search" id="cluster-member-search" class="input-text" placeholder="按名称、SMILES 或编号筛选…" data-i18n-placeholder="cluster.drawer_search_placeholder" aria-label="筛选簇内分子" data-i18n-aria-label="cluster.drawer_search_aria" />
+        <label class="compare-diff-toggle">
+          <input type="checkbox" id="cluster-member-svg-toggle" checked />
+          <span data-i18n="cluster.drawer_show_svg">显示 2D 结构</span>
+        </label>
+      </div>
+      <div class="bridge-bar bridge-bar-accent cluster-member-bridge-bar" id="cluster-member-bridge-bar">
+        <div class="bridge-bar-left">
+          <div class="bridge-bar-head">
+            <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong id="cluster-member-sel-meta"></strong></span>
+            <span class="bridge-sel-actions">
+              <button type="button" class="bridge-link-btn" id="btn-cluster-member-select-all" data-i18n="handoff.select_all">全选</button>
+              <span class="bridge-sep" aria-hidden="true">|</span>
+              <button type="button" class="bridge-link-btn muted" id="btn-cluster-member-clear" data-i18n="handoff.clear_sel">清空</button>
+            </span>
+          </div>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-member-to-predict" data-i18n="handoff.send_predict">送入性质预测</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-encode" data-i18n="handoff.send_encode">送入分子编码</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
+        </div>
+      </div>
+      <div id="cluster-member-drawer-body" class="cluster-member-drawer-body" tabindex="0"></div>
+      <div class="cluster-member-drawer-footer">
+        <span class="muted-text" id="cluster-member-page-info"></span>
+        <div class="control-row">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-prev" data-i18n="history.prev_page">上一页</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-member-next" data-i18n="history.next_page">下一页</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="studio-shell" aria-label="分子工作室" data-i18n-aria-label="studio.open">
     <iframe id="studio-frame" title="ZAO 分子工作室" data-i18n-title="studio.frame_title"></iframe>
   </dialog>
@@ -1862,6 +1883,62 @@
         <strong data-i18n="studio.parked_opt_replace">放弃旧会话，载入当前面板分子</strong>
         <span id="studio-parked-opt-replace-desc"></span>
       </button>
+    </div>
+  </dialog>
+  <dialog id="clean-preview-dialog" class="clean-preview-dialog" aria-labelledby="clean-preview-title" aria-describedby="clean-preview-summary">
+    <div class="clean-preview-inner">
+      <div class="clean-preview-header">
+        <div>
+          <div class="eyebrow" id="clean-preview-eyebrow" data-i18n="clean.preview_eyebrow">清洗预览</div>
+          <h2 id="clean-preview-title" data-i18n="clean.preview_title">确认数据清洗</h2>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="clean-preview-close" data-i18n="common.cancel">取消</button>
+      </div>
+      <p id="clean-preview-summary" class="clean-preview-summary"></p>
+      <p id="clean-preview-scope-note" class="clean-preview-scope-note hidden"></p>
+      <div id="clean-preview-badges" class="clean-preview-badges" aria-label="Reason breakdown"></div>
+      <div id="clean-preview-body" class="clean-preview-body">
+        <section id="clean-preview-removal-section" class="clean-preview-section hidden">
+          <h3 id="clean-preview-removal-heading" class="clean-preview-section-title"></h3>
+          <div class="clean-preview-scroll" tabindex="0">
+            <table id="clean-preview-removal-table" class="clean-preview-table">
+              <caption class="sr-only" data-i18n="clean.preview_removal_caption">待移除的不合格分子列表</caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-i18n="clean.preview_col_row">行号</th>
+                  <th scope="col" data-i18n="clean.preview_col_name">名称</th>
+                  <th scope="col" data-i18n="clean.preview_col_smiles">SMILES</th>
+                  <th scope="col" data-i18n="clean.preview_col_reason">原因</th>
+                </tr>
+              </thead>
+              <tbody id="clean-preview-removal-tbody"></tbody>
+            </table>
+          </div>
+          <p id="clean-preview-removal-truncated" class="clean-preview-truncated hidden"></p>
+        </section>
+        <section id="clean-preview-duplicate-section" class="clean-preview-section hidden">
+          <h3 id="clean-preview-duplicate-heading" class="clean-preview-section-title"></h3>
+          <div class="clean-preview-scroll" tabindex="0">
+            <table id="clean-preview-duplicate-table" class="clean-preview-table">
+              <caption class="sr-only" data-i18n="clean.preview_dup_caption">待移除的重复盐型分子列表</caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-i18n="clean.preview_col_row">行号</th>
+                  <th scope="col" data-i18n="clean.preview_col_name">名称</th>
+                  <th scope="col" data-i18n="clean.preview_col_smiles">SMILES</th>
+                  <th scope="col" data-i18n="clean.preview_col_parent">保留母核 / 对应行</th>
+                </tr>
+              </thead>
+              <tbody id="clean-preview-duplicate-tbody"></tbody>
+            </table>
+          </div>
+          <p id="clean-preview-duplicate-truncated" class="clean-preview-truncated hidden"></p>
+        </section>
+      </div>
+      <div class="clean-preview-footer">
+        <button type="button" class="btn btn-secondary" id="clean-preview-cancel" data-i18n="common.cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="clean-preview-confirm" data-i18n="clean.preview_confirm">确认移除</button>
+      </div>
     </div>
   </dialog>
   <dialog id="decimer-dialog" aria-labelledby="decimer-title">
@@ -1912,7 +1989,7 @@
           </div>
           <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
         </div>
-        <p id="decimer-filter-empty" class="muted-text decimer-filter-empty hidden" data-i18n="decimer.flagged_empty">当前没有需要人工复核的标记项。</p>
+        <p id="decimer-filter-empty" class="muted-text decimer-filter-empty hidden" role="status" aria-live="polite" aria-atomic="true" data-i18n="decimer.flagged_empty">当前没有需要人工复核的标记项。</p>
         <div id="decimer-results"></div>
         <button type="button" id="decimer-retry" class="btn btn-secondary hidden" data-i18n="decimer.retry">重试本机检查</button>
       </div>
