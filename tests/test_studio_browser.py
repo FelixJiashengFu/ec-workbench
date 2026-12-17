@@ -803,6 +803,8 @@ class StudioBrowserTests(unittest.TestCase):
                 "Copy WaveLens",
                 "Copy InChIKey",
                 "Copy InChI",
+                "Filter scaffold",
+                "Match SMARTS",
                 "Copy Murcko scaffold",
                 "Copy Source",
             ],
@@ -815,6 +817,8 @@ class StudioBrowserTests(unittest.TestCase):
                 "复制 WaveLens",
                 "复制 InChIKey",
                 "复制 InChI",
+                "筛选骨架",
+                "SMARTS 匹配",
                 "复制 Murcko 骨架",
                 "复制 数据来源",
             ],
@@ -823,7 +827,7 @@ class StudioBrowserTests(unittest.TestCase):
 
     def test_studio_aria_labels_and_frame_title_match_active_language(self):
         en_labels = {
-            "find": "Name / SMILES / InChIKey",
+            "find": "Name / SMILES / InChIKey / Scaffold",
             "all": "Select visible",
             "format": "Export format",
             "target": "Append to",
@@ -832,7 +836,7 @@ class StudioBrowserTests(unittest.TestCase):
             "library-molecules": "Reference molecule",
         }
         zh_labels = {
-            "find": "名称 / SMILES / InChIKey",
+            "find": "名称 / SMILES / InChIKey / 骨架",
             "all": "选择全部可见分子",
             "format": "导出格式",
             "target": "追加目标",
@@ -1105,3 +1109,211 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows.filter(has_text="TieB").locator("td").nth(4)).to_have_text("1")
         expect(self.rows.filter(has_text="TieC").locator("td").nth(4)).to_have_text("0")
         expect(self.rows.filter(has_text="TieD").locator("td").nth(4)).to_have_text("0")
+
+    def test_dynamic_qm_columns_sort_and_clear_qm_reset(self):
+        # QM columns and Has QM preset are hidden until studio-properties writeback arrives.
+        expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol")).to_have_count(3)
+        expect(self.studio.locator("th.qcol").first).to_be_hidden()
+        expect(self.studio.locator("#preset-has-qm")).to_be_hidden()
+
+        # Deliver studio-properties writeback for 3 molecules via parent -> iframe postMessage.
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_gap: 5.42, qm_homo: -6.78, qm_lumo: -1.36, qm_source: "PBE0 / 6-31g*" },
+                    { smiles: "CCN", qm_gap: 4.10, qm_homo: -5.65, qm_lumo: -1.55, qm_source: "PBE0 / 6-31g*" },
+                    { smiles: "c1ccccc1", qm_gap: 6.25, qm_homo: -7.12, qm_lumo: -0.87, qm_source: "PBE0 / 6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol").first).to_be_visible()
+        expect(self.studio.locator("#preset-has-qm")).to_be_visible()
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(0)).to_have_text("6.25")
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(1)).to_have_text("-7.12")
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(2)).to_have_text("-0.87")
+
+        # Sort by qm_gap descending then ascending.
+        gap_btn = self.studio.locator('th.qcol button[data-sort="qm_gap"]')
+        gap_btn.click()
+        expect(gap_btn).to_have_attribute("aria-pressed", "true")
+        expect(self.rows.nth(0)).to_contain_text("Ring")
+        gap_btn.click()
+        expect(self.rows.nth(0)).to_contain_text("Near")
+
+        # Has QM preset filters out rows without QM data (Broken).
+        self.studio.locator("#preset-has-qm").click()
+        expect(self.studio.locator("#preset-has-qm")).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(4)
+
+        # Clicking #clear-qm hides QM columns, clears Has QM, and resets QM sort to index order.
+        self.studio.locator("#clear-qm").click()
+        expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol").first).to_be_hidden()
+        expect(gap_btn).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.nth(0)).to_contain_text("Seed")
+
+    def test_scaffold_search_pivots_presets_and_wavelens_eligibility_hints(self):
+        # Load a richer batch exercising scaffolds, drug-like filters, and all WaveLens client-side rules.
+        self.analyze_hook = lambda req: {
+            "rows": [
+                {
+                    "index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "valid": True,
+                    "canonical": "CC(=O)Oc1ccccc1C(=O)O", "formula": "C9H8O4", "inchi": "InChI=1",
+                    "inchikey": "KEY0", "charge": 0, "mw": 180.16, "exact_mass": 180.04, "logp": 1.19,
+                    "tpsa": 63.6, "hbd": 1, "hba": 3, "rotors": 2, "fsp3": 0.11, "heavy_atoms": 13,
+                    "scaffold": "c1ccccc1", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.55, "similarity": None, "bits": [1, 2], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 1, "name": "Ibuprofen", "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "valid": True,
+                    "canonical": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "formula": "C13H18O2", "inchi": "InChI=2",
+                    "inchikey": "KEY1", "charge": 0, "mw": 206.28, "exact_mass": 206.13, "logp": 3.97,
+                    "tpsa": 37.3, "hbd": 1, "hba": 1, "rotors": 4, "fsp3": 0.46, "heavy_atoms": 15,
+                    "scaffold": "c1ccccc1", "unspecified_stereo": 1, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.82, "similarity": None, "bits": [1, 3], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 2, "name": "Bromide", "smiles": "Brc1ccncc1", "valid": True,
+                    "canonical": "Brc1ccncc1", "formula": "C5H4BrN", "inchi": "InChI=3",
+                    "inchikey": "KEY2", "charge": 0, "mw": 157.99, "exact_mass": 156.95, "logp": 1.5,
+                    "tpsa": 12.9, "hbd": 0, "hba": 1, "rotors": 0, "fsp3": 0.0, "heavy_atoms": 7,
+                    "scaffold": "c1ccncc1", "unspecified_stereo": 0, "alerts": ["pains_a"], "lipinski_violations": 0,
+                    "qed": 0.62, "similarity": None, "bits": [4, 5], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 3, "name": "BigAlkane", "smiles": "C" * 16, "valid": True,
+                    "canonical": "C" * 16, "formula": "C16H34", "inchi": "InChI=4",
+                    "inchikey": "KEY3", "charge": 0, "mw": 226.44, "exact_mass": 226.26, "logp": 6.5,
+                    "tpsa": 0.0, "hbd": 0, "hba": 0, "rotors": 13, "fsp3": 1.0, "heavy_atoms": 16,
+                    "scaffold": "", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 1,
+                    "qed": 0.35, "similarity": None, "bits": [6, 7], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 4, "name": "SaltIon", "smiles": "[Na+].[Cl-]", "valid": True,
+                    "canonical": "[Cl-].[Na+]", "formula": "ClNa", "inchi": "InChI=5",
+                    "inchikey": "KEY4", "charge": 0, "mw": 58.44, "exact_mass": 57.95, "logp": -1.0,
+                    "tpsa": 0.0, "hbd": 0, "hba": 0, "rotors": 0, "fsp3": 0.0, "heavy_atoms": 2,
+                    "scaffold": "", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.30, "similarity": None, "bits": [8, 9], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+            ]
+        }
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Aspirin", smiles: "CC(=O)Oc1ccccc1C(=O)O" },
+                    { name: "Ibuprofen", smiles: "CC(C)Cc1ccc(C(C)C(=O)O)cc1" },
+                    { name: "Bromide", smiles: "Brc1ccncc1" },
+                    { name: "BigAlkane", smiles: "CCCCCCCCCCCCCCCC" },
+                    { name: "SaltIon", smiles: "[Na+].[Cl-]" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(5)
+
+        # Notes column surfaces QM? tag for ineligible rows (Ibuprofen stereo, Bromide Br, BigAlkane 50 atoms, SaltIon salt).
+        expect(self.rows.filter(has_text="Aspirin").locator("td").last).to_have_text("")
+        expect(self.rows.filter(has_text="Ibuprofen").locator("td").last).to_contain_text("QM?")
+        expect(self.rows.filter(has_text="Bromide").locator("td").last).to_contain_text("QM?")
+        expect(self.rows.filter(has_text="BigAlkane").locator("td").last).to_contain_text("QM?")
+        expect(self.rows.filter(has_text="SaltIon").locator("td").last).to_contain_text("QM?")
+
+        # Selecting ineligible rows shows warning in #quantum-hint and #quantum-batch tooltip without disabling it.
+        self.rows.filter(has_text="Aspirin").locator("input[type=checkbox]").check()
+        expect(self.studio.locator("#quantum-hint")).to_be_hidden()
+        self.rows.filter(has_text="Ibuprofen").locator("input[type=checkbox]").check()
+        expect(self.studio.locator("#quantum-hint")).to_be_visible()
+        expect(self.studio.locator("#quantum-hint")).to_contain_text("1 row may fail WaveLens preflight")
+        expect(self.studio.locator("#quantum-batch")).to_be_enabled()
+        expect(self.studio.locator("#quantum-batch")).to_have_attribute("title", re.compile(r"1 row may fail WaveLens preflight"))
+
+        # Search by Murcko scaffold in #find.
+        self.studio.locator("#find").fill("c1ccncc1")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("Bromide")
+        self.studio.locator("#find").clear()
+        expect(self.rows).to_have_count(5)
+
+        # Filter scaffold and Match SMARTS pivot buttons on the active molecule's Murcko scaffold row.
+        self.rows.filter(has_text="Aspirin").click()
+        filter_scaffold = self.studio.locator("#strings").get_by_role("button", name="Filter scaffold", exact=True)
+        match_smarts = self.studio.locator("#strings").get_by_role("button", name="Match SMARTS", exact=True)
+        filter_scaffold.click()
+        expect(self.rows).to_have_count(2)
+        expect(self.studio.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+
+        # Clicking #clear resets scaffold filter and presets.
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#caption")).not_to_contain_text("Scaffold ")
+
+        # Match SMARTS calls /api/studio/match with the active row's Murcko scaffold.
+        self.matches.clear()
+        match_smarts.click()
+        expect(self.studio.locator("#smarts")).to_have_value("c1ccccc1")
+        self.assertEqual(len(self.matches), 1)
+        self.assertEqual(self.matches[0]["smarts"], "c1ccccc1")
+        self.studio.locator("#clear").click()
+
+        # Drug-like preset sets Unique, 0 Ro5, No PAINS, QED >= 0.5 -> Aspirin + Ibuprofen.
+        self.studio.locator("#preset-druglike").click()
+        expect(self.studio.locator("#preset-druglike")).to_have_attribute("aria-pressed", "true")
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(self.studio.locator("#passes")).to_be_checked()
+        expect(self.studio.locator("#clean")).to_be_checked()
+        expect(self.studio.locator("#qed")).to_have_value("0.5")
+        expect(self.rows).to_have_count(2)
+
+        # Combining with WaveLens-ready narrows to Aspirin only.
+        self.studio.locator("#preset-wavelens").click()
+        expect(self.studio.locator("#preset-wavelens")).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("Aspirin")
+
+        # Reset clears all presets.
+        self.studio.locator("#clear").click()
+        expect(self.studio.locator("#preset-druglike")).to_have_attribute("aria-pressed", "false")
+        expect(self.studio.locator("#preset-wavelens")).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(5)
+
+    def test_qm_table_preserves_horizontal_scroll_and_sticky_header_at_800px(self):
+        self.page.set_viewport_size({"width": 800, "height": 900})
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_gap: 5.42, qm_homo: -6.78, qm_lumo: -1.36, qm_source: "PBE0 / 6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        metrics = self.studio.locator(".grid-scroll").evaluate("""el => {
+            const th = el.querySelector("th");
+            const style = getComputedStyle(th);
+            return {
+                overflowX: getComputedStyle(el).overflowX,
+                clientWidth: el.clientWidth,
+                scrollWidth: el.scrollWidth,
+                thPosition: style.position,
+                thTop: style.top,
+            };
+        }""")
+        self.assertEqual(metrics["overflowX"], "auto")
+        self.assertEqual(metrics["thPosition"], "sticky")
+        self.assertEqual(metrics["thTop"], "0px")
+        self.assertGreaterEqual(metrics["scrollWidth"], metrics["clientWidth"])
+

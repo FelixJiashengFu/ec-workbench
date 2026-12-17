@@ -6,15 +6,51 @@
   const num = (n, digits = 2) => Number.isFinite(n) ? n.toFixed(digits) : "—";
   const embedded = parent !== window;
   const state = {
-    items: [], rows: [], visible: [], picked: new Set(), active: 0, ref: null, smarts: "",
+    items: [], rows: [], visible: [], picked: new Set(), active: 0, ref: null, smarts: "", scaffold: "",
+    wavelensReady: false, hasQmOnly: false,
     library: "", libraryLimit: 30, demo: false, subset: null, sort: "index", direction: 1, busy: false,
   };
   const axes = {mw:"MW",logp:"cLogP",qed:"QED",tpsa:"TPSA",fsp3:"Fsp³",rotors:t("可旋转键","Rotors"),
     heavy_atoms:t("重原子","Heavy atoms"),similarity:"Tanimoto",cosine:"ZAO cos"};
   const quantumAxes = {qm_gap:"Δε / eV",qm_homo:"HOMO / eV",qm_lumo:"LUMO / eV"};
   const quantumFields = [...Object.keys(quantumAxes), "qm_source"];
+  const WAVELENS_ELEMENTS = new Set(["H","He","Li","Be","B","C","N","O","F","Ne","Na","Mg","Al","Si","P","S","Cl","Ar"]);
+  const WAVELENS_MAX_ATOMS = 48;
+  function parseFormula(formula) {
+    if (typeof formula !== "string" || !formula.trim()) return null;
+    const cleaned = formula.trim().replace(/(?:\d+[+-]|[+-]\d*)$/, "");
+    if (!cleaned || !/^(?:[A-Z][a-z]?\d*)+$/.test(cleaned)) return null;
+    const elements = [];
+    let totalAtoms = 0;
+    for (const [, el, countStr] of cleaned.matchAll(/([A-Z][a-z]?)(\d*)/g)) {
+      elements.push(el);
+      totalAtoms += countStr ? Number(countStr) : 1;
+    }
+    return { elements, totalAtoms };
+  }
+  function wavelensIssues(r) {
+    if (!r?.valid) return ["invalid"];
+    const issues = [];
+    if (typeof r.canonical === "string" && r.canonical.includes(".")) issues.push("disconnected");
+    if (r.unspecified_stereo > 0) issues.push("unspecified_stereo");
+    if (Number.isFinite(r.charge) && r.charge !== 0) issues.push("non_neutral");
+    const parsed = parseFormula(r.formula);
+    if (parsed) {
+      if (parsed.elements.some(el => !WAVELENS_ELEMENTS.has(el))) issues.push("unsupported_element");
+      if (parsed.totalAtoms > WAVELENS_MAX_ATOMS) issues.push("atom_limit");
+    }
+    return issues;
+  }
   function syncQuantumAxes() {
     const available = state.rows.some(row=>Number.isFinite(row.qm_gap));
+    $("studio").classList.toggle("has-qm", available);
+    if (!available) {
+      if (Object.hasOwn(quantumAxes, state.sort)) {
+        state.sort = "index";
+        state.direction = 1;
+      }
+      state.hasQmOnly = false;
+    }
     for (const [key,label] of Object.entries(quantumAxes)) {
       if (available) axes[key]=label;
       else delete axes[key];
@@ -218,13 +254,25 @@
       render();
     }, 120);
   }
+  function isDrugLikeActive() {
+    return $("unique").checked && $("passes").checked && $("clean").checked && Number($("qed").value) >= 0.5;
+  }
+  function syncPresetChips() {
+    $("preset-druglike")?.setAttribute("aria-pressed", String(isDrugLikeActive()));
+    $("preset-wavelens")?.setAttribute("aria-pressed", String(state.wavelensReady));
+    $("preset-has-qm")?.setAttribute("aria-pressed", String(state.hasQmOnly));
+  }
   function resetFilters() {
     cancelFilterRender();
     ["unique","passes","clean","matches"].forEach(id => $(id).checked = false);
     $("find").value = "";
     $("qed").value = 0;
+    state.scaffold = "";
+    state.wavelensReady = false;
+    state.hasQmOnly = false;
     state.sort = "index";
     state.direction = 1;
+    syncPresetChips();
   }
   function normalizeMolecules(items, offset = 0) {
     return items.map((m,i) => {
@@ -333,13 +381,17 @@
     if (!r.valid) return [t("无效","Invalid")];
     return [r.duplicate_of != null ? t("重复","Duplicate") + " #" + (r.duplicate_of + 1) : "",
       r.alerts.length ? "PAINS" : "", r.unspecified_stereo ? t("手性待定","Stereo?") : "",
-      r.lipinski_violations ? "Ro5 ×" + r.lipinski_violations : ""].filter(Boolean);
+      r.lipinski_violations ? "Ro5 ×" + r.lipinski_violations : "",
+      wavelensIssues(r).length ? t("量化受限","QM?") : ""].filter(Boolean);
   }
   function visibleRows() {
     const text = $("find").value.trim().toLowerCase();
     const min = Math.max(0,Math.min(1,Number($("qed").value)));
     const rows = state.rows.filter(r => {
-      if (text && ![r.name,r.smiles,r.canonical,r.inchikey,r.formula,r.id].some(s => s?.toLowerCase().includes(text))) return false;
+      if (text && ![r.name,r.smiles,r.canonical,r.inchikey,r.formula,r.id,r.scaffold].some(s => s?.toLowerCase().includes(text))) return false;
+      if (state.scaffold && (!r.valid || r.scaffold !== state.scaffold)) return false;
+      if (state.wavelensReady && (!r.valid || wavelensIssues(r).length > 0)) return false;
+      if (state.hasQmOnly && !Number.isFinite(r.qm_gap)) return false;
       if ($("matches").checked && !r.match) return false;
       if ($("unique").checked && r.duplicate_of != null) return false;
       if ($("passes").checked && (!r.valid || r.lipinski_violations)) return false;
@@ -388,8 +440,10 @@
     }
   }
   function updateSelection(syncPlot = true) {
-    const count = selected().length;
+    const pickedRows = selected();
+    const count = pickedRows.length;
     const total = state.visible.filter(r => r.valid).length;
+    const ineligible = pickedRows.filter(r => wavelensIssues(r).length > 0).length;
     $("all").disabled = !total;
     $("all").checked = total > 0 && total === count;
     $("all").indeterminate = count > 0 && count < total;
@@ -401,7 +455,20 @@
     setDisabled($("send"), !count, footerOpts);
     setDisabled($("none"), !count, footerOpts);
     setDisabled($("quantum-batch"), !count || count>12, footerOpts);
-    $("quantum-batch").title = t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
+    const hintText = ineligible > 0
+      ? t(`⚠ ${ineligible} 条可能未通过 WaveLens 预检`, `⚠ ${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight`)
+      : "";
+    $("quantum-batch").title = ineligible > 0
+      ? t(
+          `勾选 1–12 个分子 · PySCF（${ineligible} 条可能未通过 WaveLens 预检）`,
+          `Select 1–12 molecules · PySCF (${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight)`
+        )
+      : t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
+    const hintEl = $("quantum-hint");
+    if (hintEl) {
+      hintEl.hidden = !(count > 0 && ineligible > 0);
+      hintEl.textContent = hintText;
+    }
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
     if (syncPlot) syncPlotState();
   }
@@ -422,6 +489,7 @@
   }
   function render() {
     cancelFilterRender();
+    syncPresetChips();
     state.visible = visibleRows();
     const showing = new Set(state.visible.map(r => r.index));
     for (const i of state.picked) if (!showing.has(i)) state.picked.delete(i);
@@ -430,6 +498,7 @@
       + "  ·  " + t("无效 ","Invalid ") + state.rows.filter(r => !r.valid).length
       + "  ·  " + t("重复 ","Duplicates ") + state.rows.filter(r => r.duplicate_of != null).length
       + (state.ref != null ? "  ·  " + t("参照 ","Reference ") + state.rows[state.ref].name : "")
+      + (state.scaffold ? "  ·  " + t("骨架 ","Scaffold ") + state.scaffold : "")
       + (state.smarts ? "  ·  SMARTS " + state.smarts : "");
     for (const btn of document.querySelectorAll("[data-sort]")) {
       const active = state.sort === btn.dataset.sort;
@@ -461,7 +530,13 @@
       for (const value of [num(r.cosine,3),num(r.gap,0)]) {
         const td = tr.insertCell(); td.className = "zcol"; td.textContent = value;
       }
-      for (const value of [num(r.mw,1),num(r.logp),num(r.tpsa,1),num(r.qed,3),tags(r).join(" · ")]) tr.insertCell().textContent = value;
+      for (const value of [num(r.mw,1),num(r.logp),num(r.tpsa,1),num(r.qed,3)]) tr.insertCell().textContent = value;
+      for (const key of ["qm_gap","qm_homo","qm_lumo"]) {
+        const td = tr.insertCell();
+        td.className = key === "qm_gap" ? "qcol qm-gap" : "qcol";
+        td.textContent = num(r[key], 2);
+      }
+      tr.insertCell().textContent = tags(r).join(" · ");
       fragment.append(tr);
     }
     $("rows").replaceChildren(fragment);
@@ -516,15 +591,21 @@
       container: $("reference").closest(".tools"),
     });
     if (!r) { abortDraw(); return; }
-    function identifier(label, value) {
+    function identifier(label, value, extraActions = []) {
       if (!value) return;
-      const group = node("div");
+      const group = node("div", null, extraActions.length ? "string-row-actions" : "");
       const copy = action(t("复制","Copy"),async () => {
         try { await navigator.clipboard.writeText(value); status(t("已复制 ","Copied ") + label); }
         catch { status(t("请选中文字手动复制。","Select the text to copy manually."),true); }
       });
       copy.setAttribute("aria-label", t("复制 ","Copy ") + label);
-      group.append(node("small",label),node("code",value),copy);
+      if (extraActions.length) {
+        const actions = node("span", null, "string-actions");
+        actions.append(...extraActions, copy);
+        group.append(node("small",label),node("code",value),actions);
+      } else {
+        group.append(node("small",label),node("code",value),copy);
+      }
       $("strings").append(group);
     }
     if (!r.valid) {
@@ -601,7 +682,17 @@
     }
     identifier("InChIKey",r.inchikey);
     identifier("InChI",r.inchi);
-    identifier(t("Murcko 骨架","Murcko scaffold"),r.scaffold);
+    if (r.scaffold) {
+      const filterScaffold = action(t("筛选骨架","Filter scaffold"), () => {
+        state.scaffold = state.scaffold === r.scaffold ? "" : r.scaffold;
+        render();
+      });
+      filterScaffold.setAttribute("aria-label", t("筛选骨架","Filter scaffold"));
+      filterScaffold.setAttribute("aria-pressed", String(state.scaffold === r.scaffold));
+      const matchScaffold = action(t("SMARTS 匹配","Match SMARTS"), () => rescan(r.scaffold));
+      matchScaffold.setAttribute("aria-label", t("SMARTS 匹配","Match SMARTS"));
+      identifier(t("Murcko 骨架","Murcko scaffold"), r.scaffold, [filterScaffold, matchScaffold]);
+    }
     if (r.source) identifier(t("数据来源","Source"), r.source + " · " + r.id);
   }
   function svgNode(tag, attrs) {
@@ -1191,6 +1282,22 @@
   };
   for (const id of ["unique","clean","passes","matches"]) $(id).oninput = render;
   for (const id of ["find","qed"]) $(id).oninput = scheduleFilterRender;
+  $("preset-druglike")?.addEventListener("click", () => {
+    const active = isDrugLikeActive();
+    $("unique").checked = !active;
+    $("passes").checked = !active;
+    $("clean").checked = !active;
+    $("qed").value = active ? 0 : 0.5;
+    render();
+  });
+  $("preset-wavelens")?.addEventListener("click", () => {
+    state.wavelensReady = !state.wavelensReady;
+    render();
+  });
+  $("preset-has-qm")?.addEventListener("click", () => {
+    state.hasQmOnly = !state.hasQmOnly;
+    render();
+  });
   function clearSmarts() {
     state.smarts = "";
     for (const r of state.rows) { r.match = null; r.matched_atoms = []; }
