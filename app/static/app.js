@@ -14227,6 +14227,11 @@
   let historyCompareReturnFocus = null;
   let historyCompareRestoreOnClose = true;
 
+  function recordHasReplay(rec) {
+    if (!rec || typeof rec !== "object") return false;
+    return Boolean(rec.has_replay) || Boolean(rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length);
+  }
+
   function historyItem(rec) {
     const [cls, label] = statusBadge(rec.status);
     const summary = Object.entries(rec.summary || {})
@@ -14238,7 +14243,7 @@
     const files = (rec.outputs || [])
       .map((o) => `<a class="btn btn-secondary btn-sm" href="/api/download/${encodeURIComponent(o.folder)}/${encodeURIComponent(o.name)}" download>${escapeHtml(o.name)}</a>`)
       .join("");
-    const hasReplay = Boolean(rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length);
+    const hasReplay = recordHasReplay(rec);
     const canViewResult = rec.status === "done";
     const viewResultBtn = canViewResult
       ? `<button type="button" class="btn btn-secondary btn-sm" data-view-result="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.view_results"))}</button>`
@@ -14443,7 +14448,7 @@
     const colHeaders = runs
       .map((r, idx) => {
         const isBaseline = idx === 0;
-        const hasReplay = Boolean(r.replay && typeof r.replay === "object" && Object.keys(r.replay).length);
+        const hasReplay = recordHasReplay(r);
         const canViewResult = r.status === "done";
         const baselineEl = isBaseline
           ? `<span class="compare-baseline-badge">${escapeHtml(t("history.compare_baseline"))}</span>`
@@ -14705,6 +14710,19 @@
   async function replayHistoryRecord(rec, opts = {}) {
     const autoRun = Boolean(opts.autoRun);
     let replay = rec?.replay;
+    if ((!replay || typeof replay !== "object" || !Object.keys(replay).length) && rec?.has_replay && rec?.job_id) {
+      try {
+        const detail = await apiJson(`/api/history/${encodeURIComponent(rec.job_id)}`);
+        if (detail?.replay && typeof detail.replay === "object") {
+          replay = detail.replay;
+        }
+      } catch (err) {
+        if (!isAbortError(err)) {
+          showToast(err?.message || t("common.job_failed"), "error");
+        }
+        return;
+      }
+    }
     if (!replay || typeof replay !== "object") return;
     const kind = rec.kind;
     const panelName = kindLabel(kind);
@@ -15108,6 +15126,7 @@
     const params = new URLSearchParams({
       limit: String(state.historyLimit),
       offset: String(state.historyOffset),
+      include_replay: "false",
     });
     if (state.historyKind) params.set("kind", state.historyKind);
     if ($("history-status").value) params.set("status", $("history-status").value);
@@ -15855,16 +15874,20 @@
     }
 
     // 4. Recent replayable runs from state.lastHistory.records
-    const historyRecords = (state.lastHistory?.records || []).filter(
-      (rec) => rec && rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length
-    );
+    const historyRecords = (state.lastHistory?.records || []).filter((rec) => recordHasReplay(rec));
     const historyGroup = t("cmd.group_history");
     historyRecords.forEach((rec, idx) => {
       const kind = kindLabel(rec.kind || rec.kind_label);
       const detail =
-        rec.replay.model_name ||
-        rec.replay.save_prefix ||
-        rec.replay.library ||
+        rec.replay?.model_name ||
+        rec.replay?.save_prefix ||
+        rec.replay?.library ||
+        rec.params?.["模型"] ||
+        rec.params?.model_name ||
+        rec.params?.["前缀"] ||
+        rec.params?.save_prefix ||
+        rec.params?.["特征库"] ||
+        rec.params?.library ||
         rec.job_id ||
         "";
       const label = detail ? `${kind} · ${detail}` : kind;
