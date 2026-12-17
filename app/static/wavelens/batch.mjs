@@ -1,6 +1,6 @@
 // Sequential, opt-in Studio single points. Only one queue ticket is outstanding.
 // Completed work is durable in ZAO history even if a tab closes during the batch.
-import { $, t, node, add, choose, button, emit, modal, api, notice, fmt, setBusy, embedded, local } from "./ui.mjs";
+import { $, t, node, add, scrollBox, choose, button, emit, modal, api, notice, fmt, setBusy, embedded, local } from "./ui.mjs";
 import { EV, BOHR, symbols, check, frontier } from "./model.mjs";
 import { table } from "./inspect.mjs";
 import { readXYZ } from "./formats.mjs";
@@ -63,12 +63,13 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         );
         const detail = add(node("details"), node("summary", t("查看各行结果", "Review rows")));
         detail.append(
-            add(
-                node("div", null, "scroll"),
+            scrollBox(
                 table(
                     [t("名称", "Name"), "SMILES", t("状态或能隙", "Status or gap")],
                     run.rows.map((r) => [r.name, r.smiles, r.status || "—"]),
+                    { caption: t("批量计算各行结果", "Batch calculation row results") },
                 ),
+                t("批量计算各行结果", "Batch calculation rows"),
             ),
         );
         if (!working) {
@@ -233,7 +234,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             "strong",
             batch.length + t(" 条输入，去重后 ", " selected, ") + rows.length + t(" 个体系", " unique systems"),
         );
-        const tableWrap = node("div", null, "scroll");
+        const tableWrap = scrollBox(null, t("批量预检状态表", "Batch preflight status table"));
         const hint = node("div", null, "advisor");
         hint.id = "batch-hint";
         hint.setAttribute("role", "status");
@@ -283,6 +284,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 table(
                     [t("分子", "Molecule"), "SMILES", t("预检状态", "Preflight")],
                     evaluated.map(({ row, status, cls }) => [row.name, row.smiles, node("span", status, cls)]),
+                    { caption: t("批量预检状态", "Batch preflight status") },
                 ),
             );
 

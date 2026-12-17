@@ -1,5 +1,5 @@
 import { BOHR, EV, formula, frontier, symbols, difference, norm } from "./model.mjs";
-import { $, all, node, button, add, t, fmt, csv, local, embedded, preserveFocus } from "./ui.mjs";
+import { $, all, node, button, add, scrollBox, t, fmt, csv, local, embedded, preserveFocus } from "./ui.mjs";
 
 export const samples = {
     butadiene: ["1,3-丁二烯", "1,3-Butadiene", "C₄H₆"],
@@ -11,15 +11,26 @@ export const samples = {
 export const title = (m) => (m?.sample ? t(...samples[m.sample]) : m?.name || "");
 export const method = (m) => [m.meta.model, m.meta.method, m.meta.basis].filter(Boolean).join(" / ") || m.format;
 export const formulaLabel = (m) => formula(m.atoms).replace(/[0-9]/g, (n) => "₀₁₂₃₄₅₆₇₈₉"[n]);
-export function table(headers, rows) {
-    const head = add(node("tr"), ...headers.map((h) => node("th", h)));
+export function table(headers, rows, options = {}) {
+    const tbl = node("table");
+    if (options.caption) {
+        tbl.append(node("caption", options.caption, options.srOnly === false ? "" : "sr-only"));
+    }
+    const head = add(
+        node("tr"),
+        ...headers.map((h) => {
+            const th = node("th", h);
+            th.setAttribute("scope", "col");
+            return th;
+        }),
+    );
     const body = node("tbody");
     for (const row of rows) {
         const tr = node("tr");
         for (const value of row) tr.append(value instanceof Element ? add(node("td"), value) : node("td", value));
         body.append(tr);
     }
-    return add(node("table"), add(node("thead"), head), body);
+    return add(tbl, add(node("thead"), head), body);
 }
 function list(target, rows) {
     const dl = node("dl");
@@ -93,8 +104,10 @@ function plotDOS(mos, reference, sigma) {
 let showAll = false;
 export function panel(name) {
     for (const el of all("[data-panel]")) {
-        el.setAttribute("aria-pressed", String(el.dataset.panel === name));
-        $(el.dataset.panel).hidden = el.dataset.panel !== name;
+        const active = el.dataset.panel === name;
+        el.setAttribute("aria-selected", String(active));
+        el.setAttribute("tabindex", active ? "0" : "-1");
+        $(el.dataset.panel).hidden = !active;
     }
 }
 export function inspect(m, selectOrbital, changed = false) {
@@ -210,8 +223,17 @@ export function inspect(m, selectOrbital, changed = false) {
                 "fine",
             ),
         );
-    if (coord.length) s.append(add(node("div", null, "scroll"), table([t("坐标 / Å", "Å"), "X", "Y", "Z"], coord)));
+    if (coord.length)
+        s.append(
+            scrollBox(
+                table([t("坐标 / Å", "Å"), "X", "Y", "Z"], coord, {
+                    caption: t("原子坐标（Å）", "Atomic coordinates (Å)"),
+                }),
+                t("原子坐标表", "Atomic coordinates table"),
+            ),
+        );
     if (m.digest) s.append(node("p", "SHA-256 · " + m.digest, "fine"));
+    q.append(node("h2", t("布居电荷", "Population charges")));
     if (!meta.charges)
         q.append(
             node(
@@ -225,7 +247,14 @@ export function inspect(m, selectOrbital, changed = false) {
         );
     else {
         const charges = meta.charges.map(([a, b], i) => [label(i), fmt(a, 4), fmt(b, 4)]);
-        q.append(add(node("div", null, "scroll"), table([t("电荷 / e", "Charge / e"), "Mulliken", "Löwdin"], charges)));
+        q.append(
+            scrollBox(
+                table([t("电荷 / e", "Charge / e"), "Mulliken", "Löwdin"], charges, {
+                    caption: t("Mulliken 与 Löwdin 原子电荷", "Mulliken and Löwdin atomic charges"),
+                }),
+                t("原子电荷表", "Atomic charges table"),
+            ),
+        );
         const sum = meta.charges.reduce((sum, [a]) => sum + a, 0);
         q.append(node("p", "Σ q (Mulliken) = " + fmt(sum, 5) + " e", "fine"));
         if (meta.bonds) {
@@ -239,7 +268,12 @@ export function inspect(m, selectOrbital, changed = false) {
                 ]);
             q.append(
                 node("h3", t("Mayer 键级 ≥ 0.10", "Mayer orders ≥ 0.10")),
-                add(node("div", null, "scroll"), table([t("原子对", "Pair"), "Å", "Mayer"], rows)),
+                scrollBox(
+                    table([t("原子对", "Pair"), "Å", "Mayer"], rows, {
+                        caption: t("Mayer 键级（≥ 0.10）", "Mayer bond orders (≥ 0.10)"),
+                    }),
+                    t("Mayer 键级表", "Mayer bond orders table"),
+                ),
             );
         }
     }
@@ -276,6 +310,7 @@ export function ledger(molecules, m, activate, remove = null) {
             ];
             const rowBtn = button(title(x), () => activate(x, spin));
             rowBtn.dataset.focusKey = "row:" + x.id + ":" + spin;
+            if (x.id === m.id) rowBtn.setAttribute("aria-current", "true");
             const cells = [
                 rowBtn,
                 ...values.slice(1, 3),
@@ -298,7 +333,7 @@ export function ledger(molecules, m, activate, remove = null) {
         }
     }
     $("total").textContent = "· " + molecules.length;
-    const result = table(headers, rows);
+    const result = table(headers, rows, { caption: t("体系对照表", "System comparison table") });
     const bodyRows = result.querySelectorAll("tbody tr");
     rowMeta.forEach((isActive, idx) => {
         if (isActive && bodyRows[idx]) bodyRows[idx].classList.add("active");

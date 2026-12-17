@@ -28,6 +28,44 @@ export function add(el, ...children) {
     el.append(...children);
     return el;
 }
+export function scrollBox(content, label) {
+    const el = node("div", null, "scroll");
+    el.tabIndex = 0;
+    el.setAttribute("role", "region");
+    if (label) el.setAttribute("aria-label", label);
+    if (Array.isArray(content)) el.append(...content);
+    else if (content != null) el.append(content);
+    return el;
+}
+export function initTablist(tablistEl, onSelect) {
+    if (!tablistEl) return;
+    const getTabs = () => [...tablistEl.querySelectorAll('[role="tab"]')].filter((el) => !el.hidden && !el.disabled);
+    const activate = (tab, moveFocus = false) => {
+        if (!tab) return;
+        onSelect?.(tab);
+        if (moveFocus) focusControl(tab);
+    };
+    tablistEl.addEventListener("click", (e) => {
+        const tab = e.target?.closest?.('[role="tab"]');
+        if (!tab || !tablistEl.contains(tab) || tab.disabled || isBusy(tab)) return;
+        activate(tab, false);
+    });
+    tablistEl.addEventListener("keydown", (e) => {
+        const tab = e.target?.closest?.('[role="tab"]');
+        if (!tab || !tablistEl.contains(tab)) return;
+        const tabs = getTabs();
+        const idx = tabs.indexOf(tab);
+        if (idx < 0 || !tabs.length) return;
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabs.length - 1;
+        else return;
+        e.preventDefault();
+        activate(tabs[nextIdx], true);
+    });
+}
 function isVisibleForFocus(el) {
     if (!el || el.disabled || el.hidden) return false;
     if (el.closest?.(".hidden, [hidden], [aria-hidden='true']")) return false;
@@ -211,6 +249,14 @@ export function translate() {
         const label = t(el.dataset.ariaZh, el.dataset.i18nAriaLabel);
         el.setAttribute("aria-label", label);
         if (el.tagName === "BUTTON") el.title = label;
+    }
+    for (const el of all("[data-aria-en]")) {
+        el.dataset.ariaZh ||= el.getAttribute("aria-label") || "";
+        el.setAttribute("aria-label", t(el.dataset.ariaZh, el.dataset.ariaEn));
+    }
+    for (const el of all("[data-roledescription-en]")) {
+        el.dataset.roledescriptionZh ||= el.getAttribute("aria-roledescription") || "";
+        el.setAttribute("aria-roledescription", t(el.dataset.roledescriptionZh, el.dataset.roledescriptionEn));
     }
     $("lang").textContent = t("EN", "中文");
     $("lang").setAttribute("aria-label", t("EN · Switch to English", "中文 · 切换为中文"));

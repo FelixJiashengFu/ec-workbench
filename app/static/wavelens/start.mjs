@@ -16,6 +16,7 @@ import {
     short,
     translate,
     initStatic,
+    initTablist,
     disableWithFallback,
     setBusy,
     isBusy,
@@ -799,7 +800,7 @@ function bind() {
                         : "squared";
             schedule(["diff", "map"].includes(mode) || ["diff", "map"].includes(was));
         };
-    for (const el of all("[data-panel]")) el.onclick = () => panel(el.dataset.panel);
+    initTablist(document.querySelector(".tabs"), (tab) => panel(tab.dataset.panel));
     for (const id of ["field-a", "field-b", "operation", "interpolate", "align", "resolution"])
         $(id).onchange = () => schedule(id !== "resolution");
     for (const id of ["assign", "sigma"]) $(id).onchange = () => inspect(active(), selectOrbital);

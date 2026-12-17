@@ -89,23 +89,61 @@
           <div class="stage" id="stage">
             <div id="models">
               <div class="viewport">
-                <div id="canvas-a" class="model" role="img" aria-label="三维视图 A" data-i18n-aria-label="3D view A" tabindex="0"></div>
+                <div
+                  id="canvas-a"
+                  class="model"
+                  role="application"
+                  aria-roledescription="三维分子模型查看器"
+                  data-roledescription-en="3D molecular viewer"
+                  aria-label="三维视图 A"
+                  data-i18n-aria-label="3D view A"
+                  aria-describedby="viewer-keys"
+                  tabindex="0"
+                ></div>
                 <div class="caption" id="caption-a"></div>
               </div>
               <div class="viewport" hidden>
-                <div id="canvas-b" class="model" role="img" aria-label="三维视图 B" data-i18n-aria-label="3D view B" tabindex="0"></div>
+                <div
+                  id="canvas-b"
+                  class="model"
+                  role="application"
+                  aria-roledescription="三维分子模型查看器"
+                  data-roledescription-en="3D molecular viewer"
+                  aria-label="三维视图 B"
+                  data-i18n-aria-label="3D view B"
+                  aria-describedby="viewer-keys"
+                  tabindex="0"
+                ></div>
                 <div class="caption" id="caption-b"></div>
               </div>
             </div>
+            <p
+              id="viewer-keys"
+              class="sr-only"
+              data-en="Use arrow keys to rotate, + or − to zoom, and Home to reset view."
+            >
+              使用方向键旋转，加号或减号缩放，Home 键重置视角。
+            </p>
             <div id="slice-view" hidden>
               <canvas
                 id="slice"
+                role="application"
+                aria-roledescription="二维场切片探针"
+                data-roledescription-en="2D field slice probe"
                 tabindex="0"
                 aria-label="场切片，方向键移动探针"
                 data-i18n-aria-label="Field slice, use arrow keys to probe"
+                aria-describedby="slice-keys"
               ></canvas>
               <output id="probe"></output>
             </div>
+            <p
+              id="slice-keys"
+              class="sr-only"
+              data-en="Use arrow keys to move the slice probe; coordinates and field value update below."
+            >
+              使用方向键移动二维切片探针，下方实时播报坐标与场值。
+            </p>
             <div class="viewtools">
               <button id="fit" aria-label="重置视角" data-i18n-aria-label="Reset view"><i data-icon="fit"></i></button>
               <button id="rotate" aria-label="旋转" data-i18n-aria-label="Spin" aria-pressed="false"><i data-icon="rotate"></i></button>
@@ -131,11 +169,11 @@
                 ><select id="field-a" aria-label="场 A" data-i18n-aria-label="Field A"></select
               ></label>
               <button class="icon" id="swap" aria-label="交换 A 和 B" data-i18n-aria-label="Swap"><i data-icon="swap"></i></button>
-              <label id="b-ref"
+              <div id="b-ref" role="group" aria-label="B 场对比" data-aria-en="Field B comparison"
                 ><b>B</b
                 ><select id="system-b" aria-label="体系 B" data-i18n-aria-label="System B"></select
                 ><select id="field-b" aria-label="场 B" data-i18n-aria-label="Field B"></select
-              ></label>
+              ></div>
             </div>
             <div id="diff-options" class="inline" hidden>
               <select id="operation" aria-label="差分算法" data-i18n-aria-label="Operation">
@@ -206,12 +244,45 @@
           </div>
         </section>
         <aside class="pane inspector">
-          <div class="tabs" role="group" aria-label="数据" data-i18n-aria-label="Inspector">
-            <button data-panel="levels" aria-pressed="true" data-en="Orbitals">轨道能级</button>
-            <button data-panel="charges" data-en="Population">电荷与键级</button>
-            <button data-panel="summary" data-en="Details">体系信息</button>
+          <div class="tabs" role="tablist" aria-label="数据" data-i18n-aria-label="Inspector">
+            <button
+              id="tab-levels"
+              type="button"
+              role="tab"
+              data-panel="levels"
+              aria-selected="true"
+              aria-controls="levels"
+              tabindex="0"
+              data-en="Orbitals"
+            >
+              轨道能级
+            </button>
+            <button
+              id="tab-charges"
+              type="button"
+              role="tab"
+              data-panel="charges"
+              aria-selected="false"
+              aria-controls="charges"
+              tabindex="-1"
+              data-en="Population"
+            >
+              电荷与键级
+            </button>
+            <button
+              id="tab-summary"
+              type="button"
+              role="tab"
+              data-panel="summary"
+              aria-selected="false"
+              aria-controls="summary"
+              tabindex="-1"
+              data-en="Details"
+            >
+              体系信息
+            </button>
           </div>
-          <section id="levels">
+          <section id="levels" role="tabpanel" aria-labelledby="tab-levels">
             <div class="titlebar">
               <h2 data-en="Frontier orbitals">前线轨道</h2>
               <select id="spin" aria-label="自旋" data-i18n-aria-label="Spin">
@@ -248,8 +319,8 @@
               <div id="dos"></div>
             </div>
           </section>
-          <section id="charges" hidden></section>
-          <section id="summary" hidden></section>
+          <section id="charges" role="tabpanel" aria-labelledby="tab-charges" hidden></section>
+          <section id="summary" role="tabpanel" aria-labelledby="tab-summary" hidden></section>
         </aside>
       </div>
       <section class="pane ledger">
@@ -260,7 +331,9 @@
             ><button id="csv"><i data-icon="download"></i><span data-en="Export CSV">导出 CSV</span></button>
           </div>
         </div>
-        <div class="scroll"><table id="ledger"></table></div>
+        <div class="scroll" tabindex="0" role="region" aria-label="体系对照表" data-aria-en="Comparison table">
+          <table id="ledger"></table>
+        </div>
         <p
           class="fine"
           data-en="Compare matching methods and spin channels. The orbital energy gap is not an optical excitation energy."
