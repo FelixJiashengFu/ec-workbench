@@ -153,7 +153,7 @@ _LIBRARY_INDEX_CACHE_MAX_ENTRIES = 16
 # Cache of loaded embedding libraries: stem -> {stamp, names, smiles, valid_idx, valid_mask, unit, dim}.
 _library_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _library_cache_lock = threading.Lock()
-# Lightweight metadata-only LRU cache for browsing: stem -> {stamp, names, smiles, valid_idx, valid_mask, dim}.
+# Lightweight metadata-only LRU cache for browsing/matching: stem -> {stamp, names, smiles, valid_idx, valid_mask, dim, [smiles_lookup]}.
 _library_index_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _library_index_cache_lock = threading.Lock()
 # Per-stem single-flight locks to deduplicate concurrent disk loads while releasing global cache locks.
@@ -3282,6 +3282,32 @@ BEST_MATCH_MAX_LIBRARIES = 30
 BEST_MATCH_BUDGET_SEC = 1.5
 
 
+def _match_library_entry(
+    stem: str,
+    entry: dict[str, Any],
+    query_smiles: list[str],
+) -> dict[str, Any]:
+    """Match ``query_smiles`` against a cached library index entry, lazily caching its SMILES lookup."""
+    lookup = entry.get("smiles_lookup")
+    if lookup is None:
+        with _acquire_library_inflight_lock(("smiles_lookup", stem)):
+            lookup = entry.get("smiles_lookup")
+            if lookup is None:
+                valid_mask = entry.get("valid_mask")
+                if valid_mask is None:
+                    ok_set = set(entry["valid_idx"])
+                    valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
+                lookup = sim.build_library_smiles_lookup(entry["smiles"], valid_mask)
+                with _library_index_cache_lock:
+                    entry["smiles_lookup"] = lookup
+    return sim.match_library_smiles(
+        entry["smiles"],
+        entry.get("valid_mask"),
+        query_smiles,
+        lookup=lookup,
+    )
+
+
 @app.get("/api/libraries")
 def list_libraries():
     """Encoded libraries (``<stem>.npy`` + ``<stem>.csv`` pairs) available in outputs/."""
@@ -3329,11 +3355,7 @@ def best_match_library(req: LibraryMatchRequest):
             entry = get_library_index(stem)
         except (sim.LibraryError, OSError, ValueError):
             continue
-        valid_mask = entry.get("valid_mask")
-        if valid_mask is None:
-            ok_set = set(entry["valid_idx"])
-            valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
-        info = sim.match_library_smiles(entry["smiles"], valid_mask, req.smiles)
+        info = _match_library_entry(stem, entry, req.smiles)
         scanned += 1
         matched = int(info["matched"])
         if matched <= 0:
@@ -3389,11 +3411,7 @@ def match_library(stem: str, req: LibraryMatchRequest):
         entry = get_library_index(stem)
     except sim.LibraryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    valid_mask = entry.get("valid_mask")
-    if valid_mask is None:
-        ok_set = set(entry["valid_idx"])
-        valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
-    info = sim.match_library_smiles(entry["smiles"], valid_mask, req.smiles)
+    info = _match_library_entry(stem, entry, req.smiles)
     return {
         "library": stem,
         "matched": info["matched"],
