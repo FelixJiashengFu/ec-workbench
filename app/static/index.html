@@ -1425,6 +1425,13 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
                 </div>
               </div>
+              <div class="pagination-row" style="margin-top: 12px;">
+                <div class="pagination-bar hidden" id="search-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="search-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-next" data-i18n="common.next_page">下一页</button>
+                </div>
+              </div>
               <div class="hit-grid" id="search-hit-grid" style="margin-top: 16px;"></div>
             </div>
           </div>
@@ -1574,6 +1581,13 @@
                   <span class="bridge-source-badge hidden" id="cluster-picks-source-badge" data-i18n="cluster.bridge_active_badge">当前串联来源</span>
                 </div>
                 <span class="muted-text" id="cluster-pick-meta"></span>
+              </div>
+              <div class="pagination-row">
+                <div class="pagination-bar hidden" id="cluster-pick-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-pick-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="cluster-pick-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-pick-next" data-i18n="common.next_page">下一页</button>
+                </div>
               </div>
               <div class="hit-grid" id="cluster-pick-grid"></div>
             </div>
