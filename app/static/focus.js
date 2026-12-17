@@ -115,6 +115,60 @@
     return movedFocus;
   }
 
+  function setElementHidden(el, hidden, opts = {}) {
+    if (!el) return false;
+    const shouldHide = Boolean(hidden);
+    if (!shouldHide) {
+      el.classList.remove("hidden");
+      return false;
+    }
+
+    const activeEl = document.activeElement;
+    const hadFocus = Boolean(
+      activeEl &&
+      (activeEl === el || (typeof el.contains === "function" && el.contains(activeEl)))
+    );
+
+    let movedFocus = false;
+    if (hadFocus) {
+      const fallbacks = Array.isArray(opts.fallbacks)
+        ? opts.fallbacks
+        : opts.fallback
+          ? [opts.fallback]
+          : [];
+      for (const candidate of fallbacks) {
+        if (!candidate || candidate === el || (typeof el.contains === "function" && el.contains(candidate))) {
+          continue;
+        }
+        if (!isElementVisibleForFocus(candidate)) continue;
+        if (focusProgrammatic(candidate, opts.focusOptions)) {
+          movedFocus = true;
+          break;
+        }
+      }
+      if (!movedFocus) {
+        const container = opts.container || el.parentElement;
+        if (container) {
+          const candidates = getVisibleFocusables(container).filter(
+            (item) => item !== el && !(typeof el.contains === "function" && el.contains(item))
+          );
+          if (candidates.length > 0) {
+            movedFocus = focusProgrammatic(candidates[0], opts.focusOptions);
+          } else if (
+            container !== el &&
+            !(typeof el.contains === "function" && el.contains(container)) &&
+            isElementVisibleForFocus(container)
+          ) {
+            movedFocus = focusProgrammatic(container, opts.focusOptions);
+          }
+        }
+      }
+    }
+
+    el.classList.add("hidden");
+    return movedFocus;
+  }
+
   function captureFocusIntent(triggerEl, containerEl = null) {
     const active = document.activeElement;
     const hadFocus = Boolean(
@@ -176,6 +230,7 @@
     restoreFocusAfterRemoval,
     guardPanelHide,
     setControlDisabled,
+    setElementHidden,
     captureFocusIntent,
     restoreFocusFromIntent,
   };

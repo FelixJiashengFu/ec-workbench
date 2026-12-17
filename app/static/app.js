@@ -2578,6 +2578,7 @@
     restoreFocusFromIntent,
     restoreFocusAfterRemoval,
     getVisibleFocusables,
+    setElementHidden,
   } = ZaoFocus;
 
   // ---------------------------------------------------------------------------
@@ -3188,7 +3189,11 @@
       state.dismissedRecs.train ||
       (!hw && !tp && !pf && !libRec && !state.trainPreflightLoading && !state.trainPreflightError)
     ) {
-      if (card) card.classList.add("hidden");
+      if (card) {
+        ZaoFocus.setElementHidden(card, true, {
+          fallbacks: [$("panel-train"), $("main-content")],
+        });
+      }
       return;
     }
 
@@ -3298,7 +3303,9 @@
     }
 
     if (!bullets.length && !libRec && !hasCleanUndo("train")) {
-      card.classList.add("hidden");
+      ZaoFocus.setElementHidden(card, true, {
+        fallbacks: [$("panel-train"), $("main-content")],
+      });
       return;
     }
     setRecBullets("train-rec-bullets", bullets);
@@ -3368,10 +3375,12 @@
     if (libBar && libSummary) {
       if (libRec) {
         libSummary.textContent = formatLibrarySuggestionText(libRec);
-        libBar.classList.remove("hidden");
+        ZaoFocus.setElementHidden(libBar, false);
       } else {
         libSummary.textContent = "";
-        libBar.classList.add("hidden");
+        ZaoFocus.setElementHidden(libBar, true, {
+          container: card,
+        });
       }
     }
     card.classList.remove("hidden");
@@ -3712,7 +3721,9 @@
       state.dismissedRecs.predict ||
       (!pf && !libRec && !state.predictPreflightLoading && !state.predictPreflightError && !hasCleanUndo("predict"))
     ) {
-      card.classList.add("hidden");
+      ZaoFocus.setElementHidden(card, true, {
+        fallbacks: [card.closest(".tab-panel"), $("panel-train"), $("main-content")],
+      });
       return;
     }
     const modelName = $("pred-model-select")?.value;
@@ -3770,7 +3781,9 @@
     }
 
     if (!bullets.length && !libRec && !hasCleanUndo("predict")) {
-      card.classList.add("hidden");
+      ZaoFocus.setElementHidden(card, true, {
+        fallbacks: [card.closest(".tab-panel"), $("panel-train"), $("main-content")],
+      });
       return;
     }
     setRecBullets("predict-rec-bullets", bullets);
@@ -3805,10 +3818,12 @@
     if (libBar && libSummary) {
       if (libRec) {
         libSummary.textContent = formatLibrarySuggestionText(libRec);
-        libBar.classList.remove("hidden");
+        ZaoFocus.setElementHidden(libBar, false);
       } else {
         libSummary.textContent = "";
-        libBar.classList.add("hidden");
+        ZaoFocus.setElementHidden(libBar, true, {
+          container: card,
+        });
       }
     }
     card.classList.remove("hidden");
@@ -6660,6 +6675,10 @@
     const suggestion = isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion;
     const sel = $(isTrain ? "tr-library-select" : "pred-library-select");
     if (!suggestion || !suggestion.library || !sel) return;
+    const triggerBtn = $(isTrain ? "btn-apply-train-lib-rec" : "btn-apply-predict-lib-rec");
+    const card = $(isTrain ? "train-rec-card" : "predict-rec-card");
+    const panelEl = card?.closest(".tab-panel") || $("panel-train");
+    const focusIntent = ZaoFocus.captureFocusIntent(triggerBtn, card || panelEl);
     const stem = suggestion.library;
     await ensureLibrariesLoaded({ loadMolecules: false });
     if (!Array.from(sel.options).some((o) => o.value === stem)) {
@@ -6671,6 +6690,11 @@
         suggestion !== (isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion)) return;
     sel.value = stem;
     saveWorkbenchState();
+    ZaoFocus.restoreFocusFromIntent(focusIntent, {
+      preferredEl: sel,
+      container: card || panelEl,
+      fallbackEl: panelEl || $("main-content"),
+    });
     if (isTrain) {
       trainBestMatchSeq += 1;
       state.trainLibrarySuggestion = null;
@@ -10478,7 +10502,9 @@
     const cancelBtn = $("btn-cancel-chain");
     if (!banner || !textEl) return;
     if (!state.workflowChain) {
-      banner.classList.add("hidden");
+      ZaoFocus.setElementHidden(banner, true, {
+        fallbacks: [document.querySelector(".tab-panel.active"), $("main-content")],
+      });
       banner.classList.remove("is-paused");
       textEl.textContent = "";
       if (retryBtn) retryBtn.classList.add("hidden");
@@ -10490,14 +10516,34 @@
     const isPaused = status === "paused";
     const active = chainStepLabel(steps[currentIndex]?.target || "");
     const nextStep = steps[currentIndex + 1];
+    const activePanel = document.querySelector(".tab-panel.active");
     banner.classList.toggle("is-paused", isPaused);
     if (badgeEl) {
       badgeEl.className = isPaused ? "badge badge-warn" : "badge badge-info";
       badgeEl.textContent = isPaused ? t("chain.badge_paused") : t("chain.badge");
     }
-    if (retryBtn) retryBtn.classList.toggle("hidden", !isPaused);
-    if (dismissBtn) dismissBtn.classList.toggle("hidden", !isPaused);
-    if (cancelBtn) cancelBtn.classList.toggle("hidden", isPaused);
+    ZaoFocus.setElementHidden(banner, false);
+    if (isPaused) {
+      if (retryBtn) ZaoFocus.setElementHidden(retryBtn, false);
+      if (dismissBtn) ZaoFocus.setElementHidden(dismissBtn, false);
+      if (cancelBtn) {
+        ZaoFocus.setElementHidden(cancelBtn, true, {
+          fallbacks: [retryBtn, dismissBtn, activePanel, $("main-content")],
+        });
+      }
+    } else {
+      if (cancelBtn) ZaoFocus.setElementHidden(cancelBtn, false);
+      if (retryBtn) {
+        ZaoFocus.setElementHidden(retryBtn, true, {
+          fallbacks: [cancelBtn, activePanel, $("main-content")],
+        });
+      }
+      if (dismissBtn) {
+        ZaoFocus.setElementHidden(dismissBtn, true, {
+          fallbacks: [cancelBtn, activePanel, $("main-content")],
+        });
+      }
+    }
     if (isPaused) {
       textEl.textContent = t("chain.paused_text", {
         current: currentIndex + 1,
@@ -10519,7 +10565,6 @@
             active,
           });
     }
-    banner.classList.remove("hidden");
   }
 
   function clearWorkflowChain({ notify = false, toastKey = "chain.toast_cancelled" } = {}) {

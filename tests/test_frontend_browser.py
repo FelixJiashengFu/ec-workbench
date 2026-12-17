@@ -2492,6 +2492,235 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertIsNotNone(list_box)
         self.assertLess(now_box["x"] + now_box["width"], list_box["x"] + 1)
 
+    def test_decimer_toolbar_focus_and_empty_filter_live_region(self):
+        self._mock_decimer()
+        self.decimer_event = {
+            "type": "done",
+            "pages": 1,
+            "pages_processed": 1,
+            "truncated": False,
+            "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {
+                    "page": 1,
+                    "index": 0,
+                    "smiles": "OC(=O)c1ccccc1",
+                    "confidence": 0.96,
+                    "is_structure": True,
+                    "incomplete": False,
+                    "valid": True,
+                    "crop": None,
+                }
+            ],
+        }
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(1)
+        expect(self.page.locator("#decimer-toolbar")).to_be_visible()
+
+        # Select valid molecule so #decimer-clear-selection is enabled, then activate Clear selection.
+        self.page.locator("#decimer-select-valid").click()
+        clear_btn = self.page.locator("#decimer-clear-selection")
+        expect(clear_btn).to_be_enabled()
+        clear_btn.focus()
+        expect(clear_btn).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(clear_btn).to_be_disabled()
+        # Focus must move to an enabled sibling inside #decimer-toolbar, never document.body.
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertIn(active_id, ("decimer-select-valid", "decimer-select-high", "decimer-filter-flagged", "decimer-toolbar"))
+        expect(self.page.locator("#decimer-select-valid")).to_be_focused()
+
+        # Toggle #decimer-filter-flagged with 0 flagged rows: live region announces empty state and focus stays on button.
+        flagged_btn = self.page.locator("#decimer-filter-flagged")
+        filter_empty = self.page.locator("#decimer-filter-empty")
+        expect(filter_empty).to_have_attribute("role", "status")
+        expect(filter_empty).to_have_attribute("aria-live", "polite")
+        expect(filter_empty).to_have_attribute("aria-atomic", "true")
+        expect(filter_empty).to_be_hidden()
+
+        flagged_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(flagged_btn).to_have_attribute("aria-pressed", "true")
+        expect(flagged_btn).to_be_focused()
+        expect(filter_empty).to_be_visible()
+        expect(filter_empty).to_contain_text("No flagged structures need manual review.")
+
+        # Toggling off hides and clears text; toggling back on refreshes text for re-announcement.
+        self.page.keyboard.press("Enter")
+        expect(filter_empty).to_be_hidden()
+        self.assertEqual(self.page.evaluate("document.getElementById('decimer-filter-empty').textContent"), "")
+        self.page.keyboard.press("Enter")
+        expect(filter_empty).to_be_visible()
+        expect(filter_empty).to_contain_text("No flagged structures need manual review.")
+        expect(flagged_btn).to_be_focused()
+
+    def test_workflow_chain_banner_focus_on_retry_cancel_and_dismiss(self):
+        paused_snapshot = {
+            "chainId": "chain_focus_1",
+            "steps": [{"target": "cluster", "payload": {"library": "first", "validCount": 4}}],
+            "currentIndex": 0,
+            "waitingForSlot": "cluster",
+            "activeJobId": None,
+            "pendingSubmission": False,
+            "status": "paused",
+            "pauseReason": "Cluster slot busy",
+            "pauseReasonI18n": None,
+        }
+
+        def seed_paused_chain():
+            self.page.evaluate(
+                """(snap) => new Promise((resolve, reject) => {
+                    const req = indexedDB.open('zao-workbench-snapshots', 1);
+                    req.onupgradeneeded = () => {
+                        if (!req.result.objectStoreNames.contains('snapshots')) {
+                            req.result.createObjectStore('snapshots');
+                        }
+                    };
+                    req.onsuccess = () => {
+                        const db = req.result;
+                        const tx = db.transaction('snapshots', 'readwrite');
+                        tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: snap }, 'workflowChain');
+                        tx.oncomplete = () => { db.close(); resolve(); };
+                        tx.onerror = () => reject(tx.error);
+                    };
+                    req.onerror = () => reject(req.error);
+                })""",
+                paused_snapshot,
+            )
+
+        seed_paused_chain()
+        self.page.route("**/api/cluster", lambda route: route.fulfill(json={"job_id": "job_cluster_1"}))
+        self.page.route(
+            "**/api/jobs/job_cluster_1",
+            lambda route: route.fulfill(
+                json={"job_id": "job_cluster_1", "kind": "cluster", "status": "running", "progress": 0.5, "logs": []}
+            ),
+        )
+        self.page.route("**/api/jobs/job_cluster_1/cancel", lambda route: route.fulfill(json={"cancelled": True}))
+        self.page.reload()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+
+        # Activating #btn-retry-chain moves focus to #btn-cancel-chain before #btn-retry-chain hides (never BODY).
+        self.page.evaluate("""() => {
+            window.__focusTrail = [];
+            document.addEventListener('focusin', (e) => {
+                window.__focusTrail.push(e.target?.id || e.target?.tagName);
+            });
+        }""")
+        self.page.locator("#btn-retry-chain").focus()
+        expect(self.page.locator("#btn-retry-chain")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#btn-retry-chain")).to_be_hidden()
+        expect(self.page.locator("#btn-cancel-chain")).to_be_visible()
+        trail = self.page.evaluate("window.__focusTrail")
+        self.assertIn("btn-cancel-chain", trail, f"expected focus to move to #btn-cancel-chain, got {trail}")
+        self.assertNotIn("BODY", trail)
+
+        # Activating #btn-cancel-chain hides #workflow-chain-banner and moves focus to active tab panel or #main-content.
+        self.page.locator("#btn-cancel-chain").focus()
+        expect(self.page.locator("#btn-cancel-chain")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertIn(active_id, ("panel-cluster", "panel-encode", "main-content"))
+        self.assertNotEqual(active_id, "BODY")
+
+        # Seed paused chain again and activate #btn-dismiss-chain -> focus moves to active tab panel or #main-content.
+        seed_paused_chain()
+        self.page.reload()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+        self.page.locator("#btn-dismiss-chain").focus()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertIn(active_id, ("panel-cluster", "panel-encode", "main-content"))
+        self.assertNotEqual(active_id, "BODY")
+
+    def test_library_recommendation_bars_focus_on_apply_and_dismiss(self):
+        self.presets_response = {
+            "train_demo_esol": [
+                {"name": "Ethanol", "smiles": "CCO", "logS": -0.5},
+                {"name": "Methanol", "smiles": "CO", "logS": -0.2},
+            ]
+        }
+        self.page.route(
+            "**/api/libraries/best-match",
+            lambda route: route.fulfill(
+                json={
+                    "library": "first",
+                    "matched": 2,
+                    "total": 2,
+                    "coverage": 1.0,
+                }
+            ),
+        )
+        self.page.reload()
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-select option[value='first']")).to_have_count(1)
+
+        # Predict: paste SMILES so #predict-lib-rec-bar is the only content in #predict-rec-card.
+        self.page.fill("#pred-smiles-input", "Ethanol,CCO\nMethanol,CO")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_visible()
+
+        # Dismissing #predict-lib-rec-bar when card hides moves focus to enclosing #panel-train (not BODY).
+        self.page.locator("#btn-dismiss-predict-lib-rec").focus()
+        expect(self.page.locator("#btn-dismiss-predict-lib-rec")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#predict-rec-card")).to_be_hidden()
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertEqual(active_id, "panel-train")
+
+        # Change Predict input to surface #predict-lib-rec-bar again, then Apply -> focus moves to #pred-library-select.
+        self.page.fill("#pred-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O\nCaffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_visible()
+        self.page.locator("#btn-apply-predict-lib-rec").focus()
+        expect(self.page.locator("#btn-apply-predict-lib-rec")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#pred-library-select")).to_have_value("first")
+        expect(self.page.locator("#predict-lib-rec-bar")).to_be_hidden()
+        expect(self.page.locator("#pred-library-select")).to_be_focused()
+
+        # Train: load ESOL demo so #train-rec-card has bullets + #train-lib-rec-bar.
+        with self.page.expect_response("**/api/libraries/best-match"):
+            self.page.locator("#btn-load-esol-demo").click()
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_visible()
+
+        # Dismissing #train-lib-rec-bar while #train-rec-card stays visible keeps focus inside #train-rec-card.
+        self.page.locator("#btn-dismiss-train-lib-rec").focus()
+        expect(self.page.locator("#btn-dismiss-train-lib-rec")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_hidden()
+        expect(self.page.locator("#train-rec-card")).to_be_visible()
+        in_card = self.page.evaluate(
+            "Boolean(document.getElementById('train-rec-card')?.contains(document.activeElement))"
+        )
+        self.assertTrue(in_card, "focus must remain inside #train-rec-card when lib bar hides")
+
+        # Reload with a clean snapshot and different Train preset to re-surface #train-lib-rec-bar, then Apply -> focus moves to #tr-library-select.
+        self.presets_response = {
+            "train_demo_esol": [
+                {"name": "Benzene", "smiles": "c1ccccc1", "logS": -2.1},
+                {"name": "Toluene", "smiles": "Cc1ccccc1", "logS": -2.5},
+            ]
+        }
+        self.page.evaluate("localStorage.removeItem('zao-workbench-state')")
+        with self.page.expect_response("**/api/presets"):
+            self.page.reload()
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#tr-library-select option[value='first']")).to_have_count(1)
+        with self.page.expect_response("**/api/libraries/best-match"):
+            self.page.locator("#btn-load-esol-demo").click()
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_visible()
+        self.page.locator("#btn-apply-train-lib-rec").focus()
+        expect(self.page.locator("#btn-apply-train-lib-rec")).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(self.page.locator("#tr-library-select")).to_have_value("first")
+        expect(self.page.locator("#train-lib-rec-bar")).to_be_hidden()
+        expect(self.page.locator("#tr-library-select")).to_be_focused()
+
 
 if __name__ == "__main__":
     unittest.main()
