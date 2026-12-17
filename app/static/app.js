@@ -576,8 +576,10 @@
     control.removeAttribute("aria-invalid");
     if (errorId) {
       updateDescribedByToken(control, errorId, false);
-      const existing = document.getElementById(errorId);
-      if (existing) existing.remove();
+      if (!entry || !entry.preserveElement) {
+        const existing = document.getElementById(errorId);
+        if (existing) existing.remove();
+      }
     }
     if (entry) {
       if (entry.visualTarget) entry.visualTarget.classList.remove("is-invalid");
@@ -593,7 +595,10 @@
     const i18nVars = options.i18nVars || null;
     const text = message || (i18nKey ? t(i18nKey, i18nVars || undefined) : "");
     const existingEntry = activeFieldErrors.get(control);
+    const externalErrorEl = options.errorEl || null;
+    const preserveElement = Boolean(externalErrorEl);
     const errorId =
+      (externalErrorEl && externalErrorEl.id) ||
       options.errorId ||
       (existingEntry && existingEntry.errorId) ||
       (control.id ? `${control.id}-error` : `field-error-${++fieldErrorSeq}`);
@@ -601,26 +606,31 @@
     const visualTarget = options.visualTarget || null;
     const statusTarget = options.statusTarget || null;
 
-    let errorEl = document.getElementById(errorId);
-    if (!errorEl) {
-      errorEl = document.createElement("div");
-      errorEl.className = "field-error";
-      errorEl.id = errorId;
-      errorEl.innerHTML = `${FIELD_ERROR_ICON_SVG}<span class="field-error-text"></span>`;
-      if (anchor && anchor.parentNode) {
+    let errorEl = externalErrorEl;
+    if (errorEl) {
+      if (!errorEl.id) errorEl.id = errorId;
+    } else {
+      errorEl = document.getElementById(errorId);
+      if (!errorEl) {
+        errorEl = document.createElement("div");
+        errorEl.className = "field-error";
+        errorEl.id = errorId;
+        errorEl.innerHTML = `${FIELD_ERROR_ICON_SVG}<span class="field-error-text"></span>`;
+        if (anchor && anchor.parentNode) {
+          anchor.insertAdjacentElement("afterend", errorEl);
+        }
+      } else if (anchor && anchor.nextElementSibling !== errorEl && anchor.parentNode) {
         anchor.insertAdjacentElement("afterend", errorEl);
       }
-    } else if (anchor && anchor.nextElementSibling !== errorEl && anchor.parentNode) {
-      anchor.insertAdjacentElement("afterend", errorEl);
-    }
 
-    const textSpan = errorEl.querySelector(".field-error-text");
-    if (textSpan) {
-      textSpan.textContent = text;
-      if (i18nKey && !i18nVars) {
-        textSpan.setAttribute("data-i18n", i18nKey);
-      } else {
-        textSpan.removeAttribute("data-i18n");
+      const textSpan = errorEl.querySelector(".field-error-text");
+      if (textSpan) {
+        textSpan.textContent = text;
+        if (i18nKey && !i18nVars) {
+          textSpan.setAttribute("data-i18n", i18nKey);
+        } else {
+          textSpan.removeAttribute("data-i18n");
+        }
       }
     }
 
@@ -641,9 +651,10 @@
       i18nVars,
       visualTarget,
       statusTarget,
+      preserveElement,
     });
 
-    if (!fieldErrorListenersBound.has(control)) {
+    if (options.autoClear !== false && !preserveElement && !fieldErrorListenersBound.has(control)) {
       fieldErrorListenersBound.add(control);
       const onEdit = () => clearFieldError(control);
       control.addEventListener("input", onEdit);
@@ -8603,7 +8614,16 @@
     });
   });
 
-  window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed, openStudio });
+  window.ZAO_DECIMER?.init({
+    apiJson,
+    createLatestRunner,
+    t,
+    tx,
+    append: appendReviewed,
+    openStudio,
+    setFieldError,
+    clearFieldError,
+  });
   studio.addEventListener("close", () => {
     if (studioParked || studio.open) return;
     studioSource = null;

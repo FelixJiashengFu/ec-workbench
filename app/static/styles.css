@@ -586,7 +586,9 @@ code {
 .input-select[aria-invalid="true"],
 .code-textarea[aria-invalid="true"],
 .file-label.is-invalid,
-.file-label:has(input[aria-invalid="true"]) {
+.file-label:has(input[aria-invalid="true"]),
+.decimer-dropzone.is-invalid,
+.decimer-dropzone:has(input[aria-invalid="true"]) {
   border-color: var(--danger);
   background: var(--danger-soft);
   box-shadow: inset 0 0 0 1px var(--danger);
@@ -595,7 +597,8 @@ code {
 .input-text[aria-invalid="true"]:focus,
 .input-select[aria-invalid="true"]:focus,
 .code-textarea[aria-invalid="true"]:focus,
-.file-label.is-invalid:focus-within {
+.file-label.is-invalid:focus-within,
+.decimer-dropzone.is-invalid:focus-within {
   border-color: var(--danger);
   outline: 2px solid var(--danger);
   outline-offset: 2px;
