@@ -596,6 +596,7 @@
 
               <div id="train-results" class="hidden" style="margin-top: 14px;">
                 <div class="metrics-strip compact" id="train-metrics-strip"></div>
+                <div id="train-diagnostics-wrap" class="hidden"></div>
                 <div class="bridge-bar" id="train-bridge-bar" style="margin-top: 12px;">
                   <div class="bridge-bar-left">
                     <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong data-i18n="train.bridge_title">模型已就绪</strong></span>
@@ -607,8 +608,9 @@
                 </div>
                 <div id="train-blocks-wrap" class="blocks-wrap"></div>
                 <div class="card-header-row" style="margin-top: 8px;">
-                  <span class="muted-text" id="parity-hover-info" aria-live="polite" aria-atomic="true" data-i18n="train.parity_hover">悬停或聚焦散点查看实测与预测值</span>
+                  <span class="muted-text" id="parity-hover-info" aria-live="polite" aria-atomic="true" data-i18n="train.parity_hover">悬停或聚焦散点查看实测与预测值，点击或按 Enter 可复制 SMILES</span>
                 </div>
+                <div id="parity-point-actions" class="parity-point-actions hidden"></div>
                 <div id="parity-svg-wrap" class="viz-wrap"></div>
               </div>
             </div>
@@ -716,6 +718,7 @@
 
               <div id="pred-results" class="hidden" style="margin-top: 12px;">
                 <div id="pred-holdout-metrics" class="metrics-strip hidden" style="margin-bottom: 12px;"></div>
+                <div id="pred-holdout-clf-summary" class="hidden" style="margin-bottom: 12px;"></div>
                 <div class="result-filter-bar" id="pred-filter-bar">
                   <div class="toolbar-group">
                     <label for="pred-sort-select" class="inline-label" data-i18n="predict.sort_label">排序</label>
@@ -723,8 +726,18 @@
                       <option value="raw" data-i18n="predict.sort_raw">输入顺序</option>
                       <option value="pred_desc" data-i18n="predict.sort_desc">预测值：从高到低</option>
                       <option value="pred_asc" data-i18n="predict.sort_asc">预测值：从低到高</option>
+                      <option value="resid_abs_desc" data-holdout-only="true" data-i18n="predict.sort_resid_desc" hidden disabled>残差绝对值：从大到小</option>
+                      <option value="resid_abs_asc" data-holdout-only="true" data-i18n="predict.sort_resid_asc" hidden disabled>残差绝对值：从小到大</option>
                     </select>
                     <label class="check-item"><input type="checkbox" id="pred-filter-exclude-nan" /> <span data-i18n="predict.exclude_nan">隐藏 NaN</span></label>
+                  </div>
+                  <div class="toolbar-group hidden" id="pred-holdout-filter-group">
+                    <label for="pred-filter-error" class="inline-label" data-i18n="predict.filter_error_label">误差筛选</label>
+                    <select id="pred-filter-error" class="input-select input-sm">
+                      <option value="all" data-i18n="predict.filter_error_all">全部样本</option>
+                      <option value="errors_only" data-i18n="predict.filter_error_only">仅误分类 / 高残差</option>
+                    </select>
+                    <input id="pred-filter-resid-min" type="number" min="0" step="any" class="input-text input-xs hidden" placeholder="|r| ≥" aria-label="最小绝对残差阈值" data-i18n-aria-label="predict.filter_resid_min_aria" />
                   </div>
                   <div class="toolbar-group">
                     <label for="pred-filter-applicability" class="inline-label" data-i18n="predict.filter_applicability">适用域</label>

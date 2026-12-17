@@ -3124,3 +3124,114 @@ math {
   color: var(--warn);
 }
 
+/* Post-training diagnostics, parity point actions & classification summary */
+.train-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.parity-point-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
+
+.parity-point-smiles {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clf-summary-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+
+.clf-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin: 0 0 6px;
+}
+
+.clf-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.clf-matrix-table,
+.clf-metrics-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.clf-matrix-table th,
+.clf-matrix-table td,
+.clf-metrics-table th,
+.clf-metrics-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-subtle, var(--border-default));
+  text-align: center;
+  white-space: nowrap;
+}
+
+.clf-matrix-table th,
+.clf-metrics-table th {
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+}
+
+.clf-matrix-table tbody th,
+.clf-metrics-table tbody th {
+  text-align: left;
+  font-family: var(--font-mono);
+}
+
+.clf-matrix-table tr:last-child th,
+.clf-matrix-table tr:last-child td,
+.clf-metrics-table tr:last-child th,
+.clf-metrics-table tr:last-child td {
+  border-bottom: none;
+}
+
+.clf-cell-diag {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.clf-cell-off {
+  color: var(--text-primary);
+}
+
+.clf-cell-zero {
+  color: var(--text-muted);
+}
+
+.clf-cap-note {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+
