@@ -40,10 +40,18 @@
     return { dialog, body, status, footer, signal: controller.signal };
   }
 
-  async function draw({ smiles = "", onApply }) {
+  async function draw({ smiles = "", name = "", onApply }) {
     const { dialog, body, status, footer, signal } = modal(
       "sv-draw", "OpenChemLib", t("绘制与编辑分子", "Draw or edit a molecule"),
     );
+    const nameRow = node(body, "div", "sv-controls");
+    const nameInput = node(nameRow, "input", "input-text");
+    nameInput.type = "text";
+    nameInput.maxLength = 128;
+    nameInput.autocomplete = "off";
+    nameInput.setAttribute("aria-label", t("分子名称", "Molecule name"));
+    nameInput.placeholder = t("分子名称（可选）", "Molecule name (optional)");
+    nameInput.value = name;
     const field = node(body, "div", "sv-controls");
     const draft = node(field, "input", "input-text");
     draft.setAttribute("aria-label", "SMILES");
@@ -74,13 +82,14 @@
 
     const load = button(field, t("载入", "Load"), loadDraft);
     button(footer, t("还原", "Reset"), () => {
+      nameInput.value = name;
       draft.value = smiles;
       loadDraft();
     });
     const apply = button(footer, t("使用此结构", "Use structure"), () => {
       if (!apply.disabled && !dirty) {
         dialog.close();
-        onApply(draft.value);
+        onApply(draft.value, nameInput.value.trim());
       }
     }, true);
 
