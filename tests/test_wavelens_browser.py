@@ -405,8 +405,8 @@ class WaveLensBrowserTests(BrowserCase):
         p.set_viewport_size({"width": 1280, "height": 800})
         p.evaluate("() => { document.getElementById('batch-send').hidden = false; document.getElementById('batch-send').click(); }")
         expect(p.locator("#dialog")).to_be_visible()
-        expect(body.get_by_label("Method")).to_be_visible()
-        expect(body.get_by_label("Target")).to_be_visible()
+        expect(body.get_by_label("Method", exact=True)).to_be_visible()
+        expect(body.get_by_label("Target", exact=True)).to_be_visible()
         p.locator("#dismiss").click()
 
         p.locator("#lang").click()
@@ -1023,7 +1023,7 @@ class WaveLensBrowserTests(BrowserCase):
         p.locator("#iso-value").dispatch_event("change")
         self.ready()
         p.locator('[data-panel="charges"]').click()
-        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
 
         # Switch molecule via #system dropdown to Pyridine
         pyridine_id = p.evaluate(
@@ -1039,7 +1039,7 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#opacity")).to_have_value("55")
         expect(p.locator("#iso-value")).to_have_value("0.03")
         expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
-        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
 
         # Switch molecule via #ledger row button to Water
         p.locator("#ledger tbody button").filter(has_text="Water").first.click()
@@ -1050,17 +1050,17 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#resolution")).to_have_value("40")
         expect(p.locator("#iso-value")).to_have_value("0.03")
         expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
-        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
 
         # Enter split mode and click #swap: active inspector tab (Population) stays active
         self.mode("split")
         p.locator("#swap").click()
         self.ready()
-        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
 
         # Switch to Orbitals tab and load an orbital-less XYZ -> falls back to Details (summary) and single mode
         p.locator('[data-panel="levels"]').click()
-        expect(p.locator('[data-panel="levels"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="levels"]')).to_have_attribute("aria-selected", "true")
         p.locator("#files").set_input_files(
             {
                 "name": "bare.xyz",
@@ -1071,7 +1071,7 @@ class WaveLensBrowserTests(BrowserCase):
         self.ready()
         expect(p.locator("#system option:checked")).to_have_text("bare.xyz")
         expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
-        expect(p.locator('[data-panel="summary"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="summary"]')).to_have_attribute("aria-selected", "true")
 
     def test_ledger_sorting_and_direct_row_compare(self):
         p = self.page
@@ -1162,7 +1162,7 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#system-b option:checked")).to_have_text("Pyridine")
         expect(p.locator("#field-b option:checked")).to_contain_text("LUMO")
         expect(p.locator("#style")).to_have_value("stick")
-        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
 
 
 class WaveLensStudioTests(BrowserCase):
@@ -1592,7 +1592,7 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#batch-status .scroll")).to_have_attribute("tabindex", "0")
         expect(wl.locator("#batch-status .scroll")).to_have_attribute("role", "region")
         expect(wl.locator("#batch-status table caption.sr-only")).to_have_text("Batch calculation row results")
-        expect(wl.locator('#batch-status table th[scope="col"]')).to_have_count(3)
+        expect(wl.locator('#batch-status table th[scope="col"]')).to_have_count(4)
         wl.locator("#plot-in-studio").click()
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0]["smiles"], "O")

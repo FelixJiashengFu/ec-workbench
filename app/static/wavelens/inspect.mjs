@@ -104,7 +104,7 @@ function plotDOS(mos, reference, sigma) {
 let showAll = false;
 let ledgerSort = { key: null, dir: null };
 export function activePanel() {
-    return all("[data-panel]").find((el) => el.getAttribute("aria-pressed") === "true")?.dataset.panel || "levels";
+    return all("[data-panel]").find((el) => el.getAttribute("aria-selected") === "true")?.dataset.panel || "levels";
 }
 export function panel(name) {
     for (const el of all("[data-panel]")) {
