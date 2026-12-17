@@ -129,6 +129,8 @@ MAX_SMILES_PER_REQUEST = _env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
 MAX_BATCH_SEARCH_QUERIES = _env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
 MAX_QUEUE_SIZE = _env_positive_int("ZAO_MAX_QUEUE_SIZE", 32)
 MAX_RETAINED_JOBS = _env_positive_int("ZAO_MAX_RETAINED_JOBS", 50)
+MAX_HISTORY_LOG_LINES = _env_positive_int("ZAO_MAX_HISTORY_LOG_LINES", job_history.MAX_LOG_LINES)
+MAX_HISTORY_LOG_BYTES = _env_positive_int("ZAO_MAX_HISTORY_LOG_BYTES", job_history.MAX_LOG_BYTES)
 LOCAL_PREDICT_CHUNK_SIZE = 256
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled"})
 
@@ -937,6 +939,13 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
             summary[str(key)] = sim.round_or_none(value)
     elif kind == "predict":
         summary = {"预测分子": res.get("count"), "模型": res.get("model_name")}
+        if res.get("n_evaluated") is not None:
+            summary["n_evaluated"] = res.get("n_evaluated")
+        metrics = res.get("metrics")
+        if isinstance(metrics, dict):
+            for key in ("r2", "rmse", "mae", "accuracy", "f1_weighted"):
+                if key in metrics:
+                    summary[key] = sim.round_or_none(metrics.get(key))
     elif kind == "scaffold":
         summary = {
             "分子数": res.get("total") if res.get("total") is not None else res.get("total_molecules"),
@@ -979,6 +988,31 @@ def record_history(
     """Persist one finished job. History is a convenience, so disk errors stay silent."""
     try:
         summary, outputs = summarize_result(kind, result)
+        with _jobs_lock:
+            job = _jobs.get(job_id)
+            log_snapshot = list(job.get("logs") or []) if job is not None else []
+        has_logs = False
+        log_lines = 0
+        if status in _TERMINAL_JOB_STATUSES and log_snapshot:
+            try:
+                bounded_logs, _truncated = job_history.bound_log_lines(
+                    log_snapshot,
+                    max_lines=MAX_HISTORY_LOG_LINES,
+                    max_bytes=MAX_HISTORY_LOG_BYTES,
+                )
+                if bounded_logs:
+                    job_history.save_log_sidecar(
+                        JOBS_DIR,
+                        job_id,
+                        bounded_logs,
+                        max_lines=MAX_HISTORY_LOG_LINES,
+                        max_bytes=MAX_HISTORY_LOG_BYTES,
+                    )
+                    has_logs = True
+                    log_lines = len(bounded_logs)
+            except Exception:  # pragma: no cover - log sidecar failure must not block history
+                has_logs = False
+                log_lines = 0
         job_history.save_record(
             JOBS_DIR,
             job_history.build_record(
@@ -991,6 +1025,8 @@ def record_history(
                 outputs=outputs,
                 replay=replay,
                 error=error,
+                has_logs=has_logs,
+                log_lines=log_lines,
                 started_at=started_at,
             ),
         )
@@ -4277,6 +4313,34 @@ def _reconstruct_legacy_result(record: dict[str, Any]) -> dict[str, Any] | None:
             "requested_count": (record.get("summary") or {}).get("requested_count"),
         }
     return None
+
+
+@app.get("/api/history/{job_id}/logs")
+def get_history_logs(job_id: str):
+    if not job_history.JOB_ID_RE.fullmatch(job_id or ""):
+        raise HTTPException(status_code=400, detail=f"非法的任务 ID: {job_id!r}")
+    with _jobs_lock:
+        live_job = _jobs.get(job_id)
+        live_logs = list(live_job.get("logs") or []) if live_job is not None else None
+    if live_logs:
+        return {
+            "job_id": job_id,
+            "logs": live_logs,
+            "line_count": len(live_logs),
+            "source": "memory",
+        }
+    try:
+        disk_logs = job_history.load_log_sidecar(JOBS_DIR, job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if disk_logs:
+        return {
+            "job_id": job_id,
+            "logs": disk_logs,
+            "line_count": len(disk_logs),
+            "source": "sidecar",
+        }
+    raise HTTPException(status_code=404, detail="该历史记录没有保存的运行日志")
 
 
 @app.get("/api/history/{job_id}/result")
