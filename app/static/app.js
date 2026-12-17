@@ -141,6 +141,16 @@
       predict: null,
       encode: null,
       scaffold: null,
+      search: null,
+    },
+    searchTriage: {
+      viewMode: "grouped",
+      statusFilter: "all",
+      minScore: null,
+      queryText: "",
+      pageSize: 24,
+      page: 1,
+      collapsedQueries: new Set(),
     },
   };
 
@@ -2581,13 +2591,14 @@
   } = ZaoFocus;
 
   // ---------------------------------------------------------------------------
-  // Shared inline clean-undo bar across Train, Predict, Encode, and Scaffold
+  // Shared inline clean-undo bar across Train, Predict, Encode, Scaffold, and Search
   // ---------------------------------------------------------------------------
   const pendingCleanFocusIntents = {
     train: null,
     predict: null,
     encode: null,
     scaffold: null,
+    search: null,
   };
 
   const CLEAN_UNDO_PANELS = {
@@ -2626,6 +2637,15 @@
       getContainer: () => $("scaffold-clean-undo-bar")?.closest(".card-toolbar") || $("panel-scaffold"),
       getFallback: () => $("btn-clean-scaffold") || $("scaffold-smiles-input") || $("panel-scaffold"),
       onUndo: () => undoScaffoldClean(),
+    },
+    search: {
+      barId: "search-clean-undo-bar",
+      undoBtnId: "btn-undo-search-clean",
+      dismissBtnId: "btn-dismiss-search-clean-undo",
+      cleanBtnId: "btn-clean-search-queries",
+      getContainer: () => $("search-rec-card") || $("panel-search"),
+      getFallback: () => $("search-rec-card") || $("search-query-smiles") || $("panel-search"),
+      onUndo: () => undoSearchClean(),
     },
   };
 
@@ -2717,6 +2737,9 @@
     state.cleanSnapshots[panel] = null;
     if (hadSnap || !$(CLEAN_UNDO_PANELS[panel]?.barId)?.classList.contains("hidden")) {
       renderCleanUndoBar(panel);
+      if (panel === "search" && hadSnap) {
+        renderSearchRecommendations();
+      }
     }
   }
 
@@ -4257,6 +4280,8 @@
   function renderSearchRecommendations() {
     const card = $("search-rec-card");
     const applyBtn = $("btn-apply-search-rec");
+    const cleanBar = $("search-clean-bar");
+    const cleanSummary = $("search-clean-summary");
     if (!card) return;
     const rec = state.searchRec;
     const qVal = state.searchQueryValidation;
@@ -4265,8 +4290,10 @@
     const pfLoading = isNewMode && state.searchBatchPreflightLoading;
     const pfError = isNewMode ? state.searchBatchPreflightError : null;
     const overLimit = isNewMode && state.searchBatchCount > MAX_BATCH_SEARCH_QUERIES;
-    const hasBatchInfo = Boolean(pf || pfLoading || pfError || overLimit);
+    const hasUndo = isNewMode && hasCleanUndo("search");
+    const hasBatchInfo = Boolean(pf || pfLoading || pfError || overLimit || hasUndo);
     if (state.dismissedRecs.search || (!rec && !qVal && !hasBatchInfo)) {
+      if (cleanBar) cleanBar.classList.add("hidden");
       card.classList.add("hidden");
       return;
     }
@@ -4275,6 +4302,10 @@
       : t("rec.title");
 
     const bullets = [];
+    let cleanInvalid = 0;
+    let cleanDup = 0;
+    let cleanRemain = 0;
+    let showCleanBar = false;
     if (rec) {
       const minScoreLabel = rec.min_score < 0 ? t("search.min_score_any") : `≥ ${rec.min_score.toFixed(2)}`;
       bullets.push({
@@ -4312,6 +4343,9 @@
       const invalid = Math.max(0, evaluated - eligible);
       const uniqueParents = pf.unique_parents ?? eligible;
       const dupCount = Math.max(0, eligible - uniqueParents);
+      cleanInvalid = invalid;
+      cleanDup = dupCount;
+      cleanRemain = uniqueParents;
       if (eligible === 0) {
         bullets.push({ text: t("rec.search_batch_all_ineligible"), warn: true });
       } else if (invalid > 0) {
@@ -4331,12 +4365,33 @@
           warn: true,
         });
       }
+      if (eligible > 0 && (invalid > 0 || dupCount > 0)) {
+        showCleanBar = true;
+      }
     }
-    if (!bullets.length) {
+    if (!bullets.length && !hasUndo) {
+      if (cleanBar) cleanBar.classList.add("hidden");
       card.classList.add("hidden");
       return;
     }
     setRecBullets("search-rec-bullets", bullets);
+    if (cleanBar) {
+      if (showCleanBar) {
+        if (cleanSummary) {
+          cleanSummary.textContent = pf?.sampled
+            ? t("rec.clean_summary_sampled")
+            : cleanInvalid > 0 && cleanDup > 0
+              ? t("rec.clean_summary_both", { invalid: cleanInvalid, dup: cleanDup, remain: cleanRemain })
+              : cleanInvalid > 0
+                ? t("rec.clean_summary_invalid", { invalid: cleanInvalid, remain: cleanRemain })
+                : t("rec.clean_summary_dup", { dup: cleanDup, remain: cleanRemain });
+        }
+        cleanBar.classList.remove("hidden");
+      } else {
+        cleanBar.classList.add("hidden");
+      }
+    }
+    renderCleanUndoBar("search");
     if (applyBtn) applyBtn.classList.toggle("hidden", !rec);
     card.classList.remove("hidden");
   }
@@ -4358,6 +4413,120 @@
   $("btn-dismiss-search-rec")?.addEventListener("click", () => {
     dismissRecommendationCard("search", "search-rec-card", "panel-search");
   });
+
+  function undoSearchClean() {
+    const snap = state.cleanSnapshots.search;
+    if (!snap) return;
+    const input = $("search-query-smiles");
+    if (input) input.value = snap.text;
+    state.cleanSnapshots.search = null;
+    state.dismissedRecs.search = false;
+    renderCleanUndoBar("search");
+    updateSearchQueryCount();
+    saveWorkbenchState();
+    runSearchPreflight({ rawText: snap.text });
+    showToast(t("clean.undo_done"), "info");
+  }
+
+  const btnCleanSearch = $("btn-clean-search-queries");
+  if (btnCleanSearch) {
+    btnCleanSearch.addEventListener("click", async () => {
+      const input = $("search-query-smiles");
+      if (!input) return;
+      const rawText = input.value;
+      const { smiles, names } = parseSmilesLines(rawText);
+      if (!smiles.length) return;
+      const recCard = $("search-rec-card") || $("panel-search");
+      const focusIntent = ZaoFocus.captureFocusIntent(btnCleanSearch, recCard);
+      pendingCleanFocusIntents.search = focusIntent;
+      await runPendingAction(
+        btnCleanSearch,
+        async () => {
+          try {
+            const res = await apiJson("/api/preflight", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                smiles,
+                names,
+                include_indices: true,
+                include_groups: true,
+                scaffolds: [],
+                full_audit: true,
+              }),
+            });
+            if (input.value !== rawText) return;
+            const hasDedup = Array.isArray(res.dedup_indices);
+            const ineligible = Array.isArray(res.ineligible_indices) ? res.ineligible_indices : [];
+            let removedIndices = [];
+            let remainCount = smiles.length;
+            let invalidCount = 0;
+            let dupCount = 0;
+            if (hasDedup) {
+              const keepSet = new Set(res.dedup_indices);
+              if (keepSet.size === 0) {
+                showToast(t("clean.toast_none_eligible"), "info");
+                return;
+              }
+              removedIndices = smiles.map((_, i) => i).filter((i) => !keepSet.has(i));
+              remainCount = keepSet.size;
+              invalidCount = Array.isArray(res.ineligible_indices)
+                ? res.ineligible_indices.length
+                : Math.max(0, smiles.length - (res.eligible_count ?? remainCount));
+              dupCount = Math.max(0, removedIndices.length - invalidCount);
+            } else {
+              removedIndices = ineligible;
+              invalidCount = ineligible.length;
+              remainCount = smiles.length - invalidCount;
+              if (remainCount <= 0) {
+                showToast(t("clean.toast_none_eligible"), "info");
+                return;
+              }
+            }
+            if (removedIndices.length === 0) {
+              state.searchBatchPreflight = res;
+              renderSearchRecommendations();
+              showToast(t("clean.toast_already_clean"), "info");
+              return;
+            }
+            const summaryVars = {
+              invalid: invalidCount,
+              dup: dupCount,
+              remain: remainCount,
+            };
+            state.cleanSnapshots.search = {
+              text: rawText,
+              summaryKey: "clean.search_done",
+              summaryVars,
+            };
+            const cleanedText = filterSmilesTextareaByRemovedIndices(rawText, removedIndices);
+            input.value = cleanedText;
+            state.searchQueryValidation = null;
+            state.dismissedRecs.search = false;
+            updateSearchQueryCount();
+            renderCleanUndoBar("search");
+            saveWorkbenchState();
+            await runSearchPreflight({ rawText: cleanedText });
+            const doneMsg = t("clean.search_done", summaryVars);
+            showToast(doneMsg, "success", {
+              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+            });
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        },
+        { busyKey: "pending.cleaning" }
+      );
+      if (pendingCleanFocusIntents.search === focusIntent && !focusIntent.consumed) {
+        pendingCleanFocusIntents.search = null;
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: getCleanUndoButton("search"),
+          container: recCard,
+          fallbackEl: recCard || input,
+        });
+      }
+    });
+  }
 
   function formatEgmofCapModeLabel(mode) {
     const key = `rec.egmof_cap_mode_${mode}`;
@@ -8294,6 +8463,7 @@
     infoKey: "search.file_loaded",
     alwaysShowMapper: false,
     onApplied: () => {
+      clearCleanUndo("search");
       state.searchQueryValidation = null;
       updateSearchQueryCount();
       scheduleSearchPreflight(100);
@@ -11165,6 +11335,7 @@
           state.selectedQueryIndex = queryIndex;
         } else if (payload.querySmiles) {
           setSearchMode("new");
+          clearCleanUndo("search");
           $("search-query-smiles").value = payload.querySmiles;
           updateSearchQueryCount();
         } else {
@@ -11175,16 +11346,19 @@
         }
       } else if (molecules.length > 1) {
         setSearchMode("new");
+        clearCleanUndo("search");
         $("search-query-smiles").value = formatMoleculeLines(molecules);
         updateSearchQueryCount();
         scheduleSearchPreflight(100);
       } else if (payload.querySmiles) {
         setSearchMode("new");
+        clearCleanUndo("search");
         $("search-query-smiles").value = payload.querySmiles;
         updateSearchQueryCount();
         clearSearchBatchPreflight();
       } else if (molecules.length === 1) {
         setSearchMode("new");
+        clearCleanUndo("search");
         $("search-query-smiles").value = molecules[0].smiles;
         updateSearchQueryCount();
         clearSearchBatchPreflight();
@@ -11796,6 +11970,7 @@
     if (mode === "new") {
       scheduleSearchPreflight(100);
     } else {
+      clearCleanUndo("search");
       clearSearchBatchPreflight();
     }
     if (persist) saveWorkbenchState();
@@ -11820,6 +11995,7 @@
     loadLibraryMolecules();
   });
   $("search-query-smiles").addEventListener("input", () => {
+    clearCleanUndo("search");
     if (state.searchQueryValidation) {
       state.searchQueryValidation = null;
       renderSearchRecommendations();
@@ -11895,8 +12071,12 @@
           <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}"${libAttr} title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
         </div>`
       : "";
+    const selIndicesAttr = opts.selIndices ? ` data-sel-indices="${escapeHtml(opts.selIndices)}"` : "";
     const selectHtml = opts.selectable
-      ? `<label class="card-select-wrap"><input type="checkbox" class="${escapeHtml(opts.checkClass || "hit-card-check")}" data-sel-idx="${escapeHtml(opts.selIdx)}" aria-label="${escapeHtml(opts.checkAria || h.name)}"${opts.checked ? " checked" : ""} /></label>`
+      ? `<label class="card-select-wrap"><input type="checkbox" class="${escapeHtml(opts.checkClass || "hit-card-check")}" data-sel-idx="${escapeHtml(opts.selIdx)}"${selIndicesAttr} aria-label="${escapeHtml(opts.checkAria || h.name)}"${opts.checked ? " checked" : ""} /></label>`
+      : "";
+    const unionBadgeHtml = opts.unionBadge
+      ? `<div class="hit-union-badge">${escapeHtml(opts.unionBadge)}</div>`
       : "";
     return `
       <div class="mol-card hit-card${opts.selectable ? " has-select" : ""}" title="${escapeHtml(h.smiles)}">
@@ -11906,6 +12086,7 @@
         <div class="hit-name">${escapeHtml(h.name)}</div>
         <div class="hit-smiles">${escapeHtml(h.smiles)}</div>
         ${bar}
+        ${unionBadgeHtml}
         ${actions}
       </div>`;
   }
@@ -12013,6 +12194,391 @@
     }
   }
 
+  const SEARCH_DEFAULT_PAGE_SIZE = 24;
+
+  function getIndexedBatchQueries(res = state.lastSearchResult) {
+    if (!res || !res.batch || !Array.isArray(res.queries)) return [];
+    let flatCursor = 0;
+    return res.queries.map((q, qPos) => {
+      const qIndex = q.query_index ?? qPos;
+      const qName = q.query_name ?? q.query_label ?? "";
+      const qSmiles = q.query_smiles ?? "";
+      const indexedHits = (q.hits || []).map((h) => {
+        const flatIdx = flatCursor++;
+        return {
+          ...h,
+          flatIdx,
+          query_index: qIndex,
+          query_name: qName,
+          query_smiles: qSmiles,
+        };
+      });
+      return {
+        ...q,
+        query_index: qIndex,
+        query_name: qName,
+        query_smiles: qSmiles,
+        indexedHits,
+      };
+    });
+  }
+
+  function matchesSearchHitFilters(hit, { minScore, queryText }) {
+    if (minScore !== null && Number.isFinite(minScore)) {
+      const s = Number(hit.score);
+      if (!Number.isFinite(s) || s < minScore) return false;
+    }
+    if (queryText) {
+      const hay = `${hit.name || ""} ${hit.smiles || ""}`.toLowerCase();
+      if (!hay.includes(queryText)) return false;
+    }
+    return true;
+  }
+
+  function buildUnionSearchHits(filteredHits, allIndexedHits) {
+    const allMembersByKey = new Map();
+    for (const hit of allIndexedHits) {
+      const key = getSearchHitDedupeKey(hit);
+      if (!key) continue;
+      let entry = allMembersByKey.get(key);
+      if (!entry) {
+        entry = { memberIndices: [], allQueries: new Set() };
+        allMembersByKey.set(key, entry);
+      }
+      if (hit.smiles) entry.memberIndices.push(hit.flatIdx);
+      entry.allQueries.add(hit.query_index);
+    }
+
+    const filteredQueriesByKey = new Map();
+    for (const hit of filteredHits) {
+      const key = getSearchHitDedupeKey(hit);
+      if (!key) continue;
+      let qSet = filteredQueriesByKey.get(key);
+      if (!qSet) {
+        qSet = new Set();
+        filteredQueriesByKey.set(key, qSet);
+      }
+      qSet.add(hit.query_index);
+    }
+
+    const { unique } = dedupeSearchHits(filteredHits);
+    const enriched = unique.map((hit, orderIdx) => {
+      const key = getSearchHitDedupeKey(hit);
+      const memberEntry = key ? allMembersByKey.get(key) : null;
+      const filteredQueries = key ? filteredQueriesByKey.get(key) : null;
+      return {
+        ...hit,
+        _orderIdx: orderIdx,
+        matchCount: filteredQueries ? filteredQueries.size : 1,
+        memberIndices: memberEntry ? memberEntry.memberIndices : [hit.flatIdx],
+      };
+    });
+
+    enriched.sort((a, b) => {
+      const sa = Number(a.score);
+      const sb = Number(b.score);
+      const fa = Number.isFinite(sa);
+      const fb = Number.isFinite(sb);
+      if (fa && fb && sb !== sa) return sb - sa;
+      if (fa !== fb) return fb ? 1 : -1;
+      return a._orderIdx - b._orderIdx;
+    });
+
+    return enriched.map((hit, idx) => ({
+      ...hit,
+      rank: idx + 1,
+    }));
+  }
+
+  function syncSearchTriageControls() {
+    const triage = state.searchTriage;
+    const groupedBtn = $("search-view-grouped");
+    const unionBtn = $("search-view-union");
+    if (groupedBtn && unionBtn) {
+      groupedBtn.classList.toggle("active", triage.viewMode === "grouped");
+      unionBtn.classList.toggle("active", triage.viewMode === "union");
+      syncToggleGroupPressed(groupedBtn.closest(".segmented"), "button", (btn) => btn.dataset.view === triage.viewMode);
+    }
+    const statusSel = $("search-filter-status");
+    if (statusSel) {
+      statusSel.value = triage.statusFilter;
+      statusSel.disabled = triage.viewMode === "union";
+    }
+    const minScoreInput = $("search-triage-min-score");
+    if (minScoreInput) {
+      minScoreInput.value = triage.minScore !== null && Number.isFinite(triage.minScore) ? String(triage.minScore) : "";
+    }
+    const queryInput = $("search-triage-query");
+    if (queryInput) {
+      queryInput.value = triage.queryText || "";
+    }
+    const pageSizeSel = $("search-page-size");
+    if (pageSizeSel) {
+      pageSizeSel.value = String(triage.pageSize || SEARCH_DEFAULT_PAGE_SIZE);
+    }
+  }
+
+  function resetSearchTriage() {
+    const pageSizeVal = Number($("search-page-size")?.value || SEARCH_DEFAULT_PAGE_SIZE);
+    state.searchTriage = {
+      viewMode: "grouped",
+      statusFilter: "all",
+      minScore: null,
+      queryText: "",
+      pageSize: Number.isFinite(pageSizeVal) && pageSizeVal > 0 ? pageSizeVal : SEARCH_DEFAULT_PAGE_SIZE,
+      page: 1,
+      collapsedQueries: new Set(),
+    };
+    syncSearchTriageControls();
+  }
+
+  function updateSearchPaginationBar({ page, totalPages, total, pageSize }) {
+    const bar = $("search-pagination");
+    if (!bar) return;
+    bar.classList.toggle("hidden", total <= pageSize);
+    const infoEl = $("search-page-info");
+    if (infoEl) {
+      infoEl.textContent = t("search.page_info_cards", {
+        page,
+        pages: totalPages,
+        total,
+      });
+    }
+    const prevBtn = $("btn-search-page-prev");
+    if (prevBtn) prevBtn.disabled = page <= 1;
+    const nextBtn = $("btn-search-page-next");
+    if (nextBtn) nextBtn.disabled = page >= totalPages;
+  }
+
+  function updateBatchQuerySelectionCounters() {
+    const res = state.lastSearchResult;
+    if (!res || !res.batch || !Array.isArray(res.queries)) return;
+    const indexedQueries = getIndexedBatchQueries(res);
+    const byQueryIdx = new Map(indexedQueries.map((q) => [String(q.query_index), q]));
+    $("search-hit-grid")
+      .querySelectorAll(".search-batch-group[data-query-idx]")
+      .forEach((groupEl) => {
+        const q = byQueryIdx.get(groupEl.dataset.queryIdx);
+        if (!q) return;
+        const selectableHits = q.indexedHits.filter((h) => h.smiles);
+        const selCount = selectableHits.filter((h) => state.searchSelected.has(h.flatIdx)).length;
+        const metaEl = groupEl.querySelector(".search-batch-sel-meta");
+        if (metaEl && selectableHits.length > 0) {
+          metaEl.textContent = t("search.group_sel_meta", { sel: selCount, total: selectableHits.length });
+        }
+      });
+  }
+
+  function renderSearchResultsView() {
+    const res = state.lastSearchResult;
+    if (!res) return;
+    const isBatch = Boolean(res.batch && Array.isArray(res.queries));
+    const gridEl = $("search-hit-grid");
+    const triageBar = $("search-triage-bar");
+    const triage = state.searchTriage;
+    const pageSize = Math.max(1, Number(triage.pageSize) || SEARCH_DEFAULT_PAGE_SIZE);
+
+    if (triageBar) triageBar.classList.toggle("hidden", !isBatch);
+
+    if (!isBatch) {
+      gridEl.classList.remove("is-batch");
+      const hits = getAllSearchHits(res);
+      const total = hits.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      triage.page = Math.max(1, Math.min(triage.page, totalPages));
+      const start = (triage.page - 1) * pageSize;
+      const slice = hits.slice(start, start + pageSize);
+      updateSearchPaginationBar({ page: triage.page, totalPages, total, pageSize });
+      gridEl.innerHTML = slice.length
+        ? slice
+            .map((h, offset) => {
+              const i = start + offset;
+              return hitCard(h, {
+                library: res.library,
+                selectable: Boolean(h.smiles),
+                checkClass: "search-hit-check",
+                selIdx: i,
+                checked: state.searchSelected.has(i),
+                checkAria: t("search.select_hit_aria", { name: h.name || `#${h.rank}` }),
+              });
+            })
+            .join("")
+        : `<div class="empty-state">${escapeHtml(t("search.no_hits"))}</div>`;
+      return;
+    }
+
+    syncSearchTriageControls();
+    const indexedQueries = getIndexedBatchQueries(res);
+    const allIndexedHits = indexedQueries.flatMap((q) => q.indexedHits);
+    const filterOpts = {
+      minScore: triage.minScore,
+      queryText: String(triage.queryText || "").trim().toLowerCase(),
+    };
+    const hasHitFilter = Boolean(
+      (filterOpts.minScore !== null && Number.isFinite(filterOpts.minScore)) || filterOpts.queryText
+    );
+
+    if (triage.viewMode === "union") {
+      gridEl.classList.remove("is-batch");
+      const filteredHits = allIndexedHits.filter((h) => matchesSearchHitFilters(h, filterOpts));
+      const unionHits = buildUnionSearchHits(filteredHits, allIndexedHits);
+      const total = unionHits.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      triage.page = Math.max(1, Math.min(triage.page, totalPages));
+      const start = (triage.page - 1) * pageSize;
+      const slice = unionHits.slice(start, start + pageSize);
+      updateSearchPaginationBar({ page: triage.page, totalPages, total, pageSize });
+      gridEl.innerHTML = slice.length
+        ? slice
+            .map((h) => {
+              const memberIndices = h.memberIndices || [h.flatIdx];
+              const checked = memberIndices.some((idx) => state.searchSelected.has(idx));
+              return hitCard(h, {
+                library: res.library,
+                selectable: Boolean(h.smiles),
+                checkClass: "search-hit-check",
+                selIdx: h.flatIdx,
+                selIndices: memberIndices.join(","),
+                checked,
+                checkAria: t("search.select_hit_aria", { name: h.name || `#${h.rank}` }),
+                unionBadge: t("search.union_match_count", { n: h.matchCount }),
+              });
+            })
+            .join("")
+        : `<div class="empty-state">${escapeHtml(hasHitFilter ? t("search.no_filtered_hits") : t("search.no_hits"))}</div>`;
+      return;
+    }
+
+    gridEl.classList.add("is-batch");
+    const statusFilter = triage.statusFilter || "all";
+    const visibleQueries = [];
+    for (const q of indexedQueries) {
+      const rawHits = q.indexedHits;
+      const filteredHits = rawHits.filter((h) => matchesSearchHitFilters(h, filterOpts));
+      if (statusFilter === "matched") {
+        if (!q.ok || rawHits.length === 0) continue;
+        if (hasHitFilter && filteredHits.length === 0) continue;
+      } else if (statusFilter === "empty") {
+        if (!q.ok || rawHits.length > 0) continue;
+      } else if (statusFilter === "failed") {
+        if (q.ok) continue;
+      } else if (hasHitFilter && filteredHits.length === 0) {
+        continue;
+      }
+      visibleQueries.push({ ...q, filteredHits });
+    }
+
+    const pageItems = [];
+    for (const q of visibleQueries) {
+      const isCollapsed = triage.collapsedQueries.has(q.query_index);
+      if (isCollapsed || q.filteredHits.length === 0) {
+        pageItems.push({ type: "group-only", q, isCollapsed });
+      } else {
+        q.filteredHits.forEach((h, posInQuery) => {
+          pageItems.push({ type: "hit", q, h, posInQuery, isCollapsed: false });
+        });
+      }
+    }
+
+    const total = pageItems.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    triage.page = Math.max(1, Math.min(triage.page, totalPages));
+    const start = (triage.page - 1) * pageSize;
+    const slice = pageItems.slice(start, start + pageSize);
+    updateSearchPaginationBar({ page: triage.page, totalPages, total, pageSize });
+
+    if (!slice.length) {
+      gridEl.innerHTML = `<div class="empty-state">${escapeHtml(t("search.no_filtered_hits"))}</div>`;
+      return;
+    }
+
+    const groupsOnPage = [];
+    for (const item of slice) {
+      let grp = groupsOnPage.length ? groupsOnPage[groupsOnPage.length - 1] : null;
+      if (!grp || grp.q.query_index !== item.q.query_index) {
+        grp = { q: item.q, isCollapsed: item.isCollapsed, hits: [], firstPos: item.posInQuery ?? 0 };
+        groupsOnPage.push(grp);
+      }
+      if (item.type === "hit") {
+        grp.hits.push(item.h);
+      }
+    }
+
+    gridEl.innerHTML = groupsOnPage
+      .map(({ q, isCollapsed, hits: pageHits, firstPos }) => {
+        const selectableHits = q.indexedHits.filter((h) => h.smiles);
+        const selCount = selectableHits.filter((h) => state.searchSelected.has(h.flatIdx)).length;
+        const plate =
+          !isCollapsed && q.query_svg
+            ? `<div class="paper-plate">${renderMoleculeSvg(q.query_svg, t("a11y.mol_structure", { name: q.query_label || q.query_name }), "")}</div>`
+            : "";
+        const metaLine = !q.ok
+          ? `<span class="badge badge-err">${escapeHtml(tx(q.error || ""))}</span>`
+          : q.filteredHits.length
+            ? `<span class="muted-text">${escapeHtml(t("search.batch_query_meta", { returned: q.filteredHits.length, score: fmtScore(q.top_score) }))}${
+                !isCollapsed && pageHits.length < q.filteredHits.length
+                  ? ` · ${escapeHtml(
+                      t("search.group_range_meta", {
+                        start: firstPos + 1,
+                        end: firstPos + pageHits.length,
+                        total: q.filteredHits.length,
+                      })
+                    )}`
+                  : ""
+              }</span>`
+            : `<span class="muted-text">${escapeHtml(t("search.batch_query_empty"))}</span>`;
+        const perQuerySelHtml =
+          selectableHits.length > 0
+            ? `<span class="search-batch-sel-meta">${escapeHtml(
+                t("search.group_sel_meta", { sel: selCount, total: selectableHits.length })
+              )}</span>
+              <span class="bridge-sel-actions">
+                <button type="button" class="bridge-link-btn" data-query-action="select-all" data-query-idx="${escapeHtml(q.query_index)}">${escapeHtml(t("handoff.select_all"))}</button>
+                <span class="bridge-sep" aria-hidden="true">|</span>
+                <button type="button" class="bridge-link-btn muted" data-query-action="clear" data-query-idx="${escapeHtml(q.query_index)}">${escapeHtml(t("handoff.clear_sel"))}</button>
+              </span>`
+            : "";
+        const toggleBtnHtml =
+          q.filteredHits.length > 0
+            ? `<button type="button" class="btn btn-secondary btn-sm search-batch-toggle" data-query-toggle="${escapeHtml(q.query_index)}" aria-expanded="${isCollapsed ? "false" : "true"}">${escapeHtml(
+                isCollapsed ? t("search.group_expand") : t("search.group_collapse")
+              )}</button>`
+            : "";
+        const cardsHtml =
+          !isCollapsed && pageHits.length
+            ? `<div class="hit-grid">${pageHits
+                .map((h) =>
+                  hitCard(h, {
+                    library: res.library,
+                    selectable: Boolean(h.smiles),
+                    checkClass: "search-hit-check",
+                    selIdx: h.flatIdx,
+                    checked: state.searchSelected.has(h.flatIdx),
+                    checkAria: t("search.select_hit_aria", { name: h.name || `#${h.rank}` }),
+                  })
+                )
+                .join("")}</div>`
+            : "";
+        return `
+          <div class="search-batch-group${isCollapsed ? " is-collapsed" : ""}" data-query-idx="${escapeHtml(q.query_index)}">
+            <div class="search-batch-header">
+              ${plate}
+              <div class="search-batch-meta">
+                <div class="search-batch-title">#${(q.query_index ?? 0) + 1} · ${escapeHtml(q.query_name || q.query_label || "")}</div>
+                <div class="search-batch-smiles" title="${escapeHtml(q.query_smiles || "")}">${escapeHtml(q.query_smiles || "")}</div>
+                <div style="margin-top:4px;">${metaLine}</div>
+              </div>
+              <div class="search-batch-actions">
+                ${perQuerySelHtml}
+                ${toggleBtnHtml}
+              </div>
+            </div>
+            ${cardsHtml}
+          </div>`;
+      })
+      .join("");
+  }
+
   function renderSearchResults(res, { preserveSelection = false, persist = true } = {}) {
     state.lastSearchResult = res;
     if (persist) saveSnapshot("searchResult", res);
@@ -12020,10 +12586,9 @@
     const hits = getAllSearchHits(res);
     if (!preserveSelection) {
       state.searchSelected = new Set(hits.map((h, i) => (h.smiles ? i : -1)).filter((i) => i >= 0));
+      resetSearchTriage();
     }
     $("search-results").classList.remove("hidden");
-    const gridEl = $("search-hit-grid");
-    gridEl.classList.toggle("is-batch", isBatch);
 
     if (isBatch) {
       const qCount = res.query_count ?? res.queries.length;
@@ -12034,48 +12599,6 @@
           <div class="muted-text" style="margin-top:4px;">${escapeHtml(t("search.batch_summary", { lib: res.library, size: res.library_size }))}</div>
         </div>`;
       $("search-result-meta").textContent = res.top_score !== null && res.top_score !== undefined ? t("search.top_score", { score: fmtScore(res.top_score) }) : "";
-      updateSearchBridgeBar({ announce: false });
-      let selCursor = 0;
-      gridEl.innerHTML = res.queries
-        .map((q) => {
-          const qHits = q.hits || [];
-          const plate = q.query_svg
-            ? `<div class="paper-plate">${renderMoleculeSvg(q.query_svg, t("a11y.mol_structure", { name: q.query_label || q.query_name }), "")}</div>`
-            : "";
-          const metaLine = !q.ok
-            ? `<span class="badge badge-err">${escapeHtml(tx(q.error || ""))}</span>`
-            : qHits.length
-              ? `<span class="muted-text">${escapeHtml(t("search.batch_query_meta", { returned: qHits.length, score: fmtScore(q.top_score) }))}</span>`
-              : `<span class="muted-text">${escapeHtml(t("search.batch_query_empty"))}</span>`;
-          const cardsHtml = qHits.length
-            ? `<div class="hit-grid">${qHits
-                .map((h) => {
-                  const idx = selCursor++;
-                  return hitCard(h, {
-                    library: res.library,
-                    selectable: Boolean(h.smiles),
-                    checkClass: "search-hit-check",
-                    selIdx: idx,
-                    checked: state.searchSelected.has(idx),
-                    checkAria: t("search.select_hit_aria", { name: h.name || `#${h.rank}` }),
-                  });
-                })
-                .join("")}</div>`
-            : "";
-          return `
-            <div class="search-batch-group" data-query-idx="${escapeHtml(q.query_index)}">
-              <div class="search-batch-header">
-                ${plate}
-                <div class="search-batch-meta">
-                  <div class="search-batch-title">#${(q.query_index ?? 0) + 1} · ${escapeHtml(q.query_name || q.query_label || "")}</div>
-                  <div class="search-batch-smiles" title="${escapeHtml(q.query_smiles || "")}">${escapeHtml(q.query_smiles || "")}</div>
-                  <div style="margin-top:4px;">${metaLine}</div>
-                </div>
-              </div>
-              ${cardsHtml}
-            </div>`;
-        })
-        .join("");
     } else {
       $("search-query-strip").innerHTML = `
         <div class="paper-plate">${renderMoleculeSvg(res.query_svg, t("a11y.mol_structure", { name: res.query_label }), "")}</div>
@@ -12085,22 +12608,10 @@
           <div class="muted-text" style="margin-top:4px;">${escapeHtml(t("search.result_summary", { lib: res.library, size: res.library_size, returned: res.returned }))}</div>
         </div>`;
       $("search-result-meta").textContent = res.top_score !== null ? t("search.top_score", { score: fmtScore(res.top_score) }) : "";
-      updateSearchBridgeBar({ announce: false });
-      gridEl.innerHTML = hits.length
-        ? hits
-            .map((h, i) =>
-              hitCard(h, {
-                library: res.library,
-                selectable: Boolean(h.smiles),
-                checkClass: "search-hit-check",
-                selIdx: i,
-                checked: state.searchSelected.has(i),
-                checkAria: t("search.select_hit_aria", { name: h.name || `#${h.rank}` }),
-              })
-            )
-            .join("")
-        : `<div class="empty-state">${escapeHtml(t("search.no_hits"))}</div>`;
     }
+    updateSearchBridgeBar({ announce: false });
+    renderSearchResultsView();
+
     const dl = $("dl-search-csv");
     if (res.output_csv_name) {
       dl.href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
@@ -12113,10 +12624,116 @@
   $("search-hit-grid").addEventListener("change", (e) => {
     const cb = e.target.closest(".search-hit-check");
     if (!cb) return;
-    const idx = Number(cb.dataset.selIdx);
-    if (cb.checked) state.searchSelected.add(idx);
-    else state.searchSelected.delete(idx);
+    if (cb.dataset.selIndices) {
+      const indices = cb.dataset.selIndices
+        .split(",")
+        .map((v) => Number(v))
+        .filter((v) => Number.isFinite(v));
+      indices.forEach((idx) => {
+        if (cb.checked) state.searchSelected.add(idx);
+        else state.searchSelected.delete(idx);
+      });
+    } else {
+      const idx = Number(cb.dataset.selIdx);
+      if (cb.checked) state.searchSelected.add(idx);
+      else state.searchSelected.delete(idx);
+    }
+    updateBatchQuerySelectionCounters();
     updateSearchBridgeBar();
+  });
+
+  $("search-hit-grid").addEventListener("click", (e) => {
+    const toggleBtn = e.target.closest("[data-query-toggle]");
+    if (toggleBtn) {
+      const qIdx = Number(toggleBtn.dataset.queryToggle);
+      if (Number.isFinite(qIdx)) {
+        if (state.searchTriage.collapsedQueries.has(qIdx)) {
+          state.searchTriage.collapsedQueries.delete(qIdx);
+        } else {
+          state.searchTriage.collapsedQueries.add(qIdx);
+        }
+        renderSearchResultsView();
+      }
+      return;
+    }
+    const actionBtn = e.target.closest("[data-query-action]");
+    if (actionBtn) {
+      const action = actionBtn.dataset.queryAction;
+      const qIdx = Number(actionBtn.dataset.queryIdx);
+      const indexedQueries = getIndexedBatchQueries();
+      const q = indexedQueries.find((item) => item.query_index === qIdx);
+      if (!q) return;
+      const selectableIndices = q.indexedHits.filter((h) => h.smiles).map((h) => h.flatIdx);
+      const indexSet = new Set(selectableIndices);
+      if (action === "select-all") {
+        selectableIndices.forEach((idx) => state.searchSelected.add(idx));
+      } else if (action === "clear") {
+        selectableIndices.forEach((idx) => state.searchSelected.delete(idx));
+      }
+      $("search-hit-grid")
+        .querySelectorAll(".search-hit-check")
+        .forEach((cb) => {
+          const idx = Number(cb.dataset.selIdx);
+          if (indexSet.has(idx)) cb.checked = action === "select-all";
+        });
+      updateBatchQuerySelectionCounters();
+      updateSearchBridgeBar();
+    }
+  });
+
+  $("search-view-grouped")?.addEventListener("click", () => {
+    if (state.searchTriage.viewMode === "grouped") return;
+    state.searchTriage.viewMode = "grouped";
+    state.searchTriage.page = 1;
+    renderSearchResultsView();
+  });
+
+  $("search-view-union")?.addEventListener("click", () => {
+    if (state.searchTriage.viewMode === "union") return;
+    state.searchTriage.viewMode = "union";
+    state.searchTriage.page = 1;
+    renderSearchResultsView();
+  });
+
+  $("search-filter-status")?.addEventListener("change", (e) => {
+    state.searchTriage.statusFilter = e.target.value || "all";
+    state.searchTriage.page = 1;
+    renderSearchResultsView();
+  });
+
+  $("search-triage-min-score")?.addEventListener("input", (e) => {
+    const raw = String(e.target.value ?? "").trim();
+    const num = raw === "" ? null : Number(raw);
+    state.searchTriage.minScore = num !== null && Number.isFinite(num) ? num : null;
+    state.searchTriage.page = 1;
+    renderSearchResultsView();
+  });
+
+  $("search-triage-query")?.addEventListener("input", (e) => {
+    state.searchTriage.queryText = e.target.value || "";
+    state.searchTriage.page = 1;
+    renderSearchResultsView();
+  });
+
+  $("search-page-size")?.addEventListener("change", (e) => {
+    const nextSize = Number(e.target.value);
+    if (Number.isFinite(nextSize) && nextSize > 0) {
+      state.searchTriage.pageSize = nextSize;
+      state.searchTriage.page = 1;
+      renderSearchResultsView();
+    }
+  });
+
+  $("btn-search-page-prev")?.addEventListener("click", () => {
+    if (state.searchTriage.page > 1) {
+      state.searchTriage.page -= 1;
+      renderSearchResultsView();
+    }
+  });
+
+  $("btn-search-page-next")?.addEventListener("click", () => {
+    state.searchTriage.page += 1;
+    renderSearchResultsView();
   });
 
   $("btn-search-select-all").addEventListener("click", () => {
@@ -12125,6 +12742,7 @@
     $("search-hit-grid").querySelectorAll(".search-hit-check").forEach((cb) => {
       cb.checked = true;
     });
+    updateBatchQuerySelectionCounters();
     updateSearchBridgeBar();
   });
 
@@ -12133,6 +12751,7 @@
     $("search-hit-grid").querySelectorAll(".search-hit-check").forEach((cb) => {
       cb.checked = false;
     });
+    updateBatchQuerySelectionCounters();
     updateSearchBridgeBar();
   });
 
@@ -15291,6 +15910,7 @@
       }
     } else if (panelId === "panel-search") {
       renderSearchRecommendations();
+      renderCleanUndoBar("search");
       updateSearchQueryCount();
       if (state.libraries) renderLibraryDropdowns();
       if (state.lastLibraryMolecules) renderLibraryMolecules(state.lastLibraryMolecules);

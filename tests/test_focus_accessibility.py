@@ -240,6 +240,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             ("train", "train-clean-undo-bar"),
             ("predict", "predict-clean-undo-bar"),
             ("scaffold", "scaffold-clean-undo-bar"),
+            ("search", "search-clean-undo-bar"),
         ):
             match = re.search(rf'<div\b[^>]*id="{bar_id}"[^>]*>', self.html)
             self.assertIsNotNone(match, f"Missing #{bar_id} in index.html")

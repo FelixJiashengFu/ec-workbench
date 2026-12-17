@@ -1346,6 +1346,13 @@
                 </div>
               </div>
               <ul class="rec-bullets" id="search-rec-bullets"></ul>
+              <div id="search-clean-bar" class="rec-clean-bar hidden">
+                <span class="rec-clean-summary" id="search-clean-summary"></span>
+                <div class="rec-clean-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-clean-search-queries" data-i18n="rec.clean_search_btn">一键清洗查询</button>
+                </div>
+              </div>
+              <div id="search-clean-undo-bar" class="clean-undo-bar hidden" data-clean-undo-panel="search"></div>
             </div>
 
             <div class="control-row" style="margin-top: 16px;">
@@ -1402,6 +1409,48 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-scaffold" data-i18n="handoff.send_scaffold">送入骨架划分</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-to-studio" data-i18n="handoff.open_studio">在分子工作室打开</button>
+                </div>
+              </div>
+              <div id="search-triage-bar" class="search-triage-bar hidden">
+                <div class="search-triage-group">
+                  <span class="search-triage-label" data-i18n="search.view_mode_label">视图</span>
+                  <div class="segmented segmented-sm" role="group" aria-label="视图" data-i18n-aria-label="search.view_mode_label">
+                    <button type="button" class="active" id="search-view-grouped" data-view="grouped" aria-pressed="true" data-i18n="search.view_grouped">按查询分组</button>
+                    <button type="button" id="search-view-union" data-view="union" aria-pressed="false" data-i18n="search.view_union">去重并集</button>
+                  </div>
+                </div>
+                <div class="search-triage-group">
+                  <label class="search-triage-label" for="search-filter-status" data-i18n="search.filter_status_label">查询状态</label>
+                  <select id="search-filter-status" class="input-select input-sm">
+                    <option value="all" data-i18n="search.status_all">全部</option>
+                    <option value="matched" data-i18n="search.status_matched">有命中</option>
+                    <option value="empty" data-i18n="search.status_empty">无命中</option>
+                    <option value="failed" data-i18n="search.status_failed">失败</option>
+                  </select>
+                </div>
+                <div class="search-triage-group">
+                  <label class="search-triage-label" for="search-triage-min-score" data-i18n="search.triage_min_score_label">最低分</label>
+                  <input id="search-triage-min-score" type="number" min="0" max="1" step="0.05" placeholder="0.00" class="input-text input-sm search-triage-score-input" />
+                </div>
+                <div class="search-triage-group search-triage-grow">
+                  <label class="search-triage-label" for="search-triage-query" data-i18n="search.triage_query_label">筛选分子</label>
+                  <input id="search-triage-query" type="search" class="input-text input-sm" placeholder="按名称或 SMILES 筛选…" data-i18n-placeholder="search.triage_query_ph" />
+                </div>
+                <div class="search-triage-group">
+                  <label class="search-triage-label" for="search-page-size" data-i18n="search.page_size_label">每页</label>
+                  <select id="search-page-size" class="input-select input-sm">
+                    <option value="12">12</option>
+                    <option value="24" selected>24</option>
+                    <option value="48">48</option>
+                    <option value="96">96</option>
+                  </select>
+                </div>
+              </div>
+              <div class="pagination-row" style="margin-top: 12px;">
+                <div class="pagination-bar hidden" id="search-pagination">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-page-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="search-page-info"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-page-next" data-i18n="common.next_page">下一页</button>
                 </div>
               </div>
               <div class="hit-grid" id="search-hit-grid" style="margin-top: 16px;"></div>
