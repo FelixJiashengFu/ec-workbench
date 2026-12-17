@@ -15673,12 +15673,25 @@
       .join("");
     const hasReplay = recordHasReplay(rec);
     const canViewResult = rec.status === "done";
+    const canViewLogs = Boolean(rec.has_logs) || rec.status === "error" || rec.status === "cancelled";
     const viewResultBtn = canViewResult
       ? `<button type="button" class="btn btn-secondary btn-sm" data-view-result="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.view_results"))}</button>`
+      : "";
+    const viewLogsBtn = canViewLogs
+      ? `<button type="button" class="btn btn-secondary btn-sm" data-view-logs="${escapeHtml(rec.job_id)}" aria-expanded="false">${escapeHtml(t("history.view_logs"))}</button>`
       : "";
     const replayBtns = hasReplay
       ? `<button type="button" class="btn btn-secondary btn-sm" data-replay-load="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.replay_load"))}</button>
          <button type="button" class="btn btn-primary btn-sm" data-replay-run="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.replay_run"))}</button>`
+      : "";
+    const logsPanel = canViewLogs
+      ? `<div class="history-logs-panel hidden" data-logs-panel="${escapeHtml(rec.job_id)}">
+              <div class="history-logs-head">
+                <span class="eyebrow">${escapeHtml(t("history.logs_hdr"))}</span>
+                <button type="button" class="btn btn-secondary btn-sm hidden" data-copy-logs="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.copy_logs"))}</button>
+              </div>
+              <pre class="history-log-pre" tabindex="0"></pre>
+            </div>`
       : "";
     const checked = state.historySelected.has(rec.job_id) ? " checked" : "";
     return `
@@ -15702,11 +15715,13 @@
               <div class="file-links">${files || `<span class="muted-text">${escapeHtml(t("history.no_outputs"))}</span>`}</div>
               <div class="history-actions">
                 ${viewResultBtn}
+                ${viewLogsBtn}
                 ${replayBtns}
                 <button type="button" class="btn btn-danger-outline btn-sm" data-del="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.delete_one"))}</button>
               </div>
             </div>
             ${rec.error ? `<div class="history-err">${escapeHtml(rec.error)}</div>` : ""}
+            ${logsPanel}
           </div>
         </details>
       </div>`;
@@ -16183,7 +16198,10 @@
 
     if (kind === "train") {
       if (replay.model_name) $("tr-model-name").value = String(replay.model_name);
-      if (replay.task_type) $("tr-task-type").value = String(replay.task_type);
+      if (replay.task_type) {
+        $("tr-task-type").value = String(replay.task_type);
+        state.dirtyFields.train.add("tr-task-type");
+      }
       if (replay.scoring !== undefined) {
         const scoring = $("tr-scoring");
         const saved = replay.scoring || "auto";
@@ -16236,12 +16254,19 @@
         state.lastTrainDatasetInfo = { mode: "replay", count: replay.smiles.length };
         renderTrainDatasetStatus();
         saveTrainDatasetSnapshot();
-        runTrainPreflight(state.trainDataset.smiles, state.trainDataset.y, state.trainDataset.names);
+        saveWorkbenchState();
+        const preflightOutcome = await runTrainPreflight(
+          state.trainDataset.smiles,
+          state.trainDataset.y,
+          state.trainDataset.names
+        );
+        if (preflightOutcome?.stale) return;
         showToast(t(autoRun ? "history.toast_rerun" : "history.toast_loaded", { panel: panelName }));
         if (autoRun) $("btn-run-train").click();
       } else {
         state.lastTrainDatasetInfo = { mode: "missing" };
         renderTrainDatasetStatus();
+        saveWorkbenchState();
         runTrainPreflight([]);
         showToast(t("history.toast_truncated_train", { n: replay.total_rows || "?" }), "info");
       }
@@ -16459,6 +16484,97 @@
           () => reopenHistoryResult(rec),
           { busyKey: "pending.loading", idleKey: "history.view_results" }
         );
+      })
+    );
+
+    $("history-list").querySelectorAll("[data-view-logs]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const jobId = b.dataset.viewLogs;
+        const itemEl = b.closest(".history-item");
+        const panel = itemEl?.querySelector(`[data-logs-panel="${CSS.escape(jobId)}"]`);
+        if (!panel) return;
+        const isOpen = !panel.classList.contains("hidden");
+        if (isOpen) {
+          panel.classList.add("hidden");
+          b.setAttribute("aria-expanded", "false");
+          b.textContent = t("history.view_logs");
+          return;
+        }
+        if (panel.dataset.loaded === "1") {
+          panel.classList.remove("hidden");
+          b.setAttribute("aria-expanded", "true");
+          b.textContent = t("history.hide_logs");
+          return;
+        }
+        const pre = panel.querySelector(".history-log-pre");
+        const copyBtn = panel.querySelector("[data-copy-logs]");
+        return runPendingAction(
+          b,
+          async () => {
+            try {
+              const payload = await apiJson(`/api/history/${encodeURIComponent(jobId)}/logs`);
+              const lines = Array.isArray(payload?.logs) ? payload.logs : [];
+              if (lines.length) {
+                const text = lines.join("\n");
+                if (pre) {
+                  pre.classList.remove("history-logs-empty");
+                  pre.textContent = text;
+                }
+                panel.dataset.logText = text;
+                if (copyBtn) copyBtn.classList.remove("hidden");
+              } else {
+                if (pre) {
+                  pre.classList.add("history-logs-empty");
+                  pre.textContent = t("history.logs_unavailable");
+                }
+                panel.dataset.logText = "";
+                if (copyBtn) copyBtn.classList.add("hidden");
+              }
+              panel.dataset.loaded = "1";
+              panel.classList.remove("hidden");
+              b.setAttribute("aria-expanded", "true");
+            } catch (err) {
+              if (isAbortError(err)) return;
+              if (err?.status === 404) {
+                if (pre) {
+                  pre.classList.add("history-logs-empty");
+                  pre.textContent = t("history.logs_unavailable");
+                }
+                panel.dataset.logText = "";
+                panel.dataset.loaded = "1";
+                if (copyBtn) copyBtn.classList.add("hidden");
+                panel.classList.remove("hidden");
+                b.setAttribute("aria-expanded", "true");
+              } else {
+                showToast(t("history.logs_load_failed", { msg: err?.message || t("common.job_failed") }), "error");
+              }
+            }
+          },
+          { busyKey: "pending.loading", idleKey: "history.view_logs" }
+        ).then(() => {
+          if (!panel.classList.contains("hidden")) {
+            b.textContent = t("history.hide_logs");
+          }
+        });
+      })
+    );
+
+    $("history-list").querySelectorAll("[data-copy-logs]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const panel = b.closest(".history-logs-panel");
+        const text = panel?.dataset.logText || "";
+        if (!text) return;
+        copyTextToClipboard(text).then((ok) => {
+          if (ok) {
+            showToast(t("history.logs_copied"), "success");
+          } else {
+            showToast(t("export.copy_failed"), "error");
+          }
+        });
       })
     );
 

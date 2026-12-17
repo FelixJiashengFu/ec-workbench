@@ -184,6 +184,58 @@ class HistorySearchPaginationSidecarTests(unittest.TestCase):
         self.assertNotIn("has_replay", default_by_id["with_replay"])
         self.assertNotIn("has_replay", default_by_id["no_replay"])
 
+    def test_log_sidecar_lifecycle_bounds_and_cleanup(self):
+        # 1. Line cap and byte cap preserve tail and prepend truncation notice
+        many_lines = [f"[12:00:{i:02d}] step {i}" for i in range(60)]
+        bounded, truncated = history.bound_log_lines(many_lines, max_lines=10, max_bytes=4096)
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(bounded), 10)
+        self.assertIn("truncated", bounded[0])
+        self.assertEqual(bounded[-1], many_lines[-1])
+
+        big_lines = ["[12:00:00] " + ("中" * 300) for _ in range(5)]
+        bounded_b, truncated_b = history.bound_log_lines(big_lines, max_lines=50, max_bytes=256)
+        self.assertTrue(truncated_b)
+        self.assertLessEqual(len("\n".join(bounded_b).encode("utf-8")), 256)
+        self.assertIn("truncated", bounded_b[0])
+
+        # 2. Save, load, build_record metadata, and exclusion from list/stats
+        self._save("log_a", 1, status="error", error="boom", has_logs=True, log_lines=2)
+        self._save("log_b", 2, status="cancelled", error="cancelled", has_logs=True, log_lines=1)
+        history.save_log_sidecar(self.jobs, "log_a", ["[10:00:01] start", "[10:00:02] RuntimeError: boom"])
+        history.save_log_sidecar(self.jobs, "log_b", ["[10:01:00] cancelled by user"])
+
+        recs, stats, total = history.query_records_with_stats(self.jobs, limit=50)
+        self.assertEqual(total, 2)
+        self.assertEqual(stats["total"], 2)
+        self.assertEqual([r["job_id"] for r in recs], ["log_b", "log_a"])
+        self.assertTrue(recs[1]["has_logs"])
+        self.assertEqual(recs[1]["log_lines"], 2)
+        self.assertNotIn("logs", recs[1])
+
+        self.assertEqual(
+            history.load_log_sidecar(self.jobs, "log_a"),
+            ["[10:00:01] start", "[10:00:02] RuntimeError: boom"],
+        )
+
+        # 3. Delete removes .log.txt sidecar
+        self.assertTrue(history.delete_record(self.jobs, "log_a"))
+        self.assertIsNone(history.load_log_sidecar(self.jobs, "log_a"))
+
+        # 4. Prune removes oldest record's .log.txt sidecar
+        self._save("log_c", 3, status="done", has_logs=True, log_lines=1)
+        history.save_log_sidecar(self.jobs, "log_c", ["[10:02:00] done"])
+        self.assertEqual(history.prune_records(self.jobs, keep=1), 1)
+        self.assertIsNone(history.load_log_sidecar(self.jobs, "log_b"))
+        self.assertEqual(history.load_log_sidecar(self.jobs, "log_c"), ["[10:02:00] done"])
+
+        # 5. Clear removes records, sidecars, and orphaned .log.txt files
+        orphan = history.history_dir(self.jobs) / "orphan_job.log.txt"
+        orphan.write_text("[10:03:00] orphan", encoding="utf-8")
+        history.clear_records(self.jobs)
+        self.assertIsNone(history.load_log_sidecar(self.jobs, "log_c"))
+        self.assertFalse(orphan.exists())
+
 
 @unittest.skipUnless(HAS_FASTAPI, "fastapi not installed")
 class BackendHistoryAndModelEndpointTests(unittest.TestCase):
@@ -475,6 +527,106 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
             self.server.get_history_record("pred_big_1", restore_inputs=True)
         self.assertEqual(ctx.exception.status_code, 404)
 
+    def test_summarize_predict_holdout_metrics_regression_and_classification(self):
+        reg_summary, _ = self.server.summarize_result(
+            "predict",
+            {
+                "count": 25,
+                "model_name": "esol_m1",
+                "n_evaluated": 24,
+                "metrics": {"r2": 0.9123456, "rmse": 0.345678, "mae": 0.21004},
+            },
+        )
+        self.assertEqual(reg_summary["预测分子"], 25)
+        self.assertEqual(reg_summary["模型"], "esol_m1")
+        self.assertEqual(reg_summary["n_evaluated"], 24)
+        self.assertAlmostEqual(reg_summary["r2"], 0.9123, places=4)
+        self.assertAlmostEqual(reg_summary["rmse"], 0.3457, places=4)
+        self.assertAlmostEqual(reg_summary["mae"], 0.21, places=4)
+        self.assertNotIn("accuracy", reg_summary)
+
+        clf_summary, _ = self.server.summarize_result(
+            "predict",
+            {
+                "count": 40,
+                "model_name": "bbbp_m1",
+                "n_evaluated": 40,
+                "metrics": {"accuracy": 0.92504, "f1_weighted": 0.91876},
+            },
+        )
+        self.assertEqual(clf_summary["n_evaluated"], 40)
+        self.assertAlmostEqual(clf_summary["accuracy"], 0.925, places=4)
+        self.assertAlmostEqual(clf_summary["f1_weighted"], 0.9188, places=4)
+        self.assertNotIn("r2", clf_summary)
+
+        plain_summary, _ = self.server.summarize_result(
+            "predict",
+            {"count": 10, "model_name": "plain_m"},
+        )
+        self.assertEqual(plain_summary, {"预测分子": 10, "模型": "plain_m"})
+
+    def test_record_history_persists_log_sidecars_and_logs_endpoint(self):
+        from fastapi import HTTPException
+        from unittest import mock
+
+        with self.server._jobs_lock:
+            self.server._jobs.clear()
+
+        for jid, status, lines in (
+            ("job_done_log", "done", ["[12:00:01] encode started", "[12:00:05] encode done"]),
+            ("job_err_log", "error", ["[12:01:01] train started", "[12:01:03] ValueError: bad target"]),
+            ("job_can_log", "cancelled", ["[12:02:01] predict queued", "[12:02:02] cancelled by user"]),
+        ):
+            with self.server._jobs_lock:
+                self.server._jobs[jid] = {"job_id": jid, "status": status, "logs": list(lines)}
+            self.server.record_history(jid, "train", status, error="err" if status != "done" else None)
+
+            rec = history.load_record(self.server.JOBS_DIR, jid)
+            self.assertIsNotNone(rec)
+            self.assertTrue(rec["has_logs"])
+            self.assertEqual(rec["log_lines"], len(lines))
+
+            # Live in-memory fetch
+            mem_resp = self.server.get_history_logs(jid)
+            self.assertEqual(mem_resp["source"], "memory")
+            self.assertEqual(mem_resp["logs"], lines)
+
+        # Simulate eviction / server restart
+        with self.server._jobs_lock:
+            self.server._jobs.clear()
+
+        disk_resp = self.server.get_history_logs("job_err_log")
+        self.assertEqual(disk_resp["source"], "sidecar")
+        self.assertEqual(disk_resp["logs"], ["[12:01:01] train started", "[12:01:03] ValueError: bad target"])
+        self.assertEqual(disk_resp["line_count"], 2)
+
+        can_resp = self.server.get_history_logs("job_can_log")
+        self.assertEqual(can_resp["source"], "sidecar")
+        self.assertEqual(can_resp["logs"], ["[12:02:01] predict queued", "[12:02:02] cancelled by user"])
+
+        # Missing logs -> 404; invalid job_id -> 400
+        with self.assertRaises(HTTPException) as ctx_404:
+            self.server.get_history_logs("missing_job")
+        self.assertEqual(ctx_404.exception.status_code, 404)
+
+        with self.assertRaises(HTTPException) as ctx_400:
+            self.server.get_history_logs("../bad_id")
+        self.assertEqual(ctx_400.exception.status_code, 400)
+
+        # Disk error during log sidecar save must not fail record_history
+        with self.server._jobs_lock:
+            self.server._jobs["job_disk_fail"] = {
+                "job_id": "job_disk_fail",
+                "status": "error",
+                "logs": ["[12:03:00] line"],
+            }
+        with mock.patch.object(history, "save_log_sidecar", side_effect=OSError("disk full")):
+            self.server.record_history("job_disk_fail", "encode", "error", error="boom")
+        rec_fail = history.load_record(self.server.JOBS_DIR, "job_disk_fail")
+        self.assertIsNotNone(rec_fail)
+        self.assertFalse(rec_fail["has_logs"])
+        self.assertEqual(rec_fail["log_lines"], 0)
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class HistoryFeaturesBrowserTests(unittest.TestCase):
@@ -590,6 +742,10 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.hold_job_log = False
         self.held_job_routes: list = []
         self.submitted_endpoints: list[str] = []
+        self.train_payloads: list[dict] = []
+        self.log_responses: dict[str, tuple[int, dict]] = {}
+        self.log_requests: list[str] = []
+        self.preflight_handler = None
         self.page.on("pageerror", lambda err: self.errors.append(str(err)))
         self.page.route("http://workbench.test/**", self.route)
         self.page.goto("http://workbench.test/")
@@ -645,6 +801,8 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         if path == "/api/libraries":
             return route.fulfill(status=200, content_type="application/json", body=json.dumps({"libraries": []}))
         if path == "/api/preflight":
+            if self.preflight_handler is not None:
+                return self.preflight_handler(route)
             return route.fulfill(
                 status=200,
                 content_type="application/json",
@@ -690,6 +848,11 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                     }
                 ),
             )
+        if path.startswith("/api/history/") and path.endswith("/logs"):
+            jid = path.removeprefix("/api/history/").removesuffix("/logs")
+            self.log_requests.append(jid)
+            status_code, payload = self.log_responses.get(jid, (404, {"detail": "No saved logs"}))
+            return route.fulfill(status=status_code, content_type="application/json", body=json.dumps(payload))
         if path.startswith("/api/history/") and path.endswith("/result"):
             jid = path.removeprefix("/api/history/").removesuffix("/result")
             status_code, payload = self.result_responses.get(jid, (404, {"detail": "Not found"}))
@@ -708,6 +871,11 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
             return route.fulfill(status=404, content_type="application/json", body=json.dumps({"detail": "Not found"}))
         if path in ("/api/train", "/api/encode", "/api/predict"):
             self.submitted_endpoints.append(path)
+            if path == "/api/train":
+                try:
+                    self.train_payloads.append(json.loads(route.request.post_data or "{}"))
+                except Exception:
+                    pass
             return route.fulfill(status=200, content_type="application/json", body=json.dumps({"job_id": "job_new_1"}))
         if path.startswith("/api/jobs/"):
             jid = path.removeprefix("/api/jobs/")
@@ -1599,6 +1767,228 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.page.click('[data-replay-load="slim_fail"]')
         expect(self.page.locator(".toast.error").last).to_contain_text("找不到该历史记录")
         self.assertIn(("slim_fail", False), detail_calls)
+
+    def test_compare_holdout_predict_runs_displays_metrics_and_deltas(self):
+        self.records = [
+            {
+                "job_id": "pred_ho_2",
+                "kind": "predict",
+                "kind_label": "性质预测",
+                "status": "done",
+                "engine": "windows",
+                "params": {"模型": "esol_v2", "分子数": 30},
+                "summary": {
+                    "预测分子": 30,
+                    "模型": "esol_v2",
+                    "n_evaluated": 30,
+                    "r2": 0.925,
+                    "rmse": 0.28,
+                    "mae": 0.19,
+                },
+                "outputs": [{"folder": "outputs", "name": "pred_ho_2.csv"}],
+                "finished_text": "2026-12-12 13:10:00",
+                "duration_sec": 3.4,
+            },
+            {
+                "job_id": "pred_ho_1",
+                "kind": "predict",
+                "kind_label": "性质预测",
+                "status": "done",
+                "engine": "windows",
+                "params": {"模型": "esol_v1", "分子数": 30},
+                "summary": {
+                    "预测分子": 30,
+                    "模型": "esol_v1",
+                    "n_evaluated": 30,
+                    "r2": 0.86,
+                    "rmse": 0.42,
+                    "mae": 0.31,
+                },
+                "outputs": [{"folder": "outputs", "name": "pred_ho_1.csv"}],
+                "finished_text": "2026-12-12 13:00:00",
+                "duration_sec": 3.8,
+            },
+        ]
+        self.page.click("#tab-btn-history")
+        self.page.check('.history-select-cb[data-select-id="pred_ho_1"]')
+        self.page.check('.history-select-cb[data-select-id="pred_ho_2"]')
+        self.page.click("#btn-history-compare")
+        drawer = self.page.locator("#history-compare-drawer")
+        expect(drawer).to_be_visible()
+        expect(drawer).to_contain_text("n_evaluated")
+        expect(drawer).to_contain_text("r2")
+        expect(drawer).to_contain_text("rmse")
+        expect(drawer).to_contain_text("mae")
+        # pred_ho_1 is baseline (checked first); pred_ho_2 has higher r2 (better) and lower rmse/mae (better)
+        self.assertGreaterEqual(drawer.locator(".compare-delta.better").count(), 3)
+
+    def test_history_lazy_logs_viewer_copy_and_legacy_fallback(self):
+        self.records = [
+            {
+                "job_id": "err_with_logs",
+                "kind": "train",
+                "kind_label": "模型训练",
+                "status": "error",
+                "engine": "windows",
+                "params": {"模型": "broken_model"},
+                "summary": {},
+                "outputs": [],
+                "error": "ValueError: target column contains NaN",
+                "has_logs": True,
+                "log_lines": 2,
+                "finished_text": "2026-12-12 14:00:00",
+                "duration_sec": 1.2,
+            },
+            {
+                "job_id": "err_legacy_nologs",
+                "kind": "encode",
+                "kind_label": "分子编码",
+                "status": "error",
+                "engine": "windows",
+                "params": {"分子数": 12},
+                "summary": {},
+                "outputs": [],
+                "error": "CUDA out of memory",
+                "finished_text": "2026-12-12 13:55:00",
+                "duration_sec": 2.0,
+            },
+        ]
+        self.log_responses["err_with_logs"] = (
+            200,
+            {
+                "job_id": "err_with_logs",
+                "logs": ["[14:00:00] Loading dataset", "[14:00:01] ValueError: target column contains NaN"],
+                "line_count": 2,
+                "source": "sidecar",
+            },
+        )
+        self.page.evaluate(
+            """() => {
+                window.__copiedLogs = null;
+                Object.defineProperty(navigator, "clipboard", {
+                    configurable: true,
+                    value: { writeText: async (txt) => { window.__copiedLogs = txt; } },
+                });
+            }"""
+        )
+        self.page.click("#tab-btn-history")
+        expect(self.page.locator('.history-item[data-id="err_with_logs"]')).to_be_visible()
+        # Logs must NOT be fetched during initial History list rendering
+        self.assertEqual(self.log_requests, [])
+
+        # Expand and click View logs
+        self.page.click('.history-item[data-id="err_with_logs"] summary')
+        view_btn = self.page.locator('[data-view-logs="err_with_logs"]')
+        expect(view_btn).to_be_visible()
+        view_btn.click()
+        panel = self.page.locator('[data-logs-panel="err_with_logs"]')
+        expect(panel).to_be_visible()
+        expect(panel.locator(".history-log-pre")).to_contain_text("[14:00:01] ValueError: target column contains NaN")
+        self.assertEqual(self.log_requests, ["err_with_logs"])
+
+        # Copy logs works
+        panel.locator('[data-copy-logs="err_with_logs"]').click()
+        copied = self.page.evaluate("window.__copiedLogs")
+        self.assertEqual(copied, "[14:00:00] Loading dataset\n[14:00:01] ValueError: target column contains NaN")
+
+        # Toggling hide/show reuses cached logs without refetching
+        view_btn.click()
+        expect(panel).to_be_hidden()
+        view_btn.click()
+        expect(panel).to_be_visible()
+        self.assertEqual(self.log_requests, ["err_with_logs"])
+
+        # Legacy error record without logs shows graceful fallback message
+        self.page.click('.history-item[data-id="err_legacy_nologs"] summary')
+        self.page.click('[data-view-logs="err_legacy_nologs"]')
+        legacy_panel = self.page.locator('[data-logs-panel="err_legacy_nologs"]')
+        expect(legacy_panel).to_be_visible()
+        expect(legacy_panel.locator(".history-log-pre")).to_contain_text("No saved execution logs")
+        expect(legacy_panel.locator('[data-copy-logs="err_legacy_nologs"]')).to_be_hidden()
+
+    def test_train_replay_persists_state_preserves_task_and_awaits_preflight(self):
+        self.records = [
+            {
+                "job_id": "train_replay_clf",
+                "kind": "train",
+                "kind_label": "模型训练",
+                "status": "done",
+                "engine": "windows",
+                "params": {"模型": "bbbp_replay", "任务": "classification"},
+                "summary": {"任务类型": "classification", "accuracy": 0.91},
+                "outputs": [],
+                "replay": {
+                    "engine": "windows",
+                    "model_name": "bbbp_replay",
+                    "task_type": "classification",
+                    "scoring": "f1_macro",
+                    "n_trials": 25,
+                    "cv": 3,
+                    "smiles": ["CCO", "CCC", "CCN"],
+                    "y": ["0", "1", "1"],
+                    "names": ["M1", "M2", "M3"],
+                },
+                "finished_text": "2026-12-12 15:00:00",
+                "duration_sec": 5.0,
+            }
+        ]
+        held_preflight: list = []
+
+        def hold_preflight(route):
+            held_preflight.append(route)
+
+        self.preflight_handler = hold_preflight
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="train_replay_clf"] summary')
+        self.page.click('[data-replay-run="train_replay_clf"]')
+
+        # Wait until /api/preflight is in flight; /api/train must NOT have been posted yet
+        self.page.wait_for_timeout(150)
+        self.assertEqual(len(held_preflight), 1)
+        self.assertEqual(self.submitted_endpoints, [])
+
+        # Fulfill preflight with a conflicting regression target_profile
+        held_preflight.pop(0).fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "eligible_count": 3,
+                    "total_count": 3,
+                    "dedup_indices": [0, 1, 2],
+                    "target_profile": {
+                        "inferred_task": "regression",
+                        "non_empty_count": 3,
+                        "unique_count": 2,
+                        "recommended_scoring": "r2",
+                    },
+                }
+            ),
+        )
+
+        # Now /api/train should be posted with preserved classification + f1_macro
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        self.page.wait_for_function("() => true")
+        for _ in range(30):
+            if self.train_payloads:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(self.train_payloads), 1)
+        self.assertEqual(self.train_payloads[0]["task_type"], "classification")
+        self.assertEqual(self.train_payloads[0]["scoring"], "f1_macro")
+        self.assertEqual(self.train_payloads[0]["model_name"], "bbbp_replay")
+        self.assertEqual(self.train_payloads[0]["n_trials"], 25)
+        self.assertEqual(self.train_payloads[0]["cv"], 3)
+
+        # Restored draft state must persist in localStorage across reload
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        self.page.click("#tab-btn-train")
+        self.assertEqual(self.page.locator("#tr-model-name").input_value(), "bbbp_replay")
+        self.assertEqual(self.page.locator("#tr-task-type").input_value(), "classification")
+        self.assertEqual(self.page.locator("#tr-scoring").input_value(), "f1_macro")
+        self.assertEqual(self.page.locator("#tr-trials").input_value(), "25")
+        self.assertEqual(self.page.locator("#tr-cv").input_value(), "3")
 
 
 if __name__ == "__main__":
