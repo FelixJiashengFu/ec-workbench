@@ -42,7 +42,8 @@ let worker,
     isoTimer = null,
     busyState = null,
     loading = 0,
-    studioParked = false;
+    studioParked = false,
+    lastBatchResults = [];
 const ISO_DEBOUNCE_MS = 120;
 const pending = new Map(),
     items = new Map();
@@ -151,6 +152,7 @@ function singleStudioPayload(m) {
     const methodPart = [m.meta.method, m.meta.basis].filter(Boolean).join("/") || method(m);
     const sourceParts = [m.meta.program || "WaveLens", methodPart, m.meta.geometry].filter(Boolean);
     return {
+        name: title(m),
         smiles: m.meta.smiles.trim(),
         qm_source: sourceParts.join(" · ") || "WaveLens",
         qm_homo,
@@ -159,9 +161,18 @@ function singleStudioPayload(m) {
     };
 }
 function syncStudioPlot() {
-    const btn = $("plot-single-studio");
-    if (!btn) return;
-    btn.hidden = !(embedded && local && studioParked && Boolean(singleStudioPayload(active())));
+    const singleBtn = $("plot-single-studio");
+    if (singleBtn) {
+        singleBtn.hidden = !(embedded && local && Boolean(singleStudioPayload(active())));
+    }
+    const batchBtn = $("plot-batch-studio");
+    if (batchBtn) {
+        const count = lastBatchResults.length;
+        batchBtn.hidden = !(embedded && local && count > 0);
+        if (count > 0) {
+            batchBtn.textContent = t(`写回批量结果 (${count})`, `Plot batch (${count}) in Studio`);
+        }
+    }
 }
 function available(m) {
     return !!(m?.grid || m?.hasBasis);
@@ -825,14 +836,28 @@ function bind() {
             if (mode !== "slice") updateAppearance({ recolor: id === "map-limit" });
         };
     $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
-    const calc = calculation({ active, load, entries, onResult: () => syncStudioPlot(), clearInactive });
+    const calc = calculation({
+        active,
+        load,
+        entries,
+        onResult: () => syncStudioPlot(),
+        onBatchResults: (results) => {
+            lastBatchResults = Array.isArray(results) ? results.map((r) => ({ ...r })) : [];
+            syncStudioPlot();
+        },
+        clearInactive,
+    });
     $("compute").onclick = () => calc.open();
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
         $("plot-single-studio").onclick = () => {
             const payload = singleStudioPayload(active());
-            if (!studioParked || !payload) return;
+            if (!payload) return;
             emit({ kind: "wl-properties", rows: [payload] });
+        };
+        $("plot-batch-studio").onclick = () => {
+            if (!lastBatchResults.length) return;
+            emit({ kind: "wl-properties", rows: lastBatchResults.map((r) => ({ ...r })) });
         };
         window.addEventListener("message", async (e) => {
             if (e.origin !== location.origin || e.source !== parent) return;
@@ -841,7 +866,6 @@ function bind() {
                 if (msg?.kind === "wl-settings") {
                     studioParked = Boolean(msg.studioParked);
                     $("back-studio").hidden = !studioParked;
-                    if (!studioParked && $("plot-in-studio")) $("plot-in-studio").remove();
                     syncStudioPlot();
                     if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
                 }

@@ -1,10 +1,10 @@
 // Sequential, opt-in Studio single points. Only one queue ticket is outstanding.
 // Completed work is durable in ZAO history even if a tab closes during the batch.
-import { $, t, node, add, choose, button, emit, modal, api, notice, fmt, setBusy } from "./ui.mjs";
+import { $, t, node, add, choose, button, emit, modal, api, notice, fmt, setBusy, embedded, local } from "./ui.mjs";
 import { EV, BOHR, symbols, check, frontier } from "./model.mjs";
 import { table } from "./inspect.mjs";
 import { readXYZ } from "./formats.mjs";
-import { evaluatePreflightRow, peekQuantumStatus, fetchQuantumStatus } from "./capability.mjs";
+import { evaluatePreflightRow, suggestBatchBasis, peekQuantumStatus, fetchQuantumStatus } from "./capability.mjs";
 
 function preflightReasonText(row, reason, ao) {
     switch (reason) {
@@ -37,7 +37,7 @@ function preflightReasonText(row, reason, ao) {
     }
 }
 
-export function batches({ entries, restore, fromMolblock, setJob, busy, clearInactive }) {
+export function batches({ entries, restore, fromMolblock, setJob, busy, clearInactive, onBatchResults }) {
     let state = null;
     const area = $("batch-status");
     function describe(run, working = false) {
@@ -74,7 +74,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         if (!working) {
             detail.open = run.results.length < run.rows.length;
             const actions = node("div", null, "actions");
-            if (run.results.length && !$("back-studio").hidden) {
+            if (run.results.length && embedded && local) {
                 const send = button(
                     t("写回工作室散点图", "Plot in Studio"),
                     () => {
@@ -156,6 +156,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     check(h && l && gap != null, "No frontier pair");
                     row.status = fmt(gap, 5) + " eV";
                     run.results.push({
+                        name: row.name,
                         smiles: row.smiles,
                         qm_source: "PySCF · " + run.method + "/" + run.basis + " · " + payload.geometry,
                         qm_homo: h.energy * EV,
@@ -179,6 +180,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         $("dialog").close();
         const run = { rows, method, basis, results: [], stop: false, job: null };
         state = run;
+        onBatchResults?.([]);
         setJob("batch");
         $("job").querySelector("progress").value = 0;
         let doneCount = 0;
@@ -204,6 +206,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         } finally {
             state = null;
             setJob(null);
+            onBatchResults?.(run.results.map((r) => ({ ...r })));
             describe(run);
         }
     }
@@ -216,8 +219,6 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         const body = modal(t("批量单点计算", "Batch single points"));
         const method = node("select"),
             basis = node("select");
-        method.setAttribute("aria-label", "Method");
-        basis.setAttribute("aria-label", "Basis");
         choose(
             method,
             ["HF", "PBE0", "B3LYP"].map((s) => [s, s]),
@@ -334,15 +335,36 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 launch.disabled = true;
                 return;
             }
+            const basisSuggestion =
+                preflightState === "done" ? suggestBatchBasis(preflightRows, basis.value) : null;
             if (readyCount === 0) {
                 hint.className = "advisor error";
                 hint.hidden = false;
-                hint.append(
-                    node(
-                        "p",
-                        t("没有符合批量条件的体系，请检查预检原因。", "No eligible systems to run. Review the preflight reasons above."),
-                    ),
-                );
+                if (basisSuggestion) {
+                    hint.append(
+                        node(
+                            "p",
+                            t(
+                                `当前基组 ${basis.value} 下没有符合 400 AO 上限的体系；改用 ${basisSuggestion.basis} 可解锁 ${basisSuggestion.unlocked} 项（${basisSuggestion.nextReady}/${basisSuggestion.total} 项就绪）。`,
+                                `No systems fit within 400 AOs under ${basis.value}. Switching to ${basisSuggestion.basis} unlocks ${basisSuggestion.unlocked} row(s) (${basisSuggestion.nextReady}/${basisSuggestion.total} ready).`,
+                            ),
+                        ),
+                    );
+                    const useBtn = button(t(`改用 ${basisSuggestion.basis}`, `Use ${basisSuggestion.basis}`), () => {
+                        basis.value = basisSuggestion.basis;
+                        renderReview();
+                    });
+                    useBtn.id = "batch-use-basis";
+                    hint.append(add(node("div", null, "actions"), useBtn));
+                } else {
+                    hint.append(
+                        node(
+                            "p",
+                            t("没有符合批量条件的体系，请检查预检原因。", "No eligible systems to run. Review the preflight reasons above."),
+                        ),
+                    );
+                }
+                launch.textContent = t("按顺序计算", "Start batch");
                 launch.disabled = true;
                 return;
             }
@@ -376,6 +398,25 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 }
                 launch.disabled = true;
                 return;
+            }
+            if (basisSuggestion) {
+                hint.className = "advisor warn";
+                hint.hidden = false;
+                hint.append(
+                    node(
+                        "p",
+                        t(
+                            `当前基组 ${basis.value} 有 ${basisSuggestion.aoBlocked} 项超过 400 AO；改用 ${basisSuggestion.basis} 可多运行 ${basisSuggestion.unlocked} 项（共 ${basisSuggestion.nextReady}/${basisSuggestion.total} 项就绪）。`,
+                            `${basisSuggestion.aoBlocked} row(s) exceed 400 AOs in ${basis.value}. Switching to ${basisSuggestion.basis} unlocks ${basisSuggestion.unlocked} more (${basisSuggestion.nextReady}/${basisSuggestion.total} ready).`,
+                        ),
+                    ),
+                );
+                const useBtn = button(t(`改用 ${basisSuggestion.basis}`, `Use ${basisSuggestion.basis}`), () => {
+                    basis.value = basisSuggestion.basis;
+                    renderReview();
+                });
+                useBtn.id = "batch-use-basis";
+                hint.append(add(node("div", null, "actions"), useBtn));
             }
             launch.textContent =
                 skipCount > 0
