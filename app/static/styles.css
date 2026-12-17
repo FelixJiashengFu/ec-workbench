@@ -2996,8 +2996,8 @@ math {
   background: var(--accent-soft);
 }
 .workflow-chain-banner.is-completed {
-  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
-  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  background: var(--success-soft);
 }
 .workflow-chain-main {
   display: flex;
