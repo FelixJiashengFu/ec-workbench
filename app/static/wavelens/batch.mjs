@@ -216,8 +216,6 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         const body = modal(t("批量单点计算", "Batch single points"));
         const method = node("select"),
             basis = node("select");
-        method.setAttribute("aria-label", "Method");
-        basis.setAttribute("aria-label", "Basis");
         choose(
             method,
             ["HF", "PBE0", "B3LYP"].map((s) => [s, s]),

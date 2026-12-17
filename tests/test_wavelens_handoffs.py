@@ -302,7 +302,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         st.locator("#rows tr").nth(0).locator("input[type=checkbox]").check()
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
-        wl.locator("#dialog select[aria-label=Method]").select_option("PBE0")
+        wl.locator("#dialog").get_by_label("Method").select_option("PBE0")
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").click(timeout=60000)
         expect(p.locator("#studio-shell")).to_be_visible()
@@ -314,7 +314,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         st.locator("#rows tr").nth(1).locator("input[type=checkbox]").check()
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
-        wl.locator("#dialog select[aria-label=Method]").select_option("HF")
+        wl.locator("#dialog").get_by_label("Method").select_option("HF")
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").click(timeout=60000)
 

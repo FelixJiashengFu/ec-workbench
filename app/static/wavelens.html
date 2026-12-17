@@ -43,8 +43,8 @@
         />
         <button id="compute"><i data-icon="run"></i><span data-en="Calculate">新建计算</span></button>
         <button id="export"><i data-icon="download"></i><span data-en="Export">导出</span></button>
-        <button id="help" aria-label="使用说明 / Guide" class="icon"><i data-icon="help"></i></button>
-        <button id="theme" data-theme-toggle aria-label="明暗主题 / Toggle theme" class="icon standalone">
+        <button id="help" aria-label="使用说明" data-i18n-aria-label="Guide" class="icon"><i data-icon="help"></i></button>
+        <button id="theme" data-theme-toggle aria-label="明暗主题" data-i18n-aria-label="Toggle theme" class="icon standalone">
           <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path></svg>
             <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg>
         </button>
@@ -58,9 +58,9 @@
     </div>
     <div id="batch-status" class="note" hidden></div>
     <main>
-      <section class="ribbon" aria-label="当前体系 / System">
+      <section class="ribbon" aria-label="当前体系" data-i18n-aria-label="System">
         <div class="system">
-          <select id="system" aria-label="当前体系 / Active system"></select>
+          <select id="system" aria-label="当前体系" data-i18n-aria-label="Active system"></select>
           <span class="formula" id="formula"></span>
           <span class="meta" id="method"></span>
         </div>
@@ -69,14 +69,14 @@
             <i data-icon="send"></i><span data-en="Send to ZAO">送回 ZAO</span>
           </button>
           <button id="clear-inactive" class="quiet" hidden disabled data-en="Clear inactive">清除非当前</button>
-          <button id="remove" class="icon quiet" aria-label="移除当前数据 / Remove active dataset">
+          <button id="remove" class="icon quiet" aria-label="移除当前数据" data-i18n-aria-label="Remove active dataset">
             <i data-icon="trash"></i>
           </button>
         </div>
       </section>
       <div class="workspace">
         <section class="pane focal">
-          <div class="modes" role="group" aria-label="显示 / Display">
+          <div class="modes" role="group" aria-label="显示" data-i18n-aria-label="Display">
             <button data-mode="single" aria-pressed="true">
               <i data-icon="cube"></i><span data-en="3D field">三维等值面</span>
             </button>
@@ -88,11 +88,11 @@
           <div class="stage" id="stage">
             <div id="models">
               <div class="viewport">
-                <div id="canvas-a" class="model" role="img" aria-label="三维视图 A / 3D view A" tabindex="0"></div>
+                <div id="canvas-a" class="model" role="img" aria-label="三维视图 A" data-i18n-aria-label="3D view A" tabindex="0"></div>
                 <div class="caption" id="caption-a"></div>
               </div>
               <div class="viewport" hidden>
-                <div id="canvas-b" class="model" role="img" aria-label="三维视图 B / 3D view B" tabindex="0"></div>
+                <div id="canvas-b" class="model" role="img" aria-label="三维视图 B" data-i18n-aria-label="3D view B" tabindex="0"></div>
                 <div class="caption" id="caption-b"></div>
               </div>
             </div>
@@ -100,16 +100,17 @@
               <canvas
                 id="slice"
                 tabindex="0"
-                aria-label="场切片，方向键移动探针 / Field slice, use arrow keys to probe"
+                aria-label="场切片，方向键移动探针"
+                data-i18n-aria-label="Field slice, use arrow keys to probe"
               ></canvas>
               <output id="probe"></output>
             </div>
             <div class="viewtools">
-              <button id="fit" aria-label="重置视角 / Reset view"><i data-icon="fit"></i></button>
-              <button id="rotate" aria-label="旋转 / Spin" aria-pressed="false"><i data-icon="rotate"></i></button>
-              <button id="background" aria-label="切换背景 / Contrast"><i data-icon="contrast"></i></button>
-              <button id="snapshot" aria-label="下载 PNG / Save PNG"><i data-icon="camera"></i></button>
-              <button id="expand" aria-label="放大视图 / Expand"><i data-icon="expand"></i></button>
+              <button id="fit" aria-label="重置视角" data-i18n-aria-label="Reset view"><i data-icon="fit"></i></button>
+              <button id="rotate" aria-label="旋转" data-i18n-aria-label="Spin" aria-pressed="false"><i data-icon="rotate"></i></button>
+              <button id="background" aria-label="切换背景" data-i18n-aria-label="Contrast"><i data-icon="contrast"></i></button>
+              <button id="snapshot" aria-label="下载 PNG" data-i18n-aria-label="Save PNG"><i data-icon="camera"></i></button>
+              <button id="expand" aria-label="放大视图" data-i18n-aria-label="Expand"><i data-icon="expand"></i></button>
             </div>
             <div class="stage-message" id="busy" role="status">
               <span id="busy-text" data-en="Loading wavefunction…">正在载入波函数…</span>
@@ -126,17 +127,17 @@
             <div class="fields" id="fields">
               <label
                 ><b>A</b
-                ><select id="field-a" aria-label="场 A / Field A"></select
+                ><select id="field-a" aria-label="场 A" data-i18n-aria-label="Field A"></select
               ></label>
-              <button class="icon" id="swap" aria-label="交换 A 和 B / Swap"><i data-icon="swap"></i></button>
+              <button class="icon" id="swap" aria-label="交换 A 和 B" data-i18n-aria-label="Swap"><i data-icon="swap"></i></button>
               <label id="b-ref"
                 ><b>B</b
-                ><select id="system-b" aria-label="体系 B / System B"></select
-                ><select id="field-b" aria-label="场 B / Field B"></select
+                ><select id="system-b" aria-label="体系 B" data-i18n-aria-label="System B"></select
+                ><select id="field-b" aria-label="场 B" data-i18n-aria-label="Field B"></select
               ></label>
             </div>
             <div id="diff-options" class="inline" hidden>
-              <select id="operation" aria-label="差分算法 / Operation">
+              <select id="operation" aria-label="差分算法" data-i18n-aria-label="Operation">
                 <option value="squared" data-en="Orbital redistribution  |B|² − |A|²">轨道密度重排 |B|² − |A|²</option>
                 <option value="raw" data-en="Field difference  B − A">场相减 B − A</option>
               </select>
@@ -148,7 +149,7 @@
               >
             </div>
             <div class="inline" id="slice-options" hidden>
-              <select id="plane" aria-label="平面 / Plane">
+              <select id="plane" aria-label="平面" data-i18n-aria-label="Plane">
                 <option>XY</option>
                 <option>XZ</option>
                 <option>YZ</option>
@@ -162,14 +163,14 @@
             </div>
             <div class="inline" id="map-options" hidden>
               <span data-en="Map B onto surface A · scale ±">把 B 映射到 A 表面 · 色标 ±</span>
-              <input id="map-limit" type="number" step="any" value="0.04" min="0" aria-label="色标 / Scale" />
+              <input id="map-limit" type="number" step="any" value="0.04" min="0" aria-label="色标" data-i18n-aria-label="Scale" />
             </div>
             <div class="inline" id="iso-options">
               <label class="grow"
                 ><span data-en="Isovalue">等值</span
                 ><input type="range" id="iso" min="-4" max="0" step=".01" value="-1.35"
               /></label>
-              <input type="number" id="iso-value" aria-label="等值数值 / Isovalue" min="0" step="any" value=".045" />
+              <input type="number" id="iso-value" aria-label="等值数值" data-i18n-aria-label="Isovalue" min="0" step="any" value=".045" />
               <label class="grow"
                 ><span data-en="Opacity">不透明度</span
                 ><input type="range" id="opacity" min="10" max="100" value="78" /><output id="opacity-value"
@@ -189,7 +190,7 @@
                   <option value="128" data-en="High · 128">高清 · 128</option>
                 </select></label
               >
-              <select id="style" aria-label="结构样式 / Molecular style">
+              <select id="style" aria-label="结构样式" data-i18n-aria-label="Molecular style">
                 <option value="ball" data-en="Ball & stick">球棍模型</option>
                 <option value="stick" data-en="Sticks">棍状模型</option>
                 <option value="hidden" data-en="Surface only">只看等值面</option>
@@ -204,7 +205,7 @@
           </div>
         </section>
         <aside class="pane inspector">
-          <div class="tabs" role="group" aria-label="数据 / Inspector">
+          <div class="tabs" role="group" aria-label="数据" data-i18n-aria-label="Inspector">
             <button data-panel="levels" aria-pressed="true" data-en="Orbitals">轨道能级</button>
             <button data-panel="charges" data-en="Population">电荷与键级</button>
             <button data-panel="summary" data-en="Details">体系信息</button>
@@ -212,7 +213,7 @@
           <section id="levels">
             <div class="titlebar">
               <h2 data-en="Frontier orbitals">前线轨道</h2>
-              <select id="spin" aria-label="自旋 / Spin">
+              <select id="spin" aria-label="自旋" data-i18n-aria-label="Spin">
                 <option value="α">α · Alpha</option>
                 <option value="β">β · Beta</option>
               </select>
@@ -223,7 +224,7 @@
               <button id="all-levels" class="quiet"></button>
               <label
                 ><span data-en="Set">选择</span
-                ><select id="assign" aria-label="赋值 / Assign">
+                ><select id="assign" aria-label="赋值" data-i18n-aria-label="Assign">
                   <option>A</option>
                   <option>B</option>
                 </select></label
@@ -282,7 +283,7 @@
     <dialog id="dialog" aria-labelledby="dialog-title">
       <div class="titlebar">
         <h2 id="dialog-title"></h2>
-        <button class="icon" id="dismiss" aria-label="关闭 / Close"><i data-icon="close"></i></button>
+        <button class="icon" id="dismiss" aria-label="关闭" data-i18n-aria-label="Close"><i data-icon="close"></i></button>
       </div>
       <div id="dialog-body"></div>
     </dialog>
