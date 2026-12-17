@@ -219,6 +219,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             "setControlDisabled",
             "captureFocusIntent",
             "restoreFocusFromIntent",
+            "createRovingListbox",
         ):
             self.assertIn(f"function {fn}(", focus_js)
 
@@ -232,6 +233,9 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn('<article class="theory-section" id="th-${sec.id}" tabindex="-1">', self.theory_js)
         self.assertIn("window.ZaoFocus.focusProgrammatic(el, { preventScroll: true })", self.theory_js)
         self.assertIn("window.ZaoFocus.setControlDisabled", studio_js)
+        self.assertIn("window.ZaoFocus.createRovingListbox", studio_js)
+        self.assertIn("window.ZaoFocus.captureFocusIntent", studio_js)
+        self.assertIn("window.ZaoFocus.restoreFocusFromIntent", studio_js)
         self.assertIn("window.ZaoFocus.setControlDisabled", studio_viewer_js)
 
     def test_inline_clean_undo_bars_markup_and_toast_persistence_wiring(self) -> None:
