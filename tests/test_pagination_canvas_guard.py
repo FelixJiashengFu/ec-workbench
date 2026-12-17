@@ -43,7 +43,7 @@ class PaginationCanvasGuardStaticTests(unittest.TestCase):
     def test_shared_helpers_and_length_guard_exist(self):
         for snippet in (
             "function createPaginationController(",
-            "const searchHitPager = createPaginationController(",
+            "function renderSearchResultsView(",
             "const clusterPickPager = createPaginationController(",
             "function bindAccessibleCanvasChart(",
             "egmofMofSelected: new Set()",
@@ -543,41 +543,41 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         self.page.locator("#btn-run-search").click()
         expect(self.page.locator("#search-results")).to_be_visible()
         expect(self.page.locator("#search-pagination")).to_be_visible()
-        expect(self.page.locator("#search-page-info")).to_have_text("Page 1 / 3 · 60 rows")
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 1 / 3 (60 items)")
         expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
         expect(self.page.locator("#search-bridge-meta")).to_have_text("60 of 60 hit(s) selected")
 
         # Uncheck hit 0 on page 1, then navigate to page 2 and uncheck hit 24
         self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="0"]').uncheck()
         expect(self.page.locator("#search-bridge-meta")).to_have_text("59 of 60 hit(s) selected")
-        self.page.locator("#btn-search-next").click()
-        expect(self.page.locator("#search-page-info")).to_have_text("Page 2 / 3 · 60 rows")
+        self.page.locator("#btn-search-page-next").click()
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 2 / 3 (60 items)")
         expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
         self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="24"]').uncheck()
         expect(self.page.locator("#search-bridge-meta")).to_have_text("58 of 60 hit(s) selected")
 
         # Go to page 3 (12 cards) and switch language -> stays on page 3 with selection preserved
-        self.page.locator("#btn-search-next").click()
-        expect(self.page.locator("#search-page-info")).to_have_text("Page 3 / 3 · 60 rows")
+        self.page.locator("#btn-search-page-next").click()
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 3 / 3 (60 items)")
         expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(12)
         self.page.locator("#btn-lang-toggle").click()
-        expect(self.page.locator("#search-page-info")).to_have_text("第 3 / 3 页 · 共 60 条")
+        expect(self.page.locator("#search-page-info")).to_have_text("第 3 / 3 页（共 60 项）")
         expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(12)
         self.page.locator("#btn-lang-toggle").click()
 
         # Navigate back to page 1 and confirm hit 0 is still unchecked
-        self.page.locator("#btn-search-prev").click()
-        self.page.locator("#btn-search-prev").click()
+        self.page.locator("#btn-search-page-prev").click()
+        self.page.locator("#btn-search-page-prev").click()
         expect(self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="0"]')).not_to_be_checked()
 
         # Clear and Select All operate across all pages
         self.page.locator("#btn-search-clear").click()
         expect(self.page.locator("#search-bridge-meta")).to_have_text("0 of 60 hit(s) selected")
-        self.page.locator("#btn-search-next").click()
+        self.page.locator("#btn-search-page-next").click()
         expect(self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="24"]')).not_to_be_checked()
         self.page.locator("#btn-search-select-all").click()
         expect(self.page.locator("#search-bridge-meta")).to_have_text("60 of 60 hit(s) selected")
-        self.page.locator("#btn-search-prev").click()
+        self.page.locator("#btn-search-page-prev").click()
         expect(self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="0"]')).to_be_checked()
 
         # 2. Batch search with 4 queries: Q0 (30 hits), Q1 (failed), Q2 (empty), Q3 (20 hits, 2 overlapping indices with Q0)
@@ -618,19 +618,20 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         }
         self.page.locator("#btn-run-search").click()
         expect(self.page.locator("#search-pagination")).to_be_visible()
-        expect(self.page.locator("#search-page-info")).to_have_text("Page 1 / 3 · 50 rows")
+        # The batch triage pager counts the failed and empty queries as one item each:
+        # 50 hits + 2 query notices = 52 items over 3 pages.
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 1 / 3 (52 items)")
         expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
-        # Failed and empty query notices are preserved on page 1
-        expect(self.page.locator('#search-hit-grid .search-batch-group[data-query-idx="1"]')).to_contain_text("Invalid SMILES")
-        expect(self.page.locator('#search-hit-grid .search-batch-group[data-query-idx="2"]')).to_be_visible()
         # O(1) unique count reflects 2 duplicate indices (50 total -> 48 unique)
         expect(self.page.locator("#search-bridge-meta")).to_have_text("50 of 50 hit(s) selected (48 unique)")
 
-        # Page 2 has 6 remaining Q0 hits + 18 Q3 hits = 24 cards, and only Q0 & Q3 headers
-        self.page.locator("#btn-search-next").click()
-        expect(self.page.locator("#search-page-info")).to_have_text("Page 2 / 3 · 50 rows")
-        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
-        expect(self.page.locator("#search-hit-grid .search-batch-group")).to_have_count(2)
+        # Page 2 has the 6 remaining Q0 hits, the failed and empty query notices, and 16 Q3 hits
+        self.page.locator("#btn-search-page-next").click()
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 2 / 3 (52 items)")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(22)
+        expect(self.page.locator("#search-hit-grid .search-batch-group")).to_have_count(4)
+        expect(self.page.locator('#search-hit-grid .search-batch-group[data-query-idx="1"]')).to_contain_text("Invalid SMILES")
+        expect(self.page.locator('#search-hit-grid .search-batch-group[data-query-idx="2"]')).to_be_visible()
 
         # Uncheck one overlapping hit (selIdx=30, index=0) on page 2 -> unique count stays 48
         self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="30"]').uncheck()
@@ -684,7 +685,7 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         self.page.locator("#btn-run-cluster").click()
         expect(self.page.locator("#cluster-results")).to_be_visible()
         expect(self.page.locator("#cluster-pick-pagination")).to_be_visible()
-        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 1 / 3 · 60 rows")
+        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 1 / 3 (60 items)")
         expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(24)
         expect(self.page.locator("#cluster-bridge-meta")).to_have_text("60 of 60 MaxMin pick(s) selected")
 
@@ -692,7 +693,7 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         self.page.locator('#cluster-pick-grid .cluster-pick-check[data-sel-idx="0"]').uncheck()
         expect(self.page.locator("#cluster-bridge-meta")).to_have_text("59 of 60 MaxMin pick(s) selected")
         self.page.locator("#btn-cluster-pick-next").click()
-        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 2 / 3 · 60 rows")
+        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 2 / 3 (60 items)")
         expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(24)
         self.page.locator('#cluster-pick-grid .cluster-pick-check[data-sel-idx="24"]').uncheck()
         expect(self.page.locator("#cluster-bridge-meta")).to_have_text("58 of 60 MaxMin pick(s) selected")
