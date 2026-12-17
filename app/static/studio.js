@@ -80,7 +80,10 @@
     const lookupSubmit = $("lookup-form")?.querySelector("button");
     if (lookupSubmit) lookupSubmit.disabled = busy;
     for (const btn of document.querySelectorAll("#hits .hit:not(.added) button")) {
-      btn.disabled = busy;
+      setDisabled(btn, busy, {
+        fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+        container: $("source-catalog"),
+      });
     }
     updateLibraryCompareButton();
     updateUndoButton();
@@ -1313,25 +1316,32 @@
         const hit = node("div",null,"hit");
         const link = node("a", (source === "pubchem" ? "CID " : "") + item.id);
         link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer";
-        const addBtn = action(t("加入","Add"), () => task(async () => {
-          const added = await add([item], { keepOpen: true, preserveFilters: true, preservePicked: true });
-          if (!added) return;
-          catalogAddedCount += 1;
-          hit.classList.add("added");
-          addBtn.textContent = t("已加入", "Added");
-          const hitButtons = Array.from($("hits").querySelectorAll(".hit button"));
-          const idx = hitButtons.indexOf(addBtn);
-          const nextEnabled = hitButtons.slice(idx + 1).find((btn) => !btn.disabled);
-          const prevEnabled = hitButtons.slice(0, Math.max(0, idx)).reverse().find((btn) => !btn.disabled);
-          setDisabled(addBtn, true, {
-            fallbacks: [nextEnabled, prevEnabled, $("keyword"), $("dismiss")].filter(Boolean),
-            container: $("source-catalog"),
+        const addBtn = action(t("加入","Add"), async () => {
+          const hadFocus = document.activeElement === addBtn;
+          let added = false;
+          await task(async () => {
+            added = await add([item], { keepOpen: true, preserveFilters: true, preservePicked: true });
+            if (!added) return;
+            catalogAddedCount += 1;
+            hit.classList.add("added");
+            addBtn.textContent = t("已加入", "Added");
+            status(t(
+              `已加入 ${item.name}（本次共加入 ${catalogAddedCount} 个分子）`,
+              `Added ${item.name} (${catalogAddedCount} added this session)`
+            ));
           });
-          status(t(
-            `已加入 ${item.name}（本次共加入 ${catalogAddedCount} 个分子）`,
-            `Added ${item.name} (${catalogAddedCount} added this session)`
-          ));
-        }));
+          if (added) {
+            const hitButtons = Array.from($("hits").querySelectorAll(".hit button"));
+            const idx = hitButtons.indexOf(addBtn);
+            const nextEnabled = hitButtons.slice(idx + 1).find((btn) => !btn.disabled);
+            const prevEnabled = hitButtons.slice(0, Math.max(0, idx)).reverse().find((btn) => !btn.disabled);
+            const fallbacks = [nextEnabled, prevEnabled, $("keyword"), $("dismiss")].filter(Boolean);
+            setDisabled(addBtn, true, { fallbacks, container: $("source-catalog") });
+            if (hadFocus && (!document.activeElement || document.activeElement === document.body || document.activeElement === $("keyword") || document.activeElement === $("dismiss"))) {
+              fallbacks[0]?.focus?.();
+            }
+          }
+        });
         hit.append(node("strong",item.name),link,addBtn,node("code",item.smiles));
         $("hits").append(hit);
       }
