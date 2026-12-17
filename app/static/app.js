@@ -8349,6 +8349,30 @@
     showToast(t("decimer.appended", { n: additions.length }));
   }
 
+  function replaceReviewed(target, molecules) {
+    const importer = { encode: encodeImporter, pred: predictImporter, scaffold: scaffoldImporter, search: searchImporter }[target];
+    const textarea = getPanelSmilesTextarea(target);
+    if (!textarea) return;
+    textarea.value = formatMoleculeLines(molecules);
+    if (molecules.length) clearFieldError(textarea);
+    if (importer) importer.reset();
+    if (target === "encode") runInspect();
+    if (target === "pred") {
+      renderPredictHoldoutBadge();
+      savePredictHoldoutSnapshot();
+      updatePredictLibraryMatch();
+      schedulePredictPreflight(100);
+    }
+    if (target === "search") {
+      if (state.searchMode !== "new") setSearchMode("new", { persist: false });
+      state.searchQueryValidation = null;
+      updateSearchQueryCount();
+      scheduleSearchPreflight(100);
+    }
+    saveWorkbenchState();
+    showToast(t("studio.replaced", { n: molecules.length }));
+  }
+
   // Isolate large editors in a lazy, same-origin page, keeping the current
   // training state and active jobs alive. Molecules never go into URLs.
   const studio = $("studio-shell");
@@ -8362,6 +8386,7 @@
   let studioFullMolecules = null;
   let studioPendingEntry = null;
   let studioParkedPending = null;
+  let studioDirty = false;
   function uniformSampleMolecules(items, limit = STUDIO_BATCH_LIMIT) {
     if (items.length <= limit) return items.slice();
     const out = [];
@@ -8377,6 +8402,7 @@
     }
     studioFullMolecules = fullMolecules;
     studioSource = { target, molecules, subset };
+    studioDirty = false;
     const params = new URLSearchParams({
       lang: document.documentElement.dataset.lang,
     });
@@ -8429,6 +8455,7 @@
     studioParked = false;
     studioSource = null;
     studioFullMolecules = null;
+    studioDirty = false;
     studioFrame.removeAttribute("src");
     syncStudioParkedUi();
     syncLens();
@@ -8566,12 +8593,15 @@
       }
     }
   });
-  function receiveStudio({ target, molecules }) {
+  function receiveStudio({ target, molecules, mode = "append" }) {
     if (!studioPanels.includes(target) || !Array.isArray(molecules) || !molecules.length ||
         molecules.length > STUDIO_BATCH_LIMIT || !molecules.every(m => m && typeof m.name === "string" &&
         typeof m.smiles === "string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles))) return;
+    const handoffMode = mode === "replace" ? "replace" : "append";
+    studioDirty = false;
     studio.close();
-    appendReviewed(target, molecules);
+    if (handoffMode === "replace") replaceReviewed(target, molecules);
+    else appendReviewed(target, molecules);
     activateTab("tab-btn-" + (target === "pred" ? "train" : target), { focusTarget: "none" });
     if (target === "search" && state.searchMode !== "new") setSearchMode("new", { persist: false });
     getPanelSmilesTextarea(target)?.focus();
@@ -8604,10 +8634,16 @@
   });
 
   window.ZAO_DECIMER?.init({ apiJson, createLatestRunner, t, tx, append: appendReviewed, openStudio });
+  studio.addEventListener("cancel", (event) => {
+    if (studioDirty && !confirm(t("studio.confirm_discard"))) {
+      event.preventDefault();
+    }
+  });
   studio.addEventListener("close", () => {
     if (studioParked || studio.open) return;
     studioSource = null;
     studioFullMolecules = null;
+    studioDirty = false;
     studioFrame.removeAttribute("src");
   });
   window.addEventListener("message", event => {
@@ -8615,6 +8651,8 @@
     const message = event.data;
     if (message?.kind === "studio-ready") {
       event.source.postMessage({kind: "studio-start", ...studioSource}, location.origin);
+    } else if (message?.kind === "studio-dirty") {
+      studioDirty = Boolean(message.dirty);
     } else if (message?.kind === "studio-chunk") {
       if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return;
       const total = studioFullMolecules.length;
@@ -8631,7 +8669,10 @@
       syncStudioParkedUi();
       syncLens();
       showLens({...message, kind:"wl-geometry"});
-    } else if (message?.kind === "studio-close") studio.close();
+    } else if (message?.kind === "studio-close") {
+      studioDirty = false;
+      studio.close();
+    }
     else if (message?.kind === "studio-import") receiveStudio(message);
   });
 

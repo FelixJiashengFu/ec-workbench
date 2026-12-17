@@ -299,6 +299,7 @@ class BatchSearchBrowserTests(unittest.TestCase):
         expect(frame.locator("#target")).to_have_value("search")
         expect(frame.locator("#rows tr")).to_have_count(2)
         frame.locator("#all").check()
+        frame.locator("#send-mode").select_option("append")
         frame.locator("#send").click()
         expect(self.page.locator("#studio-shell")).to_be_hidden()
         lines = self.page.locator("#search-query-smiles").input_value().splitlines()

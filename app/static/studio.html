@@ -29,6 +29,7 @@
         <button id="catalog" data-en="Database search">查询数据库</button>
         <button id="library" data-en="ZAO neighbors">ZAO 近邻对照</button>
         <button id="demo" data-en="Demo">示例</button>
+        <button id="undo" disabled data-en="Undo">撤销</button>
       </div>
       <div class="tools">
         <button type="button" id="btn-theme-toggle" class="btn theme-toggle" data-theme-toggle aria-label="切换亮 / 暗主题">
@@ -106,10 +107,20 @@
         </div>
       </section>
       <aside class="pane detail">
-        <div class="section-title"><h2 id="name">—</h2><span id="counter"></span></div>
+        <div class="section-title">
+          <h2 id="name">—</h2>
+          <form id="rename-form" class="rename-form" hidden>
+            <input class="field" id="rename-input" type="text" maxlength="128" aria-label="分子名称" data-aria-en="Molecule name" autocomplete="off">
+            <button type="submit" id="rename-save" data-en="Save">保存</button>
+            <button type="button" id="rename-cancel" class="quiet" data-en="Cancel">取消</button>
+          </form>
+          <span id="counter"></span>
+        </div>
         <div id="picture"></div>
         <div class="tools center">
           <button id="edit" data-en="Edit">编辑结构</button>
+          <button id="rename" data-en="Rename">重命名</button>
+          <button id="delete-row" class="quiet-danger" data-en="Delete">删除</button>
           <button id="view" data-en="3D conformers">查看 3D 构象</button>
           <button id="quantum" data-en="WaveLens">波函数分析</button>
           <button id="reference" data-en="Use as reference">设为参照</button>
@@ -138,6 +149,10 @@
           <option value="pred" data-en="Predict">性质预测</option>
           <option value="scaffold" data-en="Scaffold split">骨架划分</option>
           <option value="search" data-en="Search">相似性检索</option>
+        </select>
+        <select id="send-mode" aria-label="回传方式" data-aria-en="Handoff mode">
+          <option value="replace" data-en="Replace">替换面板</option>
+          <option value="append" data-en="Append">追加到末尾</option>
         </select>
         <button id="send" class="btn btn-primary" data-en="Append selected">追加已选分子</button>
       </div>

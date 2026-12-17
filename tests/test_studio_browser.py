@@ -94,7 +94,9 @@ class StudioBrowserTests(unittest.TestCase):
         self.wasm_requests = 0
         self.ocl_requests = 0
         self.analyze_hook = None
+        self.analyze_route_hook = None
         self.draw_hook = None
+        self.lookup_hook = None
         self.neighbors_override = None
         self.page = self.browser.new_page(viewport={"width": 1400, "height": 1000})
         self.addCleanup(self.page.close)
@@ -146,7 +148,10 @@ class StudioBrowserTests(unittest.TestCase):
         if path == "/api/inspect":
             return route.fulfill(json={"items": [], "inspected": 0, "total_received": 0})
         if path == "/api/studio/analyze":
-            self.batches.append(req.post_data_json)
+            payload = req.post_data_json
+            self.batches.append(payload)
+            if self.analyze_route_hook is not None:
+                return self.analyze_route_hook(route, payload)
             if self.analyze_hook is not None:
                 return route.fulfill(json=self.analyze_hook(self.batches[-1]))
             return route.fulfill(json=analysis_fixture(self.batches[-1]))
@@ -161,7 +166,10 @@ class StudioBrowserTests(unittest.TestCase):
             self.matches.append(payload)
             return route.fulfill(json=match_fixture(payload))
         if path == "/api/studio/lookup":
-            self.lookups.append((req.method, req.headers.get("x-zao-lookup"), req.post_data_json))
+            payload = req.post_data_json
+            self.lookups.append((req.method, req.headers.get("x-zao-lookup"), payload))
+            if self.lookup_hook is not None:
+                return self.lookup_hook(route, payload)
             return route.fulfill(json={"molecules": self.lookup_hits})
         if path == "/api/libraries":
             return route.fulfill(json={"libraries": [
@@ -223,6 +231,7 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#all").check()
         expect(self.studio.locator("#rows input:checked")).to_have_count(3)
         self.studio.locator("#target").select_option("encode")
+        self.studio.locator("#send-mode").select_option("append")
         self.studio.locator("#send").click()
         expect(self.page.locator("#studio-shell")).to_be_hidden()
         result = self.draft.input_value()
@@ -1105,3 +1114,238 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows.filter(has_text="TieB").locator("td").nth(4)).to_have_text("1")
         expect(self.rows.filter(has_text="TieC").locator("td").nth(4)).to_have_text("0")
         expect(self.rows.filter(has_text="TieD").locator("td").nth(4)).to_have_text("0")
+
+    def test_dedup_replace_handoff_default_and_target_mode_switching(self):
+        # Originating panel (encode) defaults to Replace mode.
+        expect(self.studio.locator("#target")).to_have_value("encode")
+        expect(self.studio.locator("#send-mode")).to_have_value("replace")
+        expect(self.studio.locator("#send")).to_have_text("Replace panel")
+
+        # Switching to a different panel defaults to Append; switching back restores Replace.
+        self.studio.locator("#target").select_option("pred")
+        expect(self.studio.locator("#send-mode")).to_have_value("append")
+        expect(self.studio.locator("#send")).to_have_text("Append selected")
+        self.studio.locator("#target").select_option("encode")
+        expect(self.studio.locator("#send-mode")).to_have_value("replace")
+        expect(self.studio.locator("#send")).to_have_text("Replace panel")
+
+        # Deduplicate and replace originating Encode panel with zero _2 duplicates.
+        self.studio.locator("#unique").check()
+        self.studio.locator("#all").check()
+        expect(self.studio.locator("#rows input:checked")).to_have_count(3)
+        self.studio.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.assertEqual(
+            self.draft.input_value().splitlines(),
+            ["Seed,CCO", "Near,CCN", "Ring,c1ccccc1"],
+        )
+
+    def test_unsaved_changes_exit_guards_close_escape_and_beforeunload(self):
+        dialogs = []
+        decision = {"accept": False}
+
+        def on_dialog(dialog):
+            dialogs.append(dialog.message)
+            if decision["accept"]:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self.page.on("dialog", on_dialog)
+
+        # Make an unsaved change via inline rename.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("SeedRenamed")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#name")).to_have_text("SeedRenamed")
+
+        # Clicking #close prompts; dismissing keeps Studio open.
+        self.studio.locator("#close").click()
+        self.assertEqual(len(dialogs), 1)
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Pressing Escape while focus is inside Studio iframe prompts; dismissing keeps Studio open.
+        self.studio.locator("#draw").focus()
+        self.page.keyboard.press("Escape")
+        self.assertEqual(len(dialogs), 2)
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Dispatching cancel directly on #studio-shell also prompts and respects dismiss/accept.
+        cancelled = self.page.evaluate("""() => {
+            const dlg = document.getElementById("studio-shell");
+            const ev = new Event("cancel", { cancelable: true });
+            dlg.dispatchEvent(ev);
+            return ev.defaultPrevented;
+        }""")
+        self.assertTrue(cancelled)
+        self.assertEqual(len(dialogs), 3)
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Accepting confirmation closes Studio.
+        decision["accept"] = True
+        self.studio.locator("#close").click()
+        self.assertEqual(len(dialogs), 4)
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+
+        # Standalone Studio registers a beforeunload guard when dirty.
+        self.page.goto("http://workbench.test/static/studio.html?lang=en")
+        self.page.locator("#input").click()
+        self.page.locator("#lines").fill("Ethanol,CCO")
+        self.page.locator("#load-input").click()
+        expect(self.page.locator("#rows tr")).to_have_count(1)
+        prevented_dirty = self.page.evaluate("""() => {
+            const ev = new Event("beforeunload", { cancelable: true });
+            window.dispatchEvent(ev);
+            return ev.defaultPrevented;
+        }""")
+        self.assertTrue(prevented_dirty)
+
+        # Undoing back to clean clears the beforeunload guard.
+        self.page.locator("#undo").click()
+        prevented_clean = self.page.evaluate("""() => {
+            const ev = new Event("beforeunload", { cancelable: true });
+            window.dispatchEvent(ev);
+            return ev.defaultPrevented;
+        }""")
+        self.assertFalse(prevented_clean)
+
+    def test_filters_preserve_hidden_selections_and_scope_select_all(self):
+        # Pick Seed, then filter to Ring.
+        self.rows.filter(has_text="Seed").get_by_role("checkbox").check()
+        self.studio.locator("#find").fill("Ring")
+        expect(self.rows).to_have_count(1)
+        expect(self.studio.locator("#selected")).to_have_text("Selected 1 (0 / 1 visible)")
+
+        # Checking #all selects visible Ring without losing hidden Seed.
+        self.studio.locator("#all").check()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 2 (1 / 1 visible)")
+
+        # Clearing #find keeps both Seed and Ring checked.
+        self.studio.locator("#find").clear()
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
+
+        # Also check Repeat, hide it via #unique, and verify handoff includes all 3 picked rows.
+        self.rows.filter(has_text="Repeat").get_by_role("checkbox").check()
+        self.studio.locator("#unique").check()
+        expect(self.rows.filter(has_text="Repeat")).to_have_count(0)
+        expect(self.studio.locator("#selected")).to_have_text("Selected 3 (2 / 3 visible)")
+
+        # Unchecking #unique keeps Repeat checked.
+        self.studio.locator("#unique").uncheck()
+        expect(self.rows.filter(has_text="Repeat").get_by_role("checkbox")).to_be_checked()
+
+        # Filter to Ring only and send in Replace mode -> all 3 picked rows are handed off.
+        self.studio.locator("#find").fill("Ring")
+        expect(self.rows).to_have_count(1)
+        self.studio.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.assertEqual(
+            self.draft.input_value().splitlines(),
+            ["Seed,CCO", "Repeat,OCC", "Ring,c1ccccc1"],
+        )
+
+    def test_draw_with_custom_name_inline_rename_delete_invalid_and_undo(self):
+        expect(self.studio.locator("#undo")).to_be_disabled()
+
+        # 1. Draw a new sketch with a custom name in StudioViewer.draw.
+        self.studio.locator("#draw").click()
+        dialog = self.studio.locator("#sv-draw")
+        name_box = dialog.get_by_role("textbox", name="Molecule name", exact=True)
+        smiles_box = dialog.get_by_role("textbox", name="SMILES", exact=True)
+        expect(smiles_box).to_be_enabled(timeout=15000)
+        name_box.fill("CustomEthanol")
+        smiles_box.fill("CCO")
+        smiles_box.press("Enter")
+        apply_btn = dialog.get_by_role("button", name="Use structure")
+        expect(apply_btn).to_be_enabled()
+        apply_btn.click()
+        expect(self.rows).to_have_count(6)
+        expect(self.studio.locator("#name")).to_have_text("CustomEthanol")
+        expect(self.studio.locator("#undo")).to_be_enabled()
+
+        # 2. Inline rename in the detail pane.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("CuratedEthanol")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#name")).to_have_text("CuratedEthanol")
+        expect(self.rows.filter(has_text="CuratedEthanol")).to_have_count(1)
+
+        # 3. Delete the invalid row (Broken).
+        self.rows.filter(has_text="Broken").click()
+        expect(self.studio.locator("#name")).to_have_text("Broken")
+        expect(self.studio.locator("#delete-row")).to_be_enabled()
+        self.studio.locator("#delete-row").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="Broken")).to_have_count(0)
+
+        # 4. Undo restores Broken, then restores CustomEthanol, then restores original 5-row batch.
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(6)
+        expect(self.rows.filter(has_text="Broken")).to_have_count(1)
+
+        self.studio.locator("#undo").click()
+        expect(self.rows.filter(has_text="CustomEthanol")).to_have_count(1)
+        expect(self.rows.filter(has_text="CuratedEthanol")).to_have_count(0)
+
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="CustomEthanol")).to_have_count(0)
+        expect(self.studio.locator("#undo")).to_be_disabled()
+
+    def test_busy_state_disables_toolbar_detail_and_footer_buttons(self):
+        # Select a row so footer buttons (#send, #download, #none) are enabled before busy starts.
+        self.rows.filter(has_text="Seed").get_by_role("checkbox").check()
+        expect(self.studio.locator("#send")).to_be_enabled()
+
+        # 1. Hold /api/studio/analyze during paste import.
+        held_analyze = []
+
+        def hold_analyze(route, payload):
+            held_analyze.append((route, payload))
+
+        self.analyze_route_hook = hold_analyze
+        self.studio.locator("#input").click()
+        self.studio.locator("#lines").fill("Acetone,CC(=O)C")
+        self.studio.locator("#load-input").click()
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        for btn_id in ("draw", "input", "catalog", "library", "demo", "edit", "rename", "delete-row", "pick", "send", "download", "none", "load-input"):
+            expect(self.studio.locator(f"#{btn_id}")).to_be_disabled()
+
+        route, payload = held_analyze.pop()
+        self.analyze_route_hook = None
+        route.fulfill(json=analysis_fixture(payload))
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.rows).to_have_count(6)
+        for btn_id in ("draw", "input", "catalog", "library", "demo", "edit", "rename", "delete-row", "pick", "undo"):
+            expect(self.studio.locator(f"#{btn_id}")).to_be_enabled()
+
+        # 2. Hold /api/studio/lookup during database search.
+        held_lookup = []
+
+        def hold_lookup(route, payload):
+            held_lookup.append((route, payload))
+
+        self.lookup_hook = hold_lookup
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("CHEMBL25")
+        self.studio.locator("#lookup-form button").click()
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(self.studio.locator("#draw")).to_be_disabled()
+        expect(self.studio.locator("#lookup-form button")).to_be_disabled()
+        expect(self.studio.locator("#dismiss")).to_be_enabled()
+
+        l_route, _ = held_lookup.pop()
+        self.lookup_hook = None
+        l_route.fulfill(json={"molecules": self.lookup_hits})
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#lookup-form button")).to_be_enabled()
+        expect(self.studio.locator("#draw")).to_be_enabled()
+        self.studio.locator("#dismiss").click()
+        # Accept discard confirmation? Wait: undo stack / dirty is true from Acetone import; test ends cleanly.
+
