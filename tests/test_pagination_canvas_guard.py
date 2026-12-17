@@ -35,17 +35,37 @@ class PaginationCanvasGuardStaticTests(unittest.TestCase):
             "egmof-mof-pagination",
             "egmof-linker-grid-pagination",
             "egmof-linker-table-pagination",
+            "search-pagination",
+            "cluster-pick-pagination",
         ):
             self.assertIn(f'id="{bar_id}"', self.index_html)
 
     def test_shared_helpers_and_length_guard_exist(self):
         for snippet in (
             "function createPaginationController(",
+            "const searchHitPager = createPaginationController(",
+            "const clusterPickPager = createPaginationController(",
             "function bindAccessibleCanvasChart(",
             "egmofMofSelected: new Set()",
             "if (val.length > remainingBytes)",
         ):
             self.assertIn(snippet, self.app_js)
+
+    def test_search_and_cluster_bridge_bars_use_o1_counters(self):
+        search_bar_fn = re.search(r"function updateSearchBridgeBar\([^)]*\)\s*\{.*?\n  \}", self.app_js, flags=re.S)
+        self.assertIsNotNone(search_bar_fn)
+        self.assertNotIn("getAllSearchHits(", search_bar_fn.group(0))
+        self.assertNotIn("dedupeSearchHits(", search_bar_fn.group(0))
+        self.assertIn("state.searchSelected.size", search_bar_fn.group(0))
+        self.assertIn("state.searchValidCount", search_bar_fn.group(0))
+
+        cluster_bar_fn = re.search(r"function updateClusterBridgeBar\([^)]*\)\s*\{.*?\n  \}", self.app_js, flags=re.S)
+        self.assertIsNotNone(cluster_bar_fn)
+        self.assertNotIn("getClusterBridgeMolecules(", cluster_bar_fn.group(0))
+        self.assertIn("state.clusterPickedSelected.size", cluster_bar_fn.group(0))
+        self.assertIn("state.clusterRepsSelected.size", cluster_bar_fn.group(0))
+        self.assertIn("state.clusterPickedValidCount", cluster_bar_fn.group(0))
+        self.assertIn("state.clusterRepsValidCount", cluster_bar_fn.group(0))
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
@@ -110,6 +130,8 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
             return route.fulfill(json={"libraries": [
                 {"stem": "dense_lib", "usable": True, "n_molecules": 450, "dim": 2048, "size_kb": 120, "mtime": ""}
             ]})
+        if path.startswith("/api/libraries/") and path.endswith("/molecules"):
+            return route.fulfill(json={"library": "dense_lib", "total": 1, "offset": 0, "limit": 200, "items": [{"index": 0, "name": "Mol_0", "smiles": "CCO"}]})
         if path.startswith("/api/jobs/"):
             job_id = path.removeprefix("/api/jobs/")
             job = self.jobs.get(job_id)
@@ -122,6 +144,8 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
             return route.fulfill(json={"job_id": "job-train"})
         if path == "/api/predict":
             return route.fulfill(json={"job_id": "job-predict"})
+        if path == "/api/search":
+            return route.fulfill(json={"job_id": "job-search"})
         if path == "/api/cluster":
             return route.fulfill(json={"job_id": "job-cluster"})
         if path == "/api/scaffold":
@@ -132,7 +156,7 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
             self.build_cif_requests.append(route.request.post_data_json)
             return route.fulfill(json={"job_id": "job-cif"})
         if path == "/api/inspect":
-            return route.fulfill(json={"total": 1, "eligible": 1, "items": []})
+            return route.fulfill(json={"total": 1, "eligible": 1, "items": [{"index": 0, "smiles": "CCO", "eligible": True}]})
         if path == "/api/preflight":
             return route.fulfill(json={"ok": True, "warnings": [], "n_rows": 10})
         return route.fulfill(status=404, json={"detail": f"Unhandled route: {path}"})
@@ -481,6 +505,225 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         saved = self.page.evaluate("() => JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')")
         self.assertTrue(saved.get("draftInputsOmitted"))
         self.assertNotIn("encode-smiles-input", saved.get("textareas", {}))
+
+    def test_search_single_and_batch_pagination_cross_page_selection_and_lang_switch(self):
+        # 1. Single-query search with 60 hits (3 pages: 24, 24, 12)
+        single_hits = [
+            {
+                "rank": i + 1,
+                "index": i,
+                "name": f"Hit_{i:03d}",
+                "smiles": "CCO" if i % 2 == 0 else "CCC",
+                "score": round(0.99 - i * 0.005, 4),
+                "svg": "<svg width='120' height='90' viewBox='0 0 120 90'></svg>",
+            }
+            for i in range(60)
+        ]
+        self.jobs["job-search"] = {
+            "job_id": "job-search",
+            "kind": "search",
+            "status": "done",
+            "logs": ["done"],
+            "result": {
+                "batch": False,
+                "library": "dense_lib",
+                "library_size": 450,
+                "query_is_new": True,
+                "query_label": "Ethanol",
+                "query_svg": "<svg width='120' height='90' viewBox='0 0 120 90'></svg>",
+                "returned": 60,
+                "top_score": 0.99,
+                "hits": single_hits,
+                "output_csv_name": "search_single.csv",
+            },
+        }
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-mode-new").click()
+        self.page.locator("#search-query-smiles").fill("CCO")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-results")).to_be_visible()
+        expect(self.page.locator("#search-pagination")).to_be_visible()
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 1 / 3 · 60 rows")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("60 of 60 hit(s) selected")
+
+        # Uncheck hit 0 on page 1, then navigate to page 2 and uncheck hit 24
+        self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="0"]').uncheck()
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("59 of 60 hit(s) selected")
+        self.page.locator("#btn-search-next").click()
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 2 / 3 · 60 rows")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="24"]').uncheck()
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("58 of 60 hit(s) selected")
+
+        # Go to page 3 (12 cards) and switch language -> stays on page 3 with selection preserved
+        self.page.locator("#btn-search-next").click()
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 3 / 3 · 60 rows")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(12)
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#search-page-info")).to_have_text("第 3 / 3 页 · 共 60 条")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(12)
+        self.page.locator("#btn-lang-toggle").click()
+
+        # Navigate back to page 1 and confirm hit 0 is still unchecked
+        self.page.locator("#btn-search-prev").click()
+        self.page.locator("#btn-search-prev").click()
+        expect(self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="0"]')).not_to_be_checked()
+
+        # Clear and Select All operate across all pages
+        self.page.locator("#btn-search-clear").click()
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("0 of 60 hit(s) selected")
+        self.page.locator("#btn-search-next").click()
+        expect(self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="24"]')).not_to_be_checked()
+        self.page.locator("#btn-search-select-all").click()
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("60 of 60 hit(s) selected")
+        self.page.locator("#btn-search-prev").click()
+        expect(self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="0"]')).to_be_checked()
+
+        # 2. Batch search with 4 queries: Q0 (30 hits), Q1 (failed), Q2 (empty), Q3 (20 hits, 2 overlapping indices with Q0)
+        q0_hits = [
+            {"rank": i + 1, "index": i, "name": f"Q0_H{i}", "smiles": "CCO", "score": round(0.95 - i * 0.01, 4)}
+            for i in range(30)
+        ]
+        q3_hits = [
+            {
+                "rank": i + 1,
+                "index": i if i < 2 else 100 + i,
+                "name": f"Q3_H{i}",
+                "smiles": "CCC",
+                "score": round(0.98 - i * 0.01, 4),
+            }
+            for i in range(20)
+        ]
+        self.jobs["job-search"] = {
+            "job_id": "job-search",
+            "kind": "search",
+            "status": "done",
+            "logs": ["done"],
+            "result": {
+                "batch": True,
+                "library": "dense_lib",
+                "library_size": 450,
+                "query_count": 4,
+                "returned": 50,
+                "top_score": 0.98,
+                "output_csv_name": "search_batch.csv",
+                "queries": [
+                    {"query_index": 0, "query_name": "QueryA", "query_smiles": "CCO", "ok": True, "top_score": 0.95, "hits": q0_hits},
+                    {"query_index": 1, "query_name": "QueryBad", "query_smiles": "BAD_SMI", "ok": False, "error": "Invalid SMILES", "hits": []},
+                    {"query_index": 2, "query_name": "QueryEmpty", "query_smiles": "CCCC", "ok": True, "top_score": None, "hits": []},
+                    {"query_index": 3, "query_name": "QueryB", "query_smiles": "CCC", "ok": True, "top_score": 0.98, "hits": q3_hits},
+                ],
+            },
+        }
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-pagination")).to_be_visible()
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 1 / 3 · 50 rows")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        # Failed and empty query notices are preserved on page 1
+        expect(self.page.locator('#search-hit-grid .search-batch-group[data-query-idx="1"]')).to_contain_text("Invalid SMILES")
+        expect(self.page.locator('#search-hit-grid .search-batch-group[data-query-idx="2"]')).to_be_visible()
+        # O(1) unique count reflects 2 duplicate indices (50 total -> 48 unique)
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("50 of 50 hit(s) selected (48 unique)")
+
+        # Page 2 has 6 remaining Q0 hits + 18 Q3 hits = 24 cards, and only Q0 & Q3 headers
+        self.page.locator("#btn-search-next").click()
+        expect(self.page.locator("#search-page-info")).to_have_text("Page 2 / 3 · 50 rows")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        expect(self.page.locator("#search-hit-grid .search-batch-group")).to_have_count(2)
+
+        # Uncheck one overlapping hit (selIdx=30, index=0) on page 2 -> unique count stays 48
+        self.page.locator('#search-hit-grid .search-hit-check[data-sel-idx="30"]').uncheck()
+        expect(self.page.locator("#search-bridge-meta")).to_have_text("49 of 50 hit(s) selected (48 unique)")
+
+        # Handoff to Predict sends all 48 unique selected hits across all 3 pages
+        self.page.locator("#btn-search-to-predict").click()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        pred_lines = [line for line in self.page.locator("#pred-smiles-input").input_value().splitlines() if line.strip()]
+        self.assertEqual(len(pred_lines), 48)
+
+    def test_cluster_pick_pagination_cross_page_selection_and_lang_switch(self):
+        picked_60 = [
+            {
+                "rank": i + 1,
+                "index": i,
+                "cluster": i % 3,
+                "name": f"Pick_{i:03d}",
+                "smiles": "CCO" if i % 2 == 0 else "c1ccccc1",
+                "svg": "<svg width='120' height='90' viewBox='0 0 120 90'></svg>",
+            }
+            for i in range(60)
+        ]
+        cluster_pts = [
+            {"name": f"Cl_{i}", "x": i * 0.1, "y": i * 0.1, "c": i % 3, "smiles": "CCO", "index": i, "rep": i < 3, "pick": True}
+            for i in range(12)
+        ]
+        self.jobs["job-cluster"] = {
+            "job_id": "job-cluster",
+            "kind": "cluster",
+            "status": "done",
+            "logs": ["done"],
+            "result": {
+                "library": "dense_lib",
+                "n_molecules": 450,
+                "library_size": 450,
+                "silhouette": 0.42,
+                "n_picked": 60,
+                "pick_spread": {"min_distance": 0.35, "mean_distance": 0.62},
+                "pca": {"points": cluster_pts, "explained_ratio": [0.55, 0.3]},
+                "clusters": [
+                    {"id": cid, "size": 150, "share": 1 / 3, "mean_similarity": 0.85, "representative": {"index": cid, "name": f"Rep_{cid}", "smiles": "CCO"}}
+                    for cid in range(3)
+                ],
+                "picked": picked_60,
+                "output_csv_name": "cluster.csv",
+            },
+        }
+        self.page.locator("#tab-btn-cluster").click()
+        expect(self.page.locator("#cluster-library")).to_have_value("dense_lib")
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#cluster-pick-pagination")).to_be_visible()
+        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 1 / 3 · 60 rows")
+        expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(24)
+        expect(self.page.locator("#cluster-bridge-meta")).to_have_text("60 of 60 MaxMin pick(s) selected")
+
+        # Uncheck pick 0 on page 1, navigate to page 2 and uncheck pick 24
+        self.page.locator('#cluster-pick-grid .cluster-pick-check[data-sel-idx="0"]').uncheck()
+        expect(self.page.locator("#cluster-bridge-meta")).to_have_text("59 of 60 MaxMin pick(s) selected")
+        self.page.locator("#btn-cluster-pick-next").click()
+        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 2 / 3 · 60 rows")
+        expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(24)
+        self.page.locator('#cluster-pick-grid .cluster-pick-check[data-sel-idx="24"]').uncheck()
+        expect(self.page.locator("#cluster-bridge-meta")).to_have_text("58 of 60 MaxMin pick(s) selected")
+
+        # Language switch on page 2 preserves page 2 and selection count
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("第 2 / 3 页 · 共 60 条")
+        expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(24)
+        self.page.locator("#btn-lang-toggle").click()
+
+        # Page 3 has 12 cards; handoff to Predict includes all 58 selected picks across all pages
+        self.page.locator("#btn-cluster-pick-next").click()
+        expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(12)
+        self.page.locator("#btn-cluster-to-predict").click()
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        pred_lines = [line for line in self.page.locator("#pred-smiles-input").input_value().splitlines() if line.strip()]
+        self.assertEqual(len(pred_lines), 58)
+
+        # Return to Cluster: Clear and Select All apply across all pages
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-cluster-clear").click()
+        expect(self.page.locator("#cluster-bridge-meta")).to_have_text("0 of 60 MaxMin pick(s) selected")
+        self.page.locator("#btn-cluster-select-all").click()
+        expect(self.page.locator("#cluster-bridge-meta")).to_have_text("60 of 60 MaxMin pick(s) selected")
+
+        # Small result (<= 24 picks) automatically hides #cluster-pick-pagination and resets to page 1
+        self.jobs["job-cluster"]["result"]["picked"] = picked_60[:10]
+        self.jobs["job-cluster"]["result"]["n_picked"] = 10
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-pick-pagination")).to_be_hidden()
+        expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(10)
 
 
 if __name__ == "__main__":

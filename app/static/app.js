@@ -39,9 +39,15 @@
     lastScaffoldResult: null,
     scaffoldSelected: new Set(),
     searchSelected: new Set(),
+    searchHitEntries: [],
+    searchValidCount: 0,
+    searchSelectedKeyCounts: new Map(),
+    searchBatchEmptyOrErrorQueries: [],
     workflowChain: null,
     clusterPickedSelected: new Set(),
     clusterRepsSelected: new Set(),
+    clusterPickedValidCount: 0,
+    clusterRepsValidCount: 0,
     egmofMofSelected: new Set(),
     egmofLinkerSelected: new Set(),
     clusterFocusedLegend: null,
@@ -11939,6 +11945,9 @@
 
   function getAllSearchHits(res = state.lastSearchResult) {
     if (!res) return [];
+    if (res === state.lastSearchResult && state.searchHitEntries.length) {
+      return state.searchHitEntries.map((entry) => entry.hit);
+    }
     if (res.batch && Array.isArray(res.queries)) {
       const flat = [];
       res.queries.forEach((q, qPos) => {
@@ -11967,6 +11976,53 @@
     return smi ? `smi:${smi}` : null;
   }
 
+  function buildSearchHitIndex(res) {
+    const entries = [];
+    const emptyOrErrorQueries = [];
+    let validCount = 0;
+    if (!res) return { entries, emptyOrErrorQueries, validCount };
+    if (res.batch && Array.isArray(res.queries)) {
+      res.queries.forEach((q, qPos) => {
+        const qIndex = q.query_index ?? qPos;
+        const qName = q.query_name ?? q.query_label ?? "";
+        const qSmiles = q.query_smiles ?? "";
+        const qHits = q.hits || [];
+        if (!qHits.length) {
+          emptyOrErrorQueries.push({ q, qPos });
+          return;
+        }
+        qHits.forEach((h) => {
+          const hit = {
+            ...h,
+            query_index: qIndex,
+            query_name: qName,
+            query_smiles: qSmiles,
+          };
+          const hasSmiles = Boolean(hit.smiles);
+          if (hasSmiles) validCount += 1;
+          entries.push({
+            hit,
+            selIdx: entries.length,
+            qPos,
+            dedupeKey: hasSmiles ? getSearchHitDedupeKey(hit) : null,
+          });
+        });
+      });
+    } else {
+      (res.hits || []).forEach((h) => {
+        const hasSmiles = Boolean(h.smiles);
+        if (hasSmiles) validCount += 1;
+        entries.push({
+          hit: h,
+          selIdx: entries.length,
+          qPos: -1,
+          dedupeKey: hasSmiles ? getSearchHitDedupeKey(h) : null,
+        });
+      });
+    }
+    return { entries, emptyOrErrorQueries, validCount };
+  }
+
   function dedupeSearchHits(selectedHits) {
     const byKey = new Map();
     const order = [];
@@ -11993,19 +12049,17 @@
   }
 
   function updateSearchBridgeBar({ announce = true } = {}) {
-    const hits = getAllSearchHits();
     const searchBridge = $("search-bridge-bar");
     if (!searchBridge) return;
-    const hasHits = hits.length > 0;
+    const hasHits = state.searchHitEntries.length > 0;
     searchBridge.classList.toggle("hidden", !hasHits);
     if (hasHits) {
-      const selected = hits.filter((h, i) => h.smiles && state.searchSelected.has(i));
-      const selCount = selected.length;
-      const totalValid = hits.filter((h) => h.smiles).length;
-      const { unique } = dedupeSearchHits(selected);
+      const selCount = state.searchSelected.size;
+      const totalValid = state.searchValidCount;
+      const uniqueCount = state.searchSelectedKeyCounts.size;
       const metaText =
-        unique.length < selCount
-          ? t("search.bridge_meta_sel_unique", { sel: selCount, total: totalValid, unique: unique.length })
+        uniqueCount < selCount
+          ? t("search.bridge_meta_sel_unique", { sel: selCount, total: totalValid, unique: uniqueCount })
           : t("search.bridge_meta_sel", { sel: selCount, total: totalValid });
       updateBridgeStatus($("search-bridge-meta"), metaText, {
         announce,
@@ -12013,14 +12067,132 @@
     }
   }
 
-  function renderSearchResults(res, { preserveSelection = false, persist = true } = {}) {
+  function renderBatchQueryGroupHtml(q, entries, library) {
+    const qHits = q.hits || [];
+    const plate = q.query_svg
+      ? `<div class="paper-plate">${renderMoleculeSvg(q.query_svg, t("a11y.mol_structure", { name: q.query_label || q.query_name }), "")}</div>`
+      : "";
+    const metaLine = !q.ok
+      ? `<span class="badge badge-err">${escapeHtml(tx(q.error || ""))}</span>`
+      : qHits.length
+        ? `<span class="muted-text">${escapeHtml(t("search.batch_query_meta", { returned: qHits.length, score: fmtScore(q.top_score) }))}</span>`
+        : `<span class="muted-text">${escapeHtml(t("search.batch_query_empty"))}</span>`;
+    const cardsHtml = entries.length
+      ? `<div class="hit-grid">${entries
+          .map(({ hit, selIdx }) =>
+            hitCard(hit, {
+              library,
+              selectable: Boolean(hit.smiles),
+              checkClass: "search-hit-check",
+              selIdx,
+              checked: state.searchSelected.has(selIdx),
+              checkAria: t("search.select_hit_aria", { name: hit.name || `#${hit.rank}` }),
+            })
+          )
+          .join("")}</div>`
+      : "";
+    return `
+      <div class="search-batch-group" data-query-idx="${escapeHtml(q.query_index)}">
+        <div class="search-batch-header">
+          ${plate}
+          <div class="search-batch-meta">
+            <div class="search-batch-title">#${(q.query_index ?? 0) + 1} · ${escapeHtml(q.query_name || q.query_label || "")}</div>
+            <div class="search-batch-smiles" title="${escapeHtml(q.query_smiles || "")}">${escapeHtml(q.query_smiles || "")}</div>
+            <div style="margin-top:4px;">${metaLine}</div>
+          </div>
+        </div>
+        ${cardsHtml}
+      </div>`;
+  }
+
+  const searchHitPager = createPaginationController({
+    barId: "search-pagination",
+    prevId: "btn-search-prev",
+    nextId: "btn-search-next",
+    infoId: "search-page-info",
+    pageSize: LINKER_CARD_PAGE_SIZE,
+    getItems: () => state.searchHitEntries,
+    onPageChange: ({ slice, page }) => {
+      const res = state.lastSearchResult;
+      const gridEl = $("search-hit-grid");
+      if (!gridEl || !res) return;
+      const isBatch = Boolean(res.batch && Array.isArray(res.queries));
+      gridEl.classList.toggle("is-batch", isBatch);
+      if (isBatch) {
+        const grouped = new Map();
+        for (const entry of slice) {
+          let list = grouped.get(entry.qPos);
+          if (!list) {
+            list = [];
+            grouped.set(entry.qPos, list);
+          }
+          list.push(entry);
+        }
+        const blocks = [];
+        for (const [qPos, entries] of grouped.entries()) {
+          blocks.push({ qPos, q: res.queries[qPos], entries });
+        }
+        if (page === 1 && state.searchBatchEmptyOrErrorQueries.length) {
+          for (const { q, qPos } of state.searchBatchEmptyOrErrorQueries) {
+            blocks.push({ qPos, q, entries: [] });
+          }
+          blocks.sort((a, b) => a.qPos - b.qPos);
+        }
+        gridEl.innerHTML = blocks
+          .map(({ q, entries }) => renderBatchQueryGroupHtml(q, entries, res.library))
+          .join("");
+      } else {
+        gridEl.innerHTML = slice.length
+          ? slice
+              .map(({ hit, selIdx }) =>
+                hitCard(hit, {
+                  library: res.library,
+                  selectable: Boolean(hit.smiles),
+                  checkClass: "search-hit-check",
+                  selIdx,
+                  checked: state.searchSelected.has(selIdx),
+                  checkAria: t("search.select_hit_aria", { name: hit.name || `#${hit.rank}` }),
+                })
+              )
+              .join("")
+          : `<div class="empty-state">${escapeHtml(t("search.no_hits"))}</div>`;
+      }
+    },
+  });
+
+  function renderSearchResults(res, { preserveSelection = false, resetPage = !preserveSelection, persist = true } = {}) {
+    const isSameResult = state.lastSearchResult === res;
     state.lastSearchResult = res;
     if (persist) saveSnapshot("searchResult", res);
     const isBatch = Boolean(res.batch && Array.isArray(res.queries));
-    const hits = getAllSearchHits(res);
-    if (!preserveSelection) {
-      state.searchSelected = new Set(hits.map((h, i) => (h.smiles ? i : -1)).filter((i) => i >= 0));
+    if (!preserveSelection || !isSameResult) {
+      const indexed = buildSearchHitIndex(res);
+      state.searchHitEntries = indexed.entries;
+      state.searchBatchEmptyOrErrorQueries = indexed.emptyOrErrorQueries;
+      state.searchValidCount = indexed.validCount;
+      if (!preserveSelection) {
+        const nextSel = new Set();
+        const nextCounts = new Map();
+        for (const entry of indexed.entries) {
+          if (!entry.hit.smiles) continue;
+          nextSel.add(entry.selIdx);
+          if (entry.dedupeKey) {
+            nextCounts.set(entry.dedupeKey, (nextCounts.get(entry.dedupeKey) || 0) + 1);
+          }
+        }
+        state.searchSelected = nextSel;
+        state.searchSelectedKeyCounts = nextCounts;
+      } else {
+        const nextCounts = new Map();
+        for (const idx of state.searchSelected) {
+          const entry = indexed.entries[idx];
+          if (!entry || !entry.dedupeKey) continue;
+          nextCounts.set(entry.dedupeKey, (nextCounts.get(entry.dedupeKey) || 0) + 1);
+        }
+        state.searchSelectedKeyCounts = nextCounts;
+      }
     }
+    if (resetPage) searchHitPager.reset();
     $("search-results").classList.remove("hidden");
     const gridEl = $("search-hit-grid");
     gridEl.classList.toggle("is-batch", isBatch);
@@ -12030,52 +12202,10 @@
       $("search-query-strip").innerHTML = `
         <div>
           <div class="eyebrow">${escapeHtml(t("search.batch_tag"))}</div>
-          <div class="q-title">${escapeHtml(t("search.batch_title", { q: qCount, returned: res.returned ?? hits.length }))}</div>
+          <div class="q-title">${escapeHtml(t("search.batch_title", { q: qCount, returned: res.returned ?? state.searchHitEntries.length }))}</div>
           <div class="muted-text" style="margin-top:4px;">${escapeHtml(t("search.batch_summary", { lib: res.library, size: res.library_size }))}</div>
         </div>`;
       $("search-result-meta").textContent = res.top_score !== null && res.top_score !== undefined ? t("search.top_score", { score: fmtScore(res.top_score) }) : "";
-      updateSearchBridgeBar({ announce: false });
-      let selCursor = 0;
-      gridEl.innerHTML = res.queries
-        .map((q) => {
-          const qHits = q.hits || [];
-          const plate = q.query_svg
-            ? `<div class="paper-plate">${renderMoleculeSvg(q.query_svg, t("a11y.mol_structure", { name: q.query_label || q.query_name }), "")}</div>`
-            : "";
-          const metaLine = !q.ok
-            ? `<span class="badge badge-err">${escapeHtml(tx(q.error || ""))}</span>`
-            : qHits.length
-              ? `<span class="muted-text">${escapeHtml(t("search.batch_query_meta", { returned: qHits.length, score: fmtScore(q.top_score) }))}</span>`
-              : `<span class="muted-text">${escapeHtml(t("search.batch_query_empty"))}</span>`;
-          const cardsHtml = qHits.length
-            ? `<div class="hit-grid">${qHits
-                .map((h) => {
-                  const idx = selCursor++;
-                  return hitCard(h, {
-                    library: res.library,
-                    selectable: Boolean(h.smiles),
-                    checkClass: "search-hit-check",
-                    selIdx: idx,
-                    checked: state.searchSelected.has(idx),
-                    checkAria: t("search.select_hit_aria", { name: h.name || `#${h.rank}` }),
-                  });
-                })
-                .join("")}</div>`
-            : "";
-          return `
-            <div class="search-batch-group" data-query-idx="${escapeHtml(q.query_index)}">
-              <div class="search-batch-header">
-                ${plate}
-                <div class="search-batch-meta">
-                  <div class="search-batch-title">#${(q.query_index ?? 0) + 1} · ${escapeHtml(q.query_name || q.query_label || "")}</div>
-                  <div class="search-batch-smiles" title="${escapeHtml(q.query_smiles || "")}">${escapeHtml(q.query_smiles || "")}</div>
-                  <div style="margin-top:4px;">${metaLine}</div>
-                </div>
-              </div>
-              ${cardsHtml}
-            </div>`;
-        })
-        .join("");
     } else {
       $("search-query-strip").innerHTML = `
         <div class="paper-plate">${renderMoleculeSvg(res.query_svg, t("a11y.mol_structure", { name: res.query_label }), "")}</div>
@@ -12085,22 +12215,9 @@
           <div class="muted-text" style="margin-top:4px;">${escapeHtml(t("search.result_summary", { lib: res.library, size: res.library_size, returned: res.returned }))}</div>
         </div>`;
       $("search-result-meta").textContent = res.top_score !== null ? t("search.top_score", { score: fmtScore(res.top_score) }) : "";
-      updateSearchBridgeBar({ announce: false });
-      gridEl.innerHTML = hits.length
-        ? hits
-            .map((h, i) =>
-              hitCard(h, {
-                library: res.library,
-                selectable: Boolean(h.smiles),
-                checkClass: "search-hit-check",
-                selIdx: i,
-                checked: state.searchSelected.has(i),
-                checkAria: t("search.select_hit_aria", { name: h.name || `#${h.rank}` }),
-              })
-            )
-            .join("")
-        : `<div class="empty-state">${escapeHtml(t("search.no_hits"))}</div>`;
     }
+    updateSearchBridgeBar({ announce: false });
+    searchHitPager.render();
     const dl = $("dl-search-csv");
     if (res.output_csv_name) {
       dl.href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
@@ -12114,14 +12231,35 @@
     const cb = e.target.closest(".search-hit-check");
     if (!cb) return;
     const idx = Number(cb.dataset.selIdx);
-    if (cb.checked) state.searchSelected.add(idx);
-    else state.searchSelected.delete(idx);
+    const entry = state.searchHitEntries[idx];
+    const key = entry?.dedupeKey;
+    if (cb.checked) {
+      if (!state.searchSelected.has(idx)) {
+        state.searchSelected.add(idx);
+        if (key) {
+          state.searchSelectedKeyCounts.set(key, (state.searchSelectedKeyCounts.get(key) || 0) + 1);
+        }
+      }
+    } else if (state.searchSelected.delete(idx) && key) {
+      const next = (state.searchSelectedKeyCounts.get(key) || 0) - 1;
+      if (next > 0) state.searchSelectedKeyCounts.set(key, next);
+      else state.searchSelectedKeyCounts.delete(key);
+    }
     updateSearchBridgeBar();
   });
 
   $("btn-search-select-all").addEventListener("click", () => {
-    const hits = getAllSearchHits();
-    state.searchSelected = new Set(hits.map((h, i) => (h.smiles ? i : -1)).filter((i) => i >= 0));
+    const nextSel = new Set();
+    const nextCounts = new Map();
+    for (const entry of state.searchHitEntries) {
+      if (!entry.hit.smiles) continue;
+      nextSel.add(entry.selIdx);
+      if (entry.dedupeKey) {
+        nextCounts.set(entry.dedupeKey, (nextCounts.get(entry.dedupeKey) || 0) + 1);
+      }
+    }
+    state.searchSelected = nextSel;
+    state.searchSelectedKeyCounts = nextCounts;
     $("search-hit-grid").querySelectorAll(".search-hit-check").forEach((cb) => {
       cb.checked = true;
     });
@@ -12130,6 +12268,7 @@
 
   $("btn-search-clear").addEventListener("click", () => {
     state.searchSelected.clear();
+    state.searchSelectedKeyCounts.clear();
     $("search-hit-grid").querySelectorAll(".search-hit-check").forEach((cb) => {
       cb.checked = false;
     });
@@ -13019,8 +13158,8 @@
     const bar = $("cluster-bridge-bar");
     if (!bar || !res) return;
     const src = state.clusterBridgeSource || "picked";
-    const selMols = getClusterBridgeMolecules(src, { onlySelected: true });
-    const totalMols = getClusterBridgeMolecules(src, { onlySelected: false });
+    const selCount = src === "reps" ? state.clusterRepsSelected.size : state.clusterPickedSelected.size;
+    const totalCount = src === "reps" ? state.clusterRepsValidCount : state.clusterPickedValidCount;
     $("cluster-bridge-src-picked").classList.toggle("active", src === "picked");
     $("cluster-bridge-src-reps").classList.toggle("active", src === "reps");
     $("cluster-picks-card")?.classList.toggle("is-bridge-source", src === "picked");
@@ -13034,8 +13173,8 @@
     );
     const statusText =
       src === "reps"
-        ? t("cluster.bridge_meta_reps_sel", { sel: selMols.length, total: totalMols.length })
-        : t("cluster.bridge_meta_picked_sel", { sel: selMols.length, total: totalMols.length });
+        ? t("cluster.bridge_meta_reps_sel", { sel: selCount, total: totalCount })
+        : t("cluster.bridge_meta_picked_sel", { sel: selCount, total: totalCount });
     updateBridgeStatus($("cluster-bridge-meta"), statusText, { announce });
   }
 
@@ -13164,19 +13303,68 @@
   $("btn-cluster-to-wavelens")?.addEventListener("click", () => sendClusterMoleculesTo("wavelens"));
   $("btn-cluster-to-studio")?.addEventListener("click", () => sendClusterMoleculesTo("studio"));
 
-  function renderClusterResults(res, { preserveSelection = false, persist = true } = {}) {
+  const clusterPickPager = createPaginationController({
+    barId: "cluster-pick-pagination",
+    prevId: "btn-cluster-pick-prev",
+    nextId: "btn-cluster-pick-next",
+    infoId: "cluster-pick-page-info",
+    pageSize: LINKER_CARD_PAGE_SIZE,
+    getItems: () => state.lastClusterResult?.picked || [],
+    onPageChange: ({ slice, start }) => {
+      const res = state.lastClusterResult;
+      const gridEl = $("cluster-pick-grid");
+      if (!gridEl || !res) return;
+      gridEl.innerHTML = slice
+        .map((p, offset) => {
+          const idx = start + offset;
+          return hitCard(p, {
+            hideScore: true,
+            library: res.library,
+            extra: `${catSwatchHtml(p.cluster)} ${escapeHtml(clusterName(p.cluster))}`,
+            selectable: Boolean(p?.smiles),
+            checkClass: "cluster-pick-check",
+            selIdx: idx,
+            checked: state.clusterPickedSelected.has(idx),
+            checkAria: t("cluster.select_pick_aria", { name: p.name || `#${p.rank}` }),
+          });
+        })
+        .join("");
+    },
+  });
+
+  function renderClusterResults(res, { preserveSelection = false, resetPage = !preserveSelection, persist = true } = {}) {
+    const isSameResult = state.lastClusterResult === res;
     state.lastClusterResult = res;
     if (persist) saveSnapshot("clusterResult", res);
-    if (!preserveSelection) {
-      closeClusterMemberDrawer();
-      hideClusterPointDetail();
-      state.clusterPickedSelected = new Set(
-        (res.picked || []).map((p, idx) => (p?.smiles ? idx : -1)).filter((i) => i >= 0)
-      );
-      state.clusterRepsSelected = new Set(
-        (res.clusters || []).map((c, idx) => (c.representative?.smiles ? idx : -1)).filter((i) => i >= 0)
-      );
+    if (!preserveSelection || !isSameResult) {
+      const picked = res.picked || [];
+      const clusters = res.clusters || [];
+      let pickedValid = 0;
+      let repsValid = 0;
+      const nextPickedSel = preserveSelection ? null : new Set();
+      const nextRepsSel = preserveSelection ? null : new Set();
+      for (let idx = 0; idx < picked.length; idx++) {
+        if (picked[idx]?.smiles) {
+          pickedValid += 1;
+          if (nextPickedSel) nextPickedSel.add(idx);
+        }
+      }
+      for (let idx = 0; idx < clusters.length; idx++) {
+        if (clusters[idx]?.representative?.smiles) {
+          repsValid += 1;
+          if (nextRepsSel) nextRepsSel.add(idx);
+        }
+      }
+      state.clusterPickedValidCount = pickedValid;
+      state.clusterRepsValidCount = repsValid;
+      if (!preserveSelection) {
+        closeClusterMemberDrawer();
+        hideClusterPointDetail();
+        state.clusterPickedSelected = nextPickedSel;
+        state.clusterRepsSelected = nextRepsSel;
+      }
     }
+    if (resetPage) clusterPickPager.reset();
     $("cluster-results").classList.remove("hidden");
     $("res-cl-n").textContent = res.n_molecules < res.library_size ? `${res.n_molecules} / ${res.library_size}` : res.n_molecules;
     $("res-cl-k").textContent = res.clusters.length;
@@ -13224,20 +13412,7 @@
       min: fmtScore(res.pick_spread?.min_distance),
       mean: fmtScore(res.pick_spread?.mean_distance),
     });
-    $("cluster-pick-grid").innerHTML = res.picked
-      .map((p, idx) =>
-        hitCard(p, {
-          hideScore: true,
-          library: res.library,
-          extra: `${catSwatchHtml(p.cluster)} ${escapeHtml(clusterName(p.cluster))}`,
-          selectable: Boolean(p?.smiles),
-          checkClass: "cluster-pick-check",
-          selIdx: idx,
-          checked: state.clusterPickedSelected.has(idx),
-          checkAria: t("cluster.select_pick_aria", { name: p.name || `#${p.rank}` }),
-        })
-      )
-      .join("");
+    clusterPickPager.render();
 
     const dl = $("dl-cluster-csv");
     if (res.output_csv_name) {
@@ -15296,11 +15471,11 @@
       if (state.lastLibraryMolecules) renderLibraryMolecules(state.lastLibraryMolecules);
       else if (state.molPending) updateMoleculePager(null);
       updateSearchMinScoreVal();
-      if (state.lastSearchResult) renderSearchResults(state.lastSearchResult, { preserveSelection: true, persist: false });
+      if (state.lastSearchResult) renderSearchResults(state.lastSearchResult, { preserveSelection: true, resetPage: false, persist: false });
     } else if (panelId === "panel-cluster") {
       renderClusterRecommendations();
       if (state.libraries) renderLibraryDropdowns();
-      if (state.lastClusterResult) renderClusterResults(state.lastClusterResult, { preserveSelection: true, persist: false });
+      if (state.lastClusterResult) renderClusterResults(state.lastClusterResult, { preserveSelection: true, resetPage: false, persist: false });
     } else if (panelId === "panel-history") {
       if (state.lastQueue) renderQueue(state.lastQueue, { forceStatusUpdate: true });
       if (state.lastHistory) renderHistoryData(state.lastHistory);
