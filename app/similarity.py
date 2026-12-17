@@ -328,12 +328,11 @@ def finite_row_mask(mat):
     return valid_row_mask(mat)
 
 
-def match_library_smiles(
+def build_library_smiles_lookup(
     lib_smiles: list[str],
     valid_mask: Any,
-    query_smiles: list[str],
-) -> dict[str, Any]:
-    """Match ``query_smiles`` against a library's index and validity mask without loading vectors."""
+) -> tuple[dict[str, int], set[str]]:
+    """Build ``(valid_lookup, all_seen)`` for repeated SMILES matching against a library."""
     valid_lookup: dict[str, int] = {}
     all_seen: set[str] = set()
     for idx, raw_smi in enumerate(lib_smiles):
@@ -343,6 +342,21 @@ def match_library_smiles(
         all_seen.add(smi)
         if bool(valid_mask[idx]) and smi not in valid_lookup:
             valid_lookup[smi] = idx
+    return valid_lookup, all_seen
+
+
+def match_library_smiles(
+    lib_smiles: list[str],
+    valid_mask: Any,
+    query_smiles: list[str],
+    *,
+    lookup: tuple[dict[str, int], set[str]] | None = None,
+) -> dict[str, Any]:
+    """Match ``query_smiles`` against a library's index and validity mask without loading vectors."""
+    if lookup is None:
+        valid_lookup, all_seen = build_library_smiles_lookup(lib_smiles, valid_mask)
+    else:
+        valid_lookup, all_seen = lookup
 
     matched_indices: dict[str, int] = {}
     unmatched_smiles: list[str] = []

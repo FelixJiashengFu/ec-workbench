@@ -93,6 +93,54 @@ class PrecomputedZAOAdapterTests(unittest.TestCase):
         self.assertEqual(info["unmatched_smiles"], ["c1ccccc1", "O=C=O"])
         self.assertEqual(info["matched_indices"], {"CCO": 0})
 
+    def test_build_library_smiles_lookup_and_cached_match_equal_uncached(self):
+        lib_smiles = [
+            "  CCO  ",      # 0: valid, whitespace padded (first valid for CCO)
+            "CCO",          # 1: valid duplicate -> must NOT overwrite row 0
+            "c1ccccc1",     # 2: invalid (first occurrence)
+            " c1ccccc1 ",   # 3: valid duplicate -> must become first valid for c1ccccc1
+            "CCN",          # 4: invalid
+            " CCN ",        # 5: invalid duplicate -> all occurrences invalid
+            "",             # 6: empty string
+            "   ",          # 7: whitespace-only string
+            None,           # 8: non-string entry
+            "CCC",          # 9: valid
+        ]
+        valid_mask = [True, True, False, True, False, False, True, True, True, True]
+        query = [
+            "CCO",
+            " CCO ",
+            "c1ccccc1",
+            "  c1ccccc1",
+            "CCN",
+            " CCN ",
+            "",
+            "   ",
+            "O=C=O",
+            "O=C=O",
+            "CCC",
+        ]
+
+        valid_lookup, all_seen = sim.build_library_smiles_lookup(lib_smiles, valid_mask)
+        self.assertEqual(valid_lookup, {"CCO": 0, "c1ccccc1": 3, "CCC": 9})
+        self.assertEqual(all_seen, {"CCO", "c1ccccc1", "CCN", "CCC"})
+
+        uncached = sim.match_library_smiles(lib_smiles, valid_mask, query)
+        cached = sim.match_library_smiles(
+            lib_smiles,
+            valid_mask,
+            query,
+            lookup=(valid_lookup, all_seen),
+        )
+        self.assertEqual(cached, uncached)
+        self.assertEqual(cached["matched"], 5)
+        self.assertEqual(cached["invalid_hits"], 2)
+        self.assertEqual(cached["matched_indices"]["CCO"], 0)
+        self.assertEqual(cached["matched_indices"][" CCO "], 0)
+        self.assertEqual(cached["matched_indices"]["c1ccccc1"], 3)
+        self.assertEqual(cached["matched_indices"]["  c1ccccc1"], 3)
+        self.assertEqual(cached["matched_indices"]["CCC"], 9)
+
 
 @unittest.skipUnless(HAS_NUMPY, "needs numpy")
 class RawLibraryLookupNumericTests(unittest.TestCase):
@@ -617,6 +665,67 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
             res = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
             self.assertEqual(res["scanned"], 1)
             self.assertTrue(res["truncated"])
+
+    def test_best_match_library_reuses_cached_smiles_lookup_across_repeated_calls(self):
+        srv = self.server
+        srv._library_index_cache.clear()
+        srv._library_cache.clear()
+        sim._DESCRIBE_CACHE.clear()
+
+        now = time.time()
+        self._write_minimal_library(
+            srv.OUTPUTS_DIR,
+            "reuse_older_tie",
+            [("Ethanol", "CCO", 1), ("Propane", "CCC", 1), ("Invalid", "CCCC", 0)],
+            mtime=now - 200,
+        )
+        self._write_minimal_library(
+            srv.OUTPUTS_DIR,
+            "reuse_newer_tie",
+            [("Ethanol", "CCO", 1), ("Propane", "CCC", 1), ("Other", "CCN", 1)],
+            mtime=now - 50,
+        )
+        self._write_minimal_library(
+            srv.OUTPUTS_DIR,
+            "reuse_broken",
+            [("Ethanol", "CCO", 1)],
+            npy_rows=5,
+            mtime=now - 10,
+        )
+
+        with mock.patch.object(
+            sim,
+            "build_library_smiles_lookup",
+            wraps=sim.build_library_smiles_lookup,
+        ) as build_spy:
+            first = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCCC"]))
+            self.assertEqual(first["library"], "reuse_newer_tie")
+            self.assertEqual(first["matched"], 2)
+            self.assertEqual(first["scanned"], 2)
+            self.assertFalse(first["truncated"])
+            self.assertEqual(build_spy.call_count, 2)
+
+            # Repeated calls with different queries must reuse cached lookups with 0 rebuilds.
+            second = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCN", "O=C=O"]))
+            self.assertEqual(second["library"], "reuse_newer_tie")
+            self.assertEqual(second["matched"], 1)
+            self.assertEqual(second["scanned"], 2)
+            self.assertEqual(build_spy.call_count, 2)
+
+            third = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC"]))
+            self.assertEqual(third["library"], "reuse_newer_tie")
+            self.assertEqual(third["matched"], 2)
+            # Early stop at 100% coverage on the newer tie library.
+            self.assertEqual(third["scanned"], 1)
+            self.assertEqual(build_spy.call_count, 2)
+
+            # Wall-clock budget truncation still works with cached lookups.
+            times = iter([100.0, 102.0, 103.0])
+            with mock.patch.object(srv.time, "monotonic", side_effect=lambda: next(times, 200.0)):
+                truncated = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
+                self.assertEqual(truncated["scanned"], 1)
+                self.assertTrue(truncated["truncated"])
+            self.assertEqual(build_spy.call_count, 2)
 
 
 @unittest.skipUnless(HAS_NUMPY, "needs numpy")
