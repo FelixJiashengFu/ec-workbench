@@ -2375,7 +2375,6 @@ def start_encode(req: EncodeRequest):
                         f"编码完成：成功 {len(valid_indices)}/{total}，耗时 {elapsed:.2f}s，峰值显存 {peak_vram:.1f} MiB",
                     )
 
-                _finish_job(job_id, "done", result=res)
                 record_history(
                     job_id,
                     "encode",
@@ -2386,6 +2385,7 @@ def start_encode(req: EncodeRequest):
                     replay={**replay, "source_csv": res.get("output_csv_name")},
                     started_at=started,
                 )
+                _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, npy_path, csv_path)
                 append_job_log(job_id, str(exc))
@@ -2393,7 +2393,6 @@ def start_encode(req: EncodeRequest):
             except Exception as exc:
                 _discard_job_outputs(job_id, npy_path, csv_path)
                 append_job_log(job_id, f"任务失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "encode",
@@ -2404,6 +2403,7 @@ def start_encode(req: EncodeRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -2750,7 +2750,6 @@ def start_train(req: TrainRequest):
                 staged_meta.replace(meta_path)
                 _evict_verified_model_cache(model_path)
                 _set_job_progress(job_id, "done", 4, 4, 100.0)
-                _finish_job(job_id, "done", result=res)
                 record_history(
                     job_id,
                     "train",
@@ -2761,12 +2760,12 @@ def start_train(req: TrainRequest):
                     replay=replay,
                     started_at=started,
                 )
+                _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
                 append_job_log(job_id, str(exc))
                 _finish_cancelled_job(job_id, str(exc), started_at=started)
             except Exception as exc:
                 append_job_log(job_id, f"训练失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "train",
@@ -2777,6 +2776,7 @@ def start_train(req: TrainRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
             finally:
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -2970,7 +2970,6 @@ def start_predict(req: PredictRequest):
                     _set_job_progress(job_id, "done", total, total, 100.0)
                     append_job_log(job_id, f"预测完成：耗时 {elapsed:.2f}s，已导出 {out_csv.name}")
 
-                _finish_job(job_id, "done", result=res)
                 record_history(
                     job_id,
                     "predict",
@@ -2981,6 +2980,7 @@ def start_predict(req: PredictRequest):
                     replay={**replay, "source_csv": res.get("output_csv_name")},
                     started_at=started,
                 )
+                _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, out_csv)
                 append_job_log(job_id, str(exc))
@@ -2988,7 +2988,6 @@ def start_predict(req: PredictRequest):
             except Exception as exc:
                 _discard_job_outputs(job_id, out_csv)
                 append_job_log(job_id, f"预测失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "predict",
@@ -2999,6 +2998,7 @@ def start_predict(req: PredictRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -3928,15 +3928,15 @@ def start_search(req: SearchRequest):
                     return
                 started = time.time()
                 res = run()
-            _finish_job(job_id, "done", result=res)
             record_history(job_id, "search", "done", params=params, result=res, replay=replay, started_at=started)
+            _finish_job(job_id, "done", result=res)
         except ProcessCancelled as exc:
             append_job_log(job_id, str(exc))
             _finish_cancelled_job(job_id, str(exc), started_at=started)
         except Exception as exc:
             append_job_log(job_id, f"检索失败：{exc}")
-            _finish_job(job_id, "error", error=str(exc))
             record_history(job_id, "search", "error", params=params, replay=replay, error=str(exc), started_at=started)
+            _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -4111,15 +4111,15 @@ def start_cluster(req: ClusterRequest):
             sil_text = "不适用" if silhouette is None else f"{silhouette:.3f}"
             _set_job_progress(job_id, "done", 4, 4, 100.0)
             append_job_log(job_id, f"聚类完成：{len(clusters)} 个非空簇，轮廓系数 {sil_text}")
-            _finish_job(job_id, "done", result=res)
             record_history(job_id, "cluster", "done", params=params, result=res, replay=replay, started_at=started)
+            _finish_job(job_id, "done", result=res)
         except ProcessCancelled as exc:
             append_job_log(job_id, str(exc))
             _finish_cancelled_job(job_id, str(exc), started_at=started)
         except Exception as exc:
             append_job_log(job_id, f"聚类失败：{exc}")
-            _finish_job(job_id, "error", error=str(exc))
             record_history(job_id, "cluster", "error", params=params, replay=replay, error=str(exc), started_at=started)
+            _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -5324,18 +5324,6 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     job_id,
                     f"完成：有效 MOF {len(mofs)} 个，提取独特有机配体 {extracted['summary']['unique_linkers']} 个（通过 ZAO 校验 {extracted['summary']['zao_eligible_count']} 个）",
                 )
-                _finish_job(
-                    job_id,
-                    "done",
-                    result={
-                        "ok": True,
-                        "metrics": metrics,
-                        "mofs_count": len(mofs),
-                        "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
-                        "output_linkers_csv_name": linkers_csv_name,
-                        **extracted,
-                    },
-                )
                 record_history(
                     job_id,
                     "egmof_generate",
@@ -5351,6 +5339,18 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     replay=replay,
                     started_at=started,
                 )
+                _finish_job(
+                    job_id,
+                    "done",
+                    result={
+                        "ok": True,
+                        "metrics": metrics,
+                        "mofs_count": len(mofs),
+                        "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
+                        "output_linkers_csv_name": linkers_csv_name,
+                        **extracted,
+                    },
+                )
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, mof_csv, linkers_csv)
                 append_job_log(job_id, str(exc))
@@ -5358,7 +5358,6 @@ def egmof_start_generate(req: EgmofGenerateRequest):
             except Exception as exc:
                 _discard_job_outputs(job_id, mof_csv, linkers_csv)
                 append_job_log(job_id, f"egmof-rs 任务失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "egmof_generate",
@@ -5369,6 +5368,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -5439,7 +5439,6 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     job_id,
                     f"CIF 组装完成：成功 {res['success_count']}/{res['requested_count']}，打包为 {res['zip_filename']}",
                 )
-                _finish_job(job_id, "done", result=res)
                 record_history(
                     job_id,
                     "egmof_cif",
@@ -5453,6 +5452,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     replay=replay,
                     started_at=started,
                 )
+                _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, zip_path)
                 append_job_log(job_id, str(exc))
@@ -5460,7 +5460,6 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
             except Exception as exc:
                 _discard_job_outputs(job_id, zip_path)
                 append_job_log(job_id, f"CIF 组装失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "egmof_cif",
@@ -5471,6 +5470,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
