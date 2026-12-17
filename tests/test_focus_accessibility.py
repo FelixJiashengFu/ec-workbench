@@ -296,6 +296,36 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn('$("history-compare-drawer")?.open', self.app_js)
         self.assertIn('itemSelector: "[data-compare-remove]"', self.app_js)
 
+    def test_cluster_member_drawer_uses_native_dialog_outside_panel(self) -> None:
+        self.assertRegex(
+            self.html,
+            r'<dialog\b[^>]*id="cluster-member-drawer"[^>]*aria-labelledby="cluster-member-drawer-title"',
+            "#cluster-member-drawer must be a native <dialog> element",
+        )
+        self.assertNotRegex(
+            self.html,
+            r'<div\b[^>]*id="cluster-member-drawer"',
+            "#cluster-member-drawer must not use a custom <div>",
+        )
+        panel_match = re.search(
+            r'<section\b[^>]*id="panel-cluster"[^>]*>.*?</section>',
+            self.html,
+            flags=re.S,
+        )
+        self.assertIsNotNone(panel_match, "missing #panel-cluster section")
+        self.assertNotIn(
+            'id="cluster-member-drawer"',
+            panel_match.group(0),
+            "#cluster-member-drawer must live outside #panel-cluster alongside other top-level <dialog> modals",
+        )
+        self.assertIn('$("cluster-member-drawer")?.open', self.app_js)
+        self.assertIn("ZaoFocus.setControlDisabled(prevBtn", self.app_js)
+        self.assertIn("ZaoFocus.setControlDisabled(nextBtn", self.app_js)
+        glass_css = GLASS_CSS.read_text(encoding="utf-8")
+        self.assertIn(".compare-drawer-dialog", glass_css)
+        self.assertIn(".cluster-member-drawer-dialog", glass_css)
+        self.assertNotIn(".compare-drawer-backdrop", glass_css)
+
 
 if __name__ == "__main__":
     unittest.main()
