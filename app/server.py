@@ -81,7 +81,7 @@ from .egmof_bridge import (
     validate_egmof_config,
 )
 from .hf_cache import check_weights, resolve_hf_hub_dir
-from .holdout import build_predict_outputs
+from .holdout import build_predict_outputs, compute_classification_summary
 from .jobqueue import FifoJobLock, QueueFullError
 from .local_guard import (
     ALLOW_REMOTE_EGMOF_CONFIG_ENV,
@@ -2585,6 +2585,7 @@ def start_train(req: TrainRequest):
                     ]
                     metrics = {}
                     parity = []
+                    classification_summary = None
                     if req.task_type == "regression" and valid_pairs:
                         yt = np.array([a for a, _ in valid_pairs], dtype=float)
                         yp = np.array([b for _, b in valid_pairs], dtype=float)
@@ -2605,6 +2606,7 @@ def start_train(req: TrainRequest):
                             "accuracy": round(float(accuracy_score(yt, yp)), 4),
                             "f1_weighted": round(float(f1_score(yt, yp, average="weighted", zero_division=0)), 4),
                         }
+                        classification_summary = compute_classification_summary(yt, yp)
 
                     res = {
                         "ok": True,
@@ -2618,6 +2620,7 @@ def start_train(req: TrainRequest):
                         "parity": parity,
                         "elapsed_sec": round(elapsed, 2),
                         "peak_vram_mib": round(peak_vram, 1),
+                        **({"classification_summary": classification_summary} if classification_summary is not None else {}),
                         **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
                     }
                     append_job_log(job_id, f"训练完成：耗时 {elapsed:.2f}s，CV={cv_scores}，已保存至 {model_path.name}")
@@ -2856,6 +2859,8 @@ def start_predict(req: PredictRequest):
                         res["task_type"] = out["task_type"]
                         res["n_evaluated"] = out["n_evaluated"]
                         res["metrics"] = out["metrics"]
+                        if "classification_summary" in out:
+                            res["classification_summary"] = out["classification_summary"]
                     _set_job_progress(job_id, "done", total, total, 100.0)
                     append_job_log(job_id, f"预测完成：耗时 {elapsed:.2f}s，已导出 {out_csv.name}")
 

@@ -1828,6 +1828,8 @@
   const queueRunner = createLatestRunner("queue");
   const queueLogRunner = createLatestRunner("queue-log");
   const trainPreflightRunner = createLatestRunner("train-preflight");
+  const trainAutoMatchRunner = createLatestRunner("train-auto-match");
+  const predictAutoMatchRunner = createLatestRunner("predict-auto-match");
 
   // ---------------------------------------------------------------------------
   // Navigation, Engine Switcher & Workbench Persistence
@@ -4806,8 +4808,8 @@
     }
     inspectRunner.abort();
     trainPreflightRunner.abort();
-    trainBestMatchSeq += 1;
-    predBestMatchSeq += 1;
+    cancelTrainAutoMatch();
+    cancelPredictAutoMatch();
     predictHandoffSeq += 1;
     state.trainLibrarySuggestion = state.predictLibrarySuggestion = null;
     state.manualLibraryLock = { train: null, predict: null };
@@ -6507,10 +6509,39 @@
 
   let trainLibMatchSeq = 0;
   let predLibMatchSeq = 0;
-  let trainBestMatchSeq = 0;
-  let predBestMatchSeq = 0;
+  let trainAutoMatchPromise = null;
+  let predAutoMatchPromise = null;
   let predictHandoffSeq = 0;
   let predLibMatchTimer = null;
+  const AUTO_MATCH_SUBMIT_WAIT_MS = 1500;
+
+  function cancelTrainAutoMatch() {
+    trainAutoMatchRunner.abort();
+    trainAutoMatchPromise = null;
+  }
+
+  function cancelPredictAutoMatch() {
+    predictAutoMatchRunner.abort();
+    predAutoMatchPromise = null;
+  }
+
+  async function awaitPendingAutoMatch(panel, timeoutMs = AUTO_MATCH_SUBMIT_WAIT_MS) {
+    const isTrain = panel === "train";
+    const runner = isTrain ? trainAutoMatchRunner : predictAutoMatchRunner;
+    const activePromise = isTrain ? trainAutoMatchPromise : predAutoMatchPromise;
+    if (!runner.isPending() || !activePromise) return { waited: false, timedOut: false };
+    let timedOut = false;
+    await Promise.race([
+      activePromise.catch(() => null),
+      new Promise((resolve) => {
+        setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
+      }),
+    ]);
+    return { waited: true, timedOut: timedOut && runner.isPending() };
+  }
 
   function computeSmilesInputSig(smiles) {
     if (!Array.isArray(smiles) || !smiles.length) return "";
@@ -6538,9 +6569,10 @@
   async function maybeAutoMatchTrainLibrary() {
     const useZao = $("tr-use-zao")?.checked ?? true;
     const sel = $("tr-library-select");
+    const statusEl = $("tr-library-match-status");
     const smiles = state.trainDataset?.smiles || [];
     if (!useZao || !sel || sel.value || !smiles.length) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       if (state.trainLibrarySuggestion) {
         state.trainLibrarySuggestion = null;
         renderTrainRecommendations();
@@ -6549,7 +6581,7 @@
     }
     const sig = computeSmilesInputSig(smiles);
     if (state.dismissedLibrarySuggestions.train === sig || state.manualLibraryLock.train === sig) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       if (state.trainLibrarySuggestion) {
         state.trainLibrarySuggestion = null;
         renderTrainRecommendations();
@@ -6560,53 +6592,91 @@
       renderTrainRecommendations();
       return;
     }
-    const seq = ++trainBestMatchSeq;
-    try {
-      const res = await apiJson("/api/libraries/best-match", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles }),
-      });
-      if (seq !== trainBestMatchSeq) return;
-      if (!($("tr-use-zao")?.checked ?? true)) return;
-      if ($("tr-library-select")?.value) return;
-      const currentSig = computeSmilesInputSig(state.trainDataset?.smiles || []);
-      if (
-        currentSig !== sig ||
-        state.dismissedLibrarySuggestions.train === sig ||
-        state.manualLibraryLock.train === sig
-      ) {
-        return;
-      }
-      if (res && res.library && Number(res.matched || 0) > 0) {
-        state.trainLibrarySuggestion = {
-          library: res.library,
-          matched: Number(res.matched),
-          total: Number(res.total || smiles.length),
-          unmatched: Number(res.unmatched || 0),
-          coverage: Number(res.coverage || 0),
-          dim: res.dim || 2048,
-          inputSig: sig,
-        };
-        state.dismissedRecs.train = false;
-      } else {
-        state.trainLibrarySuggestion = null;
-      }
-      renderTrainRecommendations();
-    } catch {
-      if (seq !== trainBestMatchSeq) return;
-      if (state.trainLibrarySuggestion) {
-        state.trainLibrarySuggestion = null;
+    applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+      key: "train.reuse_library_checking",
+      cls: "is-checking",
+    });
+    const runPromise = (async () => {
+      try {
+        const outcome = await trainAutoMatchRunner.run(({ signal }) =>
+          apiJson("/api/libraries/best-match", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ smiles }),
+            signal,
+          })
+        );
+        if (outcome.stale || outcome.aborted) return;
+        const res = outcome.result;
+        if (!($("tr-use-zao")?.checked ?? true)) return;
+        if ($("tr-library-select")?.value) return;
+        const currentSig = computeSmilesInputSig(state.trainDataset?.smiles || []);
+        if (
+          currentSig !== sig ||
+          state.dismissedLibrarySuggestions.train === sig ||
+          state.manualLibraryLock.train === sig
+        ) {
+          return;
+        }
+        const truncated = Boolean(res?.truncated);
+        if (res && res.library && Number(res.matched || 0) > 0) {
+          const matched = Number(res.matched);
+          const total = Number(res.total || smiles.length);
+          state.trainLibrarySuggestion = {
+            library: res.library,
+            matched,
+            total,
+            unmatched: Number(res.unmatched || 0),
+            coverage: Number(res.coverage || 0),
+            dim: res.dim || 2048,
+            truncated,
+            inputSig: sig,
+          };
+          state.dismissedRecs.train = false;
+          applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+            key: truncated ? "train.reuse_library_auto_found_truncated" : "train.reuse_library_auto_found",
+            vars: { library: res.library, matched, total },
+            cls: truncated ? "is-partial" : "is-matched",
+          });
+        } else {
+          state.trainLibrarySuggestion = null;
+          applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+            key: truncated ? "train.reuse_library_auto_truncated" : "train.reuse_library_hint",
+            cls: truncated ? "is-partial" : null,
+          });
+        }
         renderTrainRecommendations();
+      } catch (err) {
+        if (!($("tr-use-zao")?.checked ?? true) || $("tr-library-select")?.value) return;
+        const currentSig = computeSmilesInputSig(state.trainDataset?.smiles || []);
+        if (currentSig !== sig) return;
+        if (state.trainLibrarySuggestion) {
+          state.trainLibrarySuggestion = null;
+          renderTrainRecommendations();
+        }
+        applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
+          key: "train.reuse_library_error",
+          rawMsg: err?.message || "",
+          cls: "is-error",
+        });
+      }
+    })();
+    trainAutoMatchPromise = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      if (trainAutoMatchPromise === runPromise) {
+        trainAutoMatchPromise = null;
       }
     }
   }
 
   async function maybeAutoMatchPredictLibrary() {
     const sel = $("pred-library-select");
+    const statusEl = $("pred-library-match-status");
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     if (!sel || sel.value || !smiles.length) {
-      predBestMatchSeq += 1;
+      cancelPredictAutoMatch();
       if (state.predictLibrarySuggestion) {
         state.predictLibrarySuggestion = null;
         renderPredictRecommendations();
@@ -6615,7 +6685,7 @@
     }
     const sig = computeSmilesInputSig(smiles);
     if (state.dismissedLibrarySuggestions.predict === sig || state.manualLibraryLock.predict === sig) {
-      predBestMatchSeq += 1;
+      cancelPredictAutoMatch();
       if (state.predictLibrarySuggestion) {
         state.predictLibrarySuggestion = null;
         renderPredictRecommendations();
@@ -6626,44 +6696,81 @@
       renderPredictRecommendations();
       return;
     }
-    const seq = ++predBestMatchSeq;
-    try {
-      const res = await apiJson("/api/libraries/best-match", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles }),
-      });
-      if (seq !== predBestMatchSeq) return;
-      if ($("pred-library-select")?.value) return;
-      const currentSmiles = parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
-      const currentSig = computeSmilesInputSig(currentSmiles);
-      if (
-        currentSig !== sig ||
-        state.dismissedLibrarySuggestions.predict === sig ||
-        state.manualLibraryLock.predict === sig
-      ) {
-        return;
-      }
-      if (res && res.library && Number(res.matched || 0) > 0) {
-        state.predictLibrarySuggestion = {
-          library: res.library,
-          matched: Number(res.matched),
-          total: Number(res.total || smiles.length),
-          unmatched: Number(res.unmatched || 0),
-          coverage: Number(res.coverage || 0),
-          dim: res.dim || 2048,
-          inputSig: sig,
-        };
-        state.dismissedRecs.predict = false;
-      } else {
-        state.predictLibrarySuggestion = null;
-      }
-      renderPredictRecommendations();
-    } catch {
-      if (seq !== predBestMatchSeq) return;
-      if (state.predictLibrarySuggestion) {
-        state.predictLibrarySuggestion = null;
+    applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+      key: "predict.reuse_library_checking",
+      cls: "is-checking",
+    });
+    const runPromise = (async () => {
+      try {
+        const outcome = await predictAutoMatchRunner.run(({ signal }) =>
+          apiJson("/api/libraries/best-match", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ smiles }),
+            signal,
+          })
+        );
+        if (outcome.stale || outcome.aborted) return;
+        const res = outcome.result;
+        if ($("pred-library-select")?.value) return;
+        const currentSmiles = parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
+        const currentSig = computeSmilesInputSig(currentSmiles);
+        if (
+          currentSig !== sig ||
+          state.dismissedLibrarySuggestions.predict === sig ||
+          state.manualLibraryLock.predict === sig
+        ) {
+          return;
+        }
+        const truncated = Boolean(res?.truncated);
+        if (res && res.library && Number(res.matched || 0) > 0) {
+          const matched = Number(res.matched);
+          const total = Number(res.total || smiles.length);
+          state.predictLibrarySuggestion = {
+            library: res.library,
+            matched,
+            total,
+            unmatched: Number(res.unmatched || 0),
+            coverage: Number(res.coverage || 0),
+            dim: res.dim || 2048,
+            truncated,
+            inputSig: sig,
+          };
+          state.dismissedRecs.predict = false;
+          applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+            key: truncated ? "predict.reuse_library_auto_found_truncated" : "predict.reuse_library_auto_found",
+            vars: { library: res.library, matched, total },
+            cls: truncated ? "is-partial" : "is-matched",
+          });
+        } else {
+          state.predictLibrarySuggestion = null;
+          applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+            key: truncated ? "predict.reuse_library_auto_truncated" : "predict.reuse_library_hint",
+            cls: truncated ? "is-partial" : null,
+          });
+        }
         renderPredictRecommendations();
+      } catch (err) {
+        if ($("pred-library-select")?.value) return;
+        const currentSmiles = parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
+        if (computeSmilesInputSig(currentSmiles) !== sig) return;
+        if (state.predictLibrarySuggestion) {
+          state.predictLibrarySuggestion = null;
+          renderPredictRecommendations();
+        }
+        applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
+          key: "predict.reuse_library_error",
+          rawMsg: err?.message || "",
+          cls: "is-error",
+        });
+      }
+    })();
+    predAutoMatchPromise = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      if (predAutoMatchPromise === runPromise) {
+        predAutoMatchPromise = null;
       }
     }
   }
@@ -6685,12 +6792,12 @@
     sel.value = stem;
     saveWorkbenchState();
     if (isTrain) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       state.trainLibrarySuggestion = null;
       renderTrainRecommendations();
       updateTrainLibraryMatch();
     } else {
-      predBestMatchSeq += 1;
+      cancelPredictAutoMatch();
       state.predictLibrarySuggestion = null;
       renderPredictRecommendations();
       updatePredictLibraryMatch();
@@ -6704,12 +6811,12 @@
       : parseSmilesLines($("pred-smiles-input")?.value || "").smiles;
     const sig = computeSmilesInputSig(smiles);
     if (isTrain) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       state.dismissedLibrarySuggestions.train = sig;
       state.trainLibrarySuggestion = null;
       renderTrainRecommendations();
     } else {
-      predBestMatchSeq += 1;
+      cancelPredictAutoMatch();
       state.dismissedLibrarySuggestions.predict = sig;
       state.predictLibrarySuggestion = null;
       renderPredictRecommendations();
@@ -6774,7 +6881,7 @@
     sel.disabled = !useZao;
     const seq = ++trainLibMatchSeq;
     if (!useZao) {
-      trainBestMatchSeq += 1;
+      cancelTrainAutoMatch();
       if (state.trainLibrarySuggestion) {
         state.trainLibrarySuggestion = null;
         renderTrainRecommendations();
@@ -6795,7 +6902,7 @@
       if (!stem && smiles.length) {
         maybeAutoMatchTrainLibrary();
       } else {
-        trainBestMatchSeq += 1;
+        cancelTrainAutoMatch();
         if (state.trainLibrarySuggestion) {
           state.trainLibrarySuggestion = null;
           renderTrainRecommendations();
@@ -6803,7 +6910,7 @@
       }
       return;
     }
-    trainBestMatchSeq += 1;
+    cancelTrainAutoMatch();
     if (state.trainLibrarySuggestion) {
       state.trainLibrarySuggestion = null;
       renderTrainRecommendations();
@@ -6863,7 +6970,7 @@
       if (!stem && smiles.length) {
         maybeAutoMatchPredictLibrary();
       } else {
-        predBestMatchSeq += 1;
+        cancelPredictAutoMatch();
         if (state.predictLibrarySuggestion) {
           state.predictLibrarySuggestion = null;
           renderPredictRecommendations();
@@ -6871,7 +6978,7 @@
       }
       return;
     }
-    predBestMatchSeq += 1;
+    cancelPredictAutoMatch();
     if (state.predictLibrarySuggestion) {
       state.predictLibrarySuggestion = null;
       renderPredictRecommendations();
@@ -6920,7 +7027,7 @@
     state.savedTrainLibrary = null;
     state.manualLibraryLock.train = computeSmilesInputSig(state.trainDataset?.smiles || []);
     state.trainLibrarySuggestion = null;
-    trainBestMatchSeq += 1;
+    cancelTrainAutoMatch();
     renderTrainRecommendations();
     updateTrainLibraryMatch();
   });
@@ -6931,14 +7038,18 @@
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     state.manualLibraryLock.predict = computeSmilesInputSig(smiles);
     state.predictLibrarySuggestion = null;
-    predBestMatchSeq += 1;
+    cancelPredictAutoMatch();
     renderPredictRecommendations();
     updatePredictLibraryMatch();
   });
   $("pred-smiles-input")?.addEventListener("input", () => {
     predictHandoffSeq += 1;
+    cancelPredictAutoMatch();
     clearTimeout(predLibMatchTimer);
-    predLibMatchTimer = setTimeout(() => updatePredictLibraryMatch(), 250);
+    predLibMatchTimer = setTimeout(() => {
+      predLibMatchTimer = null;
+      updatePredictLibraryMatch();
+    }, 250);
   });
   $("btn-apply-train-lib-rec")?.addEventListener("click", () => applyLibrarySuggestion("train"));
   $("btn-dismiss-train-lib-rec")?.addEventListener("click", () => dismissLibrarySuggestion("train"));
@@ -7364,6 +7475,27 @@
     }
     clearFieldError($("train-file-input"));
     const btn = $("btn-run-train");
+    const useZaoNow = $("tr-use-zao").checked;
+    if (useZaoNow && !$("tr-library-select")?.value && trainAutoMatchRunner.isPending()) {
+      setControlBusy(btn, true, { busyKey: "pending.checking" });
+      const waitInfo = await awaitPendingAutoMatch("train", AUTO_MATCH_SUBMIT_WAIT_MS);
+      if (fromChain && !isChainActive(chainId)) {
+        setControlBusy(btn, false);
+        return null;
+      }
+      if (waitInfo.timedOut) {
+        applyLibraryMatchStatus($("tr-library-match-status"), "trainLibraryMatchState", {
+          key: "train.reuse_library_auto_timeout",
+          cls: "is-partial",
+        });
+      } else if (
+        !$("tr-library-select")?.value &&
+        state.trainLibrarySuggestion &&
+        state.trainLibrarySuggestion.matched > 0
+      ) {
+        await applyLibrarySuggestion("train");
+      }
+    }
     setControlBusy(btn, true, { busyKey: "pending.running" });
     const scoringVal = $("tr-scoring").value;
     const trainLibrary = $("tr-use-zao").checked ? ($("tr-library-select")?.value || null) : null;
@@ -7431,9 +7563,286 @@
 
   $("btn-run-train").addEventListener("click", () => submitTrainJob());
 
-  function renderParityPlot(parity) {
+  const MAX_CLF_MATRIX_CLASSES = 8;
+
+  function truncateSmilesLabel(smi, maxLen = 32) {
+    const s = String(smi || "").trim();
+    if (!s) return "";
+    return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+  }
+
+  function formatParityPointTip(p) {
+    const actual = Number(p.actual);
+    const pred = Number(p.predicted);
+    const resid = pred - actual;
+    const residStr = `${resid >= 0 ? "+" : ""}${resid.toFixed(2)}`;
+    const smi = truncateSmilesLabel(p.smiles);
+    if (smi) {
+      return t("train.parity_tip_smiles", {
+        smiles: smi,
+        actual: actual.toFixed(2),
+        pred: pred.toFixed(2),
+        resid: residStr,
+      });
+    }
+    return t("train.parity_tip_resid", {
+      actual: actual.toFixed(2),
+      pred: pred.toFixed(2),
+      resid: residStr,
+    });
+  }
+
+  function renderParityPointActions(point) {
+    const bar = $("parity-point-actions");
+    if (!bar) return;
+    const smi = String(point?.smiles || "").trim();
+    if (!smi) {
+      bar.innerHTML = "";
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.innerHTML = `
+      <span class="parity-point-smiles" title="${escapeHtml(smi)}">${escapeHtml(truncateSmilesLabel(smi, 40))}</span>
+      <button type="button" class="btn btn-secondary btn-xs" data-parity-action="copy">${escapeHtml(t("train.parity_action_copy"))}</button>
+      <button type="button" class="btn btn-secondary btn-xs" data-parity-action="studio">${escapeHtml(t("train.parity_action_studio"))}</button>
+      <button type="button" class="btn btn-secondary btn-xs" data-parity-action="search">${escapeHtml(t("train.parity_action_search"))}</button>
+    `;
+    bar.classList.remove("hidden");
+    bar.querySelector('[data-parity-action="copy"]')?.addEventListener("click", async () => {
+      await copyTextToClipboard(smi);
+      showToast(t("train.parity_copied", { smiles: truncateSmilesLabel(smi, 28) }), "ok");
+    });
+    bar.querySelector('[data-parity-action="studio"]')?.addEventListener("click", () => {
+      handoffToPanel("studio", {
+        molecules: [{ name: truncateSmilesLabel(smi, 24), smiles: smi }],
+      });
+    });
+    bar.querySelector('[data-parity-action="search"]')?.addEventListener("click", () => {
+      handoffToPanel("search", {
+        molecules: [{ name: truncateSmilesLabel(smi, 24), smiles: smi }],
+        querySmiles: smi,
+        queryName: truncateSmilesLabel(smi, 24),
+      });
+    });
+  }
+
+  async function handleParityPointSelect(point, label) {
+    const parityInfo = $("parity-hover-info");
+    if (parityInfo && label) parityInfo.textContent = label;
+    renderParityPointActions(point);
+    const smi = String(point?.smiles || "").trim();
+    if (smi) {
+      try {
+        await copyTextToClipboard(smi);
+        showToast(t("train.parity_copied", { smiles: truncateSmilesLabel(smi, 28) }), "ok");
+      } catch {
+        // Clipboard may be unavailable in restricted contexts; action bar remains usable.
+      }
+    }
+  }
+
+  function renderClassificationSummaryHtml(summary, { maxClasses = MAX_CLF_MATRIX_CLASSES } = {}) {
+    if (!summary || !Array.isArray(summary.labels) || !summary.labels.length || !Array.isArray(summary.confusion_matrix)) {
+      return "";
+    }
+    const allLabels = summary.labels;
+    const allMatrix = summary.confusion_matrix;
+    const allPerClass = Array.isArray(summary.per_class) ? summary.per_class : [];
+    const totalClasses = allLabels.length;
+
+    let selectedIdx = allLabels.map((_, idx) => idx);
+    let capped = false;
+    if (totalClasses > maxClasses) {
+      capped = true;
+      const bySupport = selectedIdx
+        .map((idx) => ({
+          idx,
+          support: Number(allPerClass[idx]?.support ?? (allMatrix[idx] || []).reduce((acc, v) => acc + Number(v || 0), 0)),
+        }))
+        .sort((a, b) => (b.support !== a.support ? b.support - a.support : a.idx - b.idx))
+        .slice(0, maxClasses)
+        .map((item) => item.idx)
+        .sort((a, b) => a - b);
+      selectedIdx = bySupport;
+    }
+
+    const shownLabels = selectedIdx.map((i) => String(allLabels[i]));
+    const matrixHeaders = shownLabels.map((lbl) => `<th scope="col">${escapeHtml(lbl)}</th>`).join("");
+    const matrixRows = selectedIdx
+      .map((rIdx, pos) => {
+        const rowVals = selectedIdx.map((cIdx) => Number(allMatrix[rIdx]?.[cIdx] ?? 0));
+        const rowSum = rowVals.reduce((acc, v) => acc + v, 0);
+        const cells = rowVals
+          .map((cnt, cPos) => {
+            const isDiag = cPos === pos;
+            const ratio = rowSum > 0 ? cnt / rowSum : 0;
+            let cls = "clf-cell-zero";
+            let style = "";
+            if (cnt > 0) {
+              cls = isDiag ? "clf-cell-diag" : "clf-cell-off";
+              const pct = Math.round(12 + ratio * 34);
+              const colorVar = isDiag ? "var(--accent)" : "var(--warn)";
+              style = ` style="background: color-mix(in srgb, ${colorVar} ${pct}%, transparent);"`;
+            }
+            return `<td class="${cls}"${style}>${cnt}</td>`;
+          })
+          .join("");
+        return `<tr><th scope="row">${escapeHtml(shownLabels[pos])}</th>${cells}</tr>`;
+      })
+      .join("");
+
+    const perClassRows = selectedIdx
+      .map((idx, pos) => {
+        const item = allPerClass[idx] || {};
+        const prec = item.precision !== undefined ? Number(item.precision).toFixed(3) : "-";
+        const rec = item.recall !== undefined ? Number(item.recall).toFixed(3) : "-";
+        const f1 = item.f1 !== undefined ? Number(item.f1).toFixed(3) : "-";
+        const sup = item.support !== undefined ? Number(item.support) : "-";
+        return `<tr>
+          <th scope="row">${escapeHtml(shownLabels[pos])}</th>
+          <td>${prec}</td>
+          <td>${rec}</td>
+          <td>${f1}</td>
+          <td>${sup}</td>
+        </tr>`;
+      })
+      .join("");
+
+    const capNote = capped
+      ? `<div class="clf-cap-note">${escapeHtml(t("train.clf_matrix_capped", { shown: selectedIdx.length, total: totalClasses }))}</div>`
+      : "";
+
+    return `
+      <div class="clf-summary-wrap" data-clf-summary="true">
+        <div>
+          <div class="clf-section-title">${escapeHtml(t("train.clf_matrix_title"))}</div>
+          <div class="clf-table-scroll">
+            <table class="clf-matrix-table">
+              <caption class="sr-only">${escapeHtml(t("train.clf_matrix_caption"))}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">${escapeHtml(t("train.clf_matrix_axis"))}</th>
+                  ${matrixHeaders}
+                </tr>
+              </thead>
+              <tbody>${matrixRows}</tbody>
+            </table>
+          </div>
+          ${capNote}
+        </div>
+        <div>
+          <div class="clf-section-title">${escapeHtml(t("train.clf_per_class_title"))}</div>
+          <div class="clf-table-scroll">
+            <table class="clf-metrics-table">
+              <caption class="sr-only">${escapeHtml(t("train.clf_per_class_caption"))}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">${escapeHtml(t("train.clf_col_class"))}</th>
+                  <th scope="col">${escapeHtml(t("train.clf_col_precision"))}</th>
+                  <th scope="col">${escapeHtml(t("train.clf_col_recall"))}</th>
+                  <th scope="col">${escapeHtml(t("train.clf_col_f1"))}</th>
+                  <th scope="col">${escapeHtml(t("train.clf_col_support"))}</th>
+                </tr>
+              </thead>
+              <tbody>${perClassRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function detectTrainOverfitting(res) {
+    if (!res || !res.metrics || !res.cv_scores) return null;
+    const cvVals = Object.values(res.cv_scores)
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v));
+    if (!cvVals.length) return null;
+    const bestCv = Math.max(...cvVals);
+    const taskType = res.task_type || (res.metrics.r2 !== undefined ? "regression" : "classification");
+
+    if (taskType === "classification") {
+      const inSample = Number(res.metrics.f1_weighted ?? res.metrics.accuracy);
+      if (!Number.isFinite(inSample) || bestCv < 0 || bestCv > 1.05) return null;
+      const gap = inSample - bestCv;
+      if (gap >= 0.12) {
+        return {
+          descKey: "train.overfit_desc_clf",
+          vars: { train: inSample.toFixed(3), cv: bestCv.toFixed(3), gap: gap.toFixed(3) },
+        };
+      }
+      return null;
+    }
+
+    if (bestCv < 0) {
+      const cvErr = Math.abs(bestCv);
+      const inSampleErr = Number(res.metrics.rmse ?? res.metrics.mae);
+      if (Number.isFinite(inSampleErr) && inSampleErr >= 0 && cvErr > 0) {
+        const ratio = inSampleErr > 1e-9 ? cvErr / inSampleErr : Infinity;
+        if (ratio >= 1.5 && cvErr - inSampleErr >= 0.05) {
+          return {
+            descKey: "train.overfit_desc_err",
+            vars: { train: inSampleErr.toFixed(3), cv: cvErr.toFixed(3) },
+          };
+        }
+      }
+      return null;
+    }
+
+    const inSampleR2 = Number(res.metrics.r2);
+    if (Number.isFinite(inSampleR2) && bestCv <= 1.05) {
+      const gap = inSampleR2 - bestCv;
+      if (gap >= 0.15) {
+        return {
+          descKey: "train.overfit_desc_r2",
+          vars: { train: inSampleR2.toFixed(3), cv: bestCv.toFixed(3), gap: gap.toFixed(3) },
+        };
+      }
+    }
+    return null;
+  }
+
+  function renderTrainDiagnostics(res) {
+    const wrap = $("train-diagnostics-wrap");
+    if (!wrap) return;
+    const overfit = detectTrainOverfitting(res);
+    if (!overfit) {
+      wrap.innerHTML = "";
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.innerHTML = `
+      <div class="callout callout-warn" role="status">
+        <strong>${escapeHtml(t("train.overfit_title"))}</strong>
+        <div>${escapeHtml(t(overfit.descKey, overfit.vars))}</div>
+        <div class="muted-text" style="margin-top: 4px;">${escapeHtml(t("train.overfit_next_steps"))}</div>
+        <div class="train-diag-actions">
+          <button type="button" class="btn btn-secondary btn-xs" data-train-diag-action="predict">${escapeHtml(t("train.overfit_action_predict"))}</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-train-diag-action="cv">${escapeHtml(t("train.overfit_action_cv"))}</button>
+        </div>
+      </div>
+    `;
+    wrap.classList.remove("hidden");
+    wrap.querySelector('[data-train-diag-action="predict"]')?.addEventListener("click", () => {
+      $("btn-train-to-predict")?.click();
+    });
+    wrap.querySelector('[data-train-diag-action="cv"]')?.addEventListener("click", () => {
+      const cvEl = $("tr-cv");
+      if (cvEl) {
+        cvEl.focus();
+        cvEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+  }
+
+  function renderParityPlot(parity, res = state.lastTrainResult) {
     const wrap = $("parity-svg-wrap");
     const parityInfo = $("parity-hover-info");
+    const pointActions = $("parity-point-actions");
+    if (pointActions) {
+      pointActions.innerHTML = "";
+      pointActions.classList.add("hidden");
+    }
     if (parity && parity.length) {
       const pts = parity;
       const w = 380;
@@ -7465,12 +7874,13 @@
           ringMode: "dot",
           getPointBox: (idx) => ({ x: coords[idx].x, y: coords[idx].y, r: dotR }),
           hitTest: (lx, ly) => queryPointSpatialIndex(spatialIndex, lx, ly, Math.max(9, dotR + 5)),
-          getLabel: (idx) => {
-            const p = pts[idx];
-            return t("train.parity_tip", { actual: p.actual.toFixed(2), pred: p.predicted.toFixed(2) });
-          },
+          getLabel: (idx) => formatParityPointTip(pts[idx]),
           onActivate: (_idx, _anchor, label) => {
             if (parityInfo) parityInfo.textContent = label;
+          },
+          onSelect: (idx) => {
+            const p = pts[idx];
+            if (p) handleParityPointSelect(p, formatParityPointTip(p));
           },
         });
         if (!ctx) return;
@@ -7516,9 +7926,9 @@
       }
 
       const dots = pts
-        .map((p) => {
-          const tipText = t("train.parity_tip", { actual: p.actual.toFixed(2), pred: p.predicted.toFixed(2) });
-          return `<circle cx="${mx(p.actual).toFixed(1)}" cy="${my(p.predicted).toFixed(1)}" r="4.5" class="chart-dot soft" data-tip="${escapeHtml(tipText)}"><title>${escapeHtml(tipText)}</title></circle>`;
+        .map((p, idx) => {
+          const tipText = formatParityPointTip(p);
+          return `<circle cx="${mx(p.actual).toFixed(1)}" cy="${my(p.predicted).toFixed(1)}" r="4.5" class="chart-dot soft" data-idx="${idx}" data-tip="${escapeHtml(tipText)}"><title>${escapeHtml(tipText)}</title></circle>`;
         })
         .join("");
 
@@ -7538,7 +7948,14 @@
         onActivate: (c) => {
           if (parityInfo) parityInfo.textContent = c.dataset.tip;
         },
+        onSelect: (c) => {
+          const p = pts[Number(c.dataset.idx)];
+          if (p) handleParityPointSelect(p, c.dataset.tip);
+        },
       });
+    } else if (res?.classification_summary) {
+      if (parityInfo) parityInfo.classList.add("hidden");
+      wrap.innerHTML = renderClassificationSummaryHtml(res.classification_summary);
     } else {
       if (parityInfo) parityInfo.classList.add("hidden");
       wrap.innerHTML = `<div class="muted-text">${escapeHtml(t("train.clf_done"))}</div>`;
@@ -7562,6 +7979,8 @@
     });
     $("train-metrics-strip").innerHTML = metricItems.join("");
 
+    renderTrainDiagnostics(res);
+
     const blockLines = Object.entries(res.blocks || {}).map(([learner, list]) =>
       t("train.blocks_selected", {
         learner: escapeHtml(learner),
@@ -7570,7 +7989,7 @@
     );
     $("train-blocks-wrap").innerHTML = blockLines.join("<br>");
 
-    renderParityPlot(res.parity);
+    renderParityPlot(res.parity, res);
   }
 
   const PREDICT_FILTER_DEBOUNCE_MS = 150;
@@ -7586,6 +8005,8 @@
     if (!res || res._predMetaReady) return;
     const rows = res.rows || [];
     let sortedByIndex = true;
+    const absResids = [];
+    let hasActual = false;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       const nan = isPredictNaN(r.prediction);
@@ -7593,11 +8014,31 @@
       const num = nan ? NaN : Number(r.prediction);
       r._num = num;
       r._isNum = !nan && Number.isFinite(num);
+      if (r.actual !== undefined) hasActual = true;
+      const hasResid = r.residual !== null && r.residual !== undefined && r.residual !== "" && Number.isFinite(Number(r.residual));
+      r._hasResid = hasResid;
+      r._residNum = hasResid ? Number(r.residual) : NaN;
+      r._residAbs = hasResid ? Math.abs(r._residNum) : NaN;
+      if (hasResid) absResids.push(r._residAbs);
       if (i > 0 && r.index < rows[i - 1].index) {
         sortedByIndex = false;
       }
     }
     res._isSortedByIndex = sortedByIndex;
+    res._hasHoldout = Boolean(res.target_col || hasActual);
+    if (res.task_type !== "classification") {
+      const metricThresh = Number(res.metrics?.rmse ?? res.metrics?.mae);
+      if (Number.isFinite(metricThresh) && metricThresh > 0) {
+        res._defaultHighResid = metricThresh;
+      } else if (absResids.length) {
+        const sortedAbs = absResids.slice().sort((a, b) => a - b);
+        res._defaultHighResid = sortedAbs[Math.floor(sortedAbs.length * 0.75)] || 0;
+      } else {
+        res._defaultHighResid = 0;
+      }
+    } else {
+      res._defaultHighResid = 1;
+    }
     res._predMetaReady = true;
   }
 
@@ -7607,6 +8048,8 @@
     const sortMode = $("pred-sort-select")?.value || "raw";
     const excludeNaN = Boolean($("pred-filter-exclude-nan")?.checked);
     const applicabilityFilter = $("pred-filter-applicability")?.value || "all";
+    const errorFilter = $("pred-filter-error")?.value || "all";
+    const rawResidMin = ($("pred-filter-resid-min")?.value ?? "").trim();
     const rawMin = ($("pred-filter-min")?.value ?? "").trim();
     const rawMax = ($("pred-filter-max")?.value ?? "").trim();
     const rawTopN = ($("pred-filter-top-n")?.value ?? "").trim();
@@ -7617,6 +8060,8 @@
       predictVisibleCache.sortMode === sortMode &&
       predictVisibleCache.excludeNaN === excludeNaN &&
       predictVisibleCache.applicabilityFilter === applicabilityFilter &&
+      predictVisibleCache.errorFilter === errorFilter &&
+      predictVisibleCache.rawResidMin === rawResidMin &&
       predictVisibleCache.rawMin === rawMin &&
       predictVisibleCache.rawMax === rawMax &&
       predictVisibleCache.rawTopN === rawTopN
@@ -7626,14 +8071,22 @@
 
     if (res) ensurePredictRowMeta(res);
 
+    const hasHoldout = Boolean(res?._hasHoldout);
+    const isClf = res?.task_type === "classification";
+    const residMinVal =
+      hasHoldout && !isClf && rawResidMin !== "" && Number.isFinite(Number(rawResidMin))
+        ? Math.max(0, Number(rawResidMin))
+        : null;
     const minVal = rawMin !== "" && Number.isFinite(Number(rawMin)) ? Number(rawMin) : null;
     const maxVal = rawMax !== "" && Number.isFinite(Number(rawMax)) ? Number(rawMax) : null;
     const topNVal = rawTopN !== "" && Number.isFinite(Number(rawTopN)) && Math.floor(Number(rawTopN)) > 0
       ? Math.floor(Number(rawTopN))
       : null;
 
+    const activeErrorFilter = hasHoldout && (errorFilter === "errors_only" || residMinVal !== null);
+
     let filtered;
-    if (!excludeNaN && applicabilityFilter === "all" && minVal === null && maxVal === null) {
+    if (!excludeNaN && applicabilityFilter === "all" && !activeErrorFilter && minVal === null && maxVal === null) {
       filtered = rows;
     } else {
       filtered = rows.filter((r) => {
@@ -7643,6 +8096,15 @@
           if (r.applicability !== "in_domain") return false;
         } else if (applicabilityFilter === "novel_only") {
           if (r.applicability !== "novel_scaffold" && r.novel_scaffold !== true) return false;
+        }
+        if (activeErrorFilter) {
+          if (!r._hasResid) return false;
+          if (isClf) {
+            if (r._residNum === 0) return false;
+          } else {
+            const thresh = residMinVal !== null ? residMinVal : Number(res?._defaultHighResid || 0);
+            if (r._residAbs < thresh) return false;
+          }
         }
         if (minVal !== null || maxVal !== null) {
           if (nan) return false;
@@ -7671,6 +8133,15 @@
         const cmp = String(a.prediction).localeCompare(String(b.prediction));
         return cmp !== 0 ? cmp * dir : a.index - b.index;
       });
+    } else if (hasHoldout && (sortMode === "resid_abs_desc" || sortMode === "resid_abs_asc")) {
+      const dir = sortMode === "resid_abs_desc" ? -1 : 1;
+      filtered = filtered.slice().sort((a, b) => {
+        if (!a._hasResid && !b._hasResid) return a.index - b.index;
+        if (!a._hasResid) return 1;
+        if (!b._hasResid) return -1;
+        if (a._residAbs !== b._residAbs) return (a._residAbs - b._residAbs) * dir;
+        return a.index - b.index;
+      });
     } else if (!res?._isSortedByIndex) {
       filtered = filtered.slice().sort((a, b) => a.index - b.index);
     }
@@ -7684,6 +8155,8 @@
       sortMode,
       excludeNaN,
       applicabilityFilter,
+      errorFilter,
+      rawResidMin,
       rawMin,
       rawMax,
       rawTopN,
@@ -7698,7 +8171,11 @@
         ? "predict.sort_desc"
         : sortMode === "pred_asc"
           ? "predict.sort_asc"
-          : "predict.sort_raw";
+          : sortMode === "resid_abs_desc"
+            ? "predict.sort_resid_desc"
+            : sortMode === "resid_abs_asc"
+              ? "predict.sort_resid_asc"
+              : "predict.sort_raw";
     return t("predict.sort_announced", { mode: t(labelKey) });
   }
 
@@ -7791,9 +8268,17 @@
 
   function drawPredictTable({ slice, items: visibleRows }, { announce = true, announceSort = false } = {}) {
     const sortMode = $("pred-sort-select")?.value || "raw";
-    const sortDir = sortMode === "pred_desc" ? "descending" : sortMode === "pred_asc" ? "ascending" : "none";
+    const isResidSort = sortMode === "resid_abs_desc" || sortMode === "resid_abs_asc";
+    const sortDir =
+      sortMode === "pred_desc" || sortMode === "resid_abs_desc"
+        ? "descending"
+        : sortMode === "pred_asc" || sortMode === "resid_abs_asc"
+          ? "ascending"
+          : "none";
     const predTable = $("pred-results")?.querySelector("table");
-    const predTh = $("pred-col-prediction") || predTable?.querySelector("thead th:last-child");
+    const predTh = isResidSort
+      ? $("pred-residual-th")
+      : ($("pred-col-prediction") || predTable?.querySelector("thead th:last-child"));
     syncTableAriaSort(predTable, predTh, sortDir);
 
     const res = state.lastPredictResult;
@@ -7880,6 +8365,42 @@
     $("dl-pred-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
     $("dl-pred-csv").classList.remove("hidden");
 
+    const hasHoldout = Boolean(res?._hasHoldout);
+    const isClf = res?.task_type === "classification";
+    const sortSelectEl = $("pred-sort-select");
+    if (sortSelectEl) {
+      sortSelectEl.querySelectorAll('option[data-holdout-only="true"]').forEach((opt) => {
+        opt.hidden = !hasHoldout;
+        opt.disabled = !hasHoldout;
+      });
+      if (!hasHoldout && (sortSelectEl.value === "resid_abs_desc" || sortSelectEl.value === "resid_abs_asc")) {
+        sortSelectEl.value = "raw";
+      }
+    }
+    const holdoutFilterGroup = $("pred-holdout-filter-group");
+    const errorSelectEl = $("pred-filter-error");
+    const residMinEl = $("pred-filter-resid-min");
+    if (holdoutFilterGroup) {
+      holdoutFilterGroup.classList.toggle("hidden", !hasHoldout);
+    }
+    if (errorSelectEl) {
+      if (!hasHoldout) {
+        errorSelectEl.value = "all";
+      }
+      const errOpt = errorSelectEl.querySelector('option[value="errors_only"]');
+      if (errOpt) {
+        errOpt.textContent = hasHoldout
+          ? t(isClf ? "predict.filter_error_misclassified" : "predict.filter_error_high_resid")
+          : t("predict.filter_error_only");
+      }
+    }
+    if (residMinEl) {
+      residMinEl.classList.toggle("hidden", !hasHoldout || isClf);
+      if (!hasHoldout || isClf) {
+        residMinEl.value = "";
+      }
+    }
+
     const metricsStrip = $("pred-holdout-metrics");
     if (metricsStrip) {
       if (res.metrics && Object.keys(res.metrics).length) {
@@ -7897,6 +8418,16 @@
       } else {
         metricsStrip.innerHTML = "";
         metricsStrip.classList.add("hidden");
+      }
+    }
+    const clfSummaryWrap = $("pred-holdout-clf-summary");
+    if (clfSummaryWrap) {
+      if (res.classification_summary) {
+        clfSummaryWrap.innerHTML = renderClassificationSummaryHtml(res.classification_summary);
+        clfSummaryWrap.classList.remove("hidden");
+      } else {
+        clfSummaryWrap.innerHTML = "";
+        clfSummaryWrap.classList.add("hidden");
       }
     }
     renderPredictTable({ announce: false });
@@ -7951,10 +8482,10 @@
     renderPredictTable({ announce: true, announceSort: event?.target.id === "pred-sort-select" });
   }
 
-  ["pred-sort-select", "pred-filter-exclude-nan", "pred-filter-applicability"].forEach((id) => {
+  ["pred-sort-select", "pred-filter-exclude-nan", "pred-filter-applicability", "pred-filter-error"].forEach((id) => {
     $(id)?.addEventListener("change", applyPredictFilterNow);
   });
-  ["pred-filter-min", "pred-filter-max", "pred-filter-top-n"].forEach((id) => {
+  ["pred-filter-min", "pred-filter-max", "pred-filter-top-n", "pred-filter-resid-min"].forEach((id) => {
     const el = $(id);
     el?.addEventListener("input", () => {
       if (!state.lastPredictResult) return;
@@ -8202,6 +8733,33 @@
     if (targetPayload && targetPayload.targets.length === smiles.length) {
       reqBody.targets = targetPayload.targets;
       reqBody.target_col = targetPayload.target_col;
+    }
+    if (!$("pred-library-select")?.value) {
+      if (predLibMatchTimer) {
+        clearTimeout(predLibMatchTimer);
+        predLibMatchTimer = null;
+        maybeAutoMatchPredictLibrary();
+      }
+      if (predictAutoMatchRunner.isPending()) {
+        setControlBusy(btn, true, { busyKey: "pending.checking" });
+        const waitInfo = await awaitPendingAutoMatch("predict", AUTO_MATCH_SUBMIT_WAIT_MS);
+        if ((fromChain && !isChainActive(chainId)) || $("pred-smiles-input").value !== rawText || $("pred-model-select").value !== modelName) {
+          setControlBusy(btn, false);
+          return null;
+        }
+        if (waitInfo.timedOut) {
+          applyLibraryMatchStatus($("pred-library-match-status"), "predictLibraryMatchState", {
+            key: "predict.reuse_library_auto_timeout",
+            cls: "is-partial",
+          });
+        } else if (
+          !$("pred-library-select")?.value &&
+          state.predictLibrarySuggestion &&
+          state.predictLibrarySuggestion.matched > 0
+        ) {
+          await applyLibrarySuggestion("predict");
+        }
+      }
     }
     setControlBusy(btn, true, { busyKey: "pending.running" });
     state.lastPredictStatus = "queued";
@@ -11152,7 +11710,7 @@
           }
         }
         state.predictLibrarySuggestion = null;
-        predBestMatchSeq += 1;
+        cancelPredictAutoMatch();
         renderPredictRecommendations();
         updatePredictLibraryMatch();
         saveWorkbenchState();
