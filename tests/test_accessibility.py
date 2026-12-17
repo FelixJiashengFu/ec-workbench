@@ -120,7 +120,7 @@ class TableSemanticsTests(unittest.TestCase):
 
     def test_all_seven_index_tables_have_caption_and_scope_col(self):
         tables = re.findall(r"<table\b[^>]*>.*?</table>", self.index, flags=re.S)
-        self.assertEqual(len(tables), 8, f"Expected 8 tables in index.html, found {len(tables)}")
+        self.assertEqual(len(tables), 10, f"Expected 10 tables in index.html, found {len(tables)}")
         for idx, table in enumerate(tables, start=1):
             self.assertRegex(
                 table,

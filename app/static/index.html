@@ -1864,6 +1864,62 @@
       </button>
     </div>
   </dialog>
+  <dialog id="clean-preview-dialog" class="clean-preview-dialog" aria-labelledby="clean-preview-title" aria-describedby="clean-preview-summary">
+    <div class="clean-preview-inner">
+      <div class="clean-preview-header">
+        <div>
+          <div class="eyebrow" id="clean-preview-eyebrow" data-i18n="clean.preview_eyebrow">清洗预览</div>
+          <h2 id="clean-preview-title" data-i18n="clean.preview_title">确认数据清洗</h2>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="clean-preview-close" data-i18n="common.cancel">取消</button>
+      </div>
+      <p id="clean-preview-summary" class="clean-preview-summary"></p>
+      <p id="clean-preview-scope-note" class="clean-preview-scope-note hidden"></p>
+      <div id="clean-preview-badges" class="clean-preview-badges" aria-label="Reason breakdown"></div>
+      <div id="clean-preview-body" class="clean-preview-body">
+        <section id="clean-preview-removal-section" class="clean-preview-section hidden">
+          <h3 id="clean-preview-removal-heading" class="clean-preview-section-title"></h3>
+          <div class="clean-preview-scroll" tabindex="0">
+            <table id="clean-preview-removal-table" class="clean-preview-table">
+              <caption class="sr-only" data-i18n="clean.preview_removal_caption">待移除的不合格分子列表</caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-i18n="clean.preview_col_row">行号</th>
+                  <th scope="col" data-i18n="clean.preview_col_name">名称</th>
+                  <th scope="col" data-i18n="clean.preview_col_smiles">SMILES</th>
+                  <th scope="col" data-i18n="clean.preview_col_reason">原因</th>
+                </tr>
+              </thead>
+              <tbody id="clean-preview-removal-tbody"></tbody>
+            </table>
+          </div>
+          <p id="clean-preview-removal-truncated" class="clean-preview-truncated hidden"></p>
+        </section>
+        <section id="clean-preview-duplicate-section" class="clean-preview-section hidden">
+          <h3 id="clean-preview-duplicate-heading" class="clean-preview-section-title"></h3>
+          <div class="clean-preview-scroll" tabindex="0">
+            <table id="clean-preview-duplicate-table" class="clean-preview-table">
+              <caption class="sr-only" data-i18n="clean.preview_dup_caption">待移除的重复盐型分子列表</caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-i18n="clean.preview_col_row">行号</th>
+                  <th scope="col" data-i18n="clean.preview_col_name">名称</th>
+                  <th scope="col" data-i18n="clean.preview_col_smiles">SMILES</th>
+                  <th scope="col" data-i18n="clean.preview_col_parent">保留母核 / 对应行</th>
+                </tr>
+              </thead>
+              <tbody id="clean-preview-duplicate-tbody"></tbody>
+            </table>
+          </div>
+          <p id="clean-preview-duplicate-truncated" class="clean-preview-truncated hidden"></p>
+        </section>
+      </div>
+      <div class="clean-preview-footer">
+        <button type="button" class="btn btn-secondary" id="clean-preview-cancel" data-i18n="common.cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="clean-preview-confirm" data-i18n="clean.preview_confirm">确认移除</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="decimer-dialog" aria-labelledby="decimer-title">
     <div class="decimer-header">
       <div>

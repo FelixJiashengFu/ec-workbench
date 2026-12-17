@@ -1325,6 +1325,7 @@ class PreflightRequest(BaseModel):
     y: list[Any] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     model_name: str | None = None
+    mode: Literal["zao", "rdkit_only"] = "zao"
     max_rows: int = Field(default=500, ge=20, le=2000)
     include_groups: bool = False
     include_indices: bool = False
@@ -2007,6 +2008,7 @@ def preflight_audit(req: PreflightRequest):
         req.smiles,
         names=req.names,
         targets=req.y,
+        mode=req.mode,
         max_rows=None if req.full_audit else req.max_rows,
         max_seconds=None if req.full_audit else 4.0,
         include_groups=need_groups,
@@ -2035,6 +2037,9 @@ def preflight_audit(req: PreflightRequest):
         if not req.include_indices:
             result.pop("dedup_indices", None)
             result.pop("ineligible_indices", None)
+            result.pop("rdkit_invalid_indices", None)
+            result.pop("removal_preview", None)
+            result.pop("duplicate_preview", None)
         for key in ("dedup_parents", "gen_groups", "mur_groups"):
             result.pop(key, None)
     return result

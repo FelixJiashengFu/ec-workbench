@@ -2727,6 +2727,366 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Shared pre-clean preview & confirmation modal across all four clean flows
+  // ---------------------------------------------------------------------------
+  const CLEAN_PREVIEW_MAX_ROWS = 200;
+  const CLEAN_REASON_I18N = {
+    empty_smiles: "clean.reason_empty_smiles",
+    invalid_smiles: "clean.reason_invalid_smiles",
+    mw_out_of_range: "clean.reason_mw_out_of_range",
+    atoms_gt_100: "clean.reason_atoms_gt_100",
+    missing_mmff94: "clean.reason_missing_mmff94",
+    standardize_failed: "clean.reason_standardize_failed",
+    duplicate_salt: "clean.reason_duplicate_salt",
+    ineligible: "clean.reason_ineligible",
+  };
+  let activeCleanPreviewResolver = null;
+
+  function cleanReasonLabel(reason) {
+    const key = CLEAN_REASON_I18N[reason];
+    return key ? t(key) : String(reason || t("clean.reason_ineligible"));
+  }
+
+  function openCleanPreviewModal(panel, payload = {}) {
+    const dialog = $("clean-preview-dialog");
+    if (!dialog) {
+      return Promise.resolve(true);
+    }
+    if (typeof activeCleanPreviewResolver === "function") {
+      activeCleanPreviewResolver(false);
+    }
+
+    const res = payload.res || {};
+    const smiles = Array.isArray(payload.smiles) ? payload.smiles : [];
+    const names = Array.isArray(payload.names) ? payload.names : [];
+    const removedIndices = Array.isArray(payload.removedIndices) ? payload.removedIndices : [];
+    const mode = payload.mode === "rdkit_only" ? "rdkit_only" : "zao";
+    const removalTotal = removedIndices.length;
+    const dupTotal = Math.max(0, Number(payload.duplicateCount) || 0);
+    const totalRemoved = removalTotal + dupTotal;
+    const remainCount = Math.max(0, Number(payload.remainCount) || 0);
+
+    // Build bounded removal preview rows (fallback if API mock omitted removal_preview)
+    let removalItems = [];
+    if (removalTotal > 0) {
+      if (Array.isArray(res.removal_preview) && res.removal_preview.length > 0) {
+        removalItems = res.removal_preview.slice(0, CLEAN_PREVIEW_MAX_ROWS);
+      } else {
+        const defaultReason = mode === "rdkit_only" ? "invalid_smiles" : "ineligible";
+        removalItems = removedIndices.slice(0, CLEAN_PREVIEW_MAX_ROWS).map((idx) => ({
+          index: idx,
+          name: (names[idx] != null && String(names[idx]).trim()) || `Mol_${idx + 1}`,
+          smiles: smiles[idx] != null ? String(smiles[idx]) : "",
+          reason: defaultReason,
+        }));
+      }
+    }
+
+    // Build bounded duplicate preview rows for Train (fallback if API mock omitted duplicate_preview)
+    let dupItems = [];
+    if (dupTotal > 0) {
+      if (Array.isArray(res.duplicate_preview) && res.duplicate_preview.length > 0) {
+        dupItems = res.duplicate_preview.slice(0, CLEAN_PREVIEW_MAX_ROWS);
+      } else {
+        const removedSet = new Set(removedIndices);
+        const dedupSet = new Set(Array.isArray(res.dedup_indices) ? res.dedup_indices : []);
+        for (let idx = 0; idx < smiles.length && dupItems.length < CLEAN_PREVIEW_MAX_ROWS; idx++) {
+          if (removedSet.has(idx) || dedupSet.has(idx)) continue;
+          dupItems.push({
+            index: idx,
+            name: (names[idx] != null && String(names[idx]).trim()) || `Mol_${idx + 1}`,
+            smiles: smiles[idx] != null ? String(smiles[idx]) : "",
+            parent_smiles: "",
+            kept_name: "",
+          });
+        }
+      }
+    }
+
+    const titleEl = $("clean-preview-title");
+    if (titleEl) {
+      const panelTitleKey = `clean.preview_title_${panel}`;
+      const panelTitle = t(panelTitleKey);
+      titleEl.textContent = panelTitle !== panelTitleKey ? panelTitle : t("clean.preview_title");
+    }
+
+    const summaryEl = $("clean-preview-summary");
+    if (summaryEl) {
+      summaryEl.textContent =
+        panel === "train"
+          ? t("clean.preview_summary_train", {
+              total: totalRemoved,
+              invalid: removalTotal,
+              dup: dupTotal,
+              remain: remainCount,
+            })
+          : t("clean.preview_summary", {
+              removed: totalRemoved,
+              remain: remainCount,
+            });
+    }
+
+    const scopeNoteEl = $("clean-preview-scope-note");
+    if (scopeNoteEl) {
+      if (mode === "rdkit_only") {
+        scopeNoteEl.textContent = t("clean.preview_scope_rdkit");
+        scopeNoteEl.classList.remove("hidden");
+      } else {
+        scopeNoteEl.textContent = "";
+        scopeNoteEl.classList.add("hidden");
+      }
+    }
+
+    // Render reason-code breakdown badges via textContent
+    const badgesEl = $("clean-preview-badges");
+    if (badgesEl) {
+      badgesEl.textContent = "";
+      const breakdown = res.failure_breakdown && typeof res.failure_breakdown === "object"
+        ? res.failure_breakdown
+        : {};
+      const reasonEntries = [];
+      for (const [reason, rawCnt] of Object.entries(breakdown)) {
+        const cnt = Number(rawCnt) || 0;
+        if (cnt <= 0) continue;
+        if (mode === "rdkit_only" && reason !== "empty_smiles" && reason !== "invalid_smiles") {
+          continue;
+        }
+        reasonEntries.push([reason, cnt]);
+      }
+      if (reasonEntries.length === 0 && removalTotal > 0) {
+        const counts = new Map();
+        for (const item of removalItems) {
+          const r = item.reason || (mode === "rdkit_only" ? "invalid_smiles" : "ineligible");
+          counts.set(r, (counts.get(r) || 0) + 1);
+        }
+        if (counts.size === 1) {
+          const [onlyReason] = counts.keys();
+          reasonEntries.push([onlyReason, removalTotal]);
+        } else {
+          for (const [r, cnt] of counts.entries()) {
+            reasonEntries.push([r, cnt]);
+          }
+        }
+      }
+      for (const [reason, cnt] of reasonEntries) {
+        const badge = document.createElement("span");
+        badge.className = "clean-preview-badge is-invalid";
+        badge.dataset.reason = reason;
+        badge.textContent = `${cleanReasonLabel(reason)}: ${cnt}`;
+        badgesEl.appendChild(badge);
+      }
+      if (dupTotal > 0) {
+        const dupBadge = document.createElement("span");
+        dupBadge.className = "clean-preview-badge is-dup";
+        dupBadge.dataset.reason = "duplicate_salt";
+        dupBadge.textContent = `${cleanReasonLabel("duplicate_salt")}: ${dupTotal}`;
+        badgesEl.appendChild(dupBadge);
+      }
+    }
+
+    // Render ineligible / invalid rows table via textContent
+    const removalSection = $("clean-preview-removal-section");
+    const removalHeading = $("clean-preview-removal-heading");
+    const removalTbody = $("clean-preview-removal-tbody");
+    const removalTrunc = $("clean-preview-removal-truncated");
+    if (removalSection && removalTbody) {
+      removalTbody.textContent = "";
+      if (removalTotal > 0) {
+        if (removalHeading) {
+          removalHeading.textContent = t("clean.preview_removal_heading", { count: removalTotal });
+        }
+        const frag = document.createDocumentFragment();
+        for (const item of removalItems) {
+          const tr = document.createElement("tr");
+
+          const tdRow = document.createElement("td");
+          tdRow.className = "clean-preview-cell-row";
+          tdRow.textContent = String((Number(item.index) || 0) + 1);
+
+          const tdName = document.createElement("td");
+          tdName.className = "clean-preview-cell-name";
+          tdName.textContent = String(item.name || "");
+
+          const tdSmi = document.createElement("td");
+          tdSmi.className = "clean-preview-cell-smiles";
+          tdSmi.textContent = String(item.smiles || "");
+
+          const tdReason = document.createElement("td");
+          tdReason.className = "clean-preview-cell-reason";
+          tdReason.textContent = cleanReasonLabel(item.reason);
+
+          tr.appendChild(tdRow);
+          tr.appendChild(tdName);
+          tr.appendChild(tdSmi);
+          tr.appendChild(tdReason);
+          frag.appendChild(tr);
+        }
+        removalTbody.appendChild(frag);
+        removalSection.classList.remove("hidden");
+        if (removalTrunc) {
+          if (removalTotal > removalItems.length) {
+            removalTrunc.textContent = t("clean.preview_truncated", {
+              shown: removalItems.length,
+              total: removalTotal,
+            });
+            removalTrunc.classList.remove("hidden");
+          } else {
+            removalTrunc.textContent = "";
+            removalTrunc.classList.add("hidden");
+          }
+        }
+      } else {
+        removalSection.classList.add("hidden");
+        if (removalTrunc) {
+          removalTrunc.textContent = "";
+          removalTrunc.classList.add("hidden");
+        }
+      }
+    }
+
+    // Render duplicate salt-parent rows table via textContent
+    const dupSection = $("clean-preview-duplicate-section");
+    const dupHeading = $("clean-preview-duplicate-heading");
+    const dupTbody = $("clean-preview-duplicate-tbody");
+    const dupTrunc = $("clean-preview-duplicate-truncated");
+    if (dupSection && dupTbody) {
+      dupTbody.textContent = "";
+      if (dupTotal > 0) {
+        if (dupHeading) {
+          dupHeading.textContent = t("clean.preview_dup_heading", { count: dupTotal });
+        }
+        const frag = document.createDocumentFragment();
+        for (const item of dupItems) {
+          const tr = document.createElement("tr");
+
+          const tdRow = document.createElement("td");
+          tdRow.className = "clean-preview-cell-row";
+          tdRow.textContent = String((Number(item.index) || 0) + 1);
+
+          const tdName = document.createElement("td");
+          tdName.className = "clean-preview-cell-name";
+          tdName.textContent = String(item.name || "");
+
+          const tdSmi = document.createElement("td");
+          tdSmi.className = "clean-preview-cell-smiles";
+          tdSmi.textContent = String(item.smiles || "");
+
+          const tdParent = document.createElement("td");
+          tdParent.className = "clean-preview-cell-parent";
+          if (item.parent_smiles) {
+            const parentSpan = document.createElement("span");
+            parentSpan.className = "clean-preview-parent-smiles";
+            parentSpan.textContent = String(item.parent_smiles);
+            tdParent.appendChild(parentSpan);
+          }
+          if (item.kept_name) {
+            const keptSpan = document.createElement("span");
+            keptSpan.className = "clean-preview-kept-ref";
+            keptSpan.textContent = t("clean.preview_kept_ref", { kept: String(item.kept_name) });
+            tdParent.appendChild(keptSpan);
+          }
+
+          tr.appendChild(tdRow);
+          tr.appendChild(tdName);
+          tr.appendChild(tdSmi);
+          tr.appendChild(tdParent);
+          frag.appendChild(tr);
+        }
+        dupTbody.appendChild(frag);
+        dupSection.classList.remove("hidden");
+        if (dupTrunc) {
+          if (dupTotal > dupItems.length) {
+            dupTrunc.textContent = t("clean.preview_truncated", {
+              shown: dupItems.length,
+              total: dupTotal,
+            });
+            dupTrunc.classList.remove("hidden");
+          } else {
+            dupTrunc.textContent = "";
+            dupTrunc.classList.add("hidden");
+          }
+        }
+      } else {
+        dupSection.classList.add("hidden");
+        if (dupTrunc) {
+          dupTrunc.textContent = "";
+          dupTrunc.classList.add("hidden");
+        }
+      }
+    }
+
+    const confirmBtn = $("clean-preview-confirm");
+    const cancelBtn = $("clean-preview-cancel");
+    const closeBtn = $("clean-preview-close");
+    if (confirmBtn) {
+      confirmBtn.textContent = t("clean.preview_confirm_count", { count: totalRemoved });
+    }
+
+    const bodyEl = $("clean-preview-body");
+    if (bodyEl) bodyEl.scrollTop = 0;
+
+    return new Promise((resolve) => {
+      let settled = false;
+
+      const finish = (confirmed) => {
+        if (settled) return;
+        settled = true;
+        if (activeCleanPreviewResolver === finish) {
+          activeCleanPreviewResolver = null;
+        }
+        confirmBtn?.removeEventListener("click", onConfirm);
+        cancelBtn?.removeEventListener("click", onCancel);
+        closeBtn?.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onDialogCancel);
+        dialog.removeEventListener("click", onBackdropClick);
+        if (dialog.open) {
+          dialog.close(confirmed ? "confirm" : "cancel");
+        }
+        if (!confirmed) {
+          if (pendingCleanFocusIntents[panel] === payload.focusIntent) {
+            pendingCleanFocusIntents[panel] = null;
+          }
+          if (payload.focusIntent) {
+            ZaoFocus.restoreFocusFromIntent(payload.focusIntent, {
+              preferredEl: payload.triggerEl,
+              container: payload.container,
+              fallbackEl: payload.fallbackEl || payload.triggerEl,
+              force: true,
+            });
+          } else if (payload.triggerEl) {
+            ZaoFocus.focusProgrammatic(payload.triggerEl);
+          }
+        }
+        resolve(Boolean(confirmed));
+      };
+
+      const onConfirm = () => finish(true);
+      const onCancel = () => finish(false);
+      const onDialogCancel = (e) => {
+        e.preventDefault();
+        finish(false);
+      };
+      const onBackdropClick = (e) => {
+        if (e.target === dialog) {
+          finish(false);
+        }
+      };
+
+      activeCleanPreviewResolver = finish;
+      confirmBtn?.addEventListener("click", onConfirm);
+      cancelBtn?.addEventListener("click", onCancel);
+      closeBtn?.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onDialogCancel);
+      dialog.addEventListener("click", onBackdropClick);
+
+      dialog.showModal();
+      if (confirmBtn) {
+        ZaoFocus.focusProgrammatic(confirmBtn);
+      }
+    });
+  }
+
   function activateTab(tabBtnId, options = {}) {
     const btn = $(tabBtnId);
     if (!btn) return;
@@ -3490,8 +3850,7 @@
       const ds = state.trainDataset;
       if (!ds || !ds.smiles || !ds.smiles.length) return;
       const focusIntent = ZaoFocus.captureFocusIntent(btnCleanTrain, $("train-rec-card"));
-      pendingCleanFocusIntents.train = focusIntent;
-      let shouldRerenderRecs = false;
+      let auditOutcome = null;
       await runPendingAction(
         btnCleanTrain,
         async () => {
@@ -3516,95 +3875,121 @@
             }
             if (dedup.length >= ds.smiles.length) {
               state.trainPreflight = res;
-              shouldRerenderRecs = true;
+              renderTrainRecommendations();
               showToast(t("clean.toast_already_clean"), "info");
               return;
             }
+            const ineligibleIndices = Array.isArray(res.ineligible_indices) ? res.ineligible_indices : [];
             const ineligibleCount = Array.isArray(res.ineligible_indices)
-              ? res.ineligible_indices.length
+              ? ineligibleIndices.length
               : Math.max(0, ds.smiles.length - (res.eligible_count ?? dedup.length));
             const dupCount = Math.max(0, ds.smiles.length - dedup.length - ineligibleCount);
-            const summaryVars = {
-              invalid: ineligibleCount,
-              dup: dupCount,
-              remain: dedup.length,
-            };
-            state.cleanSnapshots.train = {
-              dataset: {
-                smiles: ds.smiles.slice(),
-                y: ds.y.slice(),
-                names: ds.names.slice(),
-              },
-              datasetInfo: state.lastTrainDatasetInfo ? { ...state.lastTrainDatasetInfo } : null,
-              targetProfile: state.trainTargetProfile,
-              preflight: state.trainPreflight,
-              summaryKey: "clean.train_done",
-              summaryVars,
-            };
-            state.trainDataset = {
-              smiles: dedup.map((i) => ds.smiles[i]),
-              y: dedup.map((i) => ds.y[i]),
-              names: dedup.map((i) => ds.names[i]),
-            };
-            if (state.lastTrainDatasetInfo) {
-              state.lastTrainDatasetInfo = {
-                ...state.lastTrainDatasetInfo,
-                count: state.trainDataset.smiles.length,
-              };
-            }
-            const cleanCount = dedup.length;
-            trainPreflightRunner.abort();
-            state.trainPreflightLoading = false;
-            state.trainPreflightError = null;
-            state.trainPreflight = {
-              total_rows: cleanCount,
-              evaluated_rows: cleanCount,
-              sampled: false,
-              valid_rdkit: cleanCount,
-              eligible_count: cleanCount,
-              pass_rate: 100,
-              failure_breakdown: {},
-              unique_parents: cleanCount,
-              salt_collision_groups: 0,
-              salt_collision_rows: 0,
-              salt_collision_examples: [],
-              target_conflicts: 0,
-              generic_scaffolds: res.generic_scaffolds ?? 0,
-              murcko_scaffolds: res.murcko_scaffolds ?? 0,
-              max_scaffold_count: res.max_scaffold_count ?? 0,
-              max_scaffold_pct: res.max_scaffold_pct ?? 0,
-              dominant_scaffold_warning: Boolean(res.dominant_scaffold_warning),
-              recommended_cv: res.recommended_cv ?? 0,
-              cv_feasible: Boolean(res.cv_feasible),
-              elapsed_ms: res.elapsed_ms ?? 0,
-            };
-            if (!state.trainTargetProfile && res.target_profile) {
-              state.trainTargetProfile = res.target_profile;
-            }
-            shouldRerenderRecs = true;
-            renderTrainDatasetStatus();
-            renderCleanUndoBar("train");
-            saveWorkbenchState();
-            saveTrainDatasetSnapshot();
-            const doneMsg = t("clean.train_done", summaryVars);
-            showToast(doneMsg, "success", {
-              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
-            });
+            auditOutcome = { res, dedup, ineligibleIndices, ineligibleCount, dupCount };
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
-      if (shouldRerenderRecs) {
-        renderTrainRecommendations();
+      if (!auditOutcome) {
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: btnCleanTrain,
+          container: $("train-rec-card"),
+          fallbackEl: $("train-rec-card") || $("panel-train"),
+        });
+        return;
       }
+
+      const { res, dedup, ineligibleIndices, ineligibleCount, dupCount } = auditOutcome;
+      const confirmed = await openCleanPreviewModal("train", {
+        res,
+        smiles: ds.smiles,
+        names: ds.names,
+        removedIndices: ineligibleIndices,
+        duplicateCount: dupCount,
+        remainCount: dedup.length,
+        mode: "zao",
+        focusIntent,
+        triggerEl: btnCleanTrain,
+        container: $("train-rec-card"),
+        fallbackEl: $("train-rec-card") || $("panel-train"),
+      });
+      if (!confirmed) return;
+
+      pendingCleanFocusIntents.train = focusIntent;
+      const summaryVars = {
+        invalid: ineligibleCount,
+        dup: dupCount,
+        remain: dedup.length,
+      };
+      state.cleanSnapshots.train = {
+        dataset: {
+          smiles: ds.smiles.slice(),
+          y: ds.y.slice(),
+          names: ds.names.slice(),
+        },
+        datasetInfo: state.lastTrainDatasetInfo ? { ...state.lastTrainDatasetInfo } : null,
+        targetProfile: state.trainTargetProfile,
+        preflight: state.trainPreflight,
+        summaryKey: "clean.train_done",
+        summaryVars,
+      };
+      state.trainDataset = {
+        smiles: dedup.map((i) => ds.smiles[i]),
+        y: dedup.map((i) => ds.y[i]),
+        names: dedup.map((i) => ds.names[i]),
+      };
+      if (state.lastTrainDatasetInfo) {
+        state.lastTrainDatasetInfo = {
+          ...state.lastTrainDatasetInfo,
+          count: state.trainDataset.smiles.length,
+        };
+      }
+      const cleanCount = dedup.length;
+      trainPreflightRunner.abort();
+      state.trainPreflightLoading = false;
+      state.trainPreflightError = null;
+      state.trainPreflight = {
+        total_rows: cleanCount,
+        evaluated_rows: cleanCount,
+        sampled: false,
+        valid_rdkit: cleanCount,
+        eligible_count: cleanCount,
+        pass_rate: 100,
+        failure_breakdown: {},
+        unique_parents: cleanCount,
+        salt_collision_groups: 0,
+        salt_collision_rows: 0,
+        salt_collision_examples: [],
+        target_conflicts: 0,
+        generic_scaffolds: res.generic_scaffolds ?? 0,
+        murcko_scaffolds: res.murcko_scaffolds ?? 0,
+        max_scaffold_count: res.max_scaffold_count ?? 0,
+        max_scaffold_pct: res.max_scaffold_pct ?? 0,
+        dominant_scaffold_warning: Boolean(res.dominant_scaffold_warning),
+        recommended_cv: res.recommended_cv ?? 0,
+        cv_feasible: Boolean(res.cv_feasible),
+        elapsed_ms: res.elapsed_ms ?? 0,
+      };
+      if (!state.trainTargetProfile && res.target_profile) {
+        state.trainTargetProfile = res.target_profile;
+      }
+      renderTrainDatasetStatus();
+      renderCleanUndoBar("train");
+      saveWorkbenchState();
+      saveTrainDatasetSnapshot();
+      const doneMsg = t("clean.train_done", summaryVars);
+      showToast(doneMsg, "success", {
+        announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+      });
+      renderTrainRecommendations();
       if (pendingCleanFocusIntents.train === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.train = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("train"),
           container: $("train-rec-card"),
           fallbackEl: $("train-rec-card") || $("panel-train"),
+          force: true,
         });
       }
     });
@@ -3941,7 +4326,7 @@
       const { smiles, names } = parseSmilesLines(rawText);
       if (!smiles.length) return;
       const focusIntent = ZaoFocus.captureFocusIntent(btnExcludePredEl, $("predict-rec-card"));
-      pendingCleanFocusIntents.predict = focusIntent;
+      let auditOutcome = null;
       await runPendingAction(
         btnExcludePredEl,
         async () => {
@@ -3969,37 +4354,68 @@
               showToast(t("clean.toast_none_eligible"), "info");
               return;
             }
-            const prevPreflight = state.predictPreflight;
-            if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) return;
-            const summaryVars = {
-              removed: ineligible.length,
-              remain: smiles.length - ineligible.length,
-            };
-            state.cleanSnapshots.predict.summaryKey = "rec.predict_excluded_toast";
-            state.cleanSnapshots.predict.summaryVars = summaryVars;
-            state.cleanSnapshots.predict.preflight = prevPreflight;
-            renderPredictHoldoutBadge();
-            savePredictHoldoutSnapshot();
-            updatePredictLibraryMatch();
-            renderCleanUndoBar("predict");
-            saveWorkbenchState();
-            schedulePredictPreflight(0);
-            const doneMsg = t("rec.predict_excluded_toast", summaryVars);
-            showToast(doneMsg, "success", {
-              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
-            });
+            auditOutcome = { res, ineligible };
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
+      if (!auditOutcome) {
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: btnExcludePredEl,
+          container: $("predict-rec-card"),
+          fallbackEl: $("predict-rec-card") || $("pred-smiles-input"),
+        });
+        return;
+      }
+
+      const { res, ineligible } = auditOutcome;
+      const confirmed = await openCleanPreviewModal("predict", {
+        res,
+        smiles,
+        names,
+        removedIndices: ineligible,
+        duplicateCount: 0,
+        remainCount: smiles.length - ineligible.length,
+        mode: "zao",
+        focusIntent,
+        triggerEl: btnExcludePredEl,
+        container: $("predict-rec-card"),
+        fallbackEl: $("predict-rec-card") || $("pred-smiles-input"),
+      });
+      if (!confirmed) return;
+
+      pendingCleanFocusIntents.predict = focusIntent;
+      const prevPreflight = state.predictPreflight;
+      if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) {
+        pendingCleanFocusIntents.predict = null;
+        return;
+      }
+      const summaryVars = {
+        removed: ineligible.length,
+        remain: smiles.length - ineligible.length,
+      };
+      state.cleanSnapshots.predict.summaryKey = "rec.predict_excluded_toast";
+      state.cleanSnapshots.predict.summaryVars = summaryVars;
+      state.cleanSnapshots.predict.preflight = prevPreflight;
+      renderPredictHoldoutBadge();
+      savePredictHoldoutSnapshot();
+      updatePredictLibraryMatch();
+      renderCleanUndoBar("predict");
+      saveWorkbenchState();
+      schedulePredictPreflight(0);
+      const doneMsg = t("rec.predict_excluded_toast", summaryVars);
+      showToast(doneMsg, "success", {
+        announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+      });
       if (pendingCleanFocusIntents.predict === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.predict = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("predict"),
           container: $("predict-rec-card"),
           fallbackEl: $("predict-rec-card") || $("pred-smiles-input"),
+          force: true,
         });
       }
     });
@@ -5502,7 +5918,7 @@
       clearFieldError($("encode-smiles-input"));
       const encodeCard = btnCleanEncode.closest(".card") || $("panel-encode");
       const focusIntent = ZaoFocus.captureFocusIntent(btnCleanEncode, encodeCard);
-      pendingCleanFocusIntents.encode = focusIntent;
+      let auditOutcome = null;
       await runPendingAction(
         btnCleanEncode,
         async () => {
@@ -5531,35 +5947,63 @@
               showToast(t("clean.toast_none_eligible"), "info");
               return;
             }
-            const summaryVars = {
-              removed: ineligible.length,
-              remain: smiles.length - ineligible.length,
-            };
-            state.cleanSnapshots.encode = {
-              text: rawText,
-              summaryKey: "clean.encode_done",
-              summaryVars,
-            };
-            $("encode-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
-            renderCleanUndoBar("encode");
-            saveWorkbenchState();
-            runInspect();
-            const doneMsg = t("clean.encode_done", summaryVars);
-            showToast(doneMsg, "success", {
-              announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
-            });
+            auditOutcome = { res, ineligible };
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
+      if (!auditOutcome) {
+        ZaoFocus.restoreFocusFromIntent(focusIntent, {
+          preferredEl: btnCleanEncode,
+          container: encodeCard,
+          fallbackEl: encodeCard || $("encode-smiles-input"),
+        });
+        return;
+      }
+
+      const { res, ineligible } = auditOutcome;
+      const confirmed = await openCleanPreviewModal("encode", {
+        res,
+        smiles,
+        names,
+        removedIndices: ineligible,
+        duplicateCount: 0,
+        remainCount: smiles.length - ineligible.length,
+        mode: "zao",
+        focusIntent,
+        triggerEl: btnCleanEncode,
+        container: encodeCard,
+        fallbackEl: encodeCard || $("encode-smiles-input"),
+      });
+      if (!confirmed) return;
+
+      pendingCleanFocusIntents.encode = focusIntent;
+      const summaryVars = {
+        removed: ineligible.length,
+        remain: smiles.length - ineligible.length,
+      };
+      state.cleanSnapshots.encode = {
+        text: rawText,
+        summaryKey: "clean.encode_done",
+        summaryVars,
+      };
+      $("encode-smiles-input").value = filterSmilesTextareaByRemovedIndices(rawText, ineligible);
+      renderCleanUndoBar("encode");
+      saveWorkbenchState();
+      runInspect();
+      const doneMsg = t("clean.encode_done", summaryVars);
+      showToast(doneMsg, "success", {
+        announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+      });
       if (pendingCleanFocusIntents.encode === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.encode = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("encode"),
           container: encodeCard,
           fallbackEl: encodeCard || $("encode-smiles-input"),
+          force: true,
         });
       }
     });
@@ -9541,8 +9985,8 @@
     if (fromActionToast) {
       focusIntent.hadFocus = true;
     }
-    pendingCleanFocusIntents.scaffold = focusIntent;
-    const doClean = async () => {
+    let auditOutcome = null;
+    const doAudit = async () => {
       try {
         const res = await apiJson("/api/preflight", {
           method: "POST",
@@ -9550,50 +9994,86 @@
           body: JSON.stringify({
             smiles,
             names,
+            mode: "rdkit_only",
             include_indices: true,
             include_groups: false,
             scaffolds: [],
             full_audit: true,
           }),
         });
-        const ineligible = Array.isArray(res.ineligible_indices) ? res.ineligible_indices : [];
-        if (ineligible.length === 0) {
+        const rdkitInvalid = Array.isArray(res.rdkit_invalid_indices)
+          ? res.rdkit_invalid_indices
+          : Array.isArray(res.ineligible_indices)
+            ? res.ineligible_indices
+            : [];
+        if (rdkitInvalid.length === 0) {
           showToast(t("clean.toast_already_clean"), "info");
           return;
         }
-        if (ineligible.length >= smiles.length) {
+        if (rdkitInvalid.length >= smiles.length) {
           showToast(t("clean.toast_none_eligible"), "info");
           return;
         }
-        if (!cleanLabeledRows("scaffold", $("scaffold-smiles-input"), scaffoldImporter, rawText, ineligible)) return;
-        const summaryVars = {
-          removed: ineligible.length,
-          remain: smiles.length - ineligible.length,
-        };
-        state.cleanSnapshots.scaffold.summaryKey = "clean.scaffold_done";
-        state.cleanSnapshots.scaffold.summaryVars = summaryVars;
-        renderCleanUndoBar("scaffold");
-        saveWorkbenchState();
-        scheduleScaffoldPreflight(0);
-        const doneMsg = t("clean.scaffold_done", summaryVars);
-        showToast(doneMsg, "success", {
-          announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
-        });
+        auditOutcome = { res, rdkitInvalid };
       } catch (err) {
         showToast(err.message, "error");
       }
     };
     if (btnCleanScaffold) {
-      await runPendingAction(btnCleanScaffold, doClean, { busyKey: "pending.cleaning" });
+      await runPendingAction(btnCleanScaffold, doAudit, { busyKey: "pending.cleaning" });
     } else {
-      await doClean();
+      await doAudit();
     }
+    if (!auditOutcome) {
+      ZaoFocus.restoreFocusFromIntent(focusIntent, {
+        preferredEl: btnCleanScaffold,
+        container: toolbar,
+        fallbackEl: btnCleanScaffold || $("scaffold-smiles-input"),
+      });
+      return;
+    }
+
+    const { res, rdkitInvalid } = auditOutcome;
+    const confirmed = await openCleanPreviewModal("scaffold", {
+      res,
+      smiles,
+      names,
+      removedIndices: rdkitInvalid,
+      duplicateCount: 0,
+      remainCount: smiles.length - rdkitInvalid.length,
+      mode: "rdkit_only",
+      focusIntent,
+      triggerEl: btnCleanScaffold,
+      container: toolbar,
+      fallbackEl: btnCleanScaffold || $("scaffold-smiles-input"),
+    });
+    if (!confirmed) return;
+
+    pendingCleanFocusIntents.scaffold = focusIntent;
+    if (!cleanLabeledRows("scaffold", $("scaffold-smiles-input"), scaffoldImporter, rawText, rdkitInvalid)) {
+      pendingCleanFocusIntents.scaffold = null;
+      return;
+    }
+    const summaryVars = {
+      removed: rdkitInvalid.length,
+      remain: smiles.length - rdkitInvalid.length,
+    };
+    state.cleanSnapshots.scaffold.summaryKey = "clean.scaffold_done";
+    state.cleanSnapshots.scaffold.summaryVars = summaryVars;
+    renderCleanUndoBar("scaffold");
+    saveWorkbenchState();
+    scheduleScaffoldPreflight(0);
+    const doneMsg = t("clean.scaffold_done", summaryVars);
+    showToast(doneMsg, "success", {
+      announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
+    });
     if (pendingCleanFocusIntents.scaffold === focusIntent && !focusIntent.consumed) {
       pendingCleanFocusIntents.scaffold = null;
       ZaoFocus.restoreFocusFromIntent(focusIntent, {
         preferredEl: getCleanUndoButton("scaffold"),
         container: toolbar,
         fallbackEl: btnCleanScaffold || $("scaffold-smiles-input"),
+        force: true,
       });
     }
   }

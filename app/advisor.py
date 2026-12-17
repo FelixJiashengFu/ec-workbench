@@ -524,6 +524,17 @@ def recommend_cluster_params(n_molecules: int) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+CLEAN_PREVIEW_LIMIT = 200
+RDKIT_INVALID_REASONS = frozenset({"empty_smiles", "invalid_smiles"})
+
+
+@lru_cache(maxsize=1)
+def _get_rdkit_chem():
+    from rdkit import Chem
+
+    return Chem
+
+
 @lru_cache(maxsize=1)
 def _get_eligibility_deps():
     from rdkit import Chem
@@ -531,6 +542,18 @@ def _get_eligibility_deps():
     from zao.preprocess.standardize import standardize_smiles
 
     return Chem, AllChem, Descriptors, standardize_smiles
+
+
+def inspect_smiles_rdkit_only(smi: str) -> tuple[bool, str, str | None]:
+    """Return ``(valid, reason_code, canonical_smiles)`` using only RDKit SMILES parsing."""
+    if not smi:
+        return False, "empty_smiles", None
+
+    Chem = _get_rdkit_chem()
+    raw_mol = Chem.MolFromSmiles(smi)
+    if raw_mol is None:
+        return False, "invalid_smiles", None
+    return True, "ok", Chem.MolToSmiles(raw_mol, canonical=True)
 
 
 def inspect_smiles_eligibility(smi: str) -> tuple[bool, str, str | None]:
@@ -585,6 +608,7 @@ def audit_dataset(
     names: Sequence[str | None] | None = None,
     targets: Sequence[Any] | None = None,
     *,
+    mode: str = "zao",
     max_rows: int | None = None,
     max_seconds: float | None = None,
     include_groups: bool = False,
@@ -603,16 +627,22 @@ def audit_dataset(
         Optional display names aligned with ``smiles``.
     targets:
         Optional target values aligned with ``smiles`` for duplicate label conflict detection.
+    mode:
+        Inspection mode: ``"zao"`` (default, full ZAO encoder eligibility) or
+        ``"rdkit_only"`` (checks only RDKit parse validity and skips ZAO MW, atom-count,
+        MMFF94, and standardization checks).
     max_rows:
         Optional cap on evaluated rows (for responsive API feedback on huge CSVs).
         Pass ``None`` to audit every row (used by ``examples/preflight_check.py``).
     max_seconds:
         Optional wall-clock budget in seconds for the per-row inspection loop.
     include_groups:
-        When ``True``, return ``dedup_indices``, ``ineligible_indices``, ``dedup_parents``,
-        ``gen_groups``, and ``mur_groups`` for CLI clean export.
+        When ``True``, return ``dedup_indices``, ``ineligible_indices``,
+        ``rdkit_invalid_indices``, ``dedup_parents``, ``gen_groups``, and ``mur_groups``
+        for CLI clean export.
     include_indices:
-        When ``True``, return ``dedup_indices`` and ``ineligible_indices`` without
+        When ``True``, return ``dedup_indices``, ``ineligible_indices``,
+        ``rdkit_invalid_indices``, ``removal_preview``, and ``duplicate_preview`` without
         serializing SMILES group arrays (unless ``include_groups`` is also ``True``).
     scaffolds:
         Scaffold types to compute (subset of ``("generic", "murcko")``). Pass ``()``
@@ -624,16 +654,25 @@ def audit_dataset(
     total = len(smiles)
     if total == 0:
         raise ValueError("No records provided for preflight audit.")
+    if mode not in ("zao", "rdkit_only"):
+        raise ValueError(f"Unsupported preflight mode: {mode!r}")
 
-    row_inspector = inspect_fn or inspect_smiles_eligibility
+    if inspect_fn is not None:
+        row_inspector = inspect_fn
+    elif mode == "rdkit_only":
+        row_inspector = inspect_smiles_rdkit_only
+    else:
+        row_inspector = inspect_smiles_eligibility
     scaf_runner = scaffold_fn or _default_scaffold_groups
 
     indices = _select_sample_indices(total, max_rows)
     sampled = len(indices) < total
 
     reasons: Counter[str] = Counter()
-    eligible_entries: list[tuple[int, str]] = []
+    eligible_entries: list[tuple[int, str, str, str]] = []
     ineligible_indices: list[int] = []
+    rdkit_invalid_indices: list[int] = []
+    removal_preview: list[dict[str, Any]] = []
     parent_groups: dict[str, list[tuple[int, str, str | None]]] = defaultdict(list)
 
     evaluated = 0
@@ -648,13 +687,28 @@ def audit_dataset(
         tgt = str(raw_tgt).strip() if raw_tgt is not None else None
 
         ok, reason, std = row_inspector(smi)
+        if mode == "rdkit_only" and reason not in RDKIT_INVALID_REASONS:
+            ok = True
+            reason = "ok"
+            std = std or smi
         reasons[reason] += 1
         evaluated += 1
         if ok and std is not None:
             parent_groups[std].append((idx, nm, tgt))
-            eligible_entries.append((idx, std))
+            eligible_entries.append((idx, nm, smi, std))
         else:
             ineligible_indices.append(idx)
+            if reason in RDKIT_INVALID_REASONS:
+                rdkit_invalid_indices.append(idx)
+            if include_indices and len(removal_preview) < CLEAN_PREVIEW_LIMIT:
+                removal_preview.append(
+                    {
+                        "index": idx,
+                        "name": nm,
+                        "smiles": smi,
+                        "reason": reason,
+                    }
+                )
 
     valid_rdkit = evaluated - reasons["empty_smiles"] - reasons["invalid_smiles"]
     n_eligible = reasons["ok"]
@@ -673,12 +727,23 @@ def audit_dataset(
     collisions = {p: items for p, items in parent_groups.items() if len(items) > 1}
     dedup_indices: list[int] = []
     dedup_parents: list[str] = []
-    seen_parents: set[str] = set()
-    for orig_idx, std in eligible_entries:
+    duplicate_preview: list[dict[str, Any]] = []
+    seen_parents: dict[str, str] = {}
+    for orig_idx, nm, smi, std in eligible_entries:
         if std not in seen_parents:
-            seen_parents.add(std)
+            seen_parents[std] = nm
             dedup_indices.append(orig_idx)
             dedup_parents.append(std)
+        elif include_indices and len(duplicate_preview) < CLEAN_PREVIEW_LIMIT:
+            duplicate_preview.append(
+                {
+                    "index": orig_idx,
+                    "name": nm,
+                    "smiles": smi,
+                    "parent_smiles": std,
+                    "kept_name": seen_parents[std],
+                }
+            )
 
     conflict_count = 0
     collision_examples: list[str] = []
@@ -739,6 +804,10 @@ def audit_dataset(
     if include_indices or include_groups:
         result["dedup_indices"] = dedup_indices
         result["ineligible_indices"] = ineligible_indices
+        result["rdkit_invalid_indices"] = rdkit_invalid_indices
+    if include_indices:
+        result["removal_preview"] = removal_preview
+        result["duplicate_preview"] = duplicate_preview
     if include_groups:
         result["dedup_parents"] = dedup_parents
         result["gen_groups"] = gen_groups
