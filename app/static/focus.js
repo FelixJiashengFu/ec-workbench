@@ -168,6 +168,181 @@
     return restoreFocusAfterRemoval(container, intent.triggerIndex, fallbackEl);
   }
 
+  function createRovingListbox(listboxEl, opts = {}) {
+    if (!listboxEl || typeof listboxEl.addEventListener !== "function") return null;
+
+    const optionSelector = opts.optionSelector || '[role="option"]';
+    const selectionFollowsFocus = opts.selectionFollowsFocus !== false;
+    const scrollOptions = opts.scrollOptions || { block: "nearest" };
+    const isOptionEnabled =
+      typeof opts.isOptionEnabled === "function"
+        ? opts.isOptionEnabled
+        : (el) =>
+            Boolean(
+              el &&
+              !el.disabled &&
+              el.getAttribute("aria-disabled") !== "true" &&
+              isElementVisibleForFocus(el)
+            );
+
+    function getAllOptions() {
+      return Array.from(listboxEl.querySelectorAll(optionSelector));
+    }
+
+    function getOptions() {
+      return getAllOptions().filter(isOptionEnabled);
+    }
+
+    function sync(preferredEl = null) {
+      const all = getAllOptions();
+      const enabled = all.filter(isOptionEnabled);
+      let target = null;
+      if (preferredEl && enabled.includes(preferredEl)) {
+        target = preferredEl;
+      } else {
+        target =
+          enabled.find((el) => el.getAttribute("aria-selected") === "true") ||
+          enabled.find((el) => el.getAttribute("tabindex") === "0") ||
+          enabled[0] ||
+          null;
+      }
+      for (const el of all) {
+        el.setAttribute("tabindex", el === target ? "0" : "-1");
+      }
+      return target;
+    }
+
+    function getActiveOption() {
+      const enabled = getOptions();
+      if (!enabled.length) return null;
+      return (
+        enabled.find((el) => el.getAttribute("tabindex") === "0") ||
+        sync()
+      );
+    }
+
+    function computePageStep(currentEl) {
+      if (typeof opts.pageSize === "number" && Number.isFinite(opts.pageSize) && opts.pageSize >= 1) {
+        return Math.floor(opts.pageSize);
+      }
+      const rowHeight = currentEl && currentEl.offsetHeight > 0 ? currentEl.offsetHeight : 0;
+      const listHeight = listboxEl.clientHeight > 0 ? listboxEl.clientHeight : 0;
+      if (rowHeight > 0 && listHeight > 0) {
+        return Math.max(1, Math.min(10, Math.floor(listHeight / rowHeight)));
+      }
+      return 10;
+    }
+
+    function setActive(targetEl, actionOpts = {}) {
+      const enabled = getOptions();
+      if (!targetEl || !enabled.includes(targetEl)) return null;
+      const index = enabled.indexOf(targetEl);
+      sync(targetEl);
+
+      if (actionOpts.select) {
+        for (const el of getAllOptions()) {
+          el.setAttribute("aria-selected", String(el === targetEl));
+        }
+        if (typeof opts.onSelect === "function") {
+          opts.onSelect(targetEl, index);
+        }
+      }
+
+      if (actionOpts.scroll !== false && typeof targetEl.scrollIntoView === "function") {
+        targetEl.scrollIntoView(scrollOptions);
+      }
+
+      if (actionOpts.focus) {
+        focusProgrammatic(targetEl, { preventScroll: true });
+      }
+
+      if (typeof opts.onActiveChange === "function") {
+        opts.onActiveChange(targetEl, index);
+      }
+      return targetEl;
+    }
+
+    function onKeyDown(e) {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const key = e.key;
+      if (
+        key !== "ArrowDown" &&
+        key !== "ArrowUp" &&
+        key !== "Home" &&
+        key !== "End" &&
+        key !== "PageDown" &&
+        key !== "PageUp"
+      ) {
+        return;
+      }
+
+      const enabled = getOptions();
+      if (!enabled.length) return;
+
+      const targetOpt =
+        e.target && typeof e.target.closest === "function"
+          ? e.target.closest(optionSelector)
+          : null;
+      let currentIdx = targetOpt ? enabled.indexOf(targetOpt) : -1;
+      if (currentIdx < 0) {
+        const activeEl = document.activeElement;
+        currentIdx = enabled.indexOf(activeEl);
+      }
+      if (currentIdx < 0) {
+        if (e.target !== listboxEl) return;
+        const activeOpt = getActiveOption();
+        currentIdx = activeOpt ? enabled.indexOf(activeOpt) : 0;
+      }
+
+      e.preventDefault();
+      let nextIdx = currentIdx;
+      if (key === "ArrowDown") {
+        nextIdx = Math.min(enabled.length - 1, currentIdx + 1);
+      } else if (key === "ArrowUp") {
+        nextIdx = Math.max(0, currentIdx - 1);
+      } else if (key === "Home") {
+        nextIdx = 0;
+      } else if (key === "End") {
+        nextIdx = enabled.length - 1;
+      } else if (key === "PageDown") {
+        nextIdx = Math.min(enabled.length - 1, currentIdx + computePageStep(enabled[currentIdx]));
+      } else if (key === "PageUp") {
+        nextIdx = Math.max(0, currentIdx - computePageStep(enabled[currentIdx]));
+      }
+
+      setActive(enabled[nextIdx], {
+        focus: true,
+        select: selectionFollowsFocus,
+        scroll: true,
+      });
+    }
+
+    function onFocusIn(e) {
+      const targetOpt =
+        e.target && typeof e.target.closest === "function"
+          ? e.target.closest(optionSelector)
+          : null;
+      if (targetOpt && isOptionEnabled(targetOpt)) {
+        sync(targetOpt);
+      }
+    }
+
+    listboxEl.addEventListener("keydown", onKeyDown);
+    listboxEl.addEventListener("focusin", onFocusIn);
+    sync();
+
+    return {
+      getOptions,
+      getActiveOption,
+      sync,
+      setActive,
+      destroy() {
+        listboxEl.removeEventListener("keydown", onKeyDown);
+        listboxEl.removeEventListener("focusin", onFocusIn);
+      },
+    };
+  }
+
   const ZaoFocus = {
     FOCUSABLE_SELECTOR,
     isElementVisibleForFocus,
@@ -178,6 +353,7 @@
     setControlDisabled,
     captureFocusIntent,
     restoreFocusFromIntent,
+    createRovingListbox,
   };
 
   window.ZaoFocus = ZaoFocus;
