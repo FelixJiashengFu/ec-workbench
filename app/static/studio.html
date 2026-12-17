@@ -73,11 +73,17 @@
           <span data-en="Click or arrows + Enter to inspect · drag or Space / Shift+arrows to select · Shift+drag to add · Alt+drag to remove">点选或方向键 + 回车查看 · 拖动或空格 / Shift + 方向键选择 · Shift 拖动加选 · Alt 拖动减选</span>
         </div>
         <form id="search">
-          <input class="field" id="find" aria-label="名称 / SMILES / InChIKey" data-aria-en="Name / SMILES / InChIKey" placeholder="名称 / SMILES / InChIKey" data-ph="Name / SMILES / InChIKey">
+          <input class="field" id="find" aria-label="名称 / SMILES / InChIKey / 骨架" data-aria-en="Name / SMILES / InChIKey / Scaffold" placeholder="名称 / SMILES / InChIKey / 骨架" data-ph="Name / SMILES / InChIKey / Scaffold">
           <input class="field" id="smarts" aria-label="SMARTS" placeholder="SMARTS，例如 c1ccccc1" data-ph="SMARTS, e.g. c1ccccc1" maxlength="256" spellcheck="false">
           <button type="submit" data-en="Match">匹配子结构</button>
         </form>
         <div class="filters">
+          <div class="presets" role="group" aria-label="筛选预设" data-aria-en="Screening presets">
+            <span class="presets-label" data-en="Presets:">预设：</span>
+            <button type="button" id="preset-druglike" class="filter-chip" aria-pressed="false" data-en="Drug-like">类药筛选</button>
+            <button type="button" id="preset-wavelens" class="filter-chip" aria-pressed="false" data-en="WaveLens-ready">可送 WaveLens</button>
+            <button type="button" id="preset-has-qm" class="filter-chip qcol" aria-pressed="false" data-en="Has QM">含 QM 结果</button>
+          </div>
           <label><input type="checkbox" id="unique"><span data-en="Unique">去重</span></label>
           <label><input type="checkbox" id="passes"><span data-en="0 Ro5 violations">五规则全通过</span></label>
           <label><input type="checkbox" id="clean"><span data-en="No PAINS flags">无 PAINS 提醒</span></label>
@@ -99,6 +105,9 @@
               <th><button data-sort="logp">cLogP</button></th>
               <th><button data-sort="tpsa">TPSA</button></th>
               <th><button data-sort="qed">QED</button></th>
+              <th class="qcol"><button data-sort="qm_gap">Δε (eV)</button></th>
+              <th class="qcol"><button data-sort="qm_homo">HOMO (eV)</button></th>
+              <th class="qcol"><button data-sort="qm_lumo">LUMO (eV)</button></th>
               <th data-en="Notes">提示</th>
             </tr></thead>
             <tbody id="rows"></tbody>
@@ -130,6 +139,7 @@
       <button id="pick" data-en="Pick diverse">多样性挑选</button>
       <button id="none" data-en="Deselect">取消勾选</button>
       <button id="quantum-batch" data-en="Batch single points">批量量化计算</button>
+      <span id="quantum-hint" class="quantum-hint" role="status" hidden></span>
       <div class="tools right">
         <select id="format" aria-label="导出格式" data-aria-en="Export format"><option>CSV</option><option>SDF</option><option>SMI</option><option>JSON</option></select>
         <button id="download" data-en="Export">导出</button>
