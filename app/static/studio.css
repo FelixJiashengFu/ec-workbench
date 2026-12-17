@@ -123,6 +123,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 #source .library-mol-row:last-child { border-bottom:0; }
 #source .library-mol-row:enabled:hover { background:var(--glass-inset); color:var(--text-primary); border-color:var(--border-default); }
 #source .library-mol-row.active { background:var(--accent-soft); color:var(--accent); }
+#source .library-mol-row:focus-visible { outline-offset:-2px; }
 #source .library-mol-row:disabled { opacity:.55; cursor:not-allowed; }
 .library-mol-idx { font-family:var(--font-mono); color:var(--text-secondary); flex:none; min-width:3.2em; }
 .library-mol-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

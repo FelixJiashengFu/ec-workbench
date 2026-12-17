@@ -98,6 +98,8 @@ class StudioBrowserTests(unittest.TestCase):
         self.draw_hook = None
         self.lookup_hook = None
         self.neighbors_override = None
+        self.libraries_override = None
+        self.library_mol_hook = None
         self.page = self.browser.new_page(viewport={"width": 1400, "height": 1000})
         self.addCleanup(self.page.close)
         self.page.set_default_timeout(6000)
@@ -172,16 +174,21 @@ class StudioBrowserTests(unittest.TestCase):
                 return self.lookup_hook(route, payload)
             return route.fulfill(json={"molecules": self.lookup_hits})
         if path == "/api/libraries":
+            if self.libraries_override is not None:
+                return route.fulfill(json={"libraries": self.libraries_override})
             return route.fulfill(json={"libraries": [
                 {"stem": "demo_lib", "n_molecules": 60, "usable": True},
                 {"stem": "bad_lib", "n_molecules": 5, "usable": False},
             ]})
-        if path == "/api/libraries/demo_lib/molecules":
+        if path.startswith("/api/libraries/") and path.endswith("/molecules"):
+            stem = path.removeprefix("/api/libraries/").removesuffix("/molecules")
             qs = parse_qs(url.query)
             q = qs.get("q", [""])[0].strip().lower()
             offset = int(qs.get("offset", ["0"])[0])
             limit = int(qs.get("limit", ["50"])[0])
-            self.library_mol_calls.append({"q": q, "offset": offset, "limit": limit})
+            self.library_mol_calls.append({"stem": stem, "q": q, "offset": offset, "limit": limit})
+            if self.library_mol_hook is not None:
+                return self.library_mol_hook(route, stem, q, offset, limit)
             all_rows = []
             for i in range(60):
                 name = {1: "BrokenMol", 2: "Aspirin", 54: "Caffeine"}.get(i, f"LibMol_{i + 1}")
@@ -189,7 +196,7 @@ class StudioBrowserTests(unittest.TestCase):
             filtered = [r for r in all_rows if not q or q in r["name"].lower() or q in f"#{r['index'] + 1}"]
             page_rows = filtered[offset:offset + limit]
             return route.fulfill(json={
-                "library": "demo_lib",
+                "library": stem,
                 "molecules": page_rows,
                 "total": len(all_rows),
                 "filtered_total": len(filtered),
@@ -1347,5 +1354,194 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#lookup-form button")).to_be_enabled()
         expect(self.studio.locator("#draw")).to_be_enabled()
         self.studio.locator("#dismiss").click()
-        # Accept discard confirmation? Wait: undo stack / dirty is true from Acetone import; test ends cleanly.
+
+    def test_source_library_roving_tabindex_keyboard_navigation_and_pager_focus(self):
+        self.libraries_override = [
+            {"stem": "demo_lib", "n_molecules": 120, "usable": True},
+            {"stem": "second_lib", "n_molecules": 12, "usable": True},
+        ]
+        held_requests = []
+        hold_next_fetch = False
+
+        def build_page(stem, q, offset, limit):
+            total = 120 if stem == "demo_lib" else 12
+            all_rows = []
+            for i in range(total):
+                if stem == "demo_lib":
+                    name = {1: "BrokenMol", 2: "Aspirin", 54: "Caffeine", 105: "Naproxen"}.get(i, f"LibMol_{i + 1}")
+                    ok = i != 1
+                else:
+                    name = f"SecondMol_{i + 1}"
+                    ok = True
+                all_rows.append({"index": i, "name": name, "ok": ok})
+            filtered = [r for r in all_rows if not q or q in r["name"].lower() or q in f"#{r['index'] + 1}"]
+            page_rows = filtered[offset:offset + limit]
+            return {
+                "library": stem,
+                "molecules": page_rows,
+                "total": len(all_rows),
+                "filtered_total": len(filtered),
+                "offset": offset,
+                "limit": limit,
+                "has_more": offset + len(page_rows) < len(filtered),
+            }
+
+        def mol_hook(route, stem, q, offset, limit):
+            payload = build_page(stem, q, offset, limit)
+            if hold_next_fetch:
+                held_requests.append((route, payload))
+                return
+            return route.fulfill(json=payload)
+
+        self.library_mol_hook = mol_hook
+        self.studio.locator("#library").click()
+        listbox = self.studio.locator("#library-molecules")
+        rows = listbox.locator('.library-mol-row[role="option"]')
+        expect(rows).to_have_count(50)
+
+        # Roving tabindex: exactly one option has tabindex="0", all other 49 have tabindex="-1".
+        expect(listbox.locator('[role="option"][tabindex="0"]')).to_have_count(1)
+        expect(listbox.locator('[role="option"][tabindex="-1"]')).to_have_count(49)
+        expect(listbox.locator('[role="option"][data-index="0"]')).to_have_attribute("tabindex", "0")
+        expect(listbox.locator('[role="option"][data-index="0"]')).to_have_attribute("aria-selected", "true")
+
+        # Single Tab into listbox lands on selected option; next Tab goes directly to #library-next.
+        self.studio.locator("#library-filter").focus()
+        self.page.keyboard.press("Tab")
+        expect(listbox.locator('[data-index="0"]')).to_be_focused()
+        self.page.keyboard.press("Tab")
+        expect(self.studio.locator("#library-next")).to_be_focused()
+        self.page.keyboard.press("Shift+Tab")
+        expect(listbox.locator('[data-index="0"]')).to_be_focused()
+
+        # ArrowDown skips disabled invalid row (index 1, BrokenMol) and selects index 2 (Aspirin).
+        self.page.keyboard.press("ArrowDown")
+        expect(listbox.locator('[data-index="2"]')).to_be_focused()
+        expect(listbox.locator('[data-index="2"]')).to_have_attribute("tabindex", "0")
+        expect(listbox.locator('[data-index="2"]')).to_have_attribute("aria-selected", "true")
+        expect(listbox.locator('[data-index="0"]')).to_have_attribute("tabindex", "-1")
+        expect(listbox.locator('[data-index="0"]')).to_have_attribute("aria-selected", "false")
+
+        # ArrowUp skips disabled BrokenMol and returns to index 0.
+        self.page.keyboard.press("ArrowUp")
+        expect(listbox.locator('[data-index="0"]')).to_be_focused()
+
+        # PageDown / PageUp move by multiple enabled rows.
+        self.page.keyboard.press("PageDown")
+        paged_idx = listbox.evaluate("el => Number(document.activeElement?.dataset?.index)")
+        self.assertGreater(paged_idx, 2)
+        self.page.keyboard.press("PageUp")
+        expect(listbox.locator('[data-index="0"]')).to_be_focused()
+
+        # End jumps to last enabled row (index 49) and scrolls it into view; Home returns to index 0.
+        self.page.keyboard.press("End")
+        expect(listbox.locator('[data-index="49"]')).to_be_focused()
+        expect(listbox.locator('[data-index="49"]')).to_have_attribute("aria-selected", "true")
+        self.assertGreater(listbox.evaluate("el => el.scrollTop"), 0)
+        self.page.keyboard.press("Home")
+        expect(listbox.locator('[data-index="0"]')).to_be_focused()
+
+        # Paginate to page 2 (middle page) with Enter while holding the fetch:
+        # aria-busy="true" during load, activeElement never drops to BODY, and focus restores to #library-next.
+        self.page.keyboard.press("Tab")
+        expect(self.studio.locator("#library-next")).to_be_focused()
+        hold_next_fetch = True
+        self.page.keyboard.press("Enter")
+        expect(listbox).to_have_attribute("aria-busy", "true")
+        expect(self.studio.locator("#library-next")).to_be_disabled()
+        active_during_load = self.studio.locator(":root").evaluate(
+            "() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id || '' })"
+        )
+        self.assertNotEqual(active_during_load["tag"], "BODY")
+        self.assertEqual(len(held_requests), 1)
+
+        hold_next_fetch = False
+        route, payload = held_requests.pop()
+        route.fulfill(json=payload)
+        expect(rows).to_have_count(50)
+        expect(listbox).not_to_have_attribute("aria-busy", "true")
+        expect(self.studio.locator("#library-next")).to_be_enabled()
+        expect(self.studio.locator("#library-prev")).to_be_enabled()
+        expect(self.studio.locator("#library-next")).to_be_focused()
+
+        # Paginate to page 3 (last page) with Space: #library-next disables, focus lands on #library-prev.
+        self.page.keyboard.press("Space")
+        expect(rows).to_have_count(20)
+        expect(self.studio.locator("#library-next")).to_be_disabled()
+        expect(self.studio.locator("#library-prev")).to_be_enabled()
+        expect(self.studio.locator("#library-prev")).to_be_focused()
+
+        # Paginate back to page 2 with Enter: focus stays on #library-prev.
+        self.page.keyboard.press("Enter")
+        expect(rows).to_have_count(50)
+        expect(self.studio.locator("#library-prev")).to_be_focused()
+
+        # Paginate back to page 1 with Enter: #library-prev disables, focus lands on #library-next.
+        self.page.keyboard.press("Enter")
+        expect(rows).to_have_count(50)
+        expect(self.studio.locator("#library-prev")).to_be_disabled()
+        expect(self.studio.locator("#library-next")).to_be_focused()
+
+        # Filtering to a single page keeps focus on #library-filter; Tab from listbox goes straight to #limit.
+        filter_input = self.studio.locator("#library-filter")
+        filter_input.focus()
+        filter_input.fill("Aspirin")
+        filter_input.press("Enter")
+        expect(rows).to_have_count(1)
+        expect(filter_input).to_be_focused()
+        expect(self.studio.locator("#library-prev")).to_be_disabled()
+        expect(self.studio.locator("#library-next")).to_be_disabled()
+        self.page.keyboard.press("Tab")
+        expect(listbox.locator('[data-index="2"]')).to_be_focused()
+        self.page.keyboard.press("Tab")
+        expect(self.studio.locator("#limit")).to_be_focused()
+
+        # Filtering to zero matches keeps focus on #library-filter and disables #compare cleanly.
+        filter_input.focus()
+        filter_input.fill("NoSuchMolecule")
+        filter_input.press("Enter")
+        expect(rows).to_have_count(0)
+        expect(filter_input).to_be_focused()
+        expect(self.studio.locator("#compare")).to_be_disabled()
+
+        # Switching #libraries keeps focus on #libraries throughout reload.
+        lib_select = self.studio.locator("#libraries")
+        lib_select.focus()
+        lib_select.select_option("second_lib")
+        expect(rows).to_have_count(12)
+        expect(lib_select).to_be_focused()
+
+    def test_source_catalog_add_buttons_handoff_focus_without_dropping_to_body(self):
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+            {"source": "pubchem", "id": "3672", "name": "Ibuprofen", "inchikey": "",
+             "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/3672"},
+        ]
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("analgesic")
+        self.studio.locator("#lookup-form button").click()
+        hit_buttons = self.studio.locator("#hits .hit button")
+        expect(hit_buttons).to_have_count(3)
+
+        # Activating hit 0 moves focus to next enabled hit (hit 1).
+        hit_buttons.nth(0).focus()
+        hit_buttons.nth(0).press("Enter")
+        expect(hit_buttons.nth(0)).to_be_disabled()
+        expect(hit_buttons.nth(1)).to_be_focused()
+
+        # Activating hit 2 (last hit) moves focus to previous enabled hit (hit 1).
+        hit_buttons.nth(2).focus()
+        hit_buttons.nth(2).press("Space")
+        expect(hit_buttons.nth(2)).to_be_disabled()
+        expect(hit_buttons.nth(1)).to_be_focused()
+
+        # Activating the final remaining hit (hit 1) moves focus to #keyword (never BODY).
+        hit_buttons.nth(1).press("Enter")
+        expect(hit_buttons.nth(1)).to_be_disabled()
+        expect(self.studio.locator("#keyword")).to_be_focused()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
 
