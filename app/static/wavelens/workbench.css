@@ -863,10 +863,12 @@ footer {
   flex-wrap: wrap;
 }
 dialog {
+  --dialog-sticky-clear: 88px;
   padding: 21px;
   width: min(540px, 94vw);
   background: var(--dialog-background);
   max-height: 92dvh;
+  scroll-padding-bottom: calc(var(--dialog-sticky-clear) + 21px);
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
@@ -905,6 +907,28 @@ dialog h2 {
   bottom: -21px;
   padding: 8px 0;
   background: var(--surface-solid);
+}
+#dialog-body :is(a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])) {
+  scroll-margin-bottom: calc(var(--dialog-sticky-clear) + 21px);
+}
+#dialog-body .actions.end :is(button, a[href]) {
+  scroll-margin-bottom: 0;
+}
+#dialog-body label.field {
+  display: grid;
+  gap: 4px;
+  align-items: stretch;
+}
+#dialog-body label.field > select,
+#dialog-body label.field > input {
+  width: 100%;
+}
+#dialog-body .fields {
+  align-items: end;
+}
+#dialog-body .field-heading {
+  font-size: 14px;
+  font-weight: 700;
 }
 #dialog-body p {
   color: var(--text-secondary);
@@ -1261,6 +1285,9 @@ td button.row-remove:hover:not(:disabled) {
   }
   #job {
     flex-wrap: wrap;
+  }
+  dialog {
+    --dialog-sticky-clear: 120px;
   }
 }
 @media (max-width: 370px) {
