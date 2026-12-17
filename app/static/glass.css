@@ -706,6 +706,16 @@ html[data-lang="en"] .lang-toggle [data-opt="en"] {
   font-size: var(--text-sm);
 }
 
+.btn-xs {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
+  padding: 3px 9px;
+  font-size: var(--text-xs);
+}
+
 :root .btn-primary,
 :root[data-theme="dark"] .btn-primary {
   color: var(--text-on-accent);
@@ -2429,12 +2439,17 @@ input[type="range"].slider::-moz-range-thumb {
 .compare-col-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
   margin-top: 2px;
 }
 
 .compare-col-btn {
-  border: 1px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
+  border: 1px solid var(--control-border);
   background: var(--bg-subtle);
   color: var(--text-secondary);
   cursor: pointer;
@@ -2459,6 +2474,11 @@ input[type="range"].slider::-moz-range-thumb {
 }
 
 .compare-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--target-min);
+  min-width: var(--target-min);
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -3323,6 +3343,9 @@ input[type="range"].slider::-moz-range-thumb {
   .clean-undo-bar,
   .shortcut-popover,
   .btn,
+  .compare-col-btn,
+  .compare-remove-btn,
+  .studio-entry-option,
   .chip,
   .input-text,
   .input-select,
@@ -3409,6 +3432,9 @@ input[type="range"].slider::-moz-range-thumb {
   .qn-log-box:focus-visible,
   .shortcut-help-btn:focus-visible,
   .shortcut-close-btn:focus-visible,
+  .compare-col-btn:focus-visible,
+  .compare-remove-btn:focus-visible,
+  .studio-entry-option:focus-visible,
   .switch-row input:focus-visible + .switch {
     outline: 2px solid Highlight;
     outline-offset: 2px;
