@@ -2979,8 +2979,9 @@ math {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 14px;
   margin-bottom: 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--accent-border);
@@ -2990,16 +2991,26 @@ math {
   border-color: color-mix(in srgb, var(--warn) 45%, transparent);
   background: var(--warn-soft);
 }
+.workflow-chain-banner.is-checkpoint {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+}
+.workflow-chain-banner.is-completed {
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  background: var(--ok-soft);
+}
 .workflow-chain-main {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   flex-wrap: wrap;
   min-width: 0;
+  flex: 1 1 280px;
 }
 .workflow-chain-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
 }
@@ -3007,6 +3018,55 @@ math {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-primary);
+}
+.workflow-chain-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  margin: 0 2px;
+}
+.workflow-chain-toggle input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.workflow-chain-steps {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.workflow-chain-step-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.workflow-chain-step-link:hover {
+  border-color: var(--accent);
+  background: var(--bg-subtle);
+}
+.workflow-chain-step-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.workflow-chain-step-sep {
+  font-size: 12px;
+  color: var(--text-muted);
+  user-select: none;
 }
 .pred-holdout-badge {
   display: flex;
