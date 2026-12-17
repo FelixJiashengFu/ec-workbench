@@ -198,6 +198,168 @@ class RawLibraryLookupNumericTests(unittest.TestCase):
             with self.assertRaises(sim.LibraryError):
                 sim.load_raw_library_embeddings(out_dir, "bad_lib", ["CCO"])
 
+    def test_load_raw_library_embeddings_uses_mmap_closes_handle_and_preserves_duplicate_order(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            raw = np.array(
+                [
+                    [np.nan, np.nan, np.nan, np.nan],  # duplicate CCO #1 (NaN)
+                    [1.0, np.inf, 0.0, 0.0],  # duplicate CCO #2 (Inf, ok=1 in CSV)
+                    [3.0, 4.0, 0.0, 0.0],  # duplicate CCO #3 (first finite!)
+                    [9.0, 9.0, 9.0, 9.0],  # duplicate CCO #4 (later finite, must not win)
+                    [5.0, 12.0, 0.0, 0.0],  # CCC
+                ],
+                dtype=np.float64,  # verify conversion to float32 copy
+            )
+            np.save(out_dir / "dup_lib.npy", raw)
+            (out_dir / "dup_lib_index.csv").write_text(
+                "index,name,smiles,ok\n"
+                "0,Eth0,CCO,0\n"
+                "1,Eth1,CCO,1\n"
+                "2,Eth2,CCO,1\n"
+                "3,Eth3,CCO,1\n"
+                "4,Pro,CCC,1\n",
+                encoding="utf-8",
+            )
+
+            lib_smiles = ["CCO", "CCO", "CCO", "CCO", "CCC"]
+            valid_mask = [False, True, True, True, True]
+            orig_smiles = list(lib_smiles)
+            orig_mask = list(valid_mask)
+
+            opened_mmaps: list[object] = []
+            real_np_load = np.load
+
+            def _tracking_load(*args, **kwargs):
+                self.assertEqual(kwargs.get("mmap_mode"), "r")
+                self.assertIs(kwargs.get("allow_pickle"), False)
+                arr = real_np_load(*args, **kwargs)
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    opened_mmaps.append(mm)
+                return arr
+
+            with (
+                mock.patch.object(sim, "load_matrix", side_effect=AssertionError("must not call load_matrix")),
+                mock.patch.object(sim, "read_library_index_with_ok", side_effect=AssertionError("must not re-read CSV")),
+                mock.patch.object(np, "load", side_effect=_tracking_load),
+            ):
+                info = sim.load_raw_library_embeddings(
+                    out_dir,
+                    "dup_lib",
+                    [" CCO ", "CCC", "O=C=O"],
+                    lib_smiles=lib_smiles,
+                    valid_mask=valid_mask,
+                )
+
+            # Cached inputs must not be mutated.
+            self.assertEqual(lib_smiles, orig_smiles)
+            self.assertEqual(valid_mask, orig_mask)
+            # Mmap handle must be closed deterministically.
+            self.assertTrue(opened_mmaps, "expected an underlying mmap handle")
+            for mm in opened_mmaps:
+                self.assertTrue(mm.closed, "mmap handle was not closed")
+            # Returned vectors are independent float32 copies and match first finite duplicate row.
+            self.assertEqual(info["matched"], 2)
+            self.assertEqual(info["unmatched"], 1)
+            self.assertEqual(info["invalid_hits"], 0)
+            self.assertEqual(info["unmatched_smiles"], ["O=C=O"])
+            self.assertEqual(info["embeddings"][" CCO "].dtype, np.float32)
+            self.assertEqual(info["embeddings"]["CCO"].dtype, np.float32)
+            np.testing.assert_allclose(info["embeddings"][" CCO "], [3.0, 4.0, 0.0, 0.0])
+            np.testing.assert_allclose(info["embeddings"]["CCO"], [3.0, 4.0, 0.0, 0.0])
+            np.testing.assert_allclose(info["embeddings"]["CCC"], [5.0, 12.0, 0.0, 0.0])
+
+    def test_load_raw_library_embeddings_zero_matches_checks_chunked_finiteness(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            # Valid library with zero matching queries succeeds without calling load_matrix.
+            valid_raw = np.array([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=np.float32)
+            np.save(out_dir / "valid_lib.npy", valid_raw)
+            (out_dir / "valid_lib_index.csv").write_text(
+                "index,name,smiles,ok\n0,A,CCO,1\n1,B,CCC,1\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(sim, "load_matrix", side_effect=AssertionError("must not call load_matrix")):
+                info = sim.load_raw_library_embeddings(out_dir, "valid_lib", ["O=C=O"])
+            self.assertEqual(info["matched"], 0)
+            self.assertEqual(info["unmatched"], 1)
+            self.assertEqual(info["unmatched_smiles"], ["O=C=O"])
+
+            # All-NaN library still raises LibraryError even when CSV ok=1 and zero queries match.
+            nan_raw = np.full((2, 4), np.nan, dtype=np.float32)
+            np.save(out_dir / "all_nan.npy", nan_raw)
+            (out_dir / "all_nan_index.csv").write_text(
+                "index,name,smiles,ok\n0,A,CCO,1\n1,B,CCC,1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(sim.LibraryError):
+                sim.load_raw_library_embeddings(
+                    out_dir,
+                    "all_nan",
+                    ["O=C=O"],
+                    lib_smiles=["CCO", "CCC"],
+                    valid_mask=[True, True],
+                )
+
+            # All-Inf library also raises LibraryError when zero queries match.
+            inf_raw = np.full((2, 4), np.inf, dtype=np.float32)
+            np.save(out_dir / "all_inf.npy", inf_raw)
+            (out_dir / "all_inf_index.csv").write_text(
+                "index,name,smiles,ok\n0,A,CCO,1\n1,B,CCC,1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(sim.LibraryError):
+                sim.load_raw_library_embeddings(out_dir, "all_inf", ["O=C=O"])
+
+    def test_load_raw_library_embeddings_memory_scales_with_matched_queries(self):
+        import tracemalloc
+        import numpy as np
+
+        n_rows, dim = 20_000, 2048
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            npy_path = out_dir / "big_lib.npy"
+            csv_path = out_dir / "big_lib_index.csv"
+
+            # Write a 20,000 x 2,048 float32 matrix (~156 MiB) using a memmap so test setup stays fast.
+            mm = np.lib.format.open_memmap(npy_path, mode="w+", dtype=np.float32, shape=(n_rows, dim))
+            mm[:] = 1.0
+            for idx in range(0, n_rows, 400):
+                mm[idx, 0] = float(idx)
+            mm.flush()
+            del mm
+
+            lib_smiles = [f"C{'C' * (i % 8)}O_{i}" for i in range(n_rows)]
+            valid_mask = [True] * n_rows
+            csv_path.write_text("index,name,smiles,ok\n", encoding="utf-8")  # unused when lib_smiles is provided
+            queries = [lib_smiles[i] for i in range(0, n_rows, 400)]  # 50 queries
+
+            tracemalloc.start()
+            try:
+                info = sim.load_raw_library_embeddings_from_paths(
+                    npy_path,
+                    csv_path,
+                    queries,
+                    stem="big_lib",
+                    lib_smiles=lib_smiles,
+                    valid_mask=valid_mask,
+                )
+                _cur, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+            self.assertEqual(info["matched"], 50)
+            self.assertEqual(info["dim"], dim)
+            self.assertEqual(info["library_rows"], n_rows)
+            self.assertAlmostEqual(float(info["embeddings"][queries[3]][0]), 1200.0, places=5)
+            # Peak traced allocation must scale with 50 matched rows (< 10 MiB), not 156 MiB full matrix.
+            self.assertLess(peak_bytes, 10 * 1024 * 1024)
+
 
 @unittest.skipUnless(HAS_FASTAPI, "needs fastapi")
 class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
@@ -456,7 +618,7 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
                 X = self.features[0][1].transform(smiles)
                 return [float(row[0]) + float(row[1]) for row in X]
 
-        def _fake_load_raw(_out_dir, stem, query_smiles):
+        def _fake_load_raw(_out_dir, stem, query_smiles, *, lib_smiles=None, valid_mask=None):
             embeddings = {s: list(lib_vectors[s]) for s in query_smiles if s in lib_vectors}
             unmatched = [s for s in dict.fromkeys(query_smiles) if s not in lib_vectors]
             return {
@@ -727,6 +889,125 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
                 self.assertTrue(truncated["truncated"])
             self.assertEqual(build_spy.call_count, 2)
 
+    @unittest.skipUnless(HAS_NUMPY, "needs numpy")
+    def test_local_train_and_predict_reuse_warm_library_index_cache_without_rereading_csv(self):
+        import numpy as np
+
+        srv = self.server
+        srv._library_index_cache.clear()
+        srv._library_cache.clear()
+
+        raw = np.array(
+            [
+                [3.0, 4.0, 0.0, 0.0],
+                [5.0, 12.0, 0.0, 0.0],
+                [1.0, np.inf, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        np.save(srv.OUTPUTS_DIR / "cached_lib.npy", raw)
+        (srv.OUTPUTS_DIR / "cached_lib_index.csv").write_text(
+            "index,name,smiles,ok\n"
+            "0,Ethanol,CCO,1\n"
+            "1,Propane,CCC,1\n"
+            "2,InfMol,CCN,1\n",
+            encoding="utf-8",
+        )
+
+        # Warm the server index cache via the match endpoint.
+        match_res = srv.match_library("cached_lib", srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCN"]))
+        self.assertEqual(match_res["matched"], 3)
+        self.assertIn("cached_lib", srv._library_index_cache)
+
+        transform_calls: list[list[str]] = []
+        saved_models: list[object] = []
+
+        class _FakeZAO:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def transform(self, batch):
+                transform_calls.append(list(batch))
+                return [[float(len(s)), 1.0, 0.0, 0.0] for s in batch]
+
+        class _FakeLearner:
+            best_score_ = 0.9
+
+        class _FakeEstimator:
+            def __init__(self, features, **kwargs):
+                self.features = features
+                self.blocks_ = {"kernel": ["zao"]}
+                self.model_ = types.SimpleNamespace(
+                    estimators=[("kernel", None)],
+                    estimators_=[_FakeLearner()],
+                )
+
+            def fit(self, smiles, y):
+                self.features[0][1].transform(smiles)
+                return self
+
+            def predict(self, smiles):
+                X = self.features[0][1].transform(smiles)
+                return [float(row[0]) + float(row[1]) for row in X]
+
+        def _fake_save(est, path):
+            saved_models.append(est)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"MODEL")
+            srv.signature_path_for(path).write_bytes(b"SIG")
+
+        # Now local train and predict must reuse the warm cache (zero CSV re-reads, zero load_matrix).
+        with (
+            mock.patch.object(srv.sim, "read_library_index", side_effect=AssertionError("must not re-read CSV")),
+            mock.patch.object(srv.sim, "read_library_index_with_ok", side_effect=AssertionError("must not re-read CSV")),
+            mock.patch.object(srv.sim, "load_matrix", side_effect=AssertionError("must not call load_matrix")),
+            mock.patch.object(srv, "ZAOTransformer", _FakeZAO),
+            mock.patch.object(srv, "get_windows_transformer", return_value=_FakeZAO()),
+            mock.patch.object(srv, "default_features", side_effect=lambda zao, **kw: [("zao", zao)]),
+            mock.patch.object(srv, "ZAORegressor", _FakeEstimator),
+            mock.patch.object(srv, "save_signed_model", side_effect=_fake_save),
+            mock.patch.object(srv, "scaffold_groups", return_value=[0, 1, 2]),
+            mock.patch.object(srv, "record_history", return_value=None),
+        ):
+            train_job_id = srv.start_train(
+                srv.TrainRequest(
+                    smiles=["CCO", "CCN", "CCCC"],
+                    y=[1.0, 2.0, 3.0],
+                    cv=2,
+                    use_zao=True,
+                    model_name="cached_lib_model",
+                    library="cached_lib",
+                )
+            )["job_id"]
+            deadline = time.monotonic() + 3.0
+            while srv.get_job(train_job_id)["status"] not in ("done", "error") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            train_final = srv.get_job(train_job_id)
+            self.assertEqual(train_final["status"], "done", train_final.get("error"))
+            self.assertEqual(train_final["result"]["library_matched"], 1)
+            # CCN had ok=1 in CSV but Inf in .npy -> skipped and re-encoded alongside CCCC.
+            self.assertEqual(transform_calls, [["CCN", "CCCC"]])
+
+            transform_calls.clear()
+            with mock.patch.object(srv, "load_verified_model", return_value=saved_models[0]):
+                pred_job_id = srv.start_predict(
+                    srv.PredictRequest(
+                        model_name="cached_lib_model",
+                        smiles=["CCC", "CCN"],
+                        library="cached_lib",
+                    )
+                )["job_id"]
+                deadline = time.monotonic() + 3.0
+                while srv.get_job(pred_job_id)["status"] not in ("done", "error") and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                pred_final = srv.get_job(pred_job_id)
+                self.assertEqual(pred_final["status"], "done", pred_final.get("error"))
+                self.assertEqual(pred_final["result"]["library_matched"], 1)
+                self.assertEqual(transform_calls, [["CCN"]])
+                # CCC reused [5.0, 12.0, 0.0, 0.0] -> 17.0; CCN fell back -> [3.0, 1.0, 0.0, 0.0] -> 4.0
+                self.assertEqual(pred_final["result"]["rows"][0]["prediction"], 17.0)
+                self.assertEqual(pred_final["result"]["rows"][1]["prediction"], 4.0)
+
 
 @unittest.skipUnless(HAS_NUMPY, "needs numpy")
 class WslWorkerChunkedTrainTests(unittest.TestCase):
@@ -836,6 +1117,151 @@ class WslWorkerChunkedTrainTests(unittest.TestCase):
                         progress_phases.append(json.loads(line[len(worker.PROGRESS_PREFIX):])["phase"])
                 for expected_phase in ("preparing", "encoding", "fitting", "evaluating", "saving", "done"):
                     self.assertIn(expected_phase, progress_phases)
+        finally:
+            for mod_name, prev in saved_modules.items():
+                if prev is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = prev
+
+    def test_wsl_run_train_and_predict_reuse_library_via_mmap_without_load_matrix(self):
+        import numpy as np
+
+        saved_modules: dict[str, object | None] = {}
+        for mod_name in ("torch", "sklearn", "sklearn.metrics", "zao", "zao.predictors", "zao.predictors.estimator", "app.wsl_worker"):
+            saved_modules[mod_name] = sys.modules.get(mod_name)
+
+        transform_calls: list[list[str]] = []
+        saved_models: list[object] = []
+
+        class _FakeWslZAO:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def transform(self, batch):
+                transform_calls.append(list(batch))
+                return np.array([[float(len(s)), 1.0, 0.0, 0.0] for s in batch], dtype=np.float32)
+
+        class _FakeLearner:
+            best_score_ = 0.85
+
+        class _FakeReg:
+            def __init__(self, features, **kwargs):
+                self.features = features
+                self.blocks_ = {"kernel": ["zao"]}
+                self.model_ = types.SimpleNamespace(
+                    estimators=[("kernel", None)],
+                    estimators_=[_FakeLearner()],
+                )
+
+            def fit(self, smiles, y):
+                self.features[0][1].transform(smiles)
+                return self
+
+            def predict(self, smiles):
+                X = self.features[0][1].transform(smiles)
+                return [float(row[0]) + float(row[1]) for row in X]
+
+        try:
+            if "torch" not in sys.modules:
+                t_mod = types.ModuleType("torch")
+                t_mod.cuda = types.SimpleNamespace(
+                    is_available=lambda: False,
+                    reset_peak_memory_stats=lambda: None,
+                    max_memory_allocated=lambda: 0,
+                )
+                sys.modules["torch"] = t_mod
+            if "sklearn" not in sys.modules:
+                sk = types.ModuleType("sklearn")
+                sk_m = types.ModuleType("sklearn.metrics")
+                for fn in ("accuracy_score", "f1_score", "mean_absolute_error", "r2_score", "root_mean_squared_error"):
+                    setattr(sk_m, fn, lambda *a, **kw: 0.5)
+                sys.modules["sklearn"] = sk
+                sys.modules["sklearn.metrics"] = sk_m
+            if "zao" not in sys.modules:
+                z = types.ModuleType("zao")
+                z.ZAOClassifier = _FakeReg
+                z.ZAORegressor = _FakeReg
+                z.ZAOTransformer = _FakeWslZAO
+                zp = types.ModuleType("zao.predictors")
+                ze = types.ModuleType("zao.predictors.estimator")
+                ze.default_features = lambda zao, **kw: [("zao", zao)]
+                sys.modules["zao"] = z
+                sys.modules["zao.predictors"] = zp
+                sys.modules["zao.predictors.estimator"] = ze
+
+            sys.modules.pop("app.wsl_worker", None)
+            worker = importlib.import_module("app.wsl_worker")
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                log_file = tmp / "progress.log"
+                model_path = tmp / "wsl_model.joblib"
+                out_csv = tmp / "pred.csv"
+                npy_path = tmp / "wsl_lib.npy"
+                csv_path = tmp / "wsl_lib_index.csv"
+
+                raw = np.array(
+                    [
+                        [3.0, 4.0, 0.0, 0.0],
+                        [1.0, np.inf, 0.0, 0.0],
+                    ],
+                    dtype=np.float32,
+                )
+                np.save(npy_path, raw)
+                csv_path.write_text(
+                    "index,name,smiles,ok\n0,Ethanol,CCO,1\n1,InfMol,CCN,1\n",
+                    encoding="utf-8",
+                )
+
+                with (
+                    mock.patch.object(sim, "load_matrix", side_effect=AssertionError("must not call load_matrix")),
+                    mock.patch.object(worker, "ZAOTransformer", _FakeWslZAO),
+                    mock.patch.object(worker, "ZAORegressor", _FakeReg),
+                    mock.patch.object(worker, "default_features", side_effect=lambda zao, **kw: [("zao", zao)]),
+                    mock.patch.object(worker, "save_signed_model", side_effect=lambda est, p: saved_models.append(est)),
+                ):
+                    train_res = worker.run_train(
+                        {
+                            "smiles": ["CCO", "CCN", "CCCC"],
+                            "y": [1.0, 2.0, 3.0],
+                            "task_type": "regression",
+                            "use_zao": True,
+                            "chunk_size": 2,
+                            "model_path": str(model_path),
+                            "library": "wsl_lib",
+                            "library_npy": str(npy_path),
+                            "library_csv": str(csv_path),
+                        },
+                        log_file,
+                    )
+                self.assertTrue(train_res["ok"])
+                self.assertEqual(train_res["library_matched"], 1)
+                self.assertEqual(transform_calls, [["CCN", "CCCC"]])
+
+                transform_calls.clear()
+                with (
+                    mock.patch.object(sim, "load_matrix", side_effect=AssertionError("must not call load_matrix")),
+                    mock.patch.object(worker, "ZAOTransformer", _FakeWslZAO),
+                    mock.patch.object(worker, "load_verified_model", return_value=saved_models[0]),
+                ):
+                    pred_res = worker.run_predict(
+                        {
+                            "smiles": ["CCO", "CCN"],
+                            "names": ["Ethanol", "InfMol"],
+                            "model_path": str(model_path),
+                            "output_csv": str(out_csv),
+                            "library": "wsl_lib",
+                            "library_npy": str(npy_path),
+                            "library_csv": str(csv_path),
+                        },
+                        log_file,
+                    )
+                self.assertTrue(pred_res["ok"])
+                self.assertEqual(pred_res["library_matched"], 1)
+                self.assertEqual(transform_calls, [["CCN"]])
+                self.assertEqual(pred_res["rows"][0]["prediction"], 7.0)
+                self.assertEqual(pred_res["rows"][1]["prediction"], 4.0)
         finally:
             for mod_name, prev in saved_modules.items():
                 if prev is None:

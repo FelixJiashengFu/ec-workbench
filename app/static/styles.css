@@ -3123,4 +3123,34 @@ math {
   background: var(--warn-soft);
   color: var(--warn);
 }
+.scaffold-diag-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+.scaffold-diag-recovery.is-success {
+  border-color: var(--success);
+  background: var(--success-soft, var(--bg-subtle));
+}
+.scaffold-diag-recovery.is-warn {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+.scaffold-stratify-note {
+  margin: 0;
+  flex: 1 1 260px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+#btn-scaffold-stratify-recover {
+  flex: 0 0 auto;
+}
 
