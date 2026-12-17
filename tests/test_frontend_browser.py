@@ -300,10 +300,19 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertEqual(self.uploads[0].post_data_buffer, b"%PDF-1.4\n%%EOF")
         expect(rows.first.locator("img.crop")).to_be_visible()
         expect(rows.last.get_by_role("checkbox")).to_be_disabled()  # Incomplete, despite upstream valid=True.
+        last_input = rows.last.locator('input[type="text"]')
+        last_check_id = rows.last.locator(".decimer-check").get_attribute("id")
+        self.assertTrue(last_check_id)
+        expect(last_input).to_have_attribute("aria-invalid", "true")
+        expect(last_input).to_have_attribute("aria-describedby", last_check_id)
         choose = rows.first.get_by_role("checkbox")
         expect(choose).not_to_be_checked()
         choose.check()
         editor = rows.first.locator('input[type="text"]')
+        first_check_id = rows.first.locator(".decimer-check").get_attribute("id")
+        self.assertTrue(first_check_id)
+        self.assertNotEqual(first_check_id, last_check_id)
+        expect(editor).not_to_have_attribute("aria-invalid", "true")
         with self.page.expect_response(
             lambda r: r.url.endswith("/api/inspect") and "BAD" in r.request.post_data_json["smiles"]
         ):
@@ -311,14 +320,110 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(choose).not_to_be_checked()
         expect(choose).to_be_disabled()
         expect(rows.first.locator(".decimer-check")).to_have_class(re.compile(r"\berror\b"))
+        expect(editor).to_have_attribute("aria-invalid", "true")
+        expect(editor).to_have_attribute("aria-describedby", first_check_id)
         expect(self.page.locator("#decimer-apply")).to_be_disabled()
         expect(draft).to_have_value("Existing,CCO")
         editor.fill("CC(=O)Oc1ccccc1C(=O)O")
         expect(choose).to_be_enabled()
         expect(choose).to_be_checked()
+        expect(editor).not_to_have_attribute("aria-invalid", "true")
+        expect(editor).not_to_have_attribute("aria-describedby", re.compile(r".+"))
         self.page.locator("#decimer-apply").click()
         expect(draft).to_have_value("Existing,CCO\nDECIMER_p1_1,CC(=O)Oc1ccccc1C(=O)O")
         self.assertEqual(len(self.uploads), 1)  # All edits are local.
+
+    def test_decimer_file_and_row_validation_exposes_aria_errors_and_clears(self):
+        self._mock_decimer()
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_be_visible()
+
+        file_input = self.page.locator("#decimer-file")
+        dropzone = self.page.locator("#decimer-dropzone")
+        status = self.page.locator("#decimer-status")
+
+        # Rejected file marks #decimer-file invalid, links #decimer-status, and styles dropzone.
+        file_input.set_input_files({
+            "name": "notes.txt", "mimeType": "text/plain", "buffer": b"not an image",
+        })
+        expect(file_input).to_have_attribute("aria-invalid", "true")
+        expect(file_input).to_have_attribute("aria-describedby", "decimer-drop-hint decimer-limits decimer-status")
+        expect(dropzone).to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(status).to_have_class(re.compile(r"\berror\b"))
+
+        # Repeated invalid file selection keeps aria-invalid and dropzone invalid styling.
+        file_input.set_input_files({
+            "name": "second.csv", "mimeType": "text/csv", "buffer": b"a,b\n1,2\n",
+        })
+        expect(file_input).to_have_attribute("aria-invalid", "true")
+        expect(file_input).to_have_attribute("aria-describedby", "decimer-drop-hint decimer-limits decimer-status")
+        expect(dropzone).to_have_class(re.compile(r"\bis-invalid\b"))
+
+        # Valid file clears ARIA error state while preserving #decimer-status and static hints.
+        file_input.set_input_files({
+            "name": "paper.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(file_input).not_to_have_attribute("aria-invalid", "true")
+        expect(file_input).to_have_attribute("aria-describedby", "decimer-drop-hint decimer-limits")
+        expect(dropzone).not_to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(status).to_be_attached()
+
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+        rows = self.page.locator("#decimer-results .decimer-row")
+        expect(rows).to_have_count(2)
+
+        editor = rows.first.locator('input[type="text"]')
+        check = rows.first.locator(".decimer-check")
+        check_id = check.get_attribute("id")
+        self.assertTrue(check_id)
+
+        # Client-side invalid SMILES (whitespace) sets aria-invalid and links .decimer-check.
+        editor.fill("bad smiles")
+        expect(editor).to_have_attribute("aria-invalid", "true")
+        expect(editor).to_have_attribute("aria-describedby", check_id)
+        editor.blur()
+        expect(editor).to_have_attribute("aria-invalid", "true")
+
+        # Non-blocking warning (eligible=False, valid canonical_smiles) clears aria-invalid.
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {"smiles": smi, "canonical_smiles": smi, "eligible": False, "reason": "Heavy metal", "svg": ""}
+                for smi in payload["smiles"]
+            ],
+        })
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            editor.fill("CC")
+        expect(check).to_have_class(re.compile(r"\bwarning\b"))
+        expect(editor).not_to_have_attribute("aria-invalid", "true")
+        expect(editor).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+
+        # Request failure (/api/inspect HTTP 500) sets aria-invalid and links .decimer-check.
+        self.inspect_handler = lambda route, payload: route.fulfill(
+            status=500, json={"detail": "RDKit busy"}
+        )
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            editor.fill("CCC")
+        expect(check).to_have_class(re.compile(r"\berror\b"))
+        expect(editor).to_have_attribute("aria-invalid", "true")
+        expect(editor).to_have_attribute("aria-describedby", check_id)
+        expect(self.page.locator("#decimer-retry")).to_be_visible()
+
+        # Recovery clears error and preserves persistent .decimer-check element.
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {"smiles": smi, "canonical_smiles": smi, "eligible": True, "reason": "OK", "svg": ""}
+                for smi in payload["smiles"]
+            ],
+        })
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            self.page.locator("#decimer-retry").click()
+        expect(check).to_have_class(re.compile(r"\beligible\b"))
+        expect(check).to_be_attached()
+        expect(editor).not_to_have_attribute("aria-invalid", "true")
+        expect(editor).not_to_have_attribute("aria-describedby", re.compile(r".+"))
 
     def test_decimer_missing_helper_preserves_manual_import(self):
         self.page.route("**/api/decimer/status", lambda route: route.fulfill(json={

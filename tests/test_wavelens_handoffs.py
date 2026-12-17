@@ -50,9 +50,14 @@ class WaveLensHandoffStaticTests(unittest.TestCase):
 
     def test_single_molecule_plot_in_studio_controls_exist(self):
         self.assertIn('id="plot-single-studio"', self.wl_html)
+        self.assertIn('id="plot-batch-studio"', self.wl_html)
         self.assertIn("singleStudioPayload", self.wl_start)
         self.assertIn("syncStudioPlot", self.wl_start)
         self.assertIn("onResult", self.wl_calc)
+        self.assertIn("onBatchResults", self.wl_calc)
+        self.assertIn("requestOpenStudio", self.app)
+        self.assertIn("pendingQmRows", self.app)
+        self.assertIn("pendingQmRows", self.studio_js)
 
     def test_studio_merge_safe_and_clear_qm_controls_exist(self):
         self.assertIn('id="clear-qm"', self.studio_html)
@@ -133,6 +138,8 @@ class WaveLensHandoffBrowserTests(BrowserCase):
             return route.fulfill(json=_conformer_payload(smiles))
         if path == "/api/studio/preflight":
             body = req.post_data_json or {}
+            if self.preflight_override is not None:
+                return route.fulfill(json=self.preflight_override(body))
             basis = body.get("basis", "6-31g*")
             ao_map = {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24}
             rows = [
@@ -215,6 +222,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         super().setUp()
         self.submitted = []
         self.encode_result = None
+        self.preflight_override = None
         p = self.page
         p.route("**/api/**", self.serve)
         p.goto(self.base + "?lang=en&theme=light")
@@ -302,7 +310,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         st.locator("#rows tr").nth(0).locator("input[type=checkbox]").check()
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
-        wl.locator("#dialog select[aria-label=Method]").select_option("PBE0")
+        wl.locator("#dialog").get_by_label("Method").select_option("PBE0")
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").click(timeout=60000)
         expect(p.locator("#studio-shell")).to_be_visible()
@@ -314,7 +322,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         st.locator("#rows tr").nth(1).locator("input[type=checkbox]").check()
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
-        wl.locator("#dialog select[aria-label=Method]").select_option("HF")
+        wl.locator("#dialog").get_by_label("Method").select_option("HF")
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").click(timeout=60000)
 
@@ -372,3 +380,135 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         p.locator("#btn-studio-parked-discard").click()
         expect(p.locator("#studio-parked-pill")).to_be_hidden()
         expect(wl.locator("#back-studio")).to_be_hidden()
+
+    def test_batch_basis_advisor_unlocks_ao_blocked_rows(self):
+        p, wl = self.page, self.lens
+        def custom_preflight(body):
+            basis = body.get("basis", "6-31g*")
+            mols = body.get("molecules", [])
+            ao_specs = [
+                {"sto-3g": 126, "6-31g*": 332, "def2-svp": 410},
+                {"sto-3g": 160, "6-31g*": 430, "def2-svp": 510},
+            ]
+            rows = []
+            for idx, m in enumerate(mols):
+                ao_map = ao_specs[idx % len(ao_specs)]
+                ao = ao_map[basis]
+                reasons = ["ao_limit"] if ao > 400 else []
+                rows.append({
+                    "index": idx,
+                    "name": m.get("name", f"Mol_{idx + 1}"),
+                    "smiles": m.get("smiles", ""),
+                    "canonical": m.get("smiles", ""),
+                    "eligible": not reasons,
+                    "atoms": 40,
+                    "electrons": 146,
+                    "charge": 0,
+                    "radical_electrons": 0,
+                    "unspecified_stereo": 0,
+                    "unsupported_elements": [],
+                    "ao_count": ao,
+                    "ao_by_basis": ao_map,
+                    "reasons": reasons,
+                    "error": None,
+                })
+            return {"basis": basis, "rows": rows}
+
+        self.preflight_override = custom_preflight
+        p.locator("#encode-smiles-input").fill("MedMol,O\nBigMol,CCO")
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#encode-results")).to_be_visible()
+        p.locator("#btn-encode-to-wavelens").click()
+        expect(p.locator("#panel-wavelens")).to_be_visible()
+
+        # Default basis is 6-31g*: 1 ready (MedMol), 1 AO-blocked (BigMol) -> warn advisor offers Use sto-3g
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#batch-hint")).to_be_visible()
+        expect(wl.locator("#batch-use-basis")).to_have_text("Use sto-3g")
+
+        # Switch to def2-svp: 0 ready -> error advisor offers Use 6-31g* and disables #start-batch
+        wl.locator("#dialog").get_by_label("Basis").select_option("def2-svp")
+        expect(wl.locator("#start-batch")).to_be_disabled()
+        expect(wl.locator("#batch-use-basis")).to_have_text("Use 6-31g*")
+
+        # One-click Use 6-31g* unlocks MedMol and enables #start-batch, then offers Use sto-3g for BigMol
+        wl.locator("#batch-use-basis").click()
+        expect(wl.locator("#dialog").get_by_label("Basis")).to_have_value("6-31g*")
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        expect(wl.locator("#batch-use-basis")).to_have_text("Use sto-3g")
+
+        # One-click Use sto-3g unlocks both rows and clears the advisor
+        wl.locator("#batch-use-basis").click()
+        expect(wl.locator("#dialog").get_by_label("Basis")).to_have_value("sto-3g")
+        expect(wl.locator("#batch-hint")).to_be_hidden()
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        expect(wl.locator("#start-batch")).to_have_text("Start batch")
+        wl.locator("#dismiss").click()
+
+    def test_non_parked_single_and_persistent_batch_plot_in_studio(self):
+        p, st, wl = self.page, self.studio, self.lens
+        p.locator("#encode-smiles-input").fill("Water,O\nEthanol,CCO")
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#encode-results")).to_be_visible()
+
+        # Send 2 molecules directly from Encode -> WaveLens (studioParked is false)
+        p.locator("#btn-encode-to-wavelens").click()
+        expect(p.locator("#panel-wavelens")).to_be_visible()
+        expect(wl.locator("#back-studio")).to_be_hidden()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        wl.locator("#start-batch").click()
+
+        # Batch finishes: #plot-in-studio is visible even when Studio is not parked
+        expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=60000)
+        expect(wl.locator("#plot-batch-studio")).to_be_visible()
+        expect(wl.locator("#plot-batch-studio")).to_have_text("Plot batch (2) in Studio")
+
+        # Dismiss #batch-status -> persistent #plot-batch-studio remains visible
+        wl.locator("#batch-status").get_by_role("button", name="Dismiss").click()
+        expect(wl.locator("#batch-status")).to_be_hidden()
+        expect(wl.locator("#plot-batch-studio")).to_be_visible()
+
+        # Clicking persistent #plot-batch-studio launches fresh Studio with both rows and qm_gap on Y axis
+        wl.locator("#plot-batch-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#rows tr")).to_have_count(2, timeout=60000)
+        expect(st.locator("#axis-y")).to_have_value("qm_gap", timeout=60000)
+        expect(st.locator("#plot .plot-point[data-index]")).to_have_count(2)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+
+        # Single-molecule #plot-single-studio also works when studioParked is false (select a batch molecule first since batch ingestion is silent)
+        expect(wl.locator("#back-studio")).to_be_hidden()
+        wl.locator("#ledger tbody button").filter(has_text="Water").first.click()
+        expect(wl.locator("#system option:checked")).to_have_text("Water")
+        expect(wl.locator("#plot-single-studio")).to_be_visible()
+        wl.locator("#plot-single-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#rows tr")).to_have_count(1, timeout=60000)
+        expect(st.locator("#axis-y")).to_have_value("qm_gap", timeout=60000)
+        expect(st.locator("#plot .plot-point[data-index]")).to_have_count(1)
+        st.locator("#close").click()
+
+    def test_result_bar_handoff_to_studio_guards_parked_session(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Open Studio with Water and park it via WaveLens
+        p.locator("#encode-smiles-input").fill("Water,O")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(1)
+        st.locator("#quantum").click()
+        expect(p.locator("#studio-parked-pill")).to_be_visible()
+        wl.locator("#dismiss").click()
+
+        # Run Encode with different molecules and click result-bar Send to Studio (#btn-encode-to-studio)
+        p.locator("#tab-btn-encode").click()
+        p.locator("#encode-smiles-input").fill("Ethanol,CCO\nBenzene,c1ccccc1")
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#encode-results")).to_be_visible()
+        p.locator("#btn-encode-to-studio").click()
+
+        # Opens #studio-parked-dialog instead of silently overwriting parked Studio
+        expect(p.locator("#studio-parked-dialog")).to_be_visible()
+        p.locator("#studio-parked-opt-resume").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#rows tr")).to_have_count(1)
+
