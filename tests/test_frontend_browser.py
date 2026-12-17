@@ -911,21 +911,50 @@ class FrontendBrowserTests(unittest.TestCase):
 
     def _mock_preflight_eval(self, payload):
         smiles = payload.get("smiles") or []
+        names = payload.get("names") or []
+        mode = payload.get("mode") or "zao"
         ineligible = []
+        rdkit_invalid = []
+        removal_preview = []
+        duplicate_preview = []
         dedup = []
         dedup_parents = []
-        seen = set()
+        seen = {}
         collisions = {}
+        breakdown = {}
         for idx, smi in enumerate(smiles):
-            if smi.startswith("BAD"):
+            nm = (names[idx] if idx < len(names) and names[idx] else f"Mol_{idx + 1}")
+            reason = None
+            if not (smi or "").strip():
+                reason = "empty_smiles"
+            elif smi.startswith("BAD"):
+                reason = "invalid_smiles"
+            elif mode != "rdkit_only" and smi.startswith("SMALL_MW"):
+                reason = "mw_out_of_range"
+            elif mode != "rdkit_only" and smi.startswith("NO_MMFF94"):
+                reason = "missing_mmff94"
+            if reason is not None:
                 ineligible.append(idx)
+                breakdown[reason] = breakdown.get(reason, 0) + 1
+                if reason in ("empty_smiles", "invalid_smiles"):
+                    rdkit_invalid.append(idx)
+                if len(removal_preview) < 200:
+                    removal_preview.append({"index": idx, "name": nm, "smiles": smi, "reason": reason})
                 continue
             parent = smi.split(".")[0]
             collisions.setdefault(parent, []).append(idx)
             if parent not in seen:
-                seen.add(parent)
+                seen[parent] = nm
                 dedup.append(idx)
                 dedup_parents.append(parent)
+            elif len(duplicate_preview) < 200:
+                duplicate_preview.append({
+                    "index": idx,
+                    "name": nm,
+                    "smiles": smi,
+                    "parent_smiles": parent,
+                    "kept_name": seen[parent],
+                })
         coll_groups = {p: idxs for p, idxs in collisions.items() if len(idxs) > 1}
         eligible = len(smiles) - len(ineligible)
         scaffolds = payload.get("scaffolds")
@@ -937,10 +966,10 @@ class FrontendBrowserTests(unittest.TestCase):
             "total_rows": len(smiles),
             "evaluated_rows": len(smiles),
             "sampled": False,
-            "valid_rdkit": eligible,
+            "valid_rdkit": len(smiles) - len(rdkit_invalid),
             "eligible_count": eligible,
             "pass_rate": round(100.0 * eligible / len(smiles), 1) if smiles else 0.0,
-            "failure_breakdown": {"invalid_smiles": len(ineligible)} if ineligible else {},
+            "failure_breakdown": breakdown,
             "unique_parents": len(dedup),
             "salt_collision_groups": len(coll_groups),
             "salt_collision_rows": sum(len(v) for v in coll_groups.values()),
@@ -958,6 +987,10 @@ class FrontendBrowserTests(unittest.TestCase):
         if payload.get("include_indices") or payload.get("include_groups"):
             res["dedup_indices"] = dedup
             res["ineligible_indices"] = ineligible
+            res["rdkit_invalid_indices"] = rdkit_invalid
+        if payload.get("include_indices"):
+            res["removal_preview"] = removal_preview
+            res["duplicate_preview"] = duplicate_preview
         if payload.get("include_groups"):
             res["dedup_parents"] = dedup_parents
             res["gen_groups"] = [f"G{i}" for i in range(len(dedup))] if "generic" in scaffolds else []
@@ -1001,6 +1034,14 @@ class FrontendBrowserTests(unittest.TestCase):
 
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             clean_btn.click()
+
+        preview = self.page.locator("#clean-preview-dialog")
+        expect(preview).to_be_visible()
+        expect(self.page.locator("#clean-preview-removal-section")).to_be_visible()
+        expect(self.page.locator("#clean-preview-duplicate-section")).to_be_visible()
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("5 valid")
+        self.page.locator("#clean-preview-confirm").click()
+        expect(preview).to_be_hidden()
 
         # Train Clean reuses full-audit generic scaffold stats without firing a second /api/preflight.
         self.assertEqual(len(self.preflight_inputs), 2)
@@ -1057,6 +1098,11 @@ class FrontendBrowserTests(unittest.TestCase):
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             clean_btn.click()
 
+        preview = self.page.locator("#clean-preview-dialog")
+        expect(preview).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
+        expect(preview).to_be_hidden()
+
         self.assertTrue(self.preflight_inputs[-1].get("full_audit"))
         self.assertTrue(self.preflight_inputs[-1].get("include_indices"))
         self.assertFalse(self.preflight_inputs[-1].get("include_groups"))
@@ -1111,7 +1157,13 @@ class FrontendBrowserTests(unittest.TestCase):
         with self.page.expect_response(is_cleanup_audit) as audit:
             recovery_btn.click()
 
+        preview = self.page.locator("#clean-preview-dialog")
+        expect(preview).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
+        expect(preview).to_be_hidden()
+
         request = audit.value.request.post_data_json
+        self.assertEqual(request.get("mode"), "rdkit_only")
         self.assertTrue(request.get("full_audit"))
         self.assertTrue(request.get("include_indices"))
         self.assertFalse(request.get("include_groups"))
@@ -1128,6 +1180,9 @@ class FrontendBrowserTests(unittest.TestCase):
         textarea.fill(original)
         with self.page.expect_response(is_cleanup_audit):
             self.page.locator("#btn-clean-scaffold").click()
+        expect(preview).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
+        expect(preview).to_be_hidden()
         expect(textarea).to_have_value("Good1,CCO\nGood2,CCC")
         undo_btn = self.page.locator("#btn-undo-scaffold-clean")
         expect(undo_btn).to_be_visible()
@@ -1135,11 +1190,12 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(textarea).to_have_value(original)
         expect(self.page.locator("#scaffold-clean-undo-bar")).to_be_hidden()
 
-        # Guardrail: zero eligible molecules blocks cleaning
+        # Guardrail: zero eligible molecules blocks cleaning without opening modal
         all_bad = "Bad1,BAD_1\nBad2,BAD_2"
         textarea.fill(all_bad)
         with self.page.expect_response(is_cleanup_audit):
             self.page.locator("#btn-clean-scaffold").click()
+        expect(preview).to_be_hidden()
         expect(textarea).to_have_value(all_bad)
         expect(self.page.locator("#global-toast")).to_contain_text("zero eligible")
 
@@ -1185,6 +1241,8 @@ class FrontendBrowserTests(unittest.TestCase):
         clean_encode.focus()
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
 
         encode_undo = self.page.locator("#btn-undo-encode-clean")
         expect(encode_undo).to_be_visible()
@@ -1209,6 +1267,8 @@ class FrontendBrowserTests(unittest.TestCase):
         clean_encode.focus()
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
         expect(encode_undo).to_be_visible()
         encode_ta.fill("Good1,CCO")
         expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
@@ -1226,6 +1286,8 @@ class FrontendBrowserTests(unittest.TestCase):
         clean_train.focus()
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
 
         train_undo = self.page.locator("#btn-undo-train-clean")
         expect(train_undo).to_be_visible()
@@ -1250,6 +1312,8 @@ class FrontendBrowserTests(unittest.TestCase):
         exclude_btn.focus()
         with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
 
         pred_undo = self.page.locator("#btn-undo-predict-clean")
         expect(pred_undo).to_be_visible()
@@ -1273,6 +1337,8 @@ class FrontendBrowserTests(unittest.TestCase):
             lambda r: r.url.endswith("/api/preflight") and r.request.post_data_json.get("full_audit") is True
         ):
             self.page.keyboard.press("Enter")
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
 
         scaf_undo = self.page.locator("#btn-undo-scaffold-clean")
         expect(scaf_undo).to_be_visible()
@@ -1283,6 +1349,130 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.locator("#btn-lang-toggle").click()
         expect(scaf_undo).to_have_text("撤销")
         expect(self.page.locator("#btn-dismiss-scaffold-clean-undo")).to_have_text("关闭")
+
+    def test_clean_preview_modal_cancel_escape_xss_and_truncation(self):
+        self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "total_received": len(payload["smiles"]),
+            "inspected": min(36, len(payload["smiles"])),
+            "items": [
+                {
+                    "name": (payload.get("names") or [])[i] if i < len(payload.get("names") or []) else f"Mol_{i+1}",
+                    "smiles": smi,
+                    "eligible": not smi.startswith("BAD"),
+                    "mw": None if smi.startswith("BAD") else 180.0,
+                    "atoms_with_h": 0 if smi.startswith("BAD") else 21,
+                    "reason": "无效 SMILES" if smi.startswith("BAD") else "通过",
+                    "svg": "",
+                }
+                for i, smi in enumerate(payload["smiles"][:36])
+            ],
+        })
+
+        # 1. XSS safety + Cancel button + Escape key preserve data and restore focus
+        xss_name = '<img src=x onerror="window.__xss=1">'
+        xss_smi = "BAD_<script>window.__xss=2</script>"
+        original = f"Good1,CCO\n{xss_name},{xss_smi}\nGood2,CCC"
+        encode_ta = self.page.locator("#encode-smiles-input")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            encode_ta.fill(original)
+        clean_btn = self.page.locator("#btn-clean-encode")
+        expect(clean_btn).to_be_visible()
+
+        clean_btn.focus()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            clean_btn.click()
+        dialog = self.page.locator("#clean-preview-dialog")
+        expect(dialog).to_be_visible()
+        # No HTML injection inside preview table
+        self.assertEqual(dialog.locator("img").count(), 0)
+        self.assertEqual(dialog.locator("script").count(), 0)
+        self.assertIsNone(self.page.evaluate("window.__xss || null"))
+        expect(self.page.locator("#clean-preview-removal-tbody")).to_contain_text(xss_name)
+        expect(self.page.locator("#clean-preview-removal-tbody")).to_contain_text(xss_smi)
+
+        # Cancel leaves textarea untouched and restores focus to trigger button
+        self.page.locator("#clean-preview-cancel").click()
+        expect(dialog).to_be_hidden()
+        expect(encode_ta).to_have_value(original)
+        expect(self.page.locator("#encode-clean-undo-bar")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("document.activeElement && document.activeElement.id"), "btn-clean-encode")
+
+        # Escape also leaves textarea untouched and restores focus to trigger button
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            clean_btn.click()
+        expect(dialog).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        expect(encode_ta).to_have_value(original)
+        self.assertEqual(self.page.evaluate("document.activeElement && document.activeElement.id"), "btn-clean-encode")
+
+        # 2. Truncation notice when >200 rows are affected
+        big_lines = [f"Bad_{i},BAD_{i}" for i in range(215)] + ["Good_0,CCO", "Good_1,CCC"]
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            encode_ta.fill("\n".join(big_lines))
+        with self.page.expect_response(lambda r: r.url.endswith("/api/preflight")):
+            clean_btn.click()
+        expect(dialog).to_be_visible()
+        self.assertEqual(self.page.locator("#clean-preview-removal-tbody tr").count(), 200)
+        expect(self.page.locator("#clean-preview-removal-truncated")).to_be_visible()
+        expect(self.page.locator("#clean-preview-removal-truncated")).to_contain_text("200")
+        expect(self.page.locator("#clean-preview-removal-truncated")).to_contain_text("215")
+        self.page.locator("#clean-preview-cancel").click()
+        expect(dialog).to_be_hidden()
+
+    def test_scaffold_clean_rdkit_only_preserves_non_zao_molecules(self):
+        self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
+
+        def handle_scaffold(route, payload):
+            if any(s.startswith("BAD") for s in payload["smiles"]):
+                return route.fulfill(status=400, json={"detail": "SMILES parse failed"})
+            return route.fulfill(json={
+                "total_molecules": len(payload["smiles"]),
+                "unique_scaffolds": len(payload["smiles"]),
+                "max_cluster_count": 1,
+                "max_cluster_pct": 25.0,
+                "top_scaffolds": [],
+                "rows": [],
+                "csv_download": "",
+            })
+
+        self.scaffold_handler = handle_scaffold
+        self.page.locator("#tab-btn-scaffold").click()
+        scaf_ta = self.page.locator("#scaffold-smiles-input")
+        mixed = "SmallMol,SMALL_MW_1\nBoronMol,NO_MMFF94_1\nBroken,BAD_1\nAspirin,CC(=O)Oc1ccccc1C(=O)O"
+        scaf_ta.fill(mixed)
+
+        with self.page.expect_response(
+            lambda r: r.url.endswith("/api/preflight") and r.request.post_data_json.get("full_audit") is True
+        ) as audit:
+            self.page.locator("#btn-clean-scaffold").click()
+
+        req = audit.value.request.post_data_json
+        self.assertEqual(req.get("mode"), "rdkit_only")
+        self.assertTrue(req.get("include_indices"))
+
+        dialog = self.page.locator("#clean-preview-dialog")
+        expect(dialog).to_be_visible()
+        expect(self.page.locator("#clean-preview-scope-note")).to_be_visible()
+        # Only the 1 invalid SMILES row is previewed; SMALL_MW and NO_MMFF94 are preserved
+        self.assertEqual(self.page.locator("#clean-preview-removal-tbody tr").count(), 1)
+        expect(self.page.locator("#clean-preview-removal-tbody")).to_contain_text("Broken")
+        expect(self.page.locator("#clean-preview-removal-tbody")).not_to_contain_text("SmallMol")
+        expect(self.page.locator("#clean-preview-removal-tbody")).not_to_contain_text("BoronMol")
+
+        self.page.locator("#clean-preview-confirm").click()
+        expect(dialog).to_be_hidden()
+        expect(scaf_ta).to_have_value("SmallMol,SMALL_MW_1\nBoronMol,NO_MMFF94_1\nAspirin,CC(=O)Oc1ccccc1C(=O)O")
+        expect(self.page.locator("#btn-undo-scaffold-clean")).to_be_visible()
+
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        self.assertEqual(
+            self.scaffold_inputs[-1]["smiles"],
+            ["SMALL_MW_1", "NO_MMFF94_1", "CC(=O)Oc1ccccc1C(=O)O"],
+        )
 
     def test_actionable_toast_persists_with_dismiss_and_escape(self):
         self.scaffold_handler = lambda route, payload: route.fulfill(

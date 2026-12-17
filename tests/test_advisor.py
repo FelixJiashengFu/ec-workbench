@@ -8,12 +8,14 @@ from unittest import mock
 
 from app.advisor import (
     ALLOWED_SCORING_VALUES,
+    CLEAN_PREVIEW_LIMIT,
     assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
     infer_csv_target_profiles,
     infer_target_profile,
     inspect_smiles_eligibility,
+    inspect_smiles_rdkit_only,
     recommend_cluster_params,
     recommend_egmof_capping_mode,
     recommend_egmof_sampler_steps,
@@ -467,8 +469,137 @@ class PreflightAuditTests(unittest.TestCase):
         self.assertTrue(res["cv_feasible"])
         self.assertEqual(res["dedup_indices"], [1, 3, 4, 5])
         self.assertEqual(res["ineligible_indices"], [0])
+        self.assertEqual(res["rdkit_invalid_indices"], [0])
         for omitted in ("dedup_parents", "gen_groups", "mur_groups"):
             self.assertNotIn(omitted, res)
+
+    def test_rdkit_invalid_indices_separated_and_rdkit_only_mode_preserves_non_zao(self):
+        smiles = [
+            "",
+            "BAD_SMILES",
+            "SMALL_MW",
+            "LARGE_MW",
+            "ATOMS_GT_100",
+            "NO_MMFF94",
+            "STD_FAIL",
+            "VALID_ZAO",
+        ]
+        names = [f"Cpd_{i}" for i in range(len(smiles))]
+
+        def fake_inspect(smi: str):
+            mapping = {
+                "": (False, "empty_smiles", None),
+                "BAD_SMILES": (False, "invalid_smiles", None),
+                "SMALL_MW": (False, "mw_out_of_range", "SMALL_MW"),
+                "LARGE_MW": (False, "mw_out_of_range", "LARGE_MW"),
+                "ATOMS_GT_100": (False, "atoms_gt_100", "ATOMS_GT_100"),
+                "NO_MMFF94": (False, "missing_mmff94", "NO_MMFF94"),
+                "STD_FAIL": (False, "standardize_failed", None),
+                "VALID_ZAO": (True, "ok", "VALID_ZAO"),
+            }
+            return mapping[smi]
+
+        zao_res = audit_dataset(
+            smiles,
+            names=names,
+            mode="zao",
+            include_indices=True,
+            scaffolds=(),
+            inspect_fn=fake_inspect,
+        )
+        self.assertEqual(zao_res["ineligible_indices"], [0, 1, 2, 3, 4, 5, 6])
+        self.assertEqual(zao_res["rdkit_invalid_indices"], [0, 1])
+        self.assertEqual(len(zao_res["removal_preview"]), 7)
+        self.assertEqual(
+            zao_res["removal_preview"][0],
+            {"index": 0, "name": "Cpd_0", "smiles": "", "reason": "empty_smiles"},
+        )
+        self.assertEqual(
+            zao_res["removal_preview"][5],
+            {"index": 5, "name": "Cpd_5", "smiles": "NO_MMFF94", "reason": "missing_mmff94"},
+        )
+
+        rdkit_res = audit_dataset(
+            smiles,
+            names=names,
+            mode="rdkit_only",
+            include_indices=True,
+            scaffolds=(),
+            inspect_fn=fake_inspect,
+        )
+        self.assertEqual(rdkit_res["rdkit_invalid_indices"], [0, 1])
+        self.assertEqual(rdkit_res["ineligible_indices"], [0, 1])
+        self.assertEqual(rdkit_res["eligible_count"], 6)
+        self.assertEqual(rdkit_res["failure_breakdown"], {"empty_smiles": 1, "invalid_smiles": 1})
+        self.assertEqual(
+            rdkit_res["removal_preview"],
+            [
+                {"index": 0, "name": "Cpd_0", "smiles": "", "reason": "empty_smiles"},
+                {"index": 1, "name": "Cpd_1", "smiles": "BAD_SMILES", "reason": "invalid_smiles"},
+            ],
+        )
+
+        with self.assertRaises(ValueError):
+            audit_dataset(smiles, mode="unknown_mode", scaffolds=(), inspect_fn=fake_inspect)
+
+    def test_inspect_smiles_rdkit_only_skips_zao_checks(self):
+        fake_chem = mock.MagicMock()
+        fake_chem.MolFromSmiles.side_effect = lambda s: None if s == "INVALID" else f"mol:{s}"
+        fake_chem.MolToSmiles.side_effect = lambda mol, canonical=True: mol.replace("mol:", "CAN:")
+        with mock.patch("app.advisor._get_rdkit_chem", return_value=fake_chem):
+            with mock.patch("app.advisor._get_eligibility_deps", side_effect=AssertionError("must not call ZAO deps")):
+                self.assertEqual(inspect_smiles_rdkit_only(""), (False, "empty_smiles", None))
+                self.assertEqual(inspect_smiles_rdkit_only("INVALID"), (False, "invalid_smiles", None))
+                self.assertEqual(inspect_smiles_rdkit_only("C"), (True, "ok", "CAN:C"))
+
+    def test_removal_and_duplicate_previews_are_capped_at_200(self):
+        # 250 invalid + 250 duplicates of PARENT_A (plus 1 kept PARENT_A)
+        smiles = [f"BAD_{i}" for i in range(250)] + [f"PARENT_A.S{i}" for i in range(251)]
+        names = [f"Row_{i}" for i in range(len(smiles))]
+
+        def fake_inspect(smi: str):
+            if smi.startswith("BAD_"):
+                return False, "invalid_smiles", None
+            return True, "ok", smi.split(".")[0]
+
+        res = audit_dataset(
+            smiles,
+            names=names,
+            include_indices=True,
+            scaffolds=(),
+            inspect_fn=fake_inspect,
+        )
+        self.assertEqual(len(res["ineligible_indices"]), 250)
+        self.assertEqual(len(res["rdkit_invalid_indices"]), 250)
+        self.assertEqual(len(res["removal_preview"]), CLEAN_PREVIEW_LIMIT)
+        self.assertEqual(res["removal_preview"][0]["index"], 0)
+        self.assertEqual(res["removal_preview"][-1]["index"], CLEAN_PREVIEW_LIMIT - 1)
+
+        self.assertEqual(res["dedup_indices"], [250])
+        self.assertEqual(len(res["duplicate_preview"]), CLEAN_PREVIEW_LIMIT)
+        self.assertEqual(
+            res["duplicate_preview"][0],
+            {
+                "index": 251,
+                "name": "Row_251",
+                "smiles": "PARENT_A.S1",
+                "parent_smiles": "PARENT_A",
+                "kept_name": "Row_250",
+            },
+        )
+        self.assertEqual(res["duplicate_preview"][-1]["index"], 251 + CLEAN_PREVIEW_LIMIT - 1)
+
+        # When include_indices is False, preview lists are omitted even if include_groups is True
+        groups_only = audit_dataset(
+            smiles[:10],
+            include_groups=True,
+            include_indices=False,
+            scaffolds=(),
+            inspect_fn=fake_inspect,
+        )
+        self.assertIn("rdkit_invalid_indices", groups_only)
+        self.assertNotIn("removal_preview", groups_only)
+        self.assertNotIn("duplicate_preview", groups_only)
 
     def test_include_groups_default_backward_compatibility(self):
         smiles = ["BAD", "A.Cl", "B"]
@@ -793,6 +924,7 @@ class StaticWiringTests(unittest.TestCase):
         self.assertIn("model_name: str | None = None", server_src)
         self.assertIn("include_groups: bool = False", server_src)
         self.assertIn("include_indices: bool = False", server_src)
+        self.assertIn('mode: Literal["zao", "rdkit_only"] = "zao"', server_src)
         self.assertIn('scaffolds: list[Literal["generic", "murcko"]] | None = None', server_src)
         self.assertIn("full_audit: bool = False", server_src)
         self.assertIn('"hardware_profile": build_hardware_profile', server_src)
@@ -846,6 +978,10 @@ class StaticWiringTests(unittest.TestCase):
         self.assertIn("scaffolds: []", js)
         self.assertIn('scaffolds: ["generic"]', js)
         self.assertNotIn("include_groups: true", js)
+        self.assertIn('id="clean-preview-dialog"', html)
+        self.assertIn("function openCleanPreviewModal(", js)
+        self.assertIn('mode: "rdkit_only"', js)
+        self.assertIn("res.rdkit_invalid_indices", js)
         self.assertIn("dirtyFields", js)
         self.assertIn("autoApplyHardwareDefaultsIfFresh", js)
         self.assertIn("state.hardwareProfile?.chunk_size", js)
