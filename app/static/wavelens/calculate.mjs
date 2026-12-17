@@ -74,7 +74,7 @@ export function deck(atoms, charge, multiplicity, method, basis, program) {
     );
 }
 
-export function calculation({ active, load, entries, onResult, clearInactive }) {
+export function calculation({ active, load, entries, onResult, clearInactive, activate }) {
     let jobID = null,
         timer = null,
         failures = 0,
@@ -89,17 +89,26 @@ export function calculation({ active, load, entries, onResult, clearInactive }) 
         $("job").hidden = !job;
         if (job !== "browser") emit({ kind: "wl-queue" });
     };
-    async function restore(result, job) {
+    async function restore(result, job, { select = true } = {}) {
         if (job && seen.has(job) && document.querySelector('#system option[value="' + seen.get(job) + '"]')) {
-            $("system").value = seen.get(job);
-            $("system").dispatchEvent(new Event("change"));
-            return active();
+            const existingId = seen.get(job);
+            if (select) {
+                $("system").value = existingId;
+                $("system").dispatchEvent(new Event("change"));
+                return active();
+            }
+            return entries().find((x) => x.id === existingId) || active();
         }
-        const m = await load(new Blob([JSON.stringify(result)], { type: "application/json" }), "WaveLens.json");
+        const m = await load(
+            new Blob([JSON.stringify(result)], { type: "application/json" }),
+            "WaveLens.json",
+            null,
+            select,
+        );
         if (job) seen.set(job, m.id);
         return m;
     }
-    const batch = batches({ entries, restore, fromMolblock, setJob, busy: () => Boolean(jobID), clearInactive });
+    const batch = batches({ entries, restore, fromMolblock, setJob, busy: () => Boolean(jobID), clearInactive, activate });
     async function watch(id) {
         if (jobID === id) return;
         if (jobID) {

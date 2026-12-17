@@ -779,6 +779,36 @@ th {
   top: 0;
   background: var(--surface-solid);
 }
+th button.sort-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  min-height: 24px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+th:first-child button.sort-btn {
+  justify-content: flex-start;
+}
+th button.sort-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: transparent;
+}
+th button.sort-btn.sorted {
+  color: var(--accent);
+  font-weight: 700;
+}
+th button.sort-btn .sort-arrow {
+  display: inline-block;
+  min-width: 0.7em;
+  text-align: center;
+}
 th:first-child,
 td:first-child {
   text-align: left;
@@ -858,6 +888,12 @@ dialog h2 {
 #dialog-body > * {
   min-width: 0;
 }
+#batch-status {
+  margin: 0 0 10px;
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 30%, var(--border-strong));
+}
 #batch-status .titlebar {
   margin-bottom: 4px;
 }
@@ -868,6 +904,10 @@ dialog h2 {
   color: var(--text-primary);
   background: var(--surface-solid);
   margin-top: 8px;
+}
+#batch-status .batch-inspect {
+  color: var(--accent);
+  font-weight: 600;
 }
 #dialog-body .scroll {
   max-height: 220px;
@@ -963,6 +1003,20 @@ dialog .inline input {
 }
 .pf-pending {
   color: var(--text-secondary);
+}
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+td button.row-compare {
+  color: var(--accent);
+  font-weight: 600;
+}
+td button.row-compare:hover:not(:disabled) {
+  text-decoration: underline;
+  background: transparent;
 }
 td button.row-remove {
   color: var(--text-secondary);

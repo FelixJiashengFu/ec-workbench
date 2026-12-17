@@ -91,6 +91,10 @@ function plotDOS(mos, reference, sigma) {
 }
 
 let showAll = false;
+let ledgerSort = { key: null, dir: null };
+export function activePanel() {
+    return all("[data-panel]").find((el) => el.getAttribute("aria-pressed") === "true")?.dataset.panel || "levels";
+}
 export function panel(name) {
     for (const el of all("[data-panel]")) {
         el.setAttribute("aria-pressed", String(el.dataset.panel === name));
@@ -101,7 +105,9 @@ export function inspect(m, selectOrbital, changed = false) {
     if (changed) {
         $("spin").value = "α";
         showAll = false;
-        panel(m.mos.length ? "levels" : "summary");
+        const current = activePanel();
+        if (current === "levels" && !m.mos.length) panel("summary");
+        else panel(current);
     }
     $("spin").hidden = !m.unrestricted;
     const spin = $("spin").value;
@@ -244,73 +250,166 @@ export function inspect(m, selectOrbital, changed = false) {
         }
     }
 }
-export function ledger(molecules, m, activate, remove = null) {
-    const csvHeaders = [
-        t("体系", "System"),
-        t("方法 / 基组", "Method / basis"),
-        t("自旋", "Spin"),
-        "HOMO / eV",
-        "LUMO / eV",
-        "Δε / eV",
-        "E / Eh",
-        "|μ| / D",
-    ];
-    const headers = remove ? [...csvHeaders, t("操作", "Action")] : csvHeaders;
-    const rows = [],
-        rowMeta = [],
-        source = [];
+const LEDGER_COLUMNS = [
+    { key: "system", type: "text", label: () => t("体系", "System") },
+    { key: "method", type: "text", label: () => t("方法 / 基组", "Method / basis") },
+    { key: "spin", type: null, label: () => t("自旋", "Spin") },
+    { key: "homo", type: "number", label: () => "HOMO / eV" },
+    { key: "lumo", type: "number", label: () => "LUMO / eV" },
+    { key: "gap", type: "number", label: () => "Δε / eV" },
+    { key: "energy", type: "number", label: () => "E / Eh" },
+    { key: "dipole", type: "number", label: () => "|μ| / D" },
+];
+export function sortLedgerRows(rows, sortState) {
+    const ordered = rows.slice();
+    if (!sortState?.key || !sortState?.dir) return ordered;
+    const col = LEDGER_COLUMNS.find((c) => c.key === sortState.key && c.type);
+    if (!col) return ordered;
+    const factor = sortState.dir === "asc" ? 1 : -1;
+    ordered.sort((a, b) => {
+        const av = a.sortValues[col.key];
+        const bv = b.sortValues[col.key];
+        const aMissing = col.type === "number" ? !Number.isFinite(av) : av == null || av === "";
+        const bMissing = col.type === "number" ? !Number.isFinite(bv) : bv == null || bv === "";
+        if (aMissing && bMissing) return a.order - b.order;
+        if (aMissing) return 1;
+        if (bMissing) return -1;
+        const cmp =
+            col.type === "number"
+                ? av - bv
+                : String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" });
+        return cmp !== 0 ? cmp * factor : a.order - b.order;
+    });
+    return ordered;
+}
+export function ledger(molecules, m, activate, remove = null, compare = null) {
+    const csvHeaders = LEDGER_COLUMNS.map((c) => c.label());
+    const hasActions = Boolean(remove || compare);
+    const items = [];
+    let order = 0;
     for (const x of molecules) {
         const spins = x.unrestricted ? ["α", "β"] : ["α"];
+        const canCompare = Boolean(x.grid || x.hasBasis);
         for (let si = 0; si < spins.length; si++) {
             const spin = spins[si];
             const { h, l, gap } = frontier(x.mos, spin);
+            const nameText = title(x);
+            const methodText = method(x);
+            const homoVal = h ? h.energy * EV : null;
+            const lumoVal = l ? l.energy * EV : null;
+            const energyVal = x.meta.energy ?? null;
+            const dipoleVal = x.meta.dipole ? norm(x.meta.dipole) : null;
             const values = [
-                title(x),
-                method(x),
+                nameText,
+                methodText,
                 x.unrestricted ? spin : "—",
-                h ? h.energy * EV : null,
-                l ? l.energy * EV : null,
+                homoVal,
+                lumoVal,
                 gap,
-                x.meta.energy,
-                x.meta.dipole ? norm(x.meta.dipole) : null,
+                energyVal,
+                dipoleVal,
             ];
-            const rowBtn = button(title(x), () => activate(x, spin));
+            const rowBtn = button(nameText, () => activate(x, spin));
             rowBtn.dataset.focusKey = "row:" + x.id + ":" + spin;
             const cells = [
                 rowBtn,
                 ...values.slice(1, 3),
                 ...values.slice(3).map((v, i) => fmt(v, i === 3 ? 7 : 4)),
             ];
-            if (remove) {
-                if (si === 0) {
+            if (hasActions) {
+                const actionWrap = node("div", null, "row-actions");
+                if (compare) {
+                    const cmp = button(t("对照", "Compare"), () => compare(x, spin), "row-compare");
+                    cmp.dataset.focusKey = "cmp:" + x.id + ":" + spin;
+                    cmp.disabled = x.id === m.id || !canCompare;
+                    cmp.setAttribute(
+                        "aria-label",
+                        t("与 ", "Compare with ") + nameText + (x.unrestricted ? " (" + spin + ")" : ""),
+                    );
+                    actionWrap.append(cmp);
+                }
+                if (remove && si === 0) {
                     const rm = button(t("移除", "Remove"), () => remove(x.id), "row-remove");
                     rm.dataset.focusKey = "rm:" + x.id;
                     rm.disabled = molecules.length < 2;
-                    rm.setAttribute("aria-label", t("移除 ", "Remove ") + title(x));
-                    cells.push(rm);
-                } else {
-                    cells.push("");
+                    rm.setAttribute("aria-label", t("移除 ", "Remove ") + nameText);
+                    actionWrap.append(rm);
                 }
+                cells.push(actionWrap);
             }
-            rows.push(cells);
-            rowMeta.push(x.id === m.id);
-            source.push([...values, x.meta.smiles, x.meta.charge, x.meta.multiplicity, x.digest]);
+            items.push({
+                order: order++,
+                cells,
+                isActive: x.id === m.id,
+                sortValues: {
+                    system: nameText,
+                    method: methodText,
+                    homo: homoVal,
+                    lumo: lumoVal,
+                    gap,
+                    energy: energyVal,
+                    dipole: dipoleVal,
+                },
+                source: [...values, x.meta.smiles, x.meta.charge, x.meta.multiplicity, x.digest],
+            });
         }
     }
+    const sorted = sortLedgerRows(items, ledgerSort);
     $("total").textContent = "· " + molecules.length;
-    const result = table(headers, rows);
-    const bodyRows = result.querySelectorAll("tbody tr");
-    rowMeta.forEach((isActive, idx) => {
-        if (isActive && bodyRows[idx]) bodyRows[idx].classList.add("active");
-    });
+    const headRow = node("tr");
+    for (const col of LEDGER_COLUMNS) {
+        const text = col.label();
+        if (!col.type) {
+            headRow.append(node("th", text));
+            continue;
+        }
+        const th = node("th");
+        const activeDir = ledgerSort.key === col.key ? ledgerSort.dir : null;
+        th.setAttribute("aria-sort", activeDir === "asc" ? "ascending" : activeDir === "desc" ? "descending" : "none");
+        const sortBtn = button(
+            "",
+            () => {
+                if (ledgerSort.key !== col.key) ledgerSort = { key: col.key, dir: "asc" };
+                else if (ledgerSort.dir === "asc") ledgerSort = { key: col.key, dir: "desc" };
+                else ledgerSort = { key: null, dir: null };
+                ledger(molecules, m, activate, remove, compare);
+            },
+            "sort-btn" + (activeDir ? " sorted" : ""),
+        );
+        sortBtn.dataset.focusKey = "sort:" + col.key;
+        sortBtn.dataset.sortKey = col.key;
+        const arrow = activeDir === "asc" ? "↑" : activeDir === "desc" ? "↓" : "";
+        sortBtn.append(node("span", text), node("span", arrow, "sort-arrow"));
+        sortBtn.lastChild.setAttribute("aria-hidden", "true");
+        const nextHint =
+            activeDir === "asc"
+                ? t("按降序排列", "sort descending")
+                : activeDir === "desc"
+                  ? t("恢复默认顺序", "reset to default order")
+                  : t("按升序排列", "sort ascending");
+        sortBtn.setAttribute("aria-label", text + " · " + nextHint);
+        th.append(sortBtn);
+        headRow.append(th);
+    }
+    if (hasActions) headRow.append(node("th", t("操作", "Action")));
+    const body = node("tbody");
+    for (const item of sorted) {
+        const tr = node("tr");
+        if (item.isActive) tr.classList.add("active");
+        for (const value of item.cells) tr.append(value instanceof Element ? add(node("td"), value) : node("td", value));
+        body.append(tr);
+    }
     const ledgerEl = $("ledger");
     preserveFocus(
         ledgerEl,
-        () => ledgerEl.replaceChildren(...result.children),
+        () => ledgerEl.replaceChildren(add(node("thead"), headRow), body),
         () => ledgerEl.querySelector("button:not([disabled])") || $("system"),
     );
     $("csv").onclick = () =>
-        csv("WaveLens-systems.csv", [[...csvHeaders, "SMILES", "charge", "multiplicity", "sha256"], ...source]);
+        csv("WaveLens-systems.csv", [
+            [...csvHeaders, "SMILES", "charge", "multiplicity", "sha256"],
+            ...sorted.map((item) => item.source),
+        ]);
     $("send").hidden = !(local && embedded && m.meta.smiles);
     $("batch-send").hidden = !(local && embedded && molecules.some((x) => x.meta.smiles && x.mos.length));
 }

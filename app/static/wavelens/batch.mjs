@@ -37,10 +37,11 @@ function preflightReasonText(row, reason, ao) {
     }
 }
 
-export function batches({ entries, restore, fromMolblock, setJob, busy, clearInactive }) {
+export function batches({ entries, restore, fromMolblock, setJob, busy, clearInactive, activate }) {
     let state = null;
     const area = $("batch-status");
     function describe(run, working = false) {
+        const wasOpen = area.querySelector("details")?.open ?? false;
         area.hidden = false;
         area.replaceChildren();
         const eligibleTotal = run.rows.filter((r) => !r.skipped).length;
@@ -66,13 +67,31 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             add(
                 node("div", null, "scroll"),
                 table(
-                    [t("名称", "Name"), "SMILES", t("状态或能隙", "Status or gap")],
-                    run.rows.map((r) => [r.name, r.smiles, r.status || "—"]),
+                    [t("名称", "Name"), "SMILES", t("状态或能隙", "Status or gap"), t("操作", "Action")],
+                    run.rows.map((r) => {
+                        let actionCell = "";
+                        if (r.datasetId && activate) {
+                            const target = entries().find((x) => x.id === r.datasetId);
+                            if (target) {
+                                const inspectBtn = button(
+                                    t("查看", "Inspect"),
+                                    () => {
+                                        const current = entries().find((x) => x.id === r.datasetId);
+                                        if (current) activate(current);
+                                    },
+                                    "batch-inspect",
+                                );
+                                inspectBtn.setAttribute("aria-label", t("查看 ", "Inspect ") + r.name);
+                                actionCell = inspectBtn;
+                            }
+                        }
+                        return [r.name, r.smiles, r.status || "—", actionCell];
+                    }),
                 ),
             ),
         );
         if (!working) {
-            detail.open = run.results.length < run.rows.length;
+            detail.open = run.results.length < run.rows.length || run.results.length > 0;
             const actions = node("div", null, "actions");
             if (run.results.length && !$("back-studio").hidden) {
                 const send = button(
@@ -92,6 +111,8 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 }),
             );
             summary.append(actions);
+        } else {
+            detail.open = wasOpen;
         }
         area.append(summary, detail);
     }
@@ -151,9 +172,10 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     }
                 }
                 if (snapshot?.status === "done") {
-                    const m = await restore(snapshot.result, job_id);
+                    const m = await restore(snapshot.result, job_id, { select: false });
                     const { h, l, gap } = frontier(m.mos);
                     check(h && l && gap != null, "No frontier pair");
+                    row.datasetId = m.id;
                     row.status = fmt(gap, 5) + " eV";
                     run.results.push({
                         smiles: row.smiles,

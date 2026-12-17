@@ -576,6 +576,169 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#calc-advisor")).to_contain_text("36")
         p.locator("#dismiss").click()
 
+    def test_sticky_view_preferences_semantic_fields_and_swap(self):
+        p = self.page
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(p.locator("#total")).to_have_text("· 5", timeout=30000)
+
+        # Configure sticky preferences on 1,3-Butadiene: Sticks, Wireframe, Quick 40, Opacity 55, LUMO, locked iso, Population tab
+        p.locator("#resolution").select_option("40")
+        self.ready()
+        p.locator("#style").select_option("stick")
+        p.locator("#wire").check()
+        p.locator("#opacity").evaluate("el => { el.value = '55'; el.dispatchEvent(new Event('input', { bubbles: true })); }")
+        lumo_val = p.evaluate(
+            """() => [...document.getElementById("field-a").options].find(o => o.textContent.startsWith("LUMO"))?.value"""
+        )
+        self.assertIsNotNone(lumo_val)
+        p.locator("#field-a").select_option(lumo_val)
+        self.ready()
+        p.locator("#iso-value").fill("0.03")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        p.locator('[data-panel="charges"]').click()
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+
+        # Switch molecule via #system dropdown to Pyridine
+        pyridine_id = p.evaluate(
+            """() => [...document.getElementById("system").options].find(o => o.textContent === "Pyridine")?.value"""
+        )
+        self.assertIsNotNone(pyridine_id)
+        p.locator("#system").select_option(pyridine_id)
+        self.ready()
+        expect(p.locator("#system option:checked")).to_have_text("Pyridine")
+        expect(p.locator("#style")).to_have_value("stick")
+        expect(p.locator("#wire")).to_be_checked()
+        expect(p.locator("#resolution")).to_have_value("40")
+        expect(p.locator("#opacity")).to_have_value("55")
+        expect(p.locator("#iso-value")).to_have_value("0.03")
+        expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+
+        # Switch molecule via #ledger row button to Water
+        p.locator("#ledger tbody button").filter(has_text="Water").first.click()
+        self.ready()
+        expect(p.locator("#system option:checked")).to_have_text("Water")
+        expect(p.locator("#style")).to_have_value("stick")
+        expect(p.locator("#wire")).to_be_checked()
+        expect(p.locator("#resolution")).to_have_value("40")
+        expect(p.locator("#iso-value")).to_have_value("0.03")
+        expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+
+        # Enter split mode and click #swap: active inspector tab (Population) stays active
+        self.mode("split")
+        p.locator("#swap").click()
+        self.ready()
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+
+        # Switch to Orbitals tab and load an orbital-less XYZ -> falls back to Details (summary) and single mode
+        p.locator('[data-panel="levels"]').click()
+        expect(p.locator('[data-panel="levels"]')).to_have_attribute("aria-pressed", "true")
+        p.locator("#files").set_input_files(
+            {
+                "name": "bare.xyz",
+                "mimeType": "text/plain",
+                "buffer": b"2\nH2\nH 0 0 0\nH 0 0 0.74\n",
+            }
+        )
+        self.ready()
+        expect(p.locator("#system option:checked")).to_have_text("bare.xyz")
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="summary"]')).to_have_attribute("aria-pressed", "true")
+
+    def test_ledger_sorting_and_direct_row_compare(self):
+        p = self.page
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(p.locator("#total")).to_have_text("· 5", timeout=30000)
+
+        # Also add an orbital-less XYZ (null HOMO/LUMO/gap) and return to 1,3-Butadiene
+        p.locator("#files").set_input_files(
+            {
+                "name": "bare.xyz",
+                "mimeType": "text/plain",
+                "buffer": b"2\nH2\nH 0 0 0\nH 0 0 0.74\n",
+            }
+        )
+        self.ready()
+        p.locator("#ledger tbody button").filter(has_text="1,3-Butadiene").first.click()
+        self.ready()
+        expect(p.locator("#total")).to_have_text("· 6")
+
+        # Capture default row order before sorting
+        default_names = p.evaluate(
+            """() => [...document.querySelectorAll("#ledger tbody tr td:first-child button")].map(b => b.textContent)"""
+        )
+
+        # Click Δε / eV header -> ascending, null row last, focus preserved
+        gap_btn = p.locator('#ledger thead button[data-sort-key="gap"]')
+        gap_btn.focus()
+        p.keyboard.press("Enter")
+        expect(p.locator('#ledger thead th[aria-sort="ascending"]')).to_have_count(1)
+        self.assertEqual(p.evaluate("() => document.activeElement?.dataset?.focusKey"), "sort:gap")
+        asc_rows = p.evaluate(
+            """() => [...document.querySelectorAll("#ledger tbody tr")].map(tr => ({
+                name: tr.children[0].textContent.trim(),
+                gap: tr.children[5].textContent.trim(),
+            }))"""
+        )
+        self.assertEqual(asc_rows[-1]["name"], "bare.xyz")
+        self.assertEqual(asc_rows[-1]["gap"], "—")
+        numeric_asc = [float(r["gap"]) for r in asc_rows[:-1]]
+        self.assertEqual(numeric_asc, sorted(numeric_asc))
+
+        # Click Δε / eV header again -> descending, null row STILL last
+        p.keyboard.press("Enter")
+        expect(p.locator('#ledger thead th[aria-sort="descending"]')).to_have_count(1)
+        self.assertEqual(p.evaluate("() => document.activeElement?.dataset?.focusKey"), "sort:gap")
+        desc_rows = p.evaluate(
+            """() => [...document.querySelectorAll("#ledger tbody tr")].map(tr => ({
+                name: tr.children[0].textContent.trim(),
+                gap: tr.children[5].textContent.trim(),
+            }))"""
+        )
+        self.assertEqual(desc_rows[-1]["name"], "bare.xyz")
+        numeric_desc = [float(r["gap"]) for r in desc_rows[:-1]]
+        self.assertEqual(numeric_desc, sorted(numeric_desc, reverse=True))
+
+        # Third click resets to default insertion order
+        p.keyboard.press("Enter")
+        expect(p.locator('#ledger thead th[aria-sort="ascending"]')).to_have_count(0)
+        expect(p.locator('#ledger thead th[aria-sort="descending"]')).to_have_count(0)
+        reset_names = p.evaluate(
+            """() => [...document.querySelectorAll("#ledger tbody tr td:first-child button")].map(b => b.textContent)"""
+        )
+        self.assertEqual(reset_names, default_names)
+
+        # Active row Compare button is disabled; orbital-less bare.xyz Compare button is disabled
+        expect(p.locator("#ledger tbody tr.active .row-compare")).to_be_disabled()
+        bare_row = p.locator("#ledger tbody tr").filter(has_text="bare.xyz")
+        expect(bare_row.locator(".row-compare")).to_be_disabled()
+
+        # Set sticky style + Population tab + LUMO on A, then click Compare on Pyridine row
+        p.locator("#resolution").select_option("40")
+        self.ready()
+        p.locator("#style").select_option("stick")
+        lumo_val = p.evaluate(
+            """() => [...document.getElementById("field-a").options].find(o => o.textContent.startsWith("LUMO"))?.value"""
+        )
+        p.locator("#field-a").select_option(lumo_val)
+        self.ready()
+        p.locator('[data-panel="charges"]').click()
+
+        pyridine_row = p.locator("#ledger tbody tr").filter(has_text="Pyridine")
+        expect(pyridine_row.locator(".row-compare")).to_be_enabled()
+        pyridine_row.locator(".row-compare").click()
+        self.ready()
+        expect(p.locator('[data-mode="split"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator("#system option:checked")).to_have_text("1,3-Butadiene")
+        expect(p.locator("#system-b option:checked")).to_have_text("Pyridine")
+        expect(p.locator("#field-b option:checked")).to_contain_text("LUMO")
+        expect(p.locator("#style")).to_have_value("stick")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-pressed", "true")
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
@@ -1021,3 +1184,53 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#start-batch")).to_be_enabled()
         expect(wl.locator("#total")).to_have_text("· 1")
         wl.locator("#dismiss").click()
+
+    def test_silent_batch_ingestion_and_inspect_action(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Open WaveLens first and wait for initial 1,3-Butadiene render to complete
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#system option:checked")).to_have_text("1,3-Butadiene")
+
+        # Instrument WaveLens worker posts to count renders triggered during batch ingestion
+        frame = p.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+        frame.evaluate(
+            """() => {
+                window.__batchRenderCount = 0;
+                const origPost = Worker.prototype.postMessage;
+                Worker.prototype.postMessage = function(msg, ...rest) {
+                    if (msg && msg.op === "render") window.__batchRenderCount++;
+                    return origPost.call(this, msg, ...rest);
+                };
+            }"""
+        )
+
+        # Send a 2-molecule batch from Studio to WaveLens
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("WaterA,O\nWaterB,CO")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        frame.evaluate("() => { window.__batchRenderCount = 0; }")
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=60000)
+
+        # Active molecule stayed on 1,3-Butadiene with zero intermediate 3D grid renders
+        expect(wl.locator("#system option:checked")).to_have_text("1,3-Butadiene")
+        self.assertEqual(frame.evaluate("() => window.__batchRenderCount"), 0)
+        # Comparison table and system selector gained both batch molecules immediately
+        expect(wl.locator("#total")).to_have_text("· 3")
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(2)
+
+        # Clicking Inspect in #batch-status jumps to the finished batch molecule on demand
+        wl.locator("#batch-status .batch-inspect").first.click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#system option:checked")).to_have_text("Water")
+        self.assertGreaterEqual(frame.evaluate("() => window.__batchRenderCount"), 1)
