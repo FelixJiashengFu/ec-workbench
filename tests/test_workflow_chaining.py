@@ -25,7 +25,10 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 sys.path.insert(0, str(ROOT))
 
-from app.advisor import compute_scaffold_split_diagnostics  # noqa: E402
+from app.advisor import (  # noqa: E402
+    compute_scaffold_split_diagnostics,
+    stratified_scaffold_train_test_split,
+)
 from app.holdout import build_predict_outputs  # noqa: E402
 
 NEEDED_API = ("fastapi", "httpx", "rdkit", "numpy", "joblib", "sklearn")
@@ -531,30 +534,59 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         if path == "/api/scaffold":
             body = route.request.post_data_json
             self.scaffold_payloads.append(body)
-            splits = ["Train", "Train", "Test", "Test"]
+            scaffolds = [f"scaf_{i}" if body.get("stratify_targets") and len(body["smiles"]) >= 4 and "c1" not in smi and "N" in smi else ("c1ccccc1" if "c1" in smi else f"acyc_{i}") for i, smi in enumerate(body["smiles"])]
+            if hasattr(self, "scaffold_groups_override") and self.scaffold_groups_override is not None:
+                scaffolds = list(self.scaffold_groups_override)
+            stratified = False
+            strategy = "group_kfold" if body.get("split_mode") == "kfold" else "group_shuffle"
+            strat_status = "unstratified"
+            strat_note = None
+            if body.get("stratify_targets") and body.get("targets") is not None and body.get("split_mode") != "kfold":
+                sres = stratified_scaffold_train_test_split(
+                    scaffolds,
+                    body["targets"],
+                    test_size=float(body.get("test_size", 0.25)),
+                    seed=int(body.get("seed", 42)),
+                    column=body.get("target_col") or "target",
+                )
+                if sres["applied"] and sres["assignments"]:
+                    assignments = sres["assignments"]
+                    stratified = True
+                    strategy = sres["strategy"]
+                    strat_status = "applied"
+                else:
+                    splits = ["Train", "Train", "Test", "Test"]
+                    assignments = [splits[i % len(splits)] for i in range(len(body["smiles"]))]
+                    strat_status = sres["status"]
+                    strat_note = sres["note"]
+            else:
+                splits = ["Train", "Train", "Test", "Test"]
+                assignments = [splits[i % len(splits)] for i in range(len(body["smiles"]))]
             rows = []
-            assignments = []
             for i, smi in enumerate(body["smiles"]):
-                sp = splits[i % len(splits)]
-                assignments.append(sp)
                 r = {
                     "index": i,
                     "name": body["names"][i],
                     "smiles": smi,
-                    "scaffold": "c1ccccc1" if "c1" in smi else "(Acyclic)",
-                    "split": sp,
+                    "scaffold": scaffolds[i],
+                    "split": assignments[i],
                 }
                 if body.get("targets") is not None:
                     r["target"] = body["targets"][i]
                 rows.append(r)
             payload = {
                 "total_molecules": len(rows),
-                "unique_scaffolds": 2,
+                "unique_scaffolds": len(set(scaffolds)),
                 "max_cluster_count": 2,
                 "max_cluster_pct": 50.0,
                 "output_csv_name": "scaf_out.csv",
                 "top_scaffolds": [{"scaffold": "c1ccccc1", "label": "c1ccccc1", "count": 2, "svg": None}],
                 "rows": rows,
+                "stratified": stratified,
+                "strategy": strategy,
+                "warnings_cleared": True,
+                "stratification_status": strat_status,
+                "stratification_note": strat_note,
             }
             if body.get("targets") is not None:
                 tcol = body.get("target_col") or "target"
@@ -563,6 +595,13 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
                 payload["target_profile"] = diag["target_profile"]
                 payload["split_stats"] = diag["split_stats"]
                 payload["warnings"] = diag["warnings"]
+                payload["warnings_cleared"] = len(diag["warnings"]) == 0
+                if stratified and not payload["warnings_cleared"]:
+                    payload["stratification_status"] = "applied_with_residual_warnings"
+                    payload["stratification_note"] = (
+                        "Selected the lowest-penalty feasible scaffold partition; "
+                        "full balance is impossible without breaking scaffold isolation."
+                    )
             return route.fulfill(json=payload)
         if path == "/api/predict":
             body = route.request.post_data_json
@@ -1421,6 +1460,80 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#btn-lang-toggle").click()
         expect(self.page.locator("#scaffold-diag-badge")).to_contain_text("回归")
         expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("均值偏移")
+
+    def test_scaffold_inline_stratified_recovery_unblocks_train_holdout_and_handles_dominant_scaffold(self):
+        self.page.locator("#tab-btn-scaffold").click()
+        # Checking stratify toggle in kfold mode reveals seed input
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_hidden()
+        self.page.locator("#scaf-stratify").check()
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_visible()
+        self.page.locator("#scaf-stratify").uncheck()
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_hidden()
+
+        # Switch to shuffle mode with a 6-molecule dataset whose unstratified split collapses Train
+        self.page.locator("#scaf-mode").select_option("shuffle")
+        self.scaffold_groups_override = ["s1", "s2", "s3", "s4", "s5", "s6"]
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 6,
+            "rows": [
+                {"name": "M1", "smiles": "c1ccccc1", "active": "1"},
+                {"name": "M2", "smiles": "c1ccccc1C", "active": "1"},
+                {"name": "M3", "smiles": "CCO", "active": "0"},
+                {"name": "M4", "smiles": "CCCO", "active": "0"},
+                {"name": "M5", "smiles": "CCCCO", "active": "1"},
+                {"name": "M6", "smiles": "CCCCCO", "active": "1"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "recover.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_be_visible()
+        expect(self.page.locator("#btn-scaffold-train-holdout")).to_have_attribute("aria-disabled", "true")
+        recover_btn = self.page.locator("#btn-scaffold-stratify-recover")
+        expect(recover_btn).to_be_visible()
+        self.assertFalse(self.scaffold_payloads[-1]["stratify_targets"])
+
+        # Click inline recovery button -> checks toolbar checkbox, re-runs with stratify_targets=True, clears warnings, re-enables Train+Holdout
+        recover_btn.click()
+        expect(self.page.locator("#scaf-stratify")).to_be_checked()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_be_hidden()
+        expect(recover_btn).to_be_hidden()
+        expect(self.page.locator("#scaffold-stratify-note")).to_be_visible()
+        expect(self.page.locator("#scaffold-diag-badge")).to_contain_text("Stratified")
+        self.assertTrue(self.scaffold_payloads[-1]["stratify_targets"])
+        self.assertIsNone(self.page.locator("#btn-scaffold-train-holdout").get_attribute("aria-disabled"))
+
+        # Dominant scaffold scenario: uncheck stratify, run collapsed split, recover -> shows residual warning note and hides recover button
+        self.page.locator("#scaf-stratify").uncheck()
+        self.scaffold_groups_override = ["dom_pos", "dom_pos", "neg_1", "neg_2", "neg_3", "neg_4"]
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 6,
+            "rows": [
+                {"name": "P1", "smiles": "c1ccccc1", "active": "1"},
+                {"name": "P2", "smiles": "c1ccccc1C", "active": "1"},
+                {"name": "N1", "smiles": "CCO", "active": "0"},
+                {"name": "N2", "smiles": "CCCO", "active": "0"},
+                {"name": "N3", "smiles": "CCCCO", "active": "0"},
+                {"name": "N4", "smiles": "CCCCCO", "active": "0"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "dominant.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(recover_btn).to_be_visible()
+        recover_btn.click()
+        expect(recover_btn).to_be_hidden()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_be_visible()
+        expect(self.page.locator("#scaffold-stratify-note")).to_contain_text("dominant scaffold")
+        self.scaffold_groups_override = None
 
     def test_reload_during_active_encode_to_cluster_chain_restores_and_completes(self):
         self.hold_encode_running = True

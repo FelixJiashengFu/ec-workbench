@@ -213,6 +213,7 @@
     "egmof-dedup",
     "egmof-only-eligible",
     "search-exclude-self",
+    "scaf-stratify",
   ];
   const PERSISTED_TEXTAREA_IDS = [
     "encode-smiles-input",
@@ -2465,7 +2466,8 @@
     }
     const seedWrap = $("scaf-seed-wrap");
     if (seedWrap) {
-      seedWrap.classList.toggle("hidden", isKfold);
+      const stratifyChecked = Boolean($("scaf-stratify")?.checked);
+      seedWrap.classList.toggle("hidden", isKfold && !stratifyChecked);
     }
   }
 
@@ -8657,6 +8659,11 @@
     renderScaffoldRecommendations();
   });
 
+  $("scaf-stratify")?.addEventListener("change", () => {
+    syncScaffoldParamBounds();
+    saveWorkbenchState();
+  });
+
   $("scaffold-smiles-input").addEventListener("input", () => {
     clearCleanUndo("scaffold");
     scheduleScaffoldPreflight(450);
@@ -8991,6 +8998,9 @@
     const card = $("scaffold-diagnostics-card");
     const badgeEl = $("scaffold-diag-badge");
     const bannerEl = $("scaffold-warnings-banner");
+    const recoveryEl = $("scaffold-diag-recovery");
+    const recoverBtn = $("btn-scaffold-stratify-recover");
+    const stratifyNoteEl = $("scaffold-stratify-note");
     const theadEl = $("scaffold-split-stats-thead");
     const tbodyEl = $("scaffold-split-stats-tbody");
     if (!card || !theadEl || !tbodyEl) return null;
@@ -9002,6 +9012,15 @@
         bannerEl.classList.add("hidden");
         bannerEl.innerHTML = "";
       }
+      if (recoveryEl) {
+        recoveryEl.classList.add("hidden");
+        recoveryEl.classList.remove("is-success", "is-warn");
+      }
+      if (recoverBtn) recoverBtn.classList.add("hidden");
+      if (stratifyNoteEl) {
+        stratifyNoteEl.classList.add("hidden");
+        stratifyNoteEl.textContent = "";
+      }
       theadEl.innerHTML = "";
       tbodyEl.innerHTML = "";
       return null;
@@ -9011,10 +9030,14 @@
     const profile = diag.target_profile || {};
     const isClf = profile.inferred_task === "classification";
     const colName = res.target_col || profile.column || "target";
+    const isStratified = Boolean(res.stratified);
     if (badgeEl) {
-      badgeEl.textContent = isClf
+      const baseBadge = isClf
         ? t("scaffold.diag_task_clf", { col: colName })
         : t("scaffold.diag_task_reg", { col: colName });
+      badgeEl.textContent = isStratified
+        ? `${baseBadge} · ${t("scaffold.diag_badge_stratified")}`
+        : baseBadge;
     }
 
     const warnings = diag.warnings || [];
@@ -9044,6 +9067,51 @@
         bannerEl.classList.remove("has-error");
         bannerEl.innerHTML = "";
       }
+    }
+
+    if (recoveryEl) {
+      const showRecoverBtn = warnings.length > 0 && !isStratified;
+      const stratStatus = String(res.stratification_status || "");
+      let noteText = "";
+      let toneClass = "";
+      if (showRecoverBtn) {
+        noteText = t("scaffold.stratify_recover_hint");
+      } else if (isStratified && warnings.length === 0) {
+        noteText = t("scaffold.stratify_applied_ok");
+        toneClass = "is-success";
+      } else if (isStratified && warnings.length > 0) {
+        noteText = t("scaffold.stratify_applied_residual");
+        toneClass = "is-warn";
+      } else if (stratStatus.startsWith("fallback_")) {
+        toneClass = "is-warn";
+        if (stratStatus === "fallback_no_targets") {
+          noteText = t("scaffold.stratify_fallback_no_targets");
+        } else if (stratStatus === "fallback_unlabeled") {
+          noteText = t("scaffold.stratify_fallback_unlabeled");
+        } else if (
+          stratStatus === "fallback_insufficient_classes" ||
+          stratStatus === "fallback_insufficient_bins"
+        ) {
+          noteText = t("scaffold.stratify_fallback_insufficient");
+        } else {
+          noteText = t("scaffold.stratify_fallback_generic");
+        }
+      }
+
+      recoveryEl.classList.remove("is-success", "is-warn");
+      if (toneClass) recoveryEl.classList.add(toneClass);
+
+      if (stratifyNoteEl) {
+        stratifyNoteEl.textContent = noteText;
+        stratifyNoteEl.classList.toggle("hidden", !noteText);
+      }
+      if (recoverBtn) {
+        if (!activePendingControls.has(recoverBtn)) {
+          recoverBtn.textContent = t("scaffold.stratify_recover_btn");
+        }
+        recoverBtn.classList.toggle("hidden", !showRecoverBtn);
+      }
+      recoveryEl.classList.toggle("hidden", !showRecoverBtn && !noteText);
     }
 
     const fmtNum = (val) => (typeof val === "number" && Number.isFinite(val) ? Number(val.toFixed(3)).toString() : "-");
@@ -9603,7 +9671,7 @@
     btnCleanScaffoldEl.addEventListener("click", () => cleanScaffoldInvalidSmiles());
   }
 
-  $("btn-run-scaffold").addEventListener("click", () => {
+  function runScaffoldSplit({ controlEl = $("btn-run-scaffold"), fromRecovery = false } = {}) {
     const rawText = $("scaffold-smiles-input").value;
     const { smiles, names } = parseSmilesLines(rawText);
     if (!smiles.length) {
@@ -9615,6 +9683,7 @@
     clearFieldError($("scaffold-smiles-input"));
     const mode = $("scaf-mode").value;
     const paramVal = Number($("scaf-param").value);
+    const stratifyTargets = Boolean($("scaf-stratify")?.checked);
     const targetPayload = scaffoldImporter.getTargetPayload(rawText);
     const reqBody = {
       smiles,
@@ -9623,8 +9692,9 @@
       split_mode: mode,
       n_splits: mode === "kfold" ? Math.round(paramVal) : 5,
       test_size: mode === "shuffle" ? paramVal : 0.2,
+      stratify_targets: stratifyTargets,
     };
-    if (mode === "shuffle") {
+    if (mode === "shuffle" || stratifyTargets) {
       const rawSeed = Number($("scaf-seed")?.value);
       reqBody.seed = Number.isInteger(rawSeed) && rawSeed >= 0 ? rawSeed : 42;
     }
@@ -9633,7 +9703,7 @@
       reqBody.target_col = targetPayload.target_col;
     }
     return runPendingAction(
-      $("btn-run-scaffold"),
+      controlEl,
       async () => {
         try {
           const res = await apiJson("/api/scaffold", {
@@ -9642,7 +9712,15 @@
             body: JSON.stringify(reqBody),
           });
           renderScaffoldResults(res);
-          showToast(t("scaffold.toast_done", { total: res.total_molecules, unique: res.unique_scaffolds }));
+          if (fromRecovery && res.stratified) {
+            const cleared = !Array.isArray(res.warnings) || res.warnings.length === 0;
+            showToast(
+              t(cleared ? "scaffold.toast_stratified_recovered" : "scaffold.toast_stratified_residual"),
+              cleared ? "success" : "info"
+            );
+          } else {
+            showToast(t("scaffold.toast_done", { total: res.total_molecules, unique: res.unique_scaffolds }));
+          }
           refreshSystem();
         } catch (err) {
           if (err && err.status === 400) {
@@ -9657,6 +9735,20 @@
       },
       { busyKey: "pending.splitting" }
     );
+  }
+
+  $("btn-run-scaffold").addEventListener("click", () => {
+    return runScaffoldSplit({ controlEl: $("btn-run-scaffold") });
+  });
+
+  $("btn-scaffold-stratify-recover")?.addEventListener("click", () => {
+    const cb = $("scaf-stratify");
+    if (cb) {
+      cb.checked = true;
+      syncScaffoldParamBounds();
+      saveWorkbenchState();
+    }
+    return runScaffoldSplit({ controlEl: $("btn-scaffold-stratify-recover"), fromRecovery: true });
   });
 
   // ---------------------------------------------------------------------------
@@ -14851,6 +14943,10 @@
         $("scaf-param").value = String(replay.test_size);
       } else if (replay.n_splits !== undefined) {
         $("scaf-param").value = String(replay.n_splits);
+      }
+      if ($("scaf-stratify")) {
+        $("scaf-stratify").checked = Boolean(replay.stratify_targets);
+        syncScaffoldParamBounds();
       }
       if (replay.seed !== undefined && $("scaf-seed")) {
         $("scaf-seed").value = String(replay.seed);

@@ -19,6 +19,7 @@ import subprocess
 import threading
 import time
 import uuid
+import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -36,6 +37,10 @@ from rdkit.Chem import AllChem, Descriptors, rdMolDescriptors
 from rdkit.Chem.Draw import rdMolDraw2D
 from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
+try:
+    from sklearn.model_selection import StratifiedGroupKFold
+except ImportError:  # pragma: no cover - minimal test stub or older sklearn
+    StratifiedGroupKFold = None
 from zao import ZAOClassifier, ZAORegressor, ZAOTransformer, scaffold_groups
 from zao.predictors.estimator import default_features
 from zao.preprocess.standardize import standardize_smiles
@@ -46,12 +51,15 @@ from . import history as job_history
 from . import quantum
 from . import similarity as sim
 from .advisor import (
+    _clean_target_value,
     assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
+    build_regression_quantile_bins,
     compute_scaffold_split_diagnostics,
     infer_csv_target_profiles,
     infer_target_profile,
+    stratified_scaffold_train_test_split,
 )
 from .csv_safety import sanitize_csv_row, unsanitize_csv_cell
 from .decimer import router as decimer_router
@@ -1462,6 +1470,7 @@ class ScaffoldRequest(BaseModel):
     n_splits: int = Field(default=5, ge=2, le=20)
     test_size: float = Field(default=0.2, gt=0.05, lt=0.95)
     seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    stratify_targets: bool = False
 
 
 class SearchRequest(BaseModel):
@@ -2962,32 +2971,132 @@ def split_scaffolds(req: ScaffoldRequest):
 
     n_unique = len(sorted_scaffolds)
     assignments = [""] * len(req.smiles)
+    split_seed = 42 if req.seed is None else req.seed
+    stratified = False
+    strategy = "group_kfold" if req.split_mode == "kfold" else "group_shuffle"
+    stratification_status = "unstratified"
+    stratification_note: str | None = None
+
     if req.split_mode == "kfold":
         if n_unique < req.n_splits:
             raise HTTPException(
                 status_code=400,
                 detail=f"独特骨架数 ({n_unique}) 少于折数 ({req.n_splits})，请减少折数",
             )
-        splitter = GroupKFold(n_splits=req.n_splits)
-        for fold_idx, (_, test_idx) in enumerate(splitter.split(req.smiles, groups=groups)):
-            for idx in test_idx:
-                assignments[idx] = f"Fold {fold_idx + 1}"
+        if req.stratify_targets:
+            if not has_targets:
+                stratification_status = "fallback_no_targets"
+                stratification_note = "Target column was not provided; fell back to unstratified GroupKFold."
+            elif StratifiedGroupKFold is None:
+                stratification_status = "fallback_unavailable"
+                stratification_note = "StratifiedGroupKFold is unavailable; fell back to unstratified GroupKFold."
+            else:
+                profile = infer_target_profile(req.targets, column=target_col_name)
+                y_strat: list[str] | None = None
+                cand_strategy = "stratified_group_kfold"
+                if profile["inferred_task"] == "classification":
+                    cleaned = [_clean_target_value(v) for v in req.targets]
+                    unique_classes = {c for c in cleaned if c is not None}
+                    if not unique_classes:
+                        stratification_status = "fallback_unlabeled"
+                        stratification_note = "No labeled target values found; fell back to unstratified GroupKFold."
+                    elif len(unique_classes) < 2:
+                        stratification_status = "fallback_insufficient_classes"
+                        stratification_note = "Fewer than two unique target classes; fell back to unstratified GroupKFold."
+                    else:
+                        y_strat = [c if c is not None else "__unlabeled__" for c in cleaned]
+                        cand_strategy = "stratified_group_kfold"
+                else:
+                    labeled_count = int(profile.get("non_empty_count") or 0)
+                    if labeled_count == 0:
+                        stratification_status = "fallback_unlabeled"
+                        stratification_note = "No finite numeric target values found; fell back to unstratified GroupKFold."
+                    else:
+                        labeled_groups = {
+                            str(g)
+                            for g, raw_t in zip(groups, req.targets, strict=True)
+                            if _clean_target_value(raw_t) is not None
+                        }
+                        n_bins = min(5, max(2, len(labeled_groups) // max(2, req.n_splits)))
+                        bin_labels, unique_bins = build_regression_quantile_bins(req.targets, n_bins=n_bins)
+                        if unique_bins < 2:
+                            stratification_status = "fallback_insufficient_bins"
+                            stratification_note = (
+                                "Fewer than two unique numeric target bins; fell back to unstratified GroupKFold."
+                            )
+                        else:
+                            y_strat = [b if b is not None else "__unlabeled__" for b in bin_labels]
+                            cand_strategy = "quantile_stratified_group_kfold"
+
+                if y_strat is not None:
+                    try:
+                        splitter = StratifiedGroupKFold(
+                            n_splits=req.n_splits, shuffle=True, random_state=split_seed
+                        )
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", UserWarning)
+                            fold_splits = [test_idx for _, test_idx in splitter.split(req.smiles, y_strat, groups=groups)]
+                        if len(fold_splits) == req.n_splits and all(len(t_idx) > 0 for t_idx in fold_splits):
+                            for fold_idx, test_idx in enumerate(fold_splits):
+                                for idx in test_idx:
+                                    assignments[idx] = f"Fold {fold_idx + 1}"
+                            stratified = True
+                            strategy = cand_strategy
+                            stratification_status = "applied"
+                        else:
+                            stratification_status = "fallback_degenerate_folds"
+                            stratification_note = (
+                                "StratifiedGroupKFold produced an empty fold; fell back to unstratified GroupKFold."
+                            )
+                    except ValueError:
+                        stratification_status = "fallback_degenerate_folds"
+                        stratification_note = (
+                            "Target distribution could not be stratified across the requested folds; "
+                            "fell back to unstratified GroupKFold."
+                        )
+
+        if not stratified:
+            splitter = GroupKFold(n_splits=req.n_splits)
+            for fold_idx, (_, test_idx) in enumerate(splitter.split(req.smiles, groups=groups)):
+                for idx in test_idx:
+                    assignments[idx] = f"Fold {fold_idx + 1}"
     else:
         if n_unique < 2:
             raise HTTPException(status_code=400, detail="独特骨架数少于 2，无法划分训练/测试集")
-        split_seed = 42 if req.seed is None else req.seed
-        splitter = GroupShuffleSplit(n_splits=1, test_size=req.test_size, random_state=split_seed)
-        try:
-            train_idx, test_idx = next(splitter.split(req.smiles, groups=groups))
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=f"测试集比例 {req.test_size:g} 无法划分 {n_unique} 个独特骨架，请降低测试集比例",
-            ) from exc
-        for idx in train_idx:
-            assignments[idx] = "Train"
-        for idx in test_idx:
-            assignments[idx] = "Test"
+        if req.stratify_targets:
+            if not has_targets:
+                stratification_status = "fallback_no_targets"
+                stratification_note = "Target column was not provided; fell back to unstratified GroupShuffleSplit."
+            else:
+                strat_res = stratified_scaffold_train_test_split(
+                    groups,
+                    req.targets,
+                    test_size=req.test_size,
+                    seed=split_seed,
+                    column=target_col_name,
+                )
+                if strat_res["applied"] and strat_res["assignments"] is not None:
+                    assignments = strat_res["assignments"]
+                    stratified = True
+                    strategy = strat_res["strategy"]
+                    stratification_status = "applied"
+                else:
+                    stratification_status = strat_res["status"]
+                    stratification_note = strat_res["note"]
+
+        if not stratified:
+            splitter = GroupShuffleSplit(n_splits=1, test_size=req.test_size, random_state=split_seed)
+            try:
+                train_idx, test_idx = next(splitter.split(req.smiles, groups=groups))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"测试集比例 {req.test_size:g} 无法划分 {n_unique} 个独特骨架，请降低测试集比例",
+                ) from exc
+            for idx in train_idx:
+                assignments[idx] = "Train"
+            for idx in test_idx:
+                assignments[idx] = "Test"
 
     top_scaffolds = []
     for scaf, cnt in sorted_scaffolds[:16]:
@@ -3042,13 +3151,25 @@ def split_scaffolds(req: ScaffoldRequest):
         "top_scaffolds": top_scaffolds,
         "rows": rows,
     }
+    warnings_cleared = True
     if has_targets:
         res["target_col"] = target_col_name
         diagnostics = compute_scaffold_split_diagnostics(assignments, req.targets, column=target_col_name)
         res["target_profile"] = diagnostics["target_profile"]
         res["split_stats"] = diagnostics["split_stats"]
         res["warnings"] = diagnostics["warnings"]
-    split_seed = 42 if req.seed is None else req.seed
+        warnings_cleared = len(diagnostics["warnings"]) == 0
+        if stratified and not warnings_cleared:
+            stratification_status = "applied_with_residual_warnings"
+            stratification_note = (
+                "Selected the lowest-penalty feasible scaffold partition; "
+                "full balance is impossible without breaking scaffold isolation."
+            )
+    res["stratified"] = stratified
+    res["strategy"] = strategy
+    res["warnings_cleared"] = warnings_cleared
+    res["stratification_status"] = stratification_status
+    res["stratification_note"] = stratification_note
     record_history(
         job_id,
         "scaffold",
@@ -3059,12 +3180,15 @@ def split_scaffolds(req: ScaffoldRequest):
             "骨架类型": req.scaffold_type,
             "划分方式": req.split_mode,
             "参数": req.n_splits if req.split_mode == "kfold" else req.test_size,
-            **({"随机种子": split_seed} if req.split_mode != "kfold" else {}),
+            **({"随机种子": split_seed} if req.split_mode != "kfold" or req.stratify_targets else {}),
+            **({"目标分层": True} if req.stratify_targets else {}),
         },
         result={
             "total": len(req.smiles),
             "n_scaffolds": n_unique,
             "mode": req.split_mode,
+            "stratified": stratified,
+            "strategy": strategy,
             "output_csv_name": out_csv.name,
         },
         replay={
@@ -3075,7 +3199,8 @@ def split_scaffolds(req: ScaffoldRequest):
             "split_mode": req.split_mode,
             "n_splits": req.n_splits,
             "test_size": req.test_size,
-            **({"seed": split_seed} if req.split_mode != "kfold" else {}),
+            "stratify_targets": req.stratify_targets,
+            **({"seed": split_seed} if req.split_mode != "kfold" or req.stratify_targets else {}),
             "source_csv": out_csv.name,
         },
         started_at=started,
