@@ -578,10 +578,10 @@ class BatchSearchBrowserTests(unittest.TestCase):
         expect(self.page.locator("#search-clean-undo-bar")).to_be_visible()
         expect(self.page.locator("#btn-undo-search-clean")).to_be_visible()
 
-        # Verify clean request sent include_indices, include_groups, and full_audit
+        # Verify clean request sent include_indices=True, include_groups=False, and full_audit=True
         clean_reqs = [
             p for p in self.preflight_payloads
-            if p.get("include_indices") is True and p.get("include_groups") is True and p.get("full_audit") is True
+            if p.get("include_indices") is True and p.get("include_groups") is False and p.get("full_audit") is True
         ]
         self.assertGreaterEqual(len(clean_reqs), 1)
         # Verify post-clean preflight refreshed summary

@@ -4450,7 +4450,7 @@
                 smiles,
                 names,
                 include_indices: true,
-                include_groups: true,
+                include_groups: false,
                 scaffolds: [],
                 full_audit: true,
               }),
