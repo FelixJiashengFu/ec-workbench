@@ -592,3 +592,49 @@ def list_records_with_stats(
         q=q,
     )
     return records, summary
+
+
+def rename_output_references(
+    jobs_dir: Path,
+    *,
+    folder: str,
+    renames: dict[str, str],
+) -> int:
+    """Update matching ``outputs`` filenames across stored history records after an in-app rename.
+
+    Returns the number of history records updated.
+    """
+    if not renames:
+        return 0
+    hist = history_dir(jobs_dir)
+    resolved_prefix = _resolved_dir_prefix(hist)
+    updated = 0
+    for path in _history_files(hist):
+        rec = _read_record_cached(path, resolved_prefix=resolved_prefix, name=path.name, copy=True)
+        if rec is None:
+            continue
+        outputs = rec.get("outputs")
+        if not isinstance(outputs, list) or not outputs:
+            continue
+        changed = False
+        for item in outputs:
+            if not isinstance(item, dict):
+                continue
+            if item.get("folder") == folder and item.get("name") in renames:
+                item["name"] = renames[item["name"]]
+                changed = True
+        if not changed:
+            continue
+        fd, tmp_name = tempfile.mkstemp(dir=hist, prefix=f".{path.stem}-", suffix=".json.tmp")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(rec, stream, ensure_ascii=False, indent=2)
+            tmp.replace(path)
+        except OSError:
+            continue
+        finally:
+            tmp.unlink(missing_ok=True)
+        _evict_record_cache(path, resolved_prefix=resolved_prefix, name=path.name)
+        updated += 1
+    return updated

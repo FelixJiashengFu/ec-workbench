@@ -188,7 +188,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
 
     def test_all_table_wraps_and_log_boxes_have_tabindex_zero(self) -> None:
         table_wraps = re.findall(r'<div\b[^>]*class="[^"]*\btable-wrap\b[^"]*"[^>]*>', self.html)
-        self.assertEqual(len(table_wraps), 8)
+        self.assertEqual(len(table_wraps), 9)
         for tag in table_wraps:
             self.assertIn('tabindex="0"', tag, f".table-wrap missing tabindex=0: {tag}")
 

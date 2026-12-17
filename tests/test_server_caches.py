@@ -141,15 +141,24 @@ def _import_server_with_stubs() -> tuple[types.ModuleType, dict[str, object | No
             def post(self, path: str, **kw):
                 return self._route("POST", path)
 
+            def patch(self, path: str, **kw):
+                return self._route("PATCH", path)
+
             def delete(self, path: str, **kw):
                 return self._route("DELETE", path)
+
+        class _DummyHTTPException(Exception):
+            def __init__(self, status_code: int = 500, detail: str = ""):
+                super().__init__(detail)
+                self.status_code = status_code
+                self.detail = detail
 
         _ensure_mod(
             "fastapi",
             {
                 "FastAPI": _DummyFastAPI,
                 "File": lambda *a, **kw: None,
-                "HTTPException": Exception,
+                "HTTPException": _DummyHTTPException,
                 "Request": object,
                 "UploadFile": object,
             },
