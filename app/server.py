@@ -2437,7 +2437,14 @@ def start_train(req: TrainRequest):
                         embedding_lookup: dict[str, Any] = {}
                         emb_dim = 2048
                         if library_stem:
-                            lib_info = sim.load_raw_library_embeddings(OUTPUTS_DIR, library_stem, req.smiles)
+                            lib_meta = get_library_index(library_stem)
+                            lib_info = sim.load_raw_library_embeddings(
+                                OUTPUTS_DIR,
+                                library_stem,
+                                req.smiles,
+                                lib_smiles=lib_meta["smiles"],
+                                valid_mask=lib_meta.get("valid_mask"),
+                            )
                             embedding_lookup.update(lib_info["embeddings"])
                             emb_dim = int(lib_info["dim"])
                             library_matched = int(lib_info["matched"])
@@ -2773,7 +2780,14 @@ def start_predict(req: PredictRequest):
                     est = load_verified_model(model_path) if library_stem else _get_cached_verified_model(model_path)
                     library_matched: int | None = None
                     if library_stem:
-                        lib_info = sim.load_raw_library_embeddings(OUTPUTS_DIR, library_stem, req.smiles)
+                        lib_meta = get_library_index(library_stem)
+                        lib_info = sim.load_raw_library_embeddings(
+                            OUTPUTS_DIR,
+                            library_stem,
+                            req.smiles,
+                            lib_smiles=lib_meta["smiles"],
+                            valid_mask=lib_meta.get("valid_mask"),
+                        )
                         library_matched = int(lib_info["matched"])
                         msg = f"已从表征库 {library_stem} 复用 {lib_info['matched']}/{lib_info['total']} 个分子向量"
                         if lib_info["invalid_hits"]:
