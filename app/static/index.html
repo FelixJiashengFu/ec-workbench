@@ -596,6 +596,7 @@
 
               <div id="train-results" class="hidden" style="margin-top: 14px;">
                 <div class="metrics-strip compact" id="train-metrics-strip"></div>
+                <div id="train-diagnostics-wrap" class="hidden"></div>
                 <div class="bridge-bar" id="train-bridge-bar" style="margin-top: 12px;">
                   <div class="bridge-bar-left">
                     <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong data-i18n="train.bridge_title">模型已就绪</strong></span>
@@ -607,8 +608,9 @@
                 </div>
                 <div id="train-blocks-wrap" class="blocks-wrap"></div>
                 <div class="card-header-row" style="margin-top: 8px;">
-                  <span class="muted-text" id="parity-hover-info" aria-live="polite" aria-atomic="true" data-i18n="train.parity_hover">悬停或聚焦散点查看实测与预测值</span>
+                  <span class="muted-text" id="parity-hover-info" aria-live="polite" aria-atomic="true" data-i18n="train.parity_hover">悬停或聚焦散点查看实测与预测值，点击或按 Enter 可复制 SMILES</span>
                 </div>
+                <div id="parity-point-actions" class="parity-point-actions hidden"></div>
                 <div id="parity-svg-wrap" class="viz-wrap"></div>
               </div>
             </div>
@@ -716,6 +718,7 @@
 
               <div id="pred-results" class="hidden" style="margin-top: 12px;">
                 <div id="pred-holdout-metrics" class="metrics-strip hidden" style="margin-bottom: 12px;"></div>
+                <div id="pred-holdout-clf-summary" class="hidden" style="margin-bottom: 12px;"></div>
                 <div class="result-filter-bar" id="pred-filter-bar">
                   <div class="toolbar-group">
                     <label for="pred-sort-select" class="inline-label" data-i18n="predict.sort_label">排序</label>
@@ -723,8 +726,18 @@
                       <option value="raw" data-i18n="predict.sort_raw">输入顺序</option>
                       <option value="pred_desc" data-i18n="predict.sort_desc">预测值：从高到低</option>
                       <option value="pred_asc" data-i18n="predict.sort_asc">预测值：从低到高</option>
+                      <option value="resid_abs_desc" data-holdout-only="true" data-i18n="predict.sort_resid_desc" hidden disabled>残差绝对值：从大到小</option>
+                      <option value="resid_abs_asc" data-holdout-only="true" data-i18n="predict.sort_resid_asc" hidden disabled>残差绝对值：从小到大</option>
                     </select>
                     <label class="check-item"><input type="checkbox" id="pred-filter-exclude-nan" /> <span data-i18n="predict.exclude_nan">隐藏 NaN</span></label>
+                  </div>
+                  <div class="toolbar-group hidden" id="pred-holdout-filter-group">
+                    <label for="pred-filter-error" class="inline-label" data-i18n="predict.filter_error_label">误差筛选</label>
+                    <select id="pred-filter-error" class="input-select input-sm">
+                      <option value="all" data-i18n="predict.filter_error_all">全部样本</option>
+                      <option value="errors_only" data-i18n="predict.filter_error_only">仅误分类 / 高残差</option>
+                    </select>
+                    <input id="pred-filter-resid-min" type="number" min="0" step="any" class="input-text input-xs hidden" placeholder="|r| ≥" aria-label="最小绝对残差阈值" data-i18n-aria-label="predict.filter_resid_min_aria" />
                   </div>
                   <div class="toolbar-group">
                     <label for="pred-filter-applicability" class="inline-label" data-i18n="predict.filter_applicability">适用域</label>
@@ -826,6 +839,10 @@
                   <label for="scaf-seed" data-i18n="scaffold.seed_label">随机种子</label>
                   <input id="scaf-seed" type="number" min="0" max="2147483647" step="1" value="42" class="input-text input-xs" />
                 </span>
+                <label class="check-item" id="scaf-stratify-wrap">
+                  <input type="checkbox" id="scaf-stratify" />
+                  <span data-i18n="scaffold.stratify_label">目标分层划分</span>
+                </label>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-run-scaffold"><span data-i18n="scaffold.run_btn">执行划分</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>
               </div>
             </div>
@@ -882,6 +899,10 @@
                 <span id="scaffold-diag-badge" class="badge badge-info"></span>
               </div>
               <div id="scaffold-warnings-banner" class="scaffold-warnings-banner hidden" role="status" aria-live="polite"></div>
+              <div id="scaffold-diag-recovery" class="scaffold-diag-recovery hidden">
+                <p id="scaffold-stratify-note" class="scaffold-stratify-note hidden" role="status" aria-live="polite"></p>
+                <button type="button" class="btn btn-primary btn-sm hidden" id="btn-scaffold-stratify-recover" data-i18n="scaffold.stratify_recover_btn">一键目标分层重划</button>
+              </div>
               <div class="table-wrap" tabindex="0">
                 <table class="data-table compact" id="scaffold-split-stats-table">
                   <caption class="sr-only" data-i18n="scaffold.diag_caption">各数据集划分的目标分布统计与告警摘要</caption>
@@ -1686,7 +1707,7 @@
         </section>
 
         <section id="panel-wavelens" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-wavelens" tabindex="-1">
-          <iframe id="wavelens-frame" title="ZAO WaveLens · 波函数分析" allow="fullscreen"></iframe>
+          <iframe id="wavelens-frame" title="ZAO WaveLens · 波函数分析" data-i18n-title="wavelens.frame_title" allow="fullscreen"></iframe>
         </section>
         <!-- TAB 5: Theory & Formulas (offline MathML, rendered by theory.js) -->
         <section id="panel-theory" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-theory" tabindex="-1">
@@ -1912,7 +1933,7 @@
           </div>
           <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
         </div>
-        <p id="decimer-filter-empty" class="muted-text decimer-filter-empty hidden" data-i18n="decimer.flagged_empty">当前没有需要人工复核的标记项。</p>
+        <p id="decimer-filter-empty" class="muted-text decimer-filter-empty hidden" role="status" aria-live="polite" aria-atomic="true" data-i18n="decimer.flagged_empty">当前没有需要人工复核的标记项。</p>
         <div id="decimer-results"></div>
         <button type="button" id="decimer-retry" class="btn btn-secondary hidden" data-i18n="decimer.retry">重试本机检查</button>
       </div>

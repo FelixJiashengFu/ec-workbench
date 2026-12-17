@@ -535,6 +535,93 @@ class WaveLensBrowserTests(BrowserCase):
         persisted_rgb = p.evaluate(sample_corner)
         self.assertGreater(persisted_rgb[0], 220, persisted_rgb)
 
+    def test_stage_focus_and_accent_tokens_keep_contrast_across_polarity_combinations(self):
+        p = self.page
+
+        def parse_color(value: str) -> tuple[float, float, float, float]:
+            s = value.strip().lower()
+            if s.startswith("#"):
+                h = s[1:]
+                if len(h) == 3:
+                    h = "".join(c * 2 for c in h)
+                r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+                a = int(h[6:8], 16) / 255.0 if len(h) == 8 else 1.0
+                return (float(r), float(g), float(b), a)
+            m = re.match(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)", s)
+            self.assertIsNotNone(m, f"Unsupported CSS color: {value!r}")
+            return (
+                float(m.group(1)),
+                float(m.group(2)),
+                float(m.group(3)),
+                float(m.group(4)) if m.group(4) is not None else 1.0,
+            )
+
+        def composite(fg: tuple[float, float, float, float], bg: tuple[float, float, float]) -> tuple[float, float, float]:
+            r, g, b, a = fg
+            return (r * a + bg[0] * (1.0 - a), g * a + bg[1] * (1.0 - a), b * a + bg[2] * (1.0 - a))
+
+        def rel_luminance(rgb: tuple[float, float, float]) -> float:
+            def ch(v: float) -> float:
+                s = v / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+            return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2])
+
+        def contrast(fg: tuple[float, float, float], bg: tuple[float, float, float]) -> float:
+            l1, l2 = rel_luminance(fg), rel_luminance(bg)
+            hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+            return (hi + 0.05) / (lo + 0.05)
+
+        read_stage = """() => {
+            const stage = document.getElementById("stage");
+            const cs = getComputedStyle(stage);
+            const btn = document.getElementById("background");
+            const btnCs = getComputedStyle(btn);
+            return {
+                theme: document.documentElement.dataset.theme,
+                paper: stage.classList.contains("paper"),
+                focusRing: cs.getPropertyValue("--focus-ring").trim(),
+                accent: cs.getPropertyValue("--accent").trim(),
+                stageBg: cs.getPropertyValue("--stage-bg").trim(),
+                panel: cs.getPropertyValue("--panel").trim(),
+                outlineColor: btnCs.outlineColor,
+            };
+        }"""
+
+        for theme in ("light", "dark"):
+            p.goto(f"{self.base}?lang=en&theme={theme}")
+            expect(p.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+            self.ready()
+            expect(p.locator("html")).to_have_attribute("data-theme", theme)
+
+            for toggled in (False, True):
+                if toggled:
+                    p.locator("#background").click()
+                # Focus via keyboard so :focus-visible outline is active on a stage control
+                p.locator("#background").focus()
+                p.keyboard.press("Tab")
+                p.keyboard.press("Shift+Tab")
+
+                for contrast_mode in ("no-preference", "more"):
+                    p.emulate_media(contrast=contrast_mode)
+                    info = p.evaluate(read_stage)
+                    stage_bg = parse_color(info["stageBg"])[:3]
+                    panel_bg = composite(parse_color(info["panel"]), stage_bg)
+                    focus_rgb = parse_color(info["focusRing"])[:3]
+                    accent_rgb = parse_color(info["accent"])[:3]
+                    outline_rgb = parse_color(info["outlineColor"])[:3]
+
+                    self.assertEqual(outline_rgb, focus_rgb, info)
+                    for token_name, fg_rgb in (("--focus-ring", focus_rgb), ("--accent", accent_rgb)):
+                        for surface_name, bg_rgb in (("--stage-bg", stage_bg), ("--panel", panel_bg)):
+                            ratio = contrast(fg_rgb, bg_rgb)
+                            self.assertGreaterEqual(
+                                ratio,
+                                3.0,
+                                f"{theme=} paper={info['paper']} {contrast_mode=} {token_name} on {surface_name}: {ratio:.2f}:1 ({info})",
+                            )
+                p.emulate_media(contrast="no-preference")
+
     def test_advisor_limits_and_bulk_cleanup_controls(self):
         p = self.page
         # Load all 5 examples -> toolbar Clear inactive and per-row remove become active
@@ -747,6 +834,77 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#charges .scroll").first).to_have_attribute("aria-label", "原子电荷表")
         expect(p.locator("#charges table caption.sr-only").first).to_have_text("Mulliken 与 Löwdin 原子电荷")
 
+    def test_localized_aria_labels_across_language_toggles(self):
+        p = self.page
+        expected_pairs = {
+            "#help": ("使用说明", "Guide"),
+            'section.ribbon': ("当前体系", "System"),
+            "#system": ("当前体系", "Active system"),
+            "#remove": ("移除当前数据", "Remove active dataset"),
+            'div.modes[role="group"]': ("显示", "Display"),
+            "#canvas-a": ("三维视图 A", "3D view A"),
+            "#canvas-b": ("三维视图 B", "3D view B"),
+            "#slice": ("场切片，方向键移动探针", "Field slice, use arrow keys to probe"),
+            "#fit": ("重置视角", "Reset view"),
+            "#rotate": ("旋转", "Spin"),
+            "#background": ("切换背景", "Contrast"),
+            "#snapshot": ("下载 PNG", "Save PNG"),
+            "#expand": ("放大视图", "Expand"),
+            "#field-a": ("场 A", "Field A"),
+            "#swap": ("交换 A 和 B", "Swap"),
+            "#b-ref": ("B 场对比", "Field B"),
+            "#system-b": ("体系 B", "System B"),
+            "#field-b": ("场 B", "Field B"),
+            "#operation": ("差分算法", "Operation"),
+            "#plane": ("平面", "Plane"),
+            "#map-limit": ("色标", "Scale"),
+            "#iso-value": ("等值数值", "Isovalue"),
+            "#style": ("结构样式", "Molecular style"),
+            'div.tabs[role="tablist"]': ("数据", "Inspector"),
+            "#spin": ("自旋", "Spin"),
+            "#assign": ("赋值", "Assign"),
+            ".ledger .scroll": ("体系对照表", "Comparison table"),
+            "#dismiss": ("关闭", "Close"),
+        }
+        icon_buttons = {"#help", "#remove", "#fit", "#rotate", "#background", "#snapshot", "#expand", "#swap", "#dismiss"}
+
+        # All 29 static localized elements carry data-i18n-aria-label (28 above + #theme).
+        self.assertEqual(p.locator("[data-i18n-aria-label]").count(), 29)
+
+        def assert_language(lang):
+            idx = 1 if lang == "en" else 0
+            expect(p.locator("html")).to_have_attribute("lang", lang)
+            for selector, pair in expected_pairs.items():
+                el = p.locator(selector)
+                expected_label = pair[idx]
+                expect(el).to_have_attribute("aria-label", expected_label)
+                self.assertNotIn(" / ", el.get_attribute("aria-label") or "")
+                if selector in icon_buttons:
+                    expect(el).to_have_attribute("title", expected_label)
+                else:
+                    self.assertIsNone(el.get_attribute("title"), f"{selector} should not receive a title tooltip")
+            # #lang keeps its dedicated switch-language label and matching title.
+            expected_lang_label = "中文 · 切换为中文" if lang == "en" else "EN · Switch to English"
+            expect(p.locator("#lang")).to_have_attribute("aria-label", expected_lang_label)
+            expect(p.locator("#lang")).to_have_attribute("title", expected_lang_label)
+            # #sigma stays DOS σ.
+            expect(p.locator("#sigma")).to_have_attribute("aria-label", "DOS σ")
+            # #theme stays single-language via theme.js (no CJK in en, CJK in zh-CN).
+            theme_aria = p.locator("#theme").get_attribute("aria-label") or ""
+            if lang == "en":
+                self.assertNotRegex(theme_aria, r"[\u4e00-\u9fff]")
+            else:
+                self.assertRegex(theme_aria, r"[\u4e00-\u9fff]")
+
+        # Initial load (?lang=en), then toggle zh-CN -> en -> zh-CN.
+        assert_language("en")
+        p.locator("#lang").click()
+        assert_language("zh-CN")
+        p.locator("#lang").click()
+        assert_language("en")
+        p.locator("#lang").click()
+        assert_language("zh-CN")
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
@@ -936,9 +1094,9 @@ class WaveLensStudioTests(BrowserCase):
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
         self.assertEqual(self.submitted, [])
-        # Batch modal defaults to PBE0 and 6-31g*
-        expect(wl.locator("#dialog select[aria-label=Method]")).to_have_value("PBE0")
-        expect(wl.locator("#dialog select[aria-label=Basis]")).to_have_value("6-31g*")
+        # Batch modal defaults to PBE0 and 6-31g* via accessible <label> wrappers
+        expect(wl.locator("#dialog").get_by_label("Method")).to_have_value("PBE0")
+        expect(wl.locator("#dialog").get_by_label("Basis")).to_have_value("6-31g*")
         expect(wl.locator("#dialog-body")).to_contain_text("Ready")
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").click(timeout=60000)
@@ -1200,4 +1358,58 @@ class WaveLensStudioTests(BrowserCase):
         # After clearing inactive datasets (leaving 1 active + 12 batch = 13 <= 16), Start batch is enabled!
         expect(wl.locator("#start-batch")).to_be_enabled()
         expect(wl.locator("#total")).to_have_text("· 1")
+        wl.locator("#dismiss").click()
+
+    def test_localized_iframe_title_and_modal_select_labels(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Host #wavelens-frame starts with English title in ?lang=en mode.
+        expect(p.locator("#wavelens-frame")).to_have_attribute("title", "ZAO WaveLens · Wavefunction Analysis")
+
+        # Open batch modal in English mode: Method and Basis compute names from <label>, not aria-label.
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        en_method = wl.locator("#dialog").get_by_label("Method")
+        en_basis = wl.locator("#dialog").get_by_label("Basis")
+        expect(en_method).to_have_value("PBE0")
+        expect(en_basis).to_have_value("6-31g*")
+        self.assertIsNone(en_method.get_attribute("aria-label"))
+        self.assertIsNone(en_basis.get_attribute("aria-label"))
+
+        # Run batch so #batch-send becomes available, then inspect regression targets dialog in English.
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=60000)
+        expect(wl.locator("#batch-send")).to_be_visible()
+        wl.locator("#batch-send").click()
+        expect(wl.locator('#dialog select[aria-label="Target"]')).to_be_visible()
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_be_visible()
+        wl.locator("#dismiss").click()
+
+        # Toggle host language to Chinese: #wavelens-frame title and embedded WaveLens controls switch to zh-CN.
+        p.locator("#btn-lang-toggle").click()
+        expect(p.locator("html")).to_have_attribute("lang", "zh-CN")
+        expect(p.locator("#wavelens-frame")).to_have_attribute("title", "ZAO WaveLens · 波函数分析")
+        expect(wl.locator("html")).to_have_attribute("lang", "zh-CN")
+        expect(wl.locator("#canvas-a")).to_have_attribute("aria-label", "三维视图 A")
+        expect(wl.locator("#slice")).to_have_attribute("aria-label", "场切片，方向键移动探针")
+        expect(wl.locator("#help")).to_have_attribute("aria-label", "使用说明")
+        expect(wl.locator("#help")).to_have_attribute("title", "使用说明")
+
+        # Open regression targets dialog in Chinese mode: selects expose localized aria-labels.
+        wl.locator("#batch-send").click()
+        expect(wl.locator('#dialog select[aria-label="回归目标"]')).to_be_visible()
+        expect(wl.locator('#dialog select[aria-label="计算方法"]')).to_be_visible()
+        wl.locator("#dismiss").click()
+
+        # Re-open batch dialog from Studio in Chinese mode: selects compute names "方法" and "基组" from <label>.
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        zh_method = wl.locator("#dialog").get_by_label("方法")
+        zh_basis = wl.locator("#dialog").get_by_label("基组")
+        expect(zh_method).to_have_value("PBE0")
+        expect(zh_basis).to_have_value("6-31g*")
+        self.assertIsNone(zh_method.get_attribute("aria-label"))
+        self.assertIsNone(zh_basis.get_attribute("aria-label"))
         wl.locator("#dismiss").click()

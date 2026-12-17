@@ -4,6 +4,7 @@ import {
     aoCount,
     evaluateCapability,
     evaluatePreflightRow,
+    suggestBatchBasis,
     peekQuantumStatus,
     fetchQuantumStatus,
     resetQuantumStatusCache,
@@ -190,6 +191,67 @@ test("evaluatePreflightRow updates eligibility when switching basis", () => {
     assert.deepEqual(evaluatePreflightRow(row, "6-31g*"), { eligible: true, ao: 332, reasons: [] });
     assert.deepEqual(evaluatePreflightRow(row, "def2-svp"), { eligible: false, ao: 410, reasons: ["ao_limit"] });
     assert.deepEqual(evaluatePreflightRow(row, "sto-3g"), { eligible: true, ao: 126, reasons: [] });
+});
+
+test("suggestBatchBasis recommends 6-31g* or sto-3g when rows fail only ao_limit", () => {
+    const small = {
+        electrons: 10,
+        ao_by_basis: { "sto-3g": 7, "6-31g*": 18, "def2-svp": 24 },
+        reasons: [],
+    };
+    const medBlockedInDef2 = {
+        electrons: 146,
+        ao_by_basis: { "sto-3g": 126, "6-31g*": 332, "def2-svp": 410 },
+        reasons: ["ao_limit"],
+    };
+    const bigNeedsSto3g = {
+        electrons: 158,
+        ao_by_basis: { "sto-3g": 160, "6-31g*": 430, "def2-svp": 510 },
+        reasons: ["ao_limit"],
+    };
+    const stereoAndAo = {
+        electrons: 146,
+        ao_by_basis: { "sto-3g": 126, "6-31g*": 332, "def2-svp": 410 },
+        reasons: ["unspecified_stereo", "ao_limit"],
+    };
+
+    // def2-svp -> prefers 6-31g* when 6-31g* unlocks at least one row
+    assert.deepEqual(suggestBatchBasis([medBlockedInDef2, bigNeedsSto3g], "def2-svp"), {
+        basis: "6-31g*",
+        currentReady: 0,
+        nextReady: 1,
+        unlocked: 1,
+        aoBlocked: 2,
+        total: 2,
+    });
+
+    // def2-svp -> jumps straight to sto-3g when 6-31g* unlocks nothing
+    assert.deepEqual(suggestBatchBasis([bigNeedsSto3g], "def2-svp"), {
+        basis: "sto-3g",
+        currentReady: 0,
+        nextReady: 1,
+        unlocked: 1,
+        aoBlocked: 1,
+        total: 1,
+    });
+
+    // 6-31g* partial unlock -> suggests sto-3g for remaining AO-blocked rows
+    assert.deepEqual(suggestBatchBasis([small, bigNeedsSto3g], "6-31g*"), {
+        basis: "sto-3g",
+        currentReady: 1,
+        nextReady: 2,
+        unlocked: 1,
+        aoBlocked: 1,
+        total: 2,
+    });
+
+    // Rows blocked by non-AO reasons in addition to ao_limit do not trigger suggestion
+    assert.equal(suggestBatchBasis([small, stereoAndAo], "def2-svp"), null);
+
+    // Already at sto-3g or no rows blocked by ao_limit -> null
+    assert.equal(suggestBatchBasis([bigNeedsSto3g], "sto-3g"), null);
+    assert.equal(suggestBatchBasis([small], "def2-svp"), null);
+    assert.equal(suggestBatchBasis([], "6-31g*"), null);
 });
 
 test("quantum/status cache deduplicates requests and retries after transient errors", async () => {

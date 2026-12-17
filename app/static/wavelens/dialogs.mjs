@@ -150,8 +150,8 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
         const body = modal(t("用量化结果作为回归目标", "Use calculated regression targets"));
         const property = node("select"),
             group = node("select");
-        property.setAttribute("aria-label", "Target");
-        group.setAttribute("aria-label", "Method");
+        property.setAttribute("aria-label", t("回归目标", "Target"));
+        group.setAttribute("aria-label", t("计算方法", "Method"));
         const options = [
             ["gap_eV", t("轨道能隙 / eV", "Orbital gap / eV")],
             ["HOMO_eV", "HOMO / eV"],

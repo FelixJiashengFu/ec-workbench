@@ -9,7 +9,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.advisor import compute_scaffold_split_diagnostics  # noqa: E402
+from app.advisor import (  # noqa: E402
+    build_regression_quantile_bins,
+    compute_scaffold_split_diagnostics,
+    stratified_scaffold_train_test_split,
+)
 
 
 class ScaffoldSplitDiagnosticsTests(unittest.TestCase):
@@ -150,9 +154,97 @@ class ScaffoldSplitDiagnosticsTests(unittest.TestCase):
     def test_server_contract_wires_diagnostics_and_seed(self):
         server_src = (ROOT / "app" / "server.py").read_text(encoding="utf-8")
         self.assertIn("seed: int | None = Field(default=None", server_src)
+        self.assertIn("stratify_targets: bool = False", server_src)
         self.assertIn("compute_scaffold_split_diagnostics(assignments, req.targets", server_src)
         self.assertIn('res["split_stats"] = diagnostics["split_stats"]', server_src)
         self.assertIn('res["warnings"] = diagnostics["warnings"]', server_src)
+        self.assertIn('res["stratified"] = stratified', server_src)
+        self.assertIn('res["strategy"] = strategy', server_src)
+        self.assertIn('res["warnings_cleared"] = warnings_cleared', server_src)
+
+
+class StratifiedScaffoldSplitTests(unittest.TestCase):
+    @staticmethod
+    def _assert_scaffold_isolation(groups, assignments):
+        seen: dict[str, str] = {}
+        for g, sp in zip(groups, assignments, strict=True):
+            key = str(g)
+            if key in seen:
+                assert seen[key] == sp, f"Scaffold {key!r} split across {seen[key]!r} and {sp!r}"
+            else:
+                seen[key] = sp
+
+    def test_classification_shuffle_balances_classes_and_is_deterministic(self):
+        # 12 scaffolds (2 molecules each), half class 0 and half class 1
+        groups = [f"scaf_{i // 2}" for i in range(24)]
+        targets = ["0"] * 12 + ["1"] * 12
+        res1 = stratified_scaffold_train_test_split(groups, targets, test_size=0.25, seed=42, column="active")
+        res2 = stratified_scaffold_train_test_split(groups, targets, test_size=0.25, seed=42, column="active")
+
+        self.assertTrue(res1["applied"])
+        self.assertEqual(res1["strategy"], "stratified_group_shuffle")
+        self.assertEqual(res1["assignments"], res2["assignments"])
+        self._assert_scaffold_isolation(groups, res1["assignments"])
+
+        diag = compute_scaffold_split_diagnostics(res1["assignments"], targets, column="active")
+        self.assertEqual(diag["warnings"], [])
+        self.assertEqual({s["split"] for s in diag["split_stats"]}, {"Train", "Test"})
+
+    def test_regression_quantile_bins_monotonic_and_tie_safe(self):
+        labels, n_bins = build_regression_quantile_bins([1.0, 1.0, 2.0, 3.0, 10.0, "", "NaN", None], n_bins=3)
+        self.assertGreaterEqual(n_bins, 2)
+        self.assertEqual(labels[0], labels[1])
+        self.assertIsNone(labels[5])
+        self.assertIsNone(labels[6])
+        self.assertIsNone(labels[7])
+        # Constant targets cannot be binned into >= 2 bins
+        const_labels, const_bins = build_regression_quantile_bins([5.0, 5.0, 5.0], n_bins=3)
+        self.assertEqual(const_bins, 1)
+        self.assertEqual(const_labels, [None, None, None])
+
+    def test_regression_shuffle_eliminates_mean_shift_and_keeps_isolation(self):
+        # 10 scaffolds of 2 molecules each with widely separated target values
+        groups = [f"scaf_{i // 2}" for i in range(20)]
+        targets = [1.0, 1.2, 2.0, 2.2, 3.0, 3.2, 4.0, 4.2, 5.0, 5.2,
+                   10.0, 10.2, 11.0, 11.2, 12.0, 12.2, 13.0, 13.2, 14.0, 14.2]
+        res = stratified_scaffold_train_test_split(groups, targets, test_size=0.3, seed=7, column="logS")
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["strategy"], "regression_balanced_group_shuffle")
+        self._assert_scaffold_isolation(groups, res["assignments"])
+
+        diag = compute_scaffold_split_diagnostics(res["assignments"], targets, column="logS")
+        self.assertEqual(diag["warnings"], [])
+
+    def test_unlabeled_and_single_class_fallback_cleanly(self):
+        groups = ["s1", "s2", "s3", "s4"]
+        unlabeled = stratified_scaffold_train_test_split(groups, ["", None, "NaN", "NA"], test_size=0.25, seed=42)
+        self.assertFalse(unlabeled["applied"])
+        self.assertEqual(unlabeled["status"], "fallback_unlabeled")
+        self.assertTrue(unlabeled["note"])
+
+        single_cls = stratified_scaffold_train_test_split(groups, ["1", "1", "1", "1"], test_size=0.25, seed=42)
+        self.assertFalse(single_cls["applied"])
+        self.assertEqual(single_cls["status"], "fallback_insufficient_classes")
+        self.assertTrue(single_cls["note"])
+
+        const_reg = stratified_scaffold_train_test_split(groups, [3.14, 3.14, 3.14, 3.14], test_size=0.25, seed=42)
+        self.assertFalse(const_reg["applied"])
+        self.assertIn(const_reg["status"], ("fallback_insufficient_classes", "fallback_insufficient_bins"))
+
+    def test_dominant_scaffold_preserves_isolation_and_returns_best_feasible(self):
+        # One dominant scaffold holds ALL class "1" samples (impossible to put "1" in both splits without leaking)
+        groups = ["dominant_pos"] * 4 + ["neg_a", "neg_b", "neg_c", "neg_d"]
+        targets = ["1", "1", "1", "1", "0", "0", "0", "0"]
+        res = stratified_scaffold_train_test_split(groups, targets, test_size=0.25, seed=42, column="active")
+        self.assertTrue(res["applied"])
+        self._assert_scaffold_isolation(groups, res["assignments"])
+
+        # Should place dominant_pos in Train so Train has both classes (avoiding Train collapse!)
+        diag = compute_scaffold_split_diagnostics(res["assignments"], targets, column="active")
+        train_stat = next(s for s in diag["split_stats"] if s["split"] == "Train")
+        self.assertFalse(train_stat["class_collapse"])
+        # Residual warning remains on Test because no scaffold-isolated split can give Test class "1"
+        self.assertTrue(any(w["split"] == "Test" for w in diag["warnings"]))
 
 
 if __name__ == "__main__":
