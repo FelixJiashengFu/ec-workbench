@@ -328,6 +328,185 @@ class ScaffoldTargetApiTests(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 400)
 
+    def test_scaffold_stratify_targets_kfold_and_shuffle_with_replay(self):
+        # 12 distinct scaffolds (2 molecules each): first 6 scaffolds class 0, next 6 class 1
+        smiles = [f"C{'C' * (i // 2)}O" for i in range(24)]
+        names = [f"Mol_{i}" for i in range(24)]
+        groups = [f"scaf_{i // 2}" for i in range(24)]
+        clf_targets = ["0"] * 12 + ["1"] * 12
+        reg_targets = [1.0 + (i // 2) * 2.0 for i in range(24)]
+
+        def _assert_isolated(rows):
+            seen = {}
+            for r in rows:
+                sc = r["scaffold"]
+                if sc in seen:
+                    self.assertEqual(seen[sc], r["split"])
+                else:
+                    seen[sc] = r["split"]
+
+        with mock.patch.object(self.server, "scaffold_groups", return_value=groups):
+            # K-Fold classification stratified
+            r_kf_clf = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": clf_targets,
+                    "target_col": "active",
+                    "split_mode": "kfold",
+                    "n_splits": 3,
+                    "seed": 11,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_kf_clf.status_code, 200, r_kf_clf.text)
+            d_kf_clf = r_kf_clf.json()
+            self.assertTrue(d_kf_clf["stratified"])
+            self.assertEqual(d_kf_clf["strategy"], "stratified_group_kfold")
+            self.assertTrue(d_kf_clf["warnings_cleared"])
+            self.assertEqual(d_kf_clf["warnings"], [])
+            _assert_isolated(d_kf_clf["rows"])
+
+            # Verify history replay stores stratify_targets and seed and reproduces identical split
+            records = self.client.get("/api/history?kind=scaffold").json()["records"]
+            rec = next(r for r in records if r["replay"]["source_csv"] == d_kf_clf["output_csv_name"])
+            self.assertTrue(rec["replay"]["stratify_targets"])
+            self.assertEqual(rec["replay"]["seed"], 11)
+            r_kf_replay = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": rec["replay"]["smiles"],
+                    "names": rec["replay"]["names"],
+                    "targets": rec["replay"]["targets"],
+                    "target_col": rec["replay"]["target_col"],
+                    "split_mode": rec["replay"]["split_mode"],
+                    "n_splits": rec["replay"]["n_splits"],
+                    "seed": rec["replay"]["seed"],
+                    "stratify_targets": rec["replay"]["stratify_targets"],
+                },
+            )
+            self.assertEqual(
+                [r["split"] for r in r_kf_replay.json()["rows"]],
+                [r["split"] for r in d_kf_clf["rows"]],
+            )
+
+            # K-Fold regression stratified (quantile binning)
+            r_kf_reg = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": reg_targets,
+                    "target_col": "logS",
+                    "split_mode": "kfold",
+                    "n_splits": 3,
+                    "seed": 11,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_kf_reg.status_code, 200, r_kf_reg.text)
+            d_kf_reg = r_kf_reg.json()
+            self.assertTrue(d_kf_reg["stratified"])
+            self.assertEqual(d_kf_reg["strategy"], "quantile_stratified_group_kfold")
+            self.assertTrue(d_kf_reg["warnings_cleared"])
+            _assert_isolated(d_kf_reg["rows"])
+
+            # Shuffle classification stratified
+            r_sh_clf = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": clf_targets,
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.25,
+                    "seed": 19,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_sh_clf.status_code, 200, r_sh_clf.text)
+            d_sh_clf = r_sh_clf.json()
+            self.assertTrue(d_sh_clf["stratified"])
+            self.assertEqual(d_sh_clf["strategy"], "stratified_group_shuffle")
+            self.assertTrue(d_sh_clf["warnings_cleared"])
+            _assert_isolated(d_sh_clf["rows"])
+
+            # Shuffle regression stratified
+            r_sh_reg = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "names": names,
+                    "targets": reg_targets,
+                    "target_col": "logS",
+                    "split_mode": "shuffle",
+                    "test_size": 0.25,
+                    "seed": 19,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_sh_reg.status_code, 200, r_sh_reg.text)
+            d_sh_reg = r_sh_reg.json()
+            self.assertTrue(d_sh_reg["stratified"])
+            self.assertEqual(d_sh_reg["strategy"], "regression_balanced_group_shuffle")
+            self.assertTrue(d_sh_reg["warnings_cleared"])
+            _assert_isolated(d_sh_reg["rows"])
+
+    def test_scaffold_stratify_fallbacks_and_dominant_scaffold_residual_warning(self):
+        smiles = ["CCO", "CCCO", "c1ccccc1", "c1ccccc1C", "c1ccncc1", "c1ccncc1C"]
+        groups = ["s1", "s1", "s2", "s3", "s4", "s5"]
+        with mock.patch.object(self.server, "scaffold_groups", return_value=groups):
+            # Missing targets -> fallback cleanly
+            r_no_t = self.client.post(
+                "/api/scaffold",
+                json={"smiles": smiles, "split_mode": "shuffle", "test_size": 0.34, "stratify_targets": True},
+            )
+            self.assertEqual(r_no_t.status_code, 200, r_no_t.text)
+            d_no_t = r_no_t.json()
+            self.assertFalse(d_no_t["stratified"])
+            self.assertEqual(d_no_t["stratification_status"], "fallback_no_targets")
+            self.assertTrue(d_no_t["stratification_note"])
+
+            # All blank targets -> fallback cleanly
+            r_unlbl = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "targets": ["", None, "NaN", "NA", "", ""],
+                    "split_mode": "kfold",
+                    "n_splits": 3,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_unlbl.status_code, 200, r_unlbl.text)
+            d_unlbl = r_unlbl.json()
+            self.assertFalse(d_unlbl["stratified"])
+            self.assertEqual(d_unlbl["stratification_status"], "fallback_unlabeled")
+
+            # Dominant scaffold holding all minority class "1" samples -> residual warning with explanation
+            r_dom = self.client.post(
+                "/api/scaffold",
+                json={
+                    "smiles": smiles,
+                    "targets": ["1", "1", "0", "0", "0", "0"],
+                    "target_col": "active",
+                    "split_mode": "shuffle",
+                    "test_size": 0.34,
+                    "stratify_targets": True,
+                },
+            )
+            self.assertEqual(r_dom.status_code, 200, r_dom.text)
+            d_dom = r_dom.json()
+            self.assertTrue(d_dom["stratified"])
+            self.assertFalse(d_dom["warnings_cleared"])
+            self.assertEqual(d_dom["stratification_status"], "applied_with_residual_warnings")
+            self.assertTrue(d_dom["stratification_note"])
+            # Dominant scaffold s1 stays together in one split
+            s1_splits = {r["split"] for r in d_dom["rows"] if r["scaffold"] == "s1"}
+            self.assertEqual(len(s1_splits), 1)
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class PanelBridgeBrowserTests(unittest.TestCase):

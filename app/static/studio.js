@@ -892,15 +892,46 @@
     if (restoreIndex != null) plotMarkers.get(tabIndexTarget)?.el?.focus({ preventScroll: true });
   }
 
+  const libraryListbox =
+    window.ZaoFocus && typeof window.ZaoFocus.createRovingListbox === "function"
+      ? window.ZaoFocus.createRovingListbox($("library-molecules"), {
+          optionSelector: '.library-mol-row[role="option"]',
+          selectionFollowsFocus: true,
+          onSelect: (el) => {
+            const idx = Number(el.dataset.index);
+            if (Number.isInteger(idx)) selectLibraryRow(idx);
+          },
+        })
+      : null;
+
+  function libraryControlOpts(kind) {
+    const activeOpt = libraryListbox ? libraryListbox.getActiveOption() : null;
+    const fallbacks =
+      kind === "prev"
+        ? [$("library-next"), activeOpt, $("limit"), $("library-filter"), $("libraries"), $("dismiss")]
+        : kind === "next"
+          ? [$("library-prev"), activeOpt, $("limit"), $("library-filter"), $("libraries"), $("dismiss")]
+          : [activeOpt, $("limit"), $("library-next"), $("library-prev"), $("library-filter"), $("dismiss")];
+    return {
+      fallbacks: fallbacks.filter(Boolean),
+      container: $("source-library"),
+    };
+  }
+
   function abortLibraryPicker() {
     clearTimeout(libraryFilterTimer);
     libraryFilterTimer = null;
     libraryPickerController?.abort();
     libraryPickerController = null;
     libraryPickerSeq += 1;
+    $("library-molecules")?.removeAttribute("aria-busy");
   }
   function updateLibraryCompareButton() {
-    $("compare").disabled = !libraryPicker.stem || !Number.isInteger(libraryPicker.selected);
+    setDisabled(
+      $("compare"),
+      !libraryPicker.stem || !Number.isInteger(libraryPicker.selected),
+      libraryControlOpts("compare")
+    );
   }
   function updateLibraryPager() {
     const info = $("library-page-info");
@@ -908,7 +939,8 @@
     const count = $("library-molecules").querySelectorAll(".library-mol-row").length;
     if (!libraryPicker.stem) {
       info.textContent = "";
-      $("library-prev").disabled = $("library-next").disabled = true;
+      setDisabled($("library-prev"), true, libraryControlOpts("prev"));
+      setDisabled($("library-next"), true, libraryControlOpts("next"));
       return;
     }
     if (!count) {
@@ -920,16 +952,19 @@
         ? t(`显示 ${start}–${end} / ${filtered_total}（共 ${total} 条）`, `Showing ${start}–${end} of ${filtered_total} (${total} total)`)
         : t(`显示 ${start}–${end} / ${total}`, `Showing ${start}–${end} of ${total}`);
     }
-    $("library-prev").disabled = offset <= 0;
-    $("library-next").disabled = !has_more;
+    setDisabled($("library-prev"), offset <= 0, libraryControlOpts("prev"));
+    setDisabled($("library-next"), !has_more, libraryControlOpts("next"));
   }
   function selectLibraryRow(index) {
     libraryPicker.selected = index;
+    let activeBtn = null;
     for (const el of $("library-molecules").querySelectorAll(".library-mol-row")) {
       const active = Number(el.dataset.index) === index;
       el.classList.toggle("active", active);
       el.setAttribute("aria-selected", String(active));
+      if (active) activeBtn = el;
     }
+    libraryListbox?.sync(activeBtn);
     updateLibraryCompareButton();
   }
   function renderLibraryMolecules(data) {
@@ -942,6 +977,7 @@
     if (!molecules.length) {
       libraryPicker.selected = null;
       list.replaceChildren(node("div", t("没有匹配的库内分子。", "No matching library molecules."), "library-picker-empty"));
+      libraryListbox?.sync();
       updateLibraryPager();
       updateLibraryCompareButton();
       return;
@@ -952,12 +988,14 @@
     libraryPicker.selected = stillValid ? prev : (firstValid ? firstValid.index : null);
     const fragment = document.createDocumentFragment();
     for (const m of molecules) {
-      const btn = node("button", null, "library-mol-row" + (m.index === libraryPicker.selected ? " active" : ""));
+      const isSelected = m.index === libraryPicker.selected;
+      const btn = node("button", null, "library-mol-row" + (isSelected ? " active" : ""));
       btn.type = "button";
       btn.role = "option";
       btn.dataset.index = String(m.index);
       btn.disabled = !m.ok;
-      btn.setAttribute("aria-selected", String(m.index === libraryPicker.selected));
+      btn.tabIndex = m.ok && isSelected ? 0 : -1;
+      btn.setAttribute("aria-selected", String(isSelected));
       btn.append(
         node("span", "#" + (m.index + 1), "library-mol-idx"),
         node("span", m.name || ("Mol_" + (m.index + 1)), "library-mol-name"),
@@ -967,17 +1005,60 @@
       fragment.append(btn);
     }
     list.replaceChildren(fragment);
+    libraryListbox?.sync();
     updateLibraryPager();
     updateLibraryCompareButton();
   }
-  async function loadLibraryMolecules({ offset = libraryPicker.offset } = {}) {
+  function restoreLibraryFocus(focusIntent, triggerEl, handoffEl) {
+    if (!focusIntent || !focusIntent.hadFocus) return;
+    const prevBtn = $("library-prev");
+    const nextBtn = $("library-next");
+    const isPagerTrigger = triggerEl === prevBtn || triggerEl === nextBtn;
+    const isTransientTrigger =
+      isPagerTrigger ||
+      triggerEl === $("compare") ||
+      Boolean(triggerEl && $("library-molecules")?.contains(triggerEl));
+    if (!isTransientTrigger) return;
+
+    const active = document.activeElement;
+    const activeIsBody = !active || active === document.body || active === document.documentElement;
+    const stillOnHandoff = Boolean(handoffEl && active === handoffEl);
+    if (!activeIsBody && !stillOnHandoff && active !== triggerEl) return;
+
+    const activeOpt = libraryListbox ? libraryListbox.getActiveOption() : null;
+    let preferredEl = null;
+    if (triggerEl === nextBtn) {
+      preferredEl = !nextBtn.disabled ? nextBtn : (!prevBtn.disabled ? prevBtn : activeOpt);
+    } else if (triggerEl === prevBtn) {
+      preferredEl = !prevBtn.disabled ? prevBtn : (!nextBtn.disabled ? nextBtn : activeOpt);
+    } else {
+      preferredEl = activeOpt;
+    }
+
+    if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
+      window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
+        preferredEl,
+        fallbackEl: $("limit") || $("library-filter") || $("dismiss"),
+        container: $("source-library"),
+        force: true,
+      });
+    }
+  }
+  async function loadLibraryMolecules({ offset = libraryPicker.offset, triggerEl = null } = {}) {
+    const activeTrigger = triggerEl || document.activeElement;
+    const focusIntent =
+      window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
+        ? window.ZaoFocus.captureFocusIntent(activeTrigger, $("source-library"))
+        : null;
     abortLibraryPicker();
     const stem = $("libraries").value;
     libraryPicker.stem = stem;
     libraryPicker.offset = offset;
+    const list = $("library-molecules");
     if (!stem) {
       libraryPicker.selected = null;
-      $("library-molecules").replaceChildren();
+      list.replaceChildren();
+      list.removeAttribute("aria-busy");
       updateLibraryPager();
       updateLibraryCompareButton();
       return;
@@ -985,9 +1066,17 @@
     const seq = libraryPickerSeq;
     const controller = new AbortController();
     libraryPickerController = controller;
-    $("library-molecules").replaceChildren(node("div", t("正在加载分子列表…", "Loading molecules…"), "library-picker-empty"));
-    $("library-prev").disabled = $("library-next").disabled = true;
-    $("compare").disabled = true;
+    list.setAttribute("aria-busy", "true");
+    const loadingOpts = {
+      fallbacks: [$("limit"), $("library-filter"), $("libraries"), $("dismiss")].filter(Boolean),
+      container: $("source-library"),
+    };
+    let movedFocus = false;
+    movedFocus = setDisabled($("library-prev"), true, loadingOpts) || movedFocus;
+    movedFocus = setDisabled($("library-next"), true, loadingOpts) || movedFocus;
+    movedFocus = setDisabled($("compare"), true, loadingOpts) || movedFocus;
+    const handoffEl = movedFocus ? document.activeElement : null;
+    list.replaceChildren(node("div", t("正在加载分子列表…", "Loading molecules…"), "library-picker-empty"));
     const params = new URLSearchParams({ offset: String(offset), limit: String(libraryPicker.limit) });
     if (libraryPicker.q) params.set("q", libraryPicker.q);
     try {
@@ -1000,17 +1089,24 @@
         throw new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
       }
       const data = await resp.json();
-      if (seq !== libraryPickerSeq || !$("source").open || stem !== $("libraries").value) return;
+      if (seq !== libraryPickerSeq || !$("source").open || stem !== $("libraries").value) {
+        if (seq === libraryPickerSeq) list.removeAttribute("aria-busy");
+        return;
+      }
       libraryPickerController = null;
       renderLibraryMolecules(data);
+      list.removeAttribute("aria-busy");
+      restoreLibraryFocus(focusIntent, activeTrigger, handoffEl);
       status("");
     } catch (err) {
       if (err?.name === "AbortError" || seq !== libraryPickerSeq) return;
       libraryPickerController = null;
       libraryPicker.selected = null;
-      $("library-molecules").replaceChildren(node("div", err.message || String(err), "library-picker-empty"));
+      list.replaceChildren(node("div", err.message || String(err), "library-picker-empty"));
+      list.removeAttribute("aria-busy");
       updateLibraryPager();
       updateLibraryCompareButton();
+      restoreLibraryFocus(focusIntent, activeTrigger, handoffEl);
       status(err.message || String(err), true);
     }
   }
@@ -1043,14 +1139,14 @@
     $("library-filter").value = "";
     $("library-molecules").replaceChildren();
     updateLibraryPager();
-    $("compare").disabled = true;
+    updateLibraryCompareButton();
     $("libraries").replaceChildren();
     task(async () => {
       const {libraries} = await request("libraries");
       const usable = libraries.filter(l => l.usable);
       for (const lib of usable) $("libraries").add(new Option(lib.stem + " · " + lib.n_molecules, lib.stem));
       if (!usable.length) {
-        $("compare").disabled = true;
+        updateLibraryCompareButton();
         status(t("请先在工作台中编码并生成表征库。","Encode molecules in Workbench to create a library first."));
         return;
       }
@@ -1063,23 +1159,29 @@
     libraryPicker.offset = 0;
     libraryPicker.selected = null;
     $("library-filter").value = "";
-    loadLibraryMolecules({ offset: 0 });
+    loadLibraryMolecules({ offset: 0, triggerEl: $("libraries") });
   };
   $("library-filter").oninput = () => {
     clearTimeout(libraryFilterTimer);
     libraryPicker.q = $("library-filter").value.trim();
-    libraryFilterTimer = setTimeout(() => loadLibraryMolecules({ offset: 0 }), 150);
+    libraryFilterTimer = setTimeout(() => loadLibraryMolecules({ offset: 0, triggerEl: $("library-filter") }), 150);
   };
   $("library-filter").onkeydown = e => {
     if (e.key === "Enter" && !e.isComposing) {
       e.preventDefault();
       clearTimeout(libraryFilterTimer);
       libraryPicker.q = $("library-filter").value.trim();
-      loadLibraryMolecules({ offset: 0 });
+      loadLibraryMolecules({ offset: 0, triggerEl: $("library-filter") });
     }
   };
-  $("library-prev").onclick = () => loadLibraryMolecules({ offset: Math.max(0, libraryPicker.offset - libraryPicker.limit) });
-  $("library-next").onclick = () => loadLibraryMolecules({ offset: libraryPicker.offset + libraryPicker.limit });
+  $("library-prev").onclick = () => loadLibraryMolecules({
+    offset: Math.max(0, libraryPicker.offset - libraryPicker.limit),
+    triggerEl: $("library-prev"),
+  });
+  $("library-next").onclick = () => loadLibraryMolecules({
+    offset: libraryPicker.offset + libraryPicker.limit,
+    triggerEl: $("library-next"),
+  });
   $("compare").onclick = () => task(async () => {
     abortLibraryPicker();
     const index = libraryPicker.selected, limit = +$("limit").value;
@@ -1113,7 +1215,14 @@
           catalogAddedCount += 1;
           hit.classList.add("added");
           addBtn.textContent = t("已加入", "Added");
-          addBtn.disabled = true;
+          const hitButtons = Array.from($("hits").querySelectorAll(".hit button"));
+          const idx = hitButtons.indexOf(addBtn);
+          const nextEnabled = hitButtons.slice(idx + 1).find((btn) => !btn.disabled);
+          const prevEnabled = hitButtons.slice(0, Math.max(0, idx)).reverse().find((btn) => !btn.disabled);
+          setDisabled(addBtn, true, {
+            fallbacks: [nextEnabled, prevEnabled, $("keyword"), $("dismiss")].filter(Boolean),
+            container: $("source-catalog"),
+          });
           status(t(
             `已加入 ${item.name}（本次共加入 ${catalogAddedCount} 个分子）`,
             `Added ${item.name} (${catalogAddedCount} added this session)`
@@ -1216,24 +1325,41 @@
     const batch=selected().map(r=>({name:r.name,smiles:r.canonical}));
     if (batch.length>0 && batch.length<=12) toWaveLens(selected()[0],{batch});
   };
-  if (embedded) window.addEventListener("message",event=>{
-    if (event.source!==parent || event.origin!==location.origin || event.data?.kind!=="studio-properties") return;
-    const rows=event.data.rows;
-    if(!Array.isArray(rows) || rows.length>12 || !rows.length || !rows.every(r=>r && typeof r.smiles==="string" &&
-        typeof r.qm_source==="string" && Object.keys(quantumAxes).every(k=>Number.isFinite(r[k])))) return;
-    const byStructure=new Map(rows.map(r=>[r.smiles,r]));
-    const hits=state.rows.filter(r=>r.valid&&byStructure.has(r.canonical));
-    if(!hits.length) return status(t("无匹配结构。","No matching structures."),true);
-    for(const r of hits) {
-      const data=byStructure.get(r.canonical);
-      for(const key of quantumFields) r[key]=data[key];
+  function validQuantumRows(rows) {
+    return Array.isArray(rows) && rows.length > 0 && rows.length <= 12 &&
+      rows.every(r => r && typeof r.smiles === "string" && r.smiles.trim().length > 0 &&
+        typeof r.qm_source === "string" && r.qm_source.trim().length > 0 &&
+        Object.keys(quantumAxes).every(k => Number.isFinite(r[k])));
+  }
+  function applyQuantumRows(rows, { allowIndexFallback = false } = {}) {
+    if (!validQuantumRows(rows)) return false;
+    const byStructure = new Map(rows.map(r => [r.smiles.trim(), r]));
+    const hits = [];
+    for (const r of state.rows) {
+      if (!r.valid) continue;
+      let data = byStructure.get(r.canonical) || byStructure.get(String(r.smiles || "").trim());
+      if (!data && allowIndexFallback && r.index >= 0 && r.index < rows.length) {
+        data = rows[r.index];
+      }
+      if (!data) continue;
+      for (const key of quantumFields) r[key] = data[key];
+      hits.push(r);
+    }
+    if (!hits.length) {
+      status(t("无匹配结构。", "No matching structures."), true);
+      return false;
     }
     syncQuantumAxes();
-    $("axis-y").value="qm_gap";
-    state.active=hits[0].index;
-    const totalQm=state.rows.filter(r=>Number.isFinite(r.qm_gap)).length;
-    status("WaveLens · "+totalQm+" / "+state.rows.length+" · "+rows[0].qm_source);
+    $("axis-y").value = "qm_gap";
+    state.active = hits[0].index;
+    const totalQm = state.rows.filter(r => Number.isFinite(r.qm_gap)).length;
+    status("WaveLens · " + totalQm + " / " + state.rows.length + " · " + rows[0].qm_source);
     render();
+    return true;
+  }
+  if (embedded) window.addEventListener("message",event=>{
+    if (event.source!==parent || event.origin!==location.origin || event.data?.kind!=="studio-properties") return;
+    applyQuantumRows(event.data.rows, { allowIndexFallback: false });
   });
   $("clear-qm")?.addEventListener("click", () => {
     for (const r of state.rows) {
@@ -1432,7 +1558,7 @@
       const data = event.data;
       if (data?.kind === "studio-start" && !started) {
         started = true;
-        const { molecules = [], target, subset = null } = data;
+        const { molecules = [], target, subset = null, pendingQmRows = null } = data;
         $("target").value = target;
         if (subset?.mode === "empty") {
           state.subset = subset;
@@ -1443,7 +1569,16 @@
           status("");
           return;
         }
-        task(molecules.length ? () => analyze(molecules, { subset }) : demo);
+        task(async () => {
+          if (molecules.length) {
+            await analyze(molecules, { subset });
+            if (validQuantumRows(pendingQmRows)) {
+              applyQuantumRows(pendingQmRows, { allowIndexFallback: true });
+            }
+          } else {
+            await demo();
+          }
+        });
       } else if (data?.kind === "studio-batch" && Array.isArray(data.molecules) && data.molecules.length) {
         task(() => analyze(data.molecules, { subset: data.subset || null }));
       }

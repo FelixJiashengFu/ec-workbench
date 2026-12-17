@@ -1,7 +1,16 @@
 // One dialog for all SMILES panels. Upload only on an explicit click. Edits
 // and previews always use Workbench's local RDKit service.
 window.ZAO_DECIMER = {
-  init({ apiJson, createLatestRunner, t, tx, append, openStudio }) {
+  init({
+    apiJson,
+    createLatestRunner,
+    t,
+    tx,
+    append,
+    openStudio,
+    setFieldError = () => {},
+    clearFieldError = () => {},
+  }) {
     const $ = (part) => document.getElementById("decimer-" + part);
     const dialog = $("dialog");
     const dropzone = $("dropzone");
@@ -22,6 +31,7 @@ window.ZAO_DECIMER = {
     let uploading = false;
     let flaggedOnly = false;
     let rows = [];
+    let checkSeq = 0;
 
     function status(message, error = false) {
       $("status").textContent = message;
@@ -64,6 +74,7 @@ window.ZAO_DECIMER = {
         activeFilePasted = false;
         updatePickedLabel();
         status("");
+        clearFieldError(file);
         consent.checked = false;
         consent.disabled = true;
         start.disabled = true;
@@ -73,7 +84,14 @@ window.ZAO_DECIMER = {
         activeFile = null;
         activeFilePasted = false;
         updatePickedLabel();
-        status(t("decimer.bad_file"), true);
+        const message = t("decimer.bad_file");
+        status(message, true);
+        setFieldError(file, message, {
+          errorEl: $("status"),
+          visualTarget: dropzone,
+          focus: false,
+          announce: false,
+        });
         consent.checked = false;
         consent.disabled = true;
         start.disabled = true;
@@ -83,6 +101,7 @@ window.ZAO_DECIMER = {
       activeFilePasted = pasted;
       updatePickedLabel();
       status("");
+      clearFieldError(file);
       consent.checked = false;
       consent.disabled = false;
       start.disabled = true;
@@ -102,7 +121,9 @@ window.ZAO_DECIMER = {
       flaggedOnly = false;
       activeFile = null;
       activeFilePasted = false;
+      for (const row of rows) clearFieldError(row.input);
       rows = [];
+      clearFieldError(file);
       file.value = "";
       file.disabled = !config?.available;
       dropzone.classList.remove("is-dragover");
@@ -117,6 +138,7 @@ window.ZAO_DECIMER = {
       toolbar.classList.add("hidden");
       filterFlaggedBtn.setAttribute("aria-pressed", "false");
       filterEmpty.classList.add("hidden");
+      filterEmpty.textContent = "";
       $("results").replaceChildren();
       $("warnings").textContent = "";
       $("retry").classList.add("hidden");
@@ -338,10 +360,36 @@ window.ZAO_DECIMER = {
         row.el.classList.toggle("hidden", hide);
         if (!hide) visibleCount += 1;
       }
-      filterEmpty.classList.toggle("hidden", !flaggedOnly || visibleCount > 0);
-      $("select-valid").disabled = !rows.some(isSelectable);
-      $("select-high").disabled = !rows.some(isHighConfidence);
-      $("clear-selection").disabled = !rows.some((row) => row.box.checked);
+      const showFilterEmpty = flaggedOnly && visibleCount === 0;
+      const wasFilterEmptyHidden = filterEmpty.classList.contains("hidden");
+      filterEmpty.classList.toggle("hidden", !showFilterEmpty);
+      if (showFilterEmpty) {
+        const msg = t("decimer.flagged_empty");
+        if (wasFilterEmptyHidden || filterEmpty.textContent !== msg) {
+          filterEmpty.textContent = "";
+          filterEmpty.textContent = msg;
+        }
+      } else {
+        filterEmpty.textContent = "";
+      }
+      const selectValidBtn = $("select-valid");
+      const selectHighBtn = $("select-high");
+      const clearSelectionBtn = $("clear-selection");
+      const toolbarFallbacks = [selectValidBtn, selectHighBtn, filterFlaggedBtn, toolbar];
+      const setToolbarButtonDisabled = (el, disabled) => {
+        if (!el) return;
+        if (window.ZaoFocus && typeof window.ZaoFocus.setControlDisabled === "function") {
+          window.ZaoFocus.setControlDisabled(el, disabled, {
+            fallbacks: toolbarFallbacks,
+            container: toolbar,
+          });
+        } else {
+          el.disabled = Boolean(disabled);
+        }
+      };
+      setToolbarButtonDisabled(selectValidBtn, !rows.some(isSelectable));
+      setToolbarButtonDisabled(selectHighBtn, !rows.some(isHighConfidence));
+      setToolbarButtonDisabled(clearSelectionBtn, !rows.some((row) => row.box.checked));
     }
 
     function updateApply() {
@@ -402,6 +450,7 @@ window.ZAO_DECIMER = {
       const box = el.querySelector('[type="checkbox"]');
       const input = el.querySelector('[type="text"]');
       const check = el.querySelector(".decimer-check");
+      check.id = `decimer-check-${++checkSeq}`;
       const [source, preview] = el.querySelectorAll(".decimer-image");
       for (const image of [source, preview]) {
         image.title = t("decimer.zoom");
@@ -442,6 +491,7 @@ window.ZAO_DECIMER = {
         autoCheckOnValid: false,
       };
       input.addEventListener("input", () => {
+        clearFieldError(input);
         row.autoCheckOnValid = true;
         box.checked = false;
         box.disabled = true;
@@ -473,10 +523,17 @@ window.ZAO_DECIMER = {
           row.localStatus = "error";
           row.box.disabled = true;
           row.box.checked = false;
-          row.check.textContent = t("decimer.invalid");
+          const message = t("decimer.invalid");
+          row.check.textContent = message;
           row.check.className = "decimer-check error";
+          setFieldError(row.input, message, {
+            errorEl: row.check,
+            focus: false,
+            announce: false,
+          });
           return false;
         }
+        clearFieldError(row.input);
         row.localStatus = "pending";
         row.check.textContent = t("decimer.local");
         row.check.className = "decimer-check";
@@ -507,11 +564,18 @@ window.ZAO_DECIMER = {
             row.localStatus = "error";
             row.box.checked = false;
             row.check.className = "decimer-check error";
-            row.check.textContent = incomplete ? t("decimer.incomplete") : t("encode.invalid_smiles");
+            const message = incomplete ? t("decimer.incomplete") : t("encode.invalid_smiles");
+            row.check.textContent = message;
+            setFieldError(row.input, message, {
+              errorEl: row.check,
+              focus: false,
+              announce: false,
+            });
           } else {
             row.localStatus = item.eligible ? "eligible" : "warning";
             row.check.className = "decimer-check " + row.localStatus;
             row.check.textContent = item.eligible ? t("decimer.eligible") : t("decimer.ineligible", { reason: tx(item.reason) });
+            clearFieldError(row.input);
             if (row.autoCheckOnValid) {
               row.box.checked = true;
               row.autoCheckOnValid = false;
@@ -526,7 +590,13 @@ window.ZAO_DECIMER = {
         for (const row of pending) {
           row.localStatus = "error";
           row.check.className = "decimer-check error";
-          row.check.textContent = t("decimer.check_failed", { msg: tx(err.message) });
+          const message = t("decimer.check_failed", { msg: tx(err.message) });
+          row.check.textContent = message;
+          setFieldError(row.input, message, {
+            errorEl: row.check,
+            focus: false,
+            announce: false,
+          });
         }
         $("retry").classList.remove("hidden");
         updateApply();
