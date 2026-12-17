@@ -26,6 +26,7 @@ APP_JS = STATIC / "app.js"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
 THEME_CSS = STATIC / "theme.css"
+STUDIO_CSS = STATIC / "studio.css"
 THEORY_JS = STATIC / "theory.js"
 THEORY_EN_JS = STATIC / "theory_en.js"
 ARCH_2D_HTML = ROOT / "docs" / "architecture" / "zao_architecture_2d.html"
@@ -239,6 +240,7 @@ class ContrastTokenRegressionTests(unittest.TestCase):
         cls.styles_css = STYLES_CSS.read_text(encoding="utf-8")
         cls.theme_css = THEME_CSS.read_text(encoding="utf-8")
         cls.glass_css = GLASS_CSS.read_text(encoding="utf-8")
+        cls.studio_css = STUDIO_CSS.read_text(encoding="utf-8")
 
     def _extract_block(self, css: str, selector: str) -> str:
         pattern = rf"{re.escape(selector)}\s*\{{([^}}]*)\}}"
@@ -301,14 +303,45 @@ class ContrastTokenRegressionTests(unittest.TestCase):
             ".chip",
             ".result-filter-bar",
             ".card-select-wrap",
+            ".compare-col-btn",
         ):
             block = self._extract_block(self.glass_css, selector)
             self.assertIn("var(--control-border)", block, f"{selector} should use --control-border")
+            self.assertNotIn("var(--border-strong)", block, f"{selector} should not use --border-strong")
+
+        studio_option_block = self._extract_block(self.styles_css, ".studio-entry-option")
+        self.assertIn("var(--control-border)", studio_option_block)
+        self.assertNotIn("var(--border-strong)", studio_option_block)
+
+        picker_block = self._extract_block(self.studio_css, ".library-picker-list")
+        self.assertIn("var(--control-border)", picker_block)
+        self.assertNotIn("var(--border-strong)", picker_block)
 
         for selector in (".queue-progress", ".job-progress-track"):
             block = self._extract_block(self.glass_css, selector)
             self.assertIn("var(--control-track)", block, f"{selector} should use --control-track")
             self.assertNotIn("color-mix(", block, f"{selector} should not rely on color-mix()")
+
+    def test_target_min_token_btn_xs_and_compare_target_dimensions(self):
+        root_block = self._extract_block(self.theme_css, ":root")
+        self.assertRegex(root_block, r"--target-min:\s*24px\s*;")
+
+        actions_block = self._extract_block(self.glass_css, ".compare-col-actions")
+        self.assertRegex(actions_block, r"gap:\s*6px\s*;")
+
+        for selector in (".btn-xs", ".compare-col-btn", ".compare-remove-btn"):
+            block = self._extract_block(self.glass_css, selector)
+            self.assertRegex(block, r"display:\s*inline-flex\s*;", f"{selector} must use inline-flex")
+            self.assertRegex(block, r"align-items:\s*center\s*;", f"{selector} must center vertically")
+            self.assertRegex(block, r"justify-content:\s*center\s*;", f"{selector} must center horizontally")
+            self.assertRegex(block, r"min-height:\s*var\(--target-min\)\s*;", f"{selector} missing min-height")
+            self.assertRegex(block, r"min-width:\s*var\(--target-min\)\s*;", f"{selector} missing min-width")
+
+        self.assertIn(".compare-col-btn:focus-visible", self.glass_css)
+        self.assertIn(".compare-remove-btn:focus-visible", self.glass_css)
+        self.assertIn(".studio-entry-option:focus-visible", self.glass_css)
+        self.assertIn(".library-picker-list:focus-visible", self.studio_css)
+        self.assertIn("@media (forced-colors: active)", self.studio_css)
 
     def test_chart_categorical_tokens_meet_3_to_1_in_both_themes(self):
         cat_keys = [f"--cat-{i}" for i in range(8)] + ["--cat-other"]
@@ -427,7 +460,14 @@ class ContrastComputedStyleTests(unittest.TestCase):
             raise unittest.SkipTest(f"a Playwright-compatible Chromium is needed: {exc}") from exc
         cls.addClassCleanup(cls.browser.close)
 
-    def _open_page(self, theme: str):
+    def _open_page(
+        self,
+        theme: str,
+        *,
+        route_path: str = "/",
+        contrast: str = "no-preference",
+        forced_colors: str = "none",
+    ):
         context = self.browser.new_context(viewport={"width": 1280, "height": 900})
         self.addCleanup(context.close)
         context.add_init_script(
@@ -435,11 +475,15 @@ class ContrastComputedStyleTests(unittest.TestCase):
         )
         page = context.new_page()
         page.set_default_timeout(5000)
+        if contrast != "no-preference" or forced_colors != "none":
+            page.emulate_media(contrast=contrast, forced_colors=forced_colors)
 
         def route(req_route):
             path = urlsplit(req_route.request.url).path
             if path == "/":
                 return req_route.fulfill(path=STATIC / "index.html")
+            if path == "/studio.html":
+                return req_route.fulfill(path=STATIC / "studio.html")
             if path.startswith("/static/"):
                 return req_route.fulfill(path=STATIC / path.removeprefix("/static/"))
             if path == "/api/system":
@@ -458,7 +502,7 @@ class ContrastComputedStyleTests(unittest.TestCase):
             return req_route.fulfill(json={})
 
         page.route("http://workbench.test/**", route)
-        page.goto("http://workbench.test/")
+        page.goto(f"http://workbench.test{route_path}")
         page.evaluate(f"document.documentElement.setAttribute('data-theme', {json.dumps(theme)})")
         return page
 
@@ -710,6 +754,212 @@ class ContrastComputedStyleTests(unittest.TestCase):
                         ratio, 3.0,
                         f"{theme} {key} ({tokens[key]}) vs chart canvas: {ratio:.2f}",
                     )
+
+    def test_compare_controls_studio_dialogs_and_library_picker_contrast_and_targets(self):
+        for theme, contrast in (
+            ("light", "no-preference"),
+            ("dark", "no-preference"),
+            ("light", "more"),
+            ("dark", "more"),
+        ):
+            with self.subTest(theme=theme, contrast=contrast):
+                page = self._open_page(theme, contrast=contrast)
+                workbench_data = page.evaluate("""() => {
+                    const cs = getComputedStyle(document.documentElement);
+                    const tokens = {
+                        sky0: cs.getPropertyValue('--sky-0').trim(),
+                        glass: cs.getPropertyValue('--glass').trim(),
+                        glassStrong: cs.getPropertyValue('--glass-strong').trim(),
+                        bgSubtle: cs.getPropertyValue('--bg-subtle').trim(),
+                        controlBorder: cs.getPropertyValue('--control-border').trim(),
+                        targetMin: cs.getPropertyValue('--target-min').trim(),
+                    };
+
+                    // Mount a narrow compare column header (148px) so actions wrap into 2 rows.
+                    const host = document.createElement('div');
+                    host.id = 'test-compare-host';
+                    host.style.width = '148px';
+                    host.innerHTML = `
+                      <div class="compare-col-head">
+                        <div class="compare-col-head-top">
+                          <span class="compare-col-id-wrap"><code>job-002</code></span>
+                          <button type="button" class="compare-remove-btn" aria-label="Remove">×</button>
+                        </div>
+                        <div class="compare-col-actions">
+                          <button type="button" class="compare-col-btn">Set as baseline</button>
+                          <button type="button" class="compare-col-btn">View results</button>
+                          <button type="button" class="compare-col-btn">Load parameters</button>
+                        </div>
+                      </div>
+                    `;
+                    document.body.appendChild(host);
+
+                    const actions = host.querySelector('.compare-col-actions');
+                    const actionsCs = getComputedStyle(actions);
+                    const rowGap = actionsCs.rowGap;
+                    const columnGap = actionsCs.columnGap;
+                    const colBtns = Array.from(host.querySelectorAll('.compare-col-btn')).map(el => {
+                        const r = el.getBoundingClientRect();
+                        const bcs = getComputedStyle(el);
+                        return {
+                            text: el.textContent,
+                            width: r.width,
+                            height: r.height,
+                            top: Math.round(r.top),
+                            borderColor: bcs.borderTopColor,
+                            borderWidth: bcs.borderTopWidth,
+                        };
+                    });
+                    const removeBtn = host.querySelector('.compare-remove-btn');
+                    const removeRect = removeBtn.getBoundingClientRect();
+
+                    const dialog = document.getElementById('studio-entry-dialog');
+                    dialog.showModal();
+                    const opt = dialog.querySelector('.studio-entry-option');
+                    const optCs = getComputedStyle(opt);
+                    const optionBorder = {
+                        borderColor: optCs.borderTopColor,
+                        borderWidth: optCs.borderTopWidth,
+                    };
+                    dialog.close();
+                    host.remove();
+
+                    return {
+                        tokens,
+                        rowGap,
+                        columnGap,
+                        colBtns,
+                        removeBtn: { width: removeRect.width, height: removeRect.height },
+                        optionBorder,
+                    };
+                }""")
+
+                tokens = workbench_data["tokens"]
+                self.assertEqual(tokens["targetMin"], "24px")
+                self.assertEqual(workbench_data["rowGap"], "6px")
+                self.assertEqual(workbench_data["columnGap"], "6px")
+
+                sky_rgb = _parse_rgb_or_hex(tokens["sky0"])[:3]
+                card_bg = _composite(_parse_rgb_or_hex(tokens["glass"]), sky_rgb)
+                strong_bg = _composite(_parse_rgb_or_hex(tokens["glassStrong"]), sky_rgb)
+                subtle_bg = _composite(_parse_rgb_or_hex(tokens["bgSubtle"]), strong_bg)
+                expected_border = _parse_rgb_or_hex(tokens["controlBorder"])[:3]
+
+                # Verify wrapped rows and >= 24x24 target size on every compare button.
+                self.assertEqual(len(workbench_data["colBtns"]), 3)
+                row_tops = {btn["top"] for btn in workbench_data["colBtns"]}
+                self.assertGreaterEqual(len(row_tops), 2, "compare-col-actions should wrap into >= 2 rows at 148px")
+                for btn in workbench_data["colBtns"]:
+                    self.assertGreaterEqual(btn["width"], 24.0, f"{btn['text']} width < 24px")
+                    self.assertGreaterEqual(btn["height"], 24.0, f"{btn['text']} height < 24px")
+                    self.assertNotEqual(btn["borderWidth"], "0px")
+                    border_rgb = _parse_rgb_or_hex(btn["borderColor"])[:3]
+                    self.assertEqual(border_rgb, expected_border)
+                    for surf_name, bg in (("card", card_bg), ("glass-strong", strong_bg), ("subtle", subtle_bg)):
+                        ratio = _contrast_ratio(border_rgb, bg)
+                        self.assertGreaterEqual(ratio, 3.0, f"{theme}/{contrast} .compare-col-btn vs {surf_name}: {ratio:.2f}")
+
+                self.assertGreaterEqual(workbench_data["removeBtn"]["width"], 24.0)
+                self.assertGreaterEqual(workbench_data["removeBtn"]["height"], 24.0)
+
+                opt_border = workbench_data["optionBorder"]
+                self.assertNotEqual(opt_border["borderWidth"], "0px")
+                opt_rgb = _parse_rgb_or_hex(opt_border["borderColor"])[:3]
+                self.assertEqual(opt_rgb, expected_border)
+                for surf_name, bg in (("sky", sky_rgb), ("card", card_bg), ("glass-strong", strong_bg)):
+                    ratio = _contrast_ratio(opt_rgb, bg)
+                    self.assertGreaterEqual(ratio, 3.0, f"{theme}/{contrast} .studio-entry-option vs {surf_name}: {ratio:.2f}")
+
+                # Verify .library-picker-list in Studio.
+                studio_page = self._open_page(theme, route_path="/studio.html", contrast=contrast)
+                picker_data = studio_page.evaluate("""() => {
+                    const dialog = document.getElementById('source');
+                    if (dialog && !dialog.open) dialog.showModal();
+                    const libSec = document.getElementById('source-library');
+                    if (libSec) libSec.hidden = false;
+                    const picker = document.getElementById('library-molecules');
+                    const cs = getComputedStyle(picker);
+                    return { borderColor: cs.borderTopColor, borderWidth: cs.borderTopWidth };
+                }""")
+                self.assertNotEqual(picker_data["borderWidth"], "0px")
+                picker_rgb = _parse_rgb_or_hex(picker_data["borderColor"])[:3]
+                self.assertEqual(picker_rgb, expected_border)
+                for surf_name, bg in (("sky", sky_rgb), ("card", card_bg), ("glass-strong", strong_bg)):
+                    ratio = _contrast_ratio(picker_rgb, bg)
+                    self.assertGreaterEqual(ratio, 3.0, f"{theme}/{contrast} .library-picker-list vs {surf_name}: {ratio:.2f}")
+
+    def test_updated_controls_preserve_focus_visible_and_forced_colors(self):
+        for forced_colors in ("none", "active"):
+            with self.subTest(forced_colors=forced_colors):
+                page = self._open_page("light", forced_colors=forced_colors)
+                page.evaluate("""() => {
+                    const host = document.createElement('div');
+                    host.id = 'test-focus-host';
+                    host.innerHTML = `
+                      <button type="button" id="t-col-btn" class="compare-col-btn">View results</button>
+                      <button type="button" id="t-rem-btn" class="compare-remove-btn">×</button>
+                    `;
+                    document.body.appendChild(host);
+                }""")
+                for selector in ("#t-col-btn", "#t-rem-btn"):
+                    page.locator(selector).focus()
+                    # Trigger keyboard focus-visible heuristic by pressing Tab from a preceding element or Shift+Tab.
+                    page.keyboard.press("Tab")
+                    page.keyboard.press("Shift+Tab")
+                    page.locator(selector).focus()
+                    info = page.evaluate("""(sel) => {
+                        const el = document.querySelector(sel);
+                        const cs = getComputedStyle(el);
+                        return {
+                            borderWidth: cs.borderTopWidth,
+                            outlineStyle: cs.outlineStyle,
+                            outlineWidth: cs.outlineWidth,
+                        };
+                    }""", selector)
+                    if forced_colors == "active":
+                        self.assertNotEqual(info["borderWidth"], "0px", f"{selector} missing border in forced-colors")
+                    self.assertNotEqual(info["outlineStyle"], "none", f"{selector} missing focus outline")
+                    self.assertNotEqual(info["outlineWidth"], "0px", f"{selector} 0px focus outline")
+
+                page.evaluate("document.getElementById('studio-entry-dialog').showModal()")
+                page.keyboard.press("Tab")
+                opt_info = page.evaluate("""() => {
+                    const el = document.getElementById('studio-entry-slice');
+                    el.focus();
+                    const cs = getComputedStyle(el);
+                    return {
+                        borderWidth: cs.borderTopWidth,
+                        outlineStyle: cs.outlineStyle,
+                        outlineWidth: cs.outlineWidth,
+                    };
+                }""")
+                self.assertNotEqual(opt_info["borderWidth"], "0px")
+                self.assertNotEqual(opt_info["outlineStyle"], "none")
+                self.assertNotEqual(opt_info["outlineWidth"], "0px")
+
+                studio_page = self._open_page("light", route_path="/studio.html", forced_colors=forced_colors)
+                studio_page.evaluate("""() => {
+                    const dialog = document.getElementById('source');
+                    if (dialog && !dialog.open) dialog.showModal();
+                    const libSec = document.getElementById('source-library');
+                    if (libSec) libSec.hidden = false;
+                    const picker = document.getElementById('library-molecules');
+                    picker.setAttribute('tabindex', '0');
+                }""")
+                studio_page.keyboard.press("Tab")
+                picker_info = studio_page.evaluate("""() => {
+                    const el = document.getElementById('library-molecules');
+                    el.focus();
+                    const cs = getComputedStyle(el);
+                    return {
+                        borderWidth: cs.borderTopWidth,
+                        outlineStyle: cs.outlineStyle,
+                        outlineWidth: cs.outlineWidth,
+                    };
+                }""")
+                self.assertNotEqual(picker_info["borderWidth"], "0px")
+                self.assertNotEqual(picker_info["outlineStyle"], "none")
+                self.assertNotEqual(picker_info["outlineWidth"], "0px")
 
 
 if __name__ == "__main__":
