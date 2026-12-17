@@ -96,6 +96,41 @@ class WorkbenchUxWiringTests(unittest.TestCase):
             self.assertIn(f'"{control_id}"', self.app_js, f"{control_id} missing from persisted IDs")
         self.assertIn('document.addEventListener("keydown"', self.app_js)
 
+    def test_deferred_single_pass_json_snapshot_and_train_dedup_guards(self):
+        # No legacy recursive deep-clone helper or TextEncoder.encode allocation
+        self.assertNotIn("function sanitizeSnapshotValue(", self.app_js)
+        utf8_match = re.search(r"function utf8ByteLength\(str\)\s*\{(.*?)\n  \}", self.app_js, flags=re.S)
+        self.assertIsNotNone(utf8_match, "utf8ByteLength helper not found")
+        self.assertNotIn("TextEncoder", utf8_match.group(1))
+        self.assertNotIn(".encode(", utf8_match.group(1))
+
+        # Single-pass sanitizing serializer + JSON string record format + legacy decode
+        self.assertIn("function serializeSnapshot(", self.app_js)
+        self.assertIn('encoding: "json", json: serialized', self.app_js)
+        self.assertIn("function decodeSnapshotRecord(", self.app_js)
+        self.assertIn('record.encoding === "json"', self.app_js)
+        self.assertIn('"data" in record', self.app_js)
+
+        # Deferred coalesced scheduling via requestIdleCallback with setTimeout fallback + pagehide flush
+        self.assertIn("requestIdleCallback", self.app_js)
+        self.assertIn("function flushPendingSnapshots(", self.app_js)
+        self.assertIn("flushPendingSnapshots();", self.app_js)
+        save_match = re.search(r"function saveSnapshot\(key, value\)\s*\{(.*?)\n  \}", self.app_js, flags=re.S)
+        self.assertIsNotNone(save_match, "saveSnapshot function not found")
+        save_body = save_match.group(1)
+        self.assertIn("schedulePendingSnapshotFlush()", save_body)
+        self.assertNotIn("JSON.stringify", save_body)
+        self.assertNotIn("serializeSnapshot(", save_body)
+
+        # Train dataset deduplication & hydration reconstruction
+        self.assertIn("function buildTrainDatasetFromCsv(", self.app_js)
+        train_snap_match = re.search(
+            r"function saveTrainDatasetSnapshot\(\)\s*\{(.*?)\n  \}", self.app_js, flags=re.S
+        )
+        self.assertIsNotNone(train_snap_match, "saveTrainDatasetSnapshot not found")
+        self.assertIn("if (!canDeriveFromCsv)", train_snap_match.group(1))
+        self.assertIn("payload.trainDataset = state.trainDataset;", train_snap_match.group(1))
+
     def test_ten_tab_shortcuts_and_command_palette_wiring(self):
         match = re.search(r"const WORKFLOW_TAB_IDS = \[(.*?)\];", self.app_js, flags=re.S)
         self.assertIsNotNone(match, "WORKFLOW_TAB_IDS array not found in app.js")

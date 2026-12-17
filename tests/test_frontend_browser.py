@@ -2492,6 +2492,183 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertIsNotNone(list_box)
         self.assertLess(now_box["x"] + now_box["width"], list_box["x"] + 1)
 
+    def _read_raw_snapshot_record(self, key):
+        return self.page.evaluate(
+            """async (snapKey) => {
+              const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open("zao-workbench-snapshots", 1);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+              });
+              try {
+                return await new Promise((resolve, reject) => {
+                  const tx = db.transaction("snapshots", "readonly");
+                  const req = tx.objectStore("snapshots").get(snapKey);
+                  req.onsuccess = () => resolve(req.result ?? null);
+                  req.onerror = () => reject(req.error);
+                });
+              } finally {
+                db.close();
+              }
+            }""",
+            key,
+        )
+
+    def _wait_for_snapshot_record(self, key, predicate=None, timeout_sec=5.0):
+        import time
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            rec = self._read_raw_snapshot_record(key)
+            if rec is not None and (predicate is None or predicate(rec)):
+                return rec
+            self.page.wait_for_timeout(50)
+        return self._read_raw_snapshot_record(key)
+
+    def test_deferred_json_snapshots_strip_paths_and_support_legacy_records(self):
+        self.scaffold_handler = lambda route, payload: route.fulfill(json={
+            "total_molecules": 2,
+            "unique_scaffolds": 2,
+            "max_cluster_count": 1,
+            "max_cluster_pct": 50.0,
+            "output_csv_name": "scaf_test.csv",
+            "output_path": "/secret/local/scaf_test.csv",
+            "path": "/secret/root/path",
+            "nested": {"model_path": "/secret/model.joblib", "path": 42, "keep": "ok"},
+            "top_scaffolds": [],
+            "rows": [
+                {"index": 0, "name": "MolA", "smiles": "CCO", "scaffold": "", "cluster_id": 0, "split": "train"},
+                {"index": 1, "name": "MolB", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "cluster_id": 1, "split": "test"},
+            ],
+        })
+
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("MolA,CCO\nMolB,c1ccccc1")
+        with self.page.expect_response(lambda r: r.url.endswith("/api/scaffold")):
+            self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        # Wait for the deferred idle write to commit and verify the flat JSON-string record shape
+        raw = self._wait_for_snapshot_record("scaffoldResult", lambda rec: rec.get("encoding") == "json")
+        self.assertIsNotNone(raw)
+        self.assertEqual(raw["encoding"], "json")
+        self.assertIsInstance(raw["json"], str)
+        self.assertNotIn("data", raw)
+        parsed = json.loads(raw["json"])
+        self.assertNotIn("output_path", parsed)
+        self.assertNotIn("path", parsed)
+        self.assertNotIn("model_path", parsed["nested"])
+        self.assertEqual(parsed["nested"]["path"], 42)
+        self.assertEqual(parsed["nested"]["keep"], "ok")
+
+        # Also seed a legacy { updatedAt, data } snapshot record and verify both formats hydrate on reload
+        self.page.evaluate(
+            """async () => {
+              const db = await new Promise((res, rej) => {
+                const r = indexedDB.open("zao-workbench-snapshots", 1);
+                r.onsuccess = () => res(r.result);
+                r.onerror = () => rej(r.error);
+              });
+              await new Promise((res, rej) => {
+                const tx = db.transaction("snapshots", "readwrite");
+                tx.objectStore("snapshots").put({
+                  updatedAt: Date.now(),
+                  data: {
+                    total_molecules: 1,
+                    unique_scaffolds: 1,
+                    max_cluster_count: 1,
+                    max_cluster_pct: 100.0,
+                    output_csv_name: "legacy.csv",
+                    top_scaffolds: [],
+                    rows: [
+                      { index: 0, name: "LegacyMol", smiles: "CCO", scaffold: "", cluster_id: 0, split: "train" },
+                    ],
+                  },
+                }, "scaffoldResult");
+                tx.oncomplete = () => res();
+                tx.onerror = () => rej(tx.error);
+              });
+              db.close();
+            }"""
+        )
+        self.page.reload()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaf-stat-total")).to_have_text("1")
+
+    def test_train_dataset_snapshot_deduplicates_unmodified_csv_and_preserves_cleaned_rows(self):
+        self.parse_csv_handler = lambda route: route.fulfill(json={
+            "columns": ["smiles", "solubility"],
+            "smiles_col": "smiles",
+            "target_candidates": ["solubility"],
+            "row_count": 3,
+            "rows": [
+                {"smiles": "CCO", "solubility": "-0.5"},
+                {"smiles": "c1ccccc1", "solubility": "-2.1"},
+                {"smiles": "BAD_SMI", "solubility": "0.1"},
+            ],
+        })
+        self.preflight_handler = lambda route, payload: route.fulfill(json={
+            "total_rows": len(payload["smiles"]),
+            "evaluated_rows": len(payload["smiles"]),
+            "sampled": False,
+            "valid_rdkit": 2,
+            "eligible_count": 2,
+            "pass_rate": 66.7,
+            "failure_breakdown": {"invalid_smiles": 1},
+            "unique_parents": 2,
+            "salt_collision_groups": 0,
+            "salt_collision_rows": 0,
+            "salt_collision_examples": [],
+            "target_conflicts": 0,
+            "dedup_indices": [0, 1],
+            "ineligible_indices": [2],
+            "generic_scaffolds": 2,
+            "murcko_scaffolds": 2,
+            "max_scaffold_count": 1,
+            "max_scaffold_pct": 50.0,
+            "dominant_scaffold_warning": False,
+            "recommended_cv": 2,
+            "cv_feasible": True,
+            "elapsed_ms": 1,
+        })
+
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files(
+            {"name": "train.csv", "mimeType": "text/csv", "buffer": b"smiles,solubility\nCCO,-0.5\nc1ccccc1,-2.1\nBAD_SMI,0.1\n"}
+        )
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("3")
+
+        # Wait for deferred snapshot commit and verify trainDataset is omitted for unmodified CSV
+        raw_unmodified = self._wait_for_snapshot_record("trainDataset", lambda rec: rec.get("encoding") == "json")
+        self.assertIsNotNone(raw_unmodified)
+        parsed_unmodified = json.loads(raw_unmodified["json"])
+        self.assertNotIn("trainDataset", parsed_unmodified)
+        self.assertEqual(len(parsed_unmodified["trainCsvData"]["rows"]), 3)
+        self.assertFalse(parsed_unmodified["trainDatasetCleaned"])
+
+        # Reload and confirm the 3 rows reconstruct from trainCsvData without re-adding trainDataset
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("3")
+
+        # Clean the dataset -> now trainDataset MUST be persisted directly
+        expect(self.page.locator("#btn-clean-train-dataset")).to_be_visible()
+        self.page.locator("#btn-clean-train-dataset").click()
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("2")
+        raw_cleaned = self._wait_for_snapshot_record(
+            "trainDataset",
+            lambda rec: rec.get("encoding") == "json"
+            and json.loads(rec["json"]).get("trainDatasetCleaned") is True,
+        )
+        self.assertIsNotNone(raw_cleaned)
+        parsed_cleaned = json.loads(raw_cleaned["json"])
+        self.assertIn("trainDataset", parsed_cleaned)
+        self.assertEqual(len(parsed_cleaned["trainDataset"]["smiles"]), 2)
+
+        # Reload and verify the exact 2 cleaned rows persist
+        self.page.reload()
+        expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("2")
+
 
 if __name__ == "__main__":
     unittest.main()

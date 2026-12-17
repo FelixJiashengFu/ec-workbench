@@ -4,6 +4,7 @@
     presets: null,
     trainCsvData: null,
     trainDataset: null, // { smiles, y, names }
+    trainDatasetCleaned: false,
     inspectTimer: null,
     systemTimer: null,
     queueTimer: null,
@@ -1980,6 +1981,7 @@
   function handleVisibilityChange() {
     if (state.isShutdown) return;
     if (document.hidden) {
+      flushPendingSnapshots();
       stopPolling();
     } else {
       startPolling();
@@ -2016,14 +2018,27 @@
     }
   }
 
-  let cachedTextEncoder = null;
-
   function utf8ByteLength(str) {
-    if (typeof TextEncoder !== "undefined") {
-      if (!cachedTextEncoder) cachedTextEncoder = new TextEncoder();
-      return cachedTextEncoder.encode(str).length;
+    const len = str.length;
+    let bytes = len;
+    for (let i = 0; i < len; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) continue;
+      if (code < 0x800) {
+        bytes += 1;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 2;
+          i += 1;
+        } else {
+          bytes += 2;
+        }
+      } else {
+        bytes += 2;
+      }
     }
-    return str.length * 2;
+    return bytes;
   }
 
   function updateSessionStatusIndicator() {
@@ -2048,20 +2063,79 @@
     if (textEl.textContent !== text) textEl.textContent = text;
   }
 
+  let snapshotDb = null;
   let snapshotDbPromise = null;
+  const pendingSnapshotWrites = new Map();
+  const snapshotWriteSeq = new Map();
+  let snapshotClearGeneration = 0;
+  let pendingSnapshotFlushHandle = null;
+  let pendingSnapshotFlushKind = null;
 
-  function sanitizeSnapshotValue(value, depth = 0) {
-    if (value === null || value === undefined || depth > 12) return value;
-    if (typeof value !== "object") return value;
-    if (Array.isArray(value)) {
-      return value.map((item) => sanitizeSnapshotValue(item, depth + 1));
+  function serializeSnapshot(value) {
+    const ancestors = [];
+    return JSON.stringify(value, function (key, val) {
+      if (val !== null && typeof val === "object") {
+        if (key !== "") {
+          while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+            ancestors.pop();
+          }
+        }
+        ancestors.push(val);
+        return val;
+      }
+      if (
+        typeof val === "string" &&
+        (key === "path" || key.endsWith("_path"))
+      ) {
+        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+          ancestors.pop();
+        }
+        if (ancestors.length <= 13 && !Array.isArray(this)) {
+          return undefined;
+        }
+      }
+      return val;
+    });
+  }
+
+  function decodeSnapshotRecord(record) {
+    if (!record || typeof record !== "object") return record ?? null;
+    if (record.encoding === "json" && typeof record.json === "string") {
+      try {
+        return JSON.parse(record.json);
+      } catch (_) {
+        return null;
+      }
     }
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if ((k === "path" || k.endsWith("_path")) && typeof v === "string") continue;
-      out[k] = sanitizeSnapshotValue(v, depth + 1);
+    if ("data" in record) return record.data;
+    return record;
+  }
+
+  function cancelScheduledSnapshotFlush() {
+    if (pendingSnapshotFlushHandle === null) return;
+    if (pendingSnapshotFlushKind === "idle" && typeof cancelIdleCallback === "function") {
+      cancelIdleCallback(pendingSnapshotFlushHandle);
+    } else {
+      clearTimeout(pendingSnapshotFlushHandle);
     }
-    return out;
+    pendingSnapshotFlushHandle = null;
+    pendingSnapshotFlushKind = null;
+  }
+
+  function schedulePendingSnapshotFlush() {
+    if (pendingSnapshotFlushHandle !== null) return;
+    const run = () => {
+      pendingSnapshotFlushHandle = null;
+      pendingSnapshotFlushKind = null;
+      flushPendingSnapshots();
+    };
+    if (typeof requestIdleCallback === "function") {
+      pendingSnapshotFlushKind = "idle";
+      pendingSnapshotFlushHandle = requestIdleCallback(run, { timeout: 250 });
+    } else {
+      pendingSnapshotFlushKind = "timeout";
+      pendingSnapshotFlushHandle = setTimeout(run, 0);
+    }
   }
 
   function openSnapshotDb() {
@@ -2072,10 +2146,12 @@
       idb = null;
     }
     if (!idb) {
+      snapshotDb = null;
       state.snapshotStorageAvailable = false;
       updateSessionStatusIndicator();
       return Promise.resolve(null);
     }
+    if (snapshotDb) return Promise.resolve(snapshotDb);
     if (snapshotDbPromise) return snapshotDbPromise;
     snapshotDbPromise = new Promise((resolve) => {
       try {
@@ -2088,10 +2164,13 @@
         };
         req.onsuccess = () => {
           const db = req.result;
+          snapshotDb = db;
           db.onclose = () => {
+            if (snapshotDb === db) snapshotDb = null;
             snapshotDbPromise = null;
           };
           db.onversionchange = () => {
+            if (snapshotDb === db) snapshotDb = null;
             db.close();
             snapshotDbPromise = null;
           };
@@ -2100,18 +2179,21 @@
           resolve(db);
         };
         req.onerror = () => {
+          snapshotDb = null;
           snapshotDbPromise = null;
           state.snapshotStorageAvailable = false;
           updateSessionStatusIndicator();
           resolve(null);
         };
         req.onblocked = () => {
+          snapshotDb = null;
           snapshotDbPromise = null;
           state.snapshotStorageAvailable = false;
           updateSessionStatusIndicator();
           resolve(null);
         };
       } catch (_) {
+        snapshotDb = null;
         snapshotDbPromise = null;
         state.snapshotStorageAvailable = false;
         updateSessionStatusIndicator();
@@ -2121,13 +2203,13 @@
     return snapshotDbPromise;
   }
 
-  async function deleteSnapshot(key) {
-    const db = await openSnapshotDb();
-    if (!db) return false;
+  function deleteSnapshotFromDb(db, key) {
+    if (!db) return Promise.resolve(false);
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
         tx.objectStore(SNAPSHOT_STORE_NAME).delete(key);
+        if (typeof tx.commit === "function") tx.commit();
         tx.oncomplete = () => resolve(true);
         tx.onerror = () => resolve(false);
         tx.onabort = () => resolve(false);
@@ -2137,8 +2219,27 @@
     });
   }
 
+  async function deleteSnapshot(key) {
+    const pending = pendingSnapshotWrites.get(key);
+    if (pending) {
+      pendingSnapshotWrites.delete(key);
+      pending.resolvers.forEach((resolve) => resolve(false));
+      if (pendingSnapshotWrites.size === 0) cancelScheduledSnapshotFlush();
+    }
+    snapshotWriteSeq.set(key, (snapshotWriteSeq.get(key) || 0) + 1);
+    const db = snapshotDb || (await openSnapshotDb());
+    return deleteSnapshotFromDb(db, key);
+  }
+
   async function clearAllSnapshots() {
-    const db = await openSnapshotDb();
+    cancelScheduledSnapshotFlush();
+    snapshotClearGeneration += 1;
+    pendingSnapshotWrites.forEach((entry) => {
+      entry.resolvers.forEach((resolve) => resolve(false));
+    });
+    pendingSnapshotWrites.clear();
+    snapshotWriteSeq.clear();
+    const db = snapshotDb || (await openSnapshotDb());
     if (!db) return false;
     return new Promise((resolve) => {
       try {
@@ -2153,44 +2254,13 @@
     });
   }
 
-  async function saveSnapshot(key, value) {
-    if (value === null || value === undefined) {
-      state.snapshotOmittedKeys.delete(key);
-      await deleteSnapshot(key);
-      updateSessionStatusIndicator();
-      return true;
-    }
-    let sanitized;
-    let byteLen = 0;
-    try {
-      sanitized = sanitizeSnapshotValue(value);
-      const serialized = JSON.stringify(sanitized);
-      if (typeof serialized !== "string") {
-        state.snapshotOmittedKeys.delete(key);
-        await deleteSnapshot(key);
-        updateSessionStatusIndicator();
-        return true;
-      }
-      byteLen = utf8ByteLength(serialized);
-    } catch (_) {
-      state.snapshotOmittedKeys.add(key);
-      updateSessionStatusIndicator();
-      return false;
-    }
-
-    if (byteLen > MAX_SNAPSHOT_BYTES) {
-      state.snapshotOmittedKeys.add(key);
-      await deleteSnapshot(key);
-      updateSessionStatusIndicator();
-      return false;
-    }
-
-    const db = await openSnapshotDb();
-    if (!db) return false;
+  function putSnapshotRecord(db, key, record) {
+    if (!db) return Promise.resolve(false);
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
-        tx.objectStore(SNAPSHOT_STORE_NAME).put({ updatedAt: Date.now(), data: sanitized }, key);
+        tx.objectStore(SNAPSHOT_STORE_NAME).put(record, key);
+        if (typeof tx.commit === "function") tx.commit();
         tx.oncomplete = () => {
           state.snapshotStorageAvailable = true;
           state.snapshotOmittedKeys.delete(key);
@@ -2221,6 +2291,103 @@
     });
   }
 
+  function writeSnapshotNow(key, value, seq, clearGen) {
+    const isStale = () => clearGen !== snapshotClearGeneration || snapshotWriteSeq.get(key) !== seq;
+    if (isStale()) return Promise.resolve(false);
+
+    if (value === null || value === undefined) {
+      state.snapshotOmittedKeys.delete(key);
+      const runDelete = (db) => {
+        if (isStale()) return false;
+        return deleteSnapshotFromDb(db, key).then(() => {
+          if (!isStale()) updateSessionStatusIndicator();
+          return true;
+        });
+      };
+      if (snapshotDb) return runDelete(snapshotDb);
+      return openSnapshotDb().then(runDelete);
+    }
+
+    let serialized;
+    let oversized = false;
+    try {
+      serialized = serializeSnapshot(value);
+      if (typeof serialized !== "string") {
+        state.snapshotOmittedKeys.delete(key);
+        const runDelete = (db) => {
+          if (isStale()) return false;
+          return deleteSnapshotFromDb(db, key).then(() => {
+            if (!isStale()) updateSessionStatusIndicator();
+            return true;
+          });
+        };
+        if (snapshotDb) return runDelete(snapshotDb);
+        return openSnapshotDb().then(runDelete);
+      }
+      if (serialized.length > MAX_SNAPSHOT_BYTES) {
+        oversized = true;
+      } else if (serialized.length * 3 > MAX_SNAPSHOT_BYTES) {
+        oversized = utf8ByteLength(serialized) > MAX_SNAPSHOT_BYTES;
+      }
+    } catch (_) {
+      state.snapshotOmittedKeys.add(key);
+      updateSessionStatusIndicator();
+      return Promise.resolve(false);
+    }
+
+    if (oversized) {
+      state.snapshotOmittedKeys.add(key);
+      const runDelete = (db) => {
+        if (isStale()) return false;
+        return deleteSnapshotFromDb(db, key).then(() => {
+          if (!isStale()) updateSessionStatusIndicator();
+          return false;
+        });
+      };
+      if (snapshotDb) return runDelete(snapshotDb);
+      return openSnapshotDb().then(runDelete);
+    }
+
+    const record = { updatedAt: Date.now(), encoding: "json", json: serialized };
+    if (snapshotDb) {
+      return putSnapshotRecord(snapshotDb, key, record);
+    }
+    return openSnapshotDb().then((db) => {
+      if (!db || isStale()) return false;
+      return putSnapshotRecord(db, key, record);
+    });
+  }
+
+  function flushPendingSnapshots() {
+    cancelScheduledSnapshotFlush();
+    if (pendingSnapshotWrites.size === 0) return;
+    const batch = Array.from(pendingSnapshotWrites.entries());
+    pendingSnapshotWrites.clear();
+    batch.forEach(([key, entry]) => {
+      writeSnapshotNow(key, entry.value, entry.seq, entry.clearGen).then((ok) => {
+        entry.resolvers.forEach((resolve) => resolve(ok));
+      });
+    });
+  }
+
+  function saveSnapshot(key, value) {
+    const seq = (snapshotWriteSeq.get(key) || 0) + 1;
+    snapshotWriteSeq.set(key, seq);
+    const existing = pendingSnapshotWrites.get(key);
+    const resolvers = existing ? existing.resolvers : [];
+    const promise = new Promise((resolve) => {
+      resolvers.push(resolve);
+    });
+    pendingSnapshotWrites.set(key, {
+      value,
+      seq,
+      clearGen: snapshotClearGeneration,
+      resolvers,
+    });
+    schedulePendingSnapshotFlush();
+    return promise;
+  }
+
   async function loadSnapshot(key) {
     const db = await openSnapshotDb();
     if (!db) return null;
@@ -2229,8 +2396,7 @@
         const tx = db.transaction(SNAPSHOT_STORE_NAME, "readonly");
         const req = tx.objectStore(SNAPSHOT_STORE_NAME).get(key);
         req.onsuccess = () => {
-          const val = req.result;
-          resolve(val && typeof val === "object" && "data" in val ? val.data : (val ?? null));
+          resolve(decodeSnapshotRecord(req.result));
         };
         req.onerror = () => resolve(null);
         tx.onerror = () => resolve(null);
@@ -2253,9 +2419,7 @@
         req.onsuccess = () => {
           const cursor = req.result;
           if (cursor) {
-            result[cursor.key] = cursor.value && typeof cursor.value === "object" && "data" in cursor.value
-              ? cursor.value.data
-              : cursor.value;
+            result[cursor.key] = decodeSnapshotRecord(cursor.value);
             cursor.continue();
           }
         };
@@ -2283,15 +2447,24 @@
       saveSnapshot("trainDataset", null);
       return;
     }
-    saveSnapshot("trainDataset", {
+    const canDeriveFromCsv = Boolean(
+      state.trainCsvData &&
+      Array.isArray(state.trainCsvData.rows) &&
+      !state.trainDatasetCleaned
+    );
+    const payload = {
       trainCsvData: state.trainCsvData,
-      trainDataset: state.trainDataset,
       trainCsvFileName: state.trainCsvFileName,
       lastTrainDatasetInfo: state.lastTrainDatasetInfo,
       trainTargetProfile: state.trainTargetProfile,
       smilesCol: $("train-smiles-col")?.value || null,
       targetCol: $("train-target-col")?.value || null,
-    });
+      trainDatasetCleaned: Boolean(state.trainDatasetCleaned),
+    };
+    if (!canDeriveFromCsv) {
+      payload.trainDataset = state.trainDataset;
+    }
+    saveSnapshot("trainDataset", payload);
   }
 
   function savePredictHoldoutSnapshot() {
@@ -2550,9 +2723,12 @@
   }
 
   function wirePersistenceListeners() {
-    window.addEventListener("pagehide", () => {
+    const flushAllPending = () => {
       if (state.saveTimer !== null) saveWorkbenchState();
-    });
+      flushPendingSnapshots();
+    };
+    window.addEventListener("beforeunload", flushAllPending);
+    window.addEventListener("pagehide", flushAllPending);
     PERSISTED_VALUE_IDS.forEach((id) => {
       const el = $(id);
       if (!el) return;
@@ -3475,6 +3651,7 @@
     state.lastTrainDatasetInfo = snap.datasetInfo ? { ...snap.datasetInfo } : null;
     state.trainTargetProfile = snap.targetProfile;
     state.trainPreflight = snap.preflight;
+    state.trainDatasetCleaned = Boolean(snap.wasCleaned);
     state.cleanSnapshots.train = null;
     renderCleanUndoBar("train");
     renderTrainDatasetStatus();
@@ -3538,6 +3715,7 @@
               datasetInfo: state.lastTrainDatasetInfo ? { ...state.lastTrainDatasetInfo } : null,
               targetProfile: state.trainTargetProfile,
               preflight: state.trainPreflight,
+              wasCleaned: state.trainDatasetCleaned,
               summaryKey: "clean.train_done",
               summaryVars,
             };
@@ -3546,6 +3724,7 @@
               y: dedup.map((i) => ds.y[i]),
               names: dedup.map((i) => ds.names[i]),
             };
+            state.trainDatasetCleaned = true;
             if (state.lastTrainDatasetInfo) {
               state.lastTrainDatasetInfo = {
                 ...state.lastTrainDatasetInfo,
@@ -4838,6 +5017,7 @@
     renderPredictHoldoutBadge();
     state.trainCsvData = null;
     state.trainDataset = null;
+    state.trainDatasetCleaned = false;
     state.trainCsvFileName = null;
     state.trainTargetProfile = null;
     state.lastTrainDatasetInfo = null;
@@ -7113,6 +7293,35 @@
     }
   }
 
+  function buildTrainDatasetFromCsv(csvData, sCol, tCol, taskType) {
+    const smiles = [];
+    const y = [];
+    let skipped = 0;
+    const isReg = taskType === "regression";
+    const rows = Array.isArray(csvData?.rows) ? csvData.rows : [];
+    rows.forEach((r) => {
+      const smi = String(r[sCol] ?? "").trim();
+      const rawY = String(r[tCol] ?? "").trim();
+      if (!smi || rawY === "") return;
+      if (isReg) {
+        const num = Number(rawY);
+        if (!Number.isFinite(num)) {
+          skipped += 1;
+          return;
+        }
+        smiles.push(smi);
+        y.push(num);
+      } else {
+        smiles.push(smi);
+        y.push(rawY);
+      }
+    });
+    return {
+      dataset: { smiles, y, names: smiles.map((_, i) => `Row_${i + 1}`) },
+      skipped,
+    };
+  }
+
   function rebuildTrainDataset({ autoDetectTask = false, notify = false } = {}) {
     if (!state.trainCsvData) return;
     const sCol = $("train-smiles-col").value;
@@ -7144,37 +7353,23 @@
     }
     syncTrainScoringOptions({ notify: autoSwitched, persist: false });
 
-    const smiles = [];
-    const y = [];
-    let skipped = 0;
-    const isReg = $("tr-task-type").value === "regression";
-    state.trainCsvData.rows.forEach((r) => {
-      const smi = String(r[sCol] ?? "").trim();
-      const rawY = String(r[tCol] ?? "").trim();
-      if (!smi || rawY === "") return;
-      if (isReg) {
-        const num = Number(rawY);
-        if (!Number.isFinite(num)) {
-          skipped += 1;
-          return;
-        }
-        smiles.push(smi);
-        y.push(num);
-      } else {
-        smiles.push(smi);
-        y.push(rawY);
-      }
-    });
+    const { dataset, skipped } = buildTrainDatasetFromCsv(
+      state.trainCsvData,
+      sCol,
+      tCol,
+      $("tr-task-type").value
+    );
 
     clearCleanUndo("train");
-    state.trainDataset = { smiles, y, names: smiles.map((_, i) => `Row_${i + 1}`) };
-    if (smiles.length) clearFieldError($("train-file-input"));
-    state.lastTrainDatasetInfo = { mode: "ready", count: smiles.length, skipped, sCol, tCol };
+    state.trainDataset = dataset;
+    state.trainDatasetCleaned = false;
+    if (dataset.smiles.length) clearFieldError($("train-file-input"));
+    state.lastTrainDatasetInfo = { mode: "ready", count: dataset.smiles.length, skipped, sCol, tCol };
     renderTrainDatasetStatus();
     saveWorkbenchState();
     saveTrainDatasetSnapshot();
     if (notify && !autoSwitched) {
-      showToast(t("train.data_ready_toast", { n: smiles.length }));
+      showToast(t("train.data_ready_toast", { n: dataset.smiles.length }));
     }
   }
 
@@ -7202,6 +7397,7 @@
     if (!state.presets) return;
     const rows = state.presets.train_demo_esol;
     state.trainCsvData = null;
+    state.trainDatasetCleaned = false;
     state.trainCsvFileName = "esol_demo_24.csv";
     state.trainTargetProfile = null;
     state.trainPreflight = null;
@@ -11100,6 +11296,7 @@
       const source = payload.sourceLabel || t("nav.scaffold");
 
       state.trainCsvData = null;
+      state.trainDatasetCleaned = false;
       state.trainCsvFileName = source;
       state.trainTargetProfile = profile;
       state.trainPreflight = null;
@@ -14774,6 +14971,7 @@
       state.trainCsvFileName = null;
       state.trainTargetProfile = null;
       state.trainDataset = null;
+      state.trainDatasetCleaned = false;
       $("train-csv-mapper").classList.add("hidden");
       $("tr-task-autodetect").classList.add("hidden");
       activateTab("tab-btn-train", { focusTarget: "panel" });
@@ -16344,6 +16542,13 @@
       }
       if (td.trainDataset && Array.isArray(td.trainDataset.smiles)) {
         state.trainDataset = td.trainDataset;
+        state.trainDatasetCleaned = Boolean(td.trainDatasetCleaned);
+      } else if (state.trainCsvData && Array.isArray(state.trainCsvData.rows)) {
+        const sCol = $("train-smiles-col")?.value || td.smilesCol || state.trainCsvData.smiles_col;
+        const tCol = $("train-target-col")?.value || td.targetCol || state.trainCsvData.target_candidates?.[0];
+        const taskType = $("tr-task-type")?.value || "regression";
+        state.trainDataset = buildTrainDatasetFromCsv(state.trainCsvData, sCol, tCol, taskType).dataset;
+        state.trainDatasetCleaned = false;
       }
       if (td.trainCsvFileName) state.trainCsvFileName = td.trainCsvFileName;
       if (td.trainTargetProfile) state.trainTargetProfile = td.trainTargetProfile;
