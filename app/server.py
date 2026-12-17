@@ -4009,6 +4009,7 @@ def get_history(
     kind: str | None = None,
     status: str | None = None,
     q: str | None = None,
+    include_replay: bool = True,
 ):
     limit = max(1, min(int(limit), job_history.DEFAULT_KEEP))
     offset = max(0, int(offset))
@@ -4020,6 +4021,7 @@ def get_history(
         kind=kind,
         status=status,
         q=query,
+        include_replay=include_replay,
     )
     return {
         "records": records,

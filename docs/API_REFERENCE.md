@@ -48,7 +48,7 @@
 | `POST` | `/api/search` | 余弦相似度检索（库内分子或新 SMILES 作查询） | `{job_id}` |
 | `POST` | `/api/cluster` | k-means++ 聚类 + MaxMin 多样性挑选 | `{job_id}` |
 | `GET` | `/api/queue` | 模型任务队列、正在处理的独立任务和提交容量 | `{running, queued, total, background, active_total, capacity}` |
-| `GET` | `/api/history` | 运行历史与统计，支持 `limit`、`offset`、`kind`、`status` 与关键词 `q` | `{records, stats, total, offset, limit, has_more}` |
+| `GET` | `/api/history` | 运行历史与统计，支持 `limit`、`offset`、`kind`、`status`、关键词 `q` 与 `include_replay`（默认 `true`） | `{records, stats, total, offset, limit, has_more}` |
 | `GET` | `/api/cluster/members` | 按簇浏览已保存的聚类 CSV，支持名称、SMILES 与行号筛选 | `{csv_name, cluster_id, q, offset, limit, total, cluster_total, has_more, items}` |
 | `GET` | `/api/history/{job_id}` | 单条历史记录 | 记录对象；不存在时 404 |
 | `GET` | `/api/history/{job_id}/result` | 重新打开成功任务的结果，来源为快照或可还原的输出文件 | `{job_id, kind, result, source}` |
@@ -267,7 +267,7 @@ curl -fsS -X POST http://127.0.0.1:8765/api/inspect \
 
 取消时调用 `POST /api/jobs/{job_id}/cancel`。排队任务立即移出队列并进入 `cancelled`。运行中任务先进入 `cancelling`，在下一处安全检查点停止，EGMOF 和 WSL2 子进程任务会终止子进程树。对同一任务重复取消或取消已结束任务会返回当前状态。队列条目同时返回 `job_status`、`queue_position`、`cancellable` 和 `progress`。`total` 只统计模型任务队列内的 `running` 与 `queued`，`active_total` 还包括 `background` 中的库内检索与聚类等任务。
 
-`GET /api/history` 返回的记录可包含 `replay`。旧记录可能没有该字段。超过 500 行时，记录会省略大数组，有可用 CSV 时可从 `source_csv` 恢复。历史保留最近 300 条，`limit` 默认 50 且限制在 1–300。
+`GET /api/history` 默认（`include_replay=true`）返回的记录可包含 `replay`；传入 `include_replay=false` 时会省略 `replay` 并附带布尔字段 `has_replay`（供前端列表按需调用 `GET /api/history/{job_id}` 加载完整复现数据）。旧记录可能没有 `replay`。超过 500 行时，记录会省略大数组，有可用 CSV 时可从 `source_csv` 恢复。历史保留最近 300 条，`limit` 默认 50 且限制在 1–300。
 
 超过历史内联行数限制的预测任务也可用 `GET /api/history/{job_id}?restore_inputs=true` 从预测 CSV 恢复名称、SMILES 和可选的真实值列。文件缺失返回 404，表头或行数不匹配返回 400。
 
