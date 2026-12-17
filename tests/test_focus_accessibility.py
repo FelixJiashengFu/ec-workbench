@@ -217,12 +217,15 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             "restoreFocusAfterRemoval",
             "guardPanelHide",
             "setControlDisabled",
+            "setElementHidden",
             "captureFocusIntent",
             "restoreFocusFromIntent",
             "createRovingListbox",
         ):
             self.assertIn(f"function {fn}(", focus_js)
+        self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bsetElementHidden\b", "ZaoFocus must export setElementHidden")
 
+        self.assertLess(self.html.index('src="/static/focus.js"'), self.html.index('src="/static/decimer.js"'))
         self.assertLess(self.html.index('src="/static/focus.js"'), self.html.index('src="/static/app.js"'))
         self.assertLess(studio_html.index('src="/static/focus.js"'), studio_html.index('src="/static/studio-viewer.js"'))
         self.assertLess(studio_html.index('src="/static/focus.js"'), studio_html.index('src="/static/studio.js"'))
@@ -237,6 +240,59 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn("window.ZaoFocus.captureFocusIntent", studio_js)
         self.assertIn("window.ZaoFocus.restoreFocusFromIntent", studio_js)
         self.assertIn("window.ZaoFocus.setControlDisabled", studio_viewer_js)
+
+    def test_action_bars_use_zao_focus_and_decimer_filter_empty_live_region(self) -> None:
+        decimer_js = (STATIC / "decimer.js").read_text(encoding="utf-8")
+
+        # Workflow chain banner hides banner and retry/dismiss/cancel buttons through ZaoFocus.setElementHidden.
+        chain_match = re.search(
+            r"function renderWorkflowChainBanner\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(chain_match, "missing renderWorkflowChainBanner in app.js")
+        chain_body = chain_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(banner, true", chain_body)
+        self.assertIn("ZaoFocus.setElementHidden(retryBtn, true", chain_body)
+        self.assertIn('document.querySelector(".tab-panel.active")', chain_body)
+        self.assertIn('$("main-content")', chain_body)
+
+        # Library suggestion apply preserves focus across async loads and render functions hide bars/cards via ZaoFocus.setElementHidden.
+        apply_lib_match = re.search(
+            r"async function applyLibrarySuggestion\(panel\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(apply_lib_match, "missing applyLibrarySuggestion in app.js")
+        apply_lib_body = apply_lib_match.group(0)
+        self.assertIn("ZaoFocus.captureFocusIntent(", apply_lib_body)
+        self.assertIn("ZaoFocus.restoreFocusFromIntent(", apply_lib_body)
+        self.assertIn("preferredEl: sel", apply_lib_body)
+        self.assertIn("ZaoFocus.setElementHidden(libBar, true", self.app_js)
+
+        # DECIMER updateToolbar disables toolbar buttons through window.ZaoFocus.setControlDisabled
+        # and refreshes #decimer-filter-empty text when shown.
+        toolbar_match = re.search(
+            r"function updateToolbar\(\)\s*\{.*?\n    \}",
+            decimer_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(toolbar_match, "missing updateToolbar in decimer.js")
+        toolbar_body = toolbar_match.group(0)
+        self.assertIn("window.ZaoFocus.setControlDisabled", toolbar_body)
+        self.assertIn("toolbarFallbacks", toolbar_body)
+        self.assertNotIn('$("clear-selection").disabled =', toolbar_body)
+        self.assertNotIn('$("select-valid").disabled =', toolbar_body)
+        self.assertNotIn('$("select-high").disabled =', toolbar_body)
+        self.assertIn('t("decimer.flagged_empty")', toolbar_body)
+
+        # #decimer-filter-empty has polite status live-region attributes in index.html.
+        filter_empty_match = re.search(r'<p\b[^>]*id="decimer-filter-empty"[^>]*>', self.html)
+        self.assertIsNotNone(filter_empty_match, "missing #decimer-filter-empty in index.html")
+        filter_empty_tag = filter_empty_match.group(0)
+        self.assertIn('role="status"', filter_empty_tag)
+        self.assertIn('aria-live="polite"', filter_empty_tag)
+        self.assertIn('aria-atomic="true"', filter_empty_tag)
 
     def test_inline_clean_undo_bars_markup_and_toast_persistence_wiring(self) -> None:
         for panel, bar_id in (

@@ -138,6 +138,7 @@ window.ZAO_DECIMER = {
       toolbar.classList.add("hidden");
       filterFlaggedBtn.setAttribute("aria-pressed", "false");
       filterEmpty.classList.add("hidden");
+      filterEmpty.textContent = "";
       $("results").replaceChildren();
       $("warnings").textContent = "";
       $("retry").classList.add("hidden");
@@ -359,10 +360,36 @@ window.ZAO_DECIMER = {
         row.el.classList.toggle("hidden", hide);
         if (!hide) visibleCount += 1;
       }
-      filterEmpty.classList.toggle("hidden", !flaggedOnly || visibleCount > 0);
-      $("select-valid").disabled = !rows.some(isSelectable);
-      $("select-high").disabled = !rows.some(isHighConfidence);
-      $("clear-selection").disabled = !rows.some((row) => row.box.checked);
+      const showFilterEmpty = flaggedOnly && visibleCount === 0;
+      const wasFilterEmptyHidden = filterEmpty.classList.contains("hidden");
+      filterEmpty.classList.toggle("hidden", !showFilterEmpty);
+      if (showFilterEmpty) {
+        const msg = t("decimer.flagged_empty");
+        if (wasFilterEmptyHidden || filterEmpty.textContent !== msg) {
+          filterEmpty.textContent = "";
+          filterEmpty.textContent = msg;
+        }
+      } else {
+        filterEmpty.textContent = "";
+      }
+      const selectValidBtn = $("select-valid");
+      const selectHighBtn = $("select-high");
+      const clearSelectionBtn = $("clear-selection");
+      const toolbarFallbacks = [selectValidBtn, selectHighBtn, filterFlaggedBtn, toolbar];
+      const setToolbarButtonDisabled = (el, disabled) => {
+        if (!el) return;
+        if (window.ZaoFocus && typeof window.ZaoFocus.setControlDisabled === "function") {
+          window.ZaoFocus.setControlDisabled(el, disabled, {
+            fallbacks: toolbarFallbacks,
+            container: toolbar,
+          });
+        } else {
+          el.disabled = Boolean(disabled);
+        }
+      };
+      setToolbarButtonDisabled(selectValidBtn, !rows.some(isSelectable));
+      setToolbarButtonDisabled(selectHighBtn, !rows.some(isHighConfidence));
+      setToolbarButtonDisabled(clearSelectionBtn, !rows.some((row) => row.box.checked));
     }
 
     function updateApply() {
