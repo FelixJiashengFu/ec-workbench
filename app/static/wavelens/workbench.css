@@ -15,6 +15,18 @@ html:not(.embedded) {
 [hidden] {
   display: none !important;
 }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
 body {
   font-size: var(--text-base);
   margin: auto;
@@ -188,6 +200,7 @@ progress {
 .titlebar,
 footer,
 label,
+#b-ref,
 .tabs,
 .modes {
   display: flex;
@@ -301,7 +314,7 @@ main {
   flex: auto;
 }
 .modes [aria-pressed="true"],
-.tabs [aria-pressed="true"] {
+.tabs [aria-selected="true"] {
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -522,7 +535,8 @@ main {
   gap: 9px;
   align-items: center;
 }
-.fields label {
+.fields label,
+.fields #b-ref {
   flex: 1;
   min-width: 0;
 }
@@ -759,6 +773,11 @@ label > span {
   max-height: 340px;
   scrollbar-width: thin;
 }
+.scroll:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
 table {
   border-collapse: collapse;
   font-size: 12px;
@@ -826,6 +845,9 @@ dd {
 #total {
   font: 12px var(--font-mono);
   color: var(--text-secondary);
+}
+#charges h2 {
+  margin-bottom: 8px;
 }
 #charges h3 {
   margin-top: 14px;
@@ -1013,7 +1035,8 @@ td button.row-remove:hover:not(:disabled) {
   .fields {
     gap: 5px;
   }
-  .fields label {
+  .fields label,
+  .fields #b-ref {
     gap: 4px;
   }
   .reads {

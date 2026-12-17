@@ -1,4 +1,4 @@
-import { $, t, node, button, add, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
+import { $, t, node, button, add, scrollBox, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
@@ -166,7 +166,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
             [...new Set(input.map(key))].map((s) => [s, s]),
             key(active()),
         );
-        const preview = node("div", null, "scroll"),
+        const preview = scrollBox(null, t("回归目标预览表", "Regression target preview table")),
             info = node("p");
         let molecules = [];
         const apply = button(
@@ -197,6 +197,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                 table(
                     [t("分子", "Molecule"), property.value],
                     molecules.map((x) => [x.name, fmt(x.target, 6)]),
+                    { caption: t("回归目标预览", "Regression target preview") },
                 ),
             );
             apply.disabled = molecules.length < 2;

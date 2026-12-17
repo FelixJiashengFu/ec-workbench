@@ -576,6 +576,177 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#calc-advisor")).to_contain_text("36")
         p.locator("#dismiss").click()
 
+    def test_aria_semantics_tables_tabs_scroll_and_canvases(self):
+        p = self.page
+
+        # 1. WAI-ARIA Tabs semantics and keyboard navigation (ArrowRight, ArrowLeft, Home, End)
+        tablist = p.locator(".tabs")
+        expect(tablist).to_have_attribute("role", "tablist")
+        tab_levels = p.locator("#tab-levels")
+        tab_charges = p.locator("#tab-charges")
+        tab_summary = p.locator("#tab-summary")
+        for tab, panel_id, selected, tabindex in [
+            (tab_levels, "levels", "true", "0"),
+            (tab_charges, "charges", "false", "-1"),
+            (tab_summary, "summary", "false", "-1"),
+        ]:
+            expect(tab).to_have_attribute("role", "tab")
+            expect(tab).to_have_attribute("aria-controls", panel_id)
+            expect(tab).to_have_attribute("aria-selected", selected)
+            expect(tab).to_have_attribute("tabindex", tabindex)
+            panel_el = p.locator(f"#{panel_id}")
+            expect(panel_el).to_have_attribute("role", "tabpanel")
+            expect(panel_el).to_have_attribute("aria-labelledby", f"tab-{panel_id}")
+
+        tab_levels.focus()
+        p.keyboard.press("ArrowRight")
+        expect(tab_charges).to_be_focused()
+        expect(tab_charges).to_have_attribute("aria-selected", "true")
+        expect(tab_charges).to_have_attribute("tabindex", "0")
+        expect(tab_levels).to_have_attribute("aria-selected", "false")
+        expect(tab_levels).to_have_attribute("tabindex", "-1")
+        expect(p.locator("#charges")).to_be_visible()
+        expect(p.locator("#levels")).to_be_hidden()
+
+        # 2. #charges heading hierarchy (h1 -> h2 -> h3, no skipped levels), tables, and .scroll regions
+        headings = p.evaluate(
+            """() => {
+                const h1 = document.querySelector("h1");
+                const charges = [...document.querySelectorAll("#charges h2, #charges h3")];
+                return [h1?.tagName, ...charges.map((el) => el.tagName)];
+            }"""
+        )
+        self.assertEqual(headings, ["H1", "H2", "H3"])
+        expect(p.locator("#charges h2")).to_have_text("Population charges")
+
+        for panel_id, expected_tables in [("charges", 2), ("summary", 1)]:
+            if panel_id == "summary":
+                p.keyboard.press("End")
+                expect(tab_summary).to_be_focused()
+                expect(tab_summary).to_have_attribute("aria-selected", "true")
+                expect(p.locator("#summary")).to_be_visible()
+            audit = p.evaluate(
+                """(id) => {
+                    const root = document.getElementById(id);
+                    const tables = [...root.querySelectorAll("table")].map((tbl) => ({
+                        caption: tbl.querySelector("caption")?.textContent?.trim() || "",
+                        captionSrOnly: Boolean(tbl.querySelector("caption")?.classList.contains("sr-only")),
+                        ths: [...tbl.querySelectorAll("th")].map((th) => th.getAttribute("scope")),
+                    }));
+                    const scrolls = [...root.querySelectorAll(".scroll")].map((el) => ({
+                        tabindex: el.getAttribute("tabindex"),
+                        role: el.getAttribute("role"),
+                        ariaLabel: el.getAttribute("aria-label") || "",
+                    }));
+                    return { tables, scrolls };
+                }""",
+                panel_id,
+            )
+            self.assertEqual(len(audit["tables"]), expected_tables, audit)
+            for tbl in audit["tables"]:
+                self.assertTrue(tbl["caption"], tbl)
+                self.assertTrue(tbl["captionSrOnly"], tbl)
+                self.assertTrue(tbl["ths"] and all(s == "col" for s in tbl["ths"]), tbl)
+            self.assertEqual(len(audit["scrolls"]), expected_tables, audit)
+            for box in audit["scrolls"]:
+                self.assertEqual(box["tabindex"], "0")
+                self.assertEqual(box["role"], "region")
+                self.assertTrue(box["ariaLabel"], box)
+
+        # Wrap around with ArrowRight -> tab-levels, ArrowLeft -> tab-summary, Home -> tab-levels
+        p.keyboard.press("ArrowRight")
+        expect(tab_levels).to_be_focused()
+        expect(tab_levels).to_have_attribute("aria-selected", "true")
+        p.keyboard.press("ArrowLeft")
+        expect(tab_summary).to_be_focused()
+        p.keyboard.press("Home")
+        expect(tab_levels).to_be_focused()
+
+        # Verify keyboard focus on a .scroll container produces a visible outline
+        p.locator("#summary").evaluate("el => el")
+        ledger_scroll = p.locator(".ledger .scroll")
+        expect(ledger_scroll).to_have_attribute("tabindex", "0")
+        expect(ledger_scroll).to_have_attribute("role", "region")
+        expect(ledger_scroll).to_have_attribute("aria-label", "Comparison table")
+        ledger_scroll.focus()
+        outline_style = ledger_scroll.evaluate("el => getComputedStyle(el).outlineStyle")
+        self.assertNotEqual(outline_style, "none")
+
+        # 3. #ledger table caption, scope="col", and aria-current="true" on active row only
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Water").click()
+        self.ready()
+        expect(p.locator("#ledger caption.sr-only")).to_have_text("System comparison table")
+        ledger_ths = p.evaluate('() => [...document.querySelectorAll("#ledger th")].map((th) => th.getAttribute("scope"))')
+        self.assertTrue(ledger_ths and all(s == "col" for s in ledger_ths), ledger_ths)
+        active_btns = p.locator('#ledger tbody tr.active td:first-child button')
+        inactive_btns = p.locator('#ledger tbody tr:not(.active) td:first-child button')
+        expect(active_btns).to_have_count(1)
+        expect(active_btns).to_have_attribute("aria-current", "true")
+        expect(inactive_btns).to_have_count(1)
+        self.assertIsNone(inactive_btns.first.get_attribute("aria-current"))
+        inactive_btns.first.click()
+        self.ready()
+        expect(p.locator('#ledger tbody button[aria-current="true"]')).to_have_count(1)
+        expect(p.locator('#ledger tbody tr.active td:first-child button')).to_have_attribute("aria-current", "true")
+
+        # 4. #b-ref is a div[role="group"] (not a <label>) and #canvas-a/#canvas-b have role="application"
+        self.mode("split")
+        b_ref_info = p.evaluate(
+            """() => {
+                const el = document.getElementById("b-ref");
+                return {
+                    tag: el.tagName,
+                    role: el.getAttribute("role"),
+                    ariaLabel: el.getAttribute("aria-label"),
+                    systemBLabel: document.getElementById("system-b").getAttribute("aria-label"),
+                    fieldBLabel: document.getElementById("field-b").getAttribute("aria-label"),
+                };
+            }"""
+        )
+        self.assertEqual(b_ref_info["tag"], "DIV")
+        self.assertEqual(b_ref_info["role"], "group")
+        self.assertTrue(b_ref_info["ariaLabel"])
+        self.assertTrue(b_ref_info["systemBLabel"])
+        self.assertTrue(b_ref_info["fieldBLabel"])
+
+        for cid in ("canvas-a", "canvas-b"):
+            canvas = p.locator(f"#{cid}")
+            expect(canvas).to_have_attribute("role", "application")
+            expect(canvas).to_have_attribute("aria-roledescription", "3D molecular viewer")
+            expect(canvas).to_have_attribute("aria-describedby", "viewer-keys")
+        expect(p.locator("#viewer-keys")).to_contain_text("arrow keys")
+        p.locator("#canvas-a").focus()
+        p.keyboard.press("ArrowRight")
+        p.keyboard.press("+")
+        p.keyboard.press("Home")
+
+        # 5. #slice has role="application", localized aria-roledescription, aria-describedby, and live #probe
+        self.mode("slice")
+        slice_el = p.locator("#slice")
+        expect(slice_el).to_have_attribute("role", "application")
+        expect(slice_el).to_have_attribute("aria-roledescription", "2D field slice probe")
+        expect(slice_el).to_have_attribute("aria-describedby", "slice-keys")
+        expect(p.locator("#slice-keys")).to_contain_text("arrow keys")
+        before_probe = p.locator("#probe").text_content()
+        slice_el.focus()
+        p.keyboard.press("ArrowRight")
+        self.assertNotEqual(before_probe, p.locator("#probe").text_content())
+
+        # 6. Bilingual switch updates localized ARIA attributes, captions, scroll labels, and hints
+        p.locator("#lang").click()
+        expect(p.locator("#canvas-a")).to_have_attribute("aria-roledescription", "三维分子模型查看器")
+        expect(p.locator("#canvas-b")).to_have_attribute("aria-roledescription", "三维分子模型查看器")
+        expect(p.locator("#slice")).to_have_attribute("aria-roledescription", "二维场切片探针")
+        expect(p.locator("#viewer-keys")).to_contain_text("方向键")
+        expect(p.locator("#slice-keys")).to_contain_text("方向键")
+        expect(ledger_scroll).to_have_attribute("aria-label", "体系对照表")
+        expect(p.locator("#ledger caption.sr-only")).to_have_text("体系对照表")
+        tab_charges.click()
+        expect(p.locator("#charges h2")).to_have_text("布居电荷")
+        expect(p.locator("#charges .scroll").first).to_have_attribute("aria-label", "原子电荷表")
+        expect(p.locator("#charges table caption.sr-only").first).to_have_text("Mulliken 与 Löwdin 原子电荷")
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""
@@ -992,9 +1163,18 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#dialog-body")).to_contain_text("Ready")
         expect(wl.locator("#dialog-body")).to_contain_text("Skip")
         expect(wl.locator("#dialog-body")).to_contain_text("Unspecified stereochemistry")
+        expect(wl.locator("#dialog-body .scroll")).to_have_attribute("tabindex", "0")
+        expect(wl.locator("#dialog-body .scroll")).to_have_attribute("role", "region")
+        expect(wl.locator("#dialog-body table caption.sr-only")).to_have_text("Batch preflight status")
+        expect(wl.locator('#dialog-body table th[scope="col"]')).to_have_count(3)
         # Launch runs only the 1 eligible row
         wl.locator("#start-batch").click()
-        wl.locator("#plot-in-studio").click(timeout=60000)
+        wl.locator("#plot-in-studio").wait_for(state="visible", timeout=60000)
+        expect(wl.locator("#batch-status .scroll")).to_have_attribute("tabindex", "0")
+        expect(wl.locator("#batch-status .scroll")).to_have_attribute("role", "region")
+        expect(wl.locator("#batch-status table caption.sr-only")).to_have_text("Batch calculation row results")
+        expect(wl.locator('#batch-status table th[scope="col"]')).to_have_count(3)
+        wl.locator("#plot-in-studio").click()
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0]["smiles"], "O")
 
