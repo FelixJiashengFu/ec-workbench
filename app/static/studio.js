@@ -1234,24 +1234,41 @@
     const batch=selected().map(r=>({name:r.name,smiles:r.canonical}));
     if (batch.length>0 && batch.length<=12) toWaveLens(selected()[0],{batch});
   };
-  if (embedded) window.addEventListener("message",event=>{
-    if (event.source!==parent || event.origin!==location.origin || event.data?.kind!=="studio-properties") return;
-    const rows=event.data.rows;
-    if(!Array.isArray(rows) || rows.length>12 || !rows.length || !rows.every(r=>r && typeof r.smiles==="string" &&
-        typeof r.qm_source==="string" && Object.keys(quantumAxes).every(k=>Number.isFinite(r[k])))) return;
-    const byStructure=new Map(rows.map(r=>[r.smiles,r]));
-    const hits=state.rows.filter(r=>r.valid&&byStructure.has(r.canonical));
-    if(!hits.length) return status(t("无匹配结构。","No matching structures."),true);
-    for(const r of hits) {
-      const data=byStructure.get(r.canonical);
-      for(const key of quantumFields) r[key]=data[key];
+  function validQuantumRows(rows) {
+    return Array.isArray(rows) && rows.length > 0 && rows.length <= 12 &&
+      rows.every(r => r && typeof r.smiles === "string" && r.smiles.trim().length > 0 &&
+        typeof r.qm_source === "string" && r.qm_source.trim().length > 0 &&
+        Object.keys(quantumAxes).every(k => Number.isFinite(r[k])));
+  }
+  function applyQuantumRows(rows, { allowIndexFallback = false } = {}) {
+    if (!validQuantumRows(rows)) return false;
+    const byStructure = new Map(rows.map(r => [r.smiles.trim(), r]));
+    const hits = [];
+    for (const r of state.rows) {
+      if (!r.valid) continue;
+      let data = byStructure.get(r.canonical) || byStructure.get(String(r.smiles || "").trim());
+      if (!data && allowIndexFallback && r.index >= 0 && r.index < rows.length) {
+        data = rows[r.index];
+      }
+      if (!data) continue;
+      for (const key of quantumFields) r[key] = data[key];
+      hits.push(r);
+    }
+    if (!hits.length) {
+      status(t("无匹配结构。", "No matching structures."), true);
+      return false;
     }
     syncQuantumAxes();
-    $("axis-y").value="qm_gap";
-    state.active=hits[0].index;
-    const totalQm=state.rows.filter(r=>Number.isFinite(r.qm_gap)).length;
-    status("WaveLens · "+totalQm+" / "+state.rows.length+" · "+rows[0].qm_source);
+    $("axis-y").value = "qm_gap";
+    state.active = hits[0].index;
+    const totalQm = state.rows.filter(r => Number.isFinite(r.qm_gap)).length;
+    status("WaveLens · " + totalQm + " / " + state.rows.length + " · " + rows[0].qm_source);
     render();
+    return true;
+  }
+  if (embedded) window.addEventListener("message",event=>{
+    if (event.source!==parent || event.origin!==location.origin || event.data?.kind!=="studio-properties") return;
+    applyQuantumRows(event.data.rows, { allowIndexFallback: false });
   });
   $("clear-qm")?.addEventListener("click", () => {
     for (const r of state.rows) {
@@ -1434,7 +1451,7 @@
       const data = event.data;
       if (data?.kind === "studio-start" && !started) {
         started = true;
-        const { molecules = [], target, subset = null } = data;
+        const { molecules = [], target, subset = null, pendingQmRows = null } = data;
         $("target").value = target;
         if (subset?.mode === "empty") {
           state.subset = subset;
@@ -1445,7 +1462,16 @@
           status("");
           return;
         }
-        task(molecules.length ? () => analyze(molecules, { subset }) : demo);
+        task(async () => {
+          if (molecules.length) {
+            await analyze(molecules, { subset });
+            if (validQuantumRows(pendingQmRows)) {
+              applyQuantumRows(pendingQmRows, { allowIndexFallback: true });
+            }
+          } else {
+            await demo();
+          }
+        });
       } else if (data?.kind === "studio-batch" && Array.isArray(data.molecules) && data.molecules.length) {
         task(() => analyze(data.molecules, { subset: data.subset || null }));
       }

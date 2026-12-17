@@ -8371,14 +8371,14 @@
     for (let i = 0; i < limit; i++) out.push(items[Math.round(i * step)]);
     return out;
   }
-  function openStudioModal({ target, molecules, subset = null, fullMolecules = null }) {
+  function openStudioModal({ target, molecules, subset = null, fullMolecules = null, pendingQmRows = null }) {
     if (studioParked) {
       studioParked = false;
       syncStudioParkedUi();
       syncLens();
     }
     studioFullMolecules = fullMolecules;
-    studioSource = { target, molecules, subset };
+    studioSource = { target, molecules, subset, ...(pendingQmRows ? { pendingQmRows } : {}) };
     const params = new URLSearchParams({
       lang: document.documentElement.dataset.lang,
     });
@@ -8498,6 +8498,36 @@
     syncLens();
     studio.showModal();
   }
+  function normalizeWaveLensQmRows(rows) {
+    if (!Array.isArray(rows) || !rows.length || rows.length > 12) return null;
+    const normalized = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r || typeof r !== "object") return null;
+      const smiles = typeof r.smiles === "string" ? r.smiles.trim() : "";
+      const qmSource = typeof r.qm_source === "string" ? r.qm_source.trim() : "";
+      if (
+        !/^[^,\s\x00-\x1f]{1,2048}$/.test(smiles) ||
+        !qmSource ||
+        qmSource.length > 512 ||
+        !Number.isFinite(r.qm_homo) ||
+        !Number.isFinite(r.qm_lumo) ||
+        !Number.isFinite(r.qm_gap)
+      ) {
+        return null;
+      }
+      const rawName = typeof r.name === "string" ? r.name.replace(/[\r\n\0]/g, " ").trim().slice(0, 128) : "";
+      normalized.push({
+        name: rawName || `Mol_${i + 1}`,
+        smiles,
+        qm_source: qmSource,
+        qm_homo: r.qm_homo,
+        qm_lumo: r.qm_lumo,
+        qm_gap: r.qm_gap,
+      });
+    }
+    return normalized;
+  }
   function openStudio(target, molecules) {
     if (!studioPanels.includes(target) || !Array.isArray(molecules)) return;
     if (molecules.length > STUDIO_BATCH_LIMIT) {
@@ -8526,9 +8556,23 @@
       refreshQueue();
     } else if (state.activeTab === "tab-btn-wavelens" && !studio.open) {
       if (msg?.kind === "wl-back") return resumeStudio();
-      if (msg?.kind === "wl-properties" && studioParked) {
-        studioFrame.contentWindow.postMessage({kind:"studio-properties",rows:msg.rows},location.origin);
-        return resumeStudio();
+      if (msg?.kind === "wl-properties") {
+        const qmRows = normalizeWaveLensQmRows(msg.rows);
+        if (!qmRows) return;
+        if (studioParked) {
+          studioFrame.contentWindow.postMessage({ kind: "studio-properties", rows: qmRows }, location.origin);
+          return resumeStudio();
+        }
+        const molecules = qmRows.map((r, i) => ({
+          name: r.name || `Mol_${i + 1}`,
+          smiles: r.smiles,
+        }));
+        openStudioModal({
+          target: "encode",
+          molecules,
+          pendingQmRows: qmRows,
+        });
+        return;
       }
       if (msg?.kind === "wl-jump" && Number.isInteger(msg.digit) && msg.digit >= 0 && msg.digit <= 9) {
         return activateTab(WORKFLOW_TAB_IDS[(msg.digit+9)%10], { focusTarget: "tab" });
@@ -8578,30 +8622,39 @@
     if (target === "search" && state.searchMode !== "new") setSearchMode("new", { persist: false });
     getPanelSmilesTextarea(target)?.focus();
   }
+  function requestOpenStudio(target, molecules) {
+    if (!studioPanels.includes(target) || !Array.isArray(molecules)) return false;
+    if (studioParked) {
+      if (parkedStudioMatchesPanel(target, molecules)) {
+        resumeStudio();
+        return true;
+      }
+      if (studioParkedDialog) {
+        studioParkedPending = { target, molecules };
+        const parkedCount = getParkedStudioMolecules().length;
+        $("studio-parked-summary").textContent = t("studio.parked_prompt_summary", {
+          parked: parkedCount,
+          panel: studioPanelLabel(target),
+          n: molecules.length,
+        });
+        $("studio-parked-opt-replace-desc").textContent = t("studio.parked_opt_replace_desc", {
+          n: molecules.length,
+        });
+        studioParkedDialog.showModal();
+        return true;
+      }
+      resumeStudio();
+      return true;
+    }
+    openStudio(target, molecules);
+    return true;
+  }
   studioPanels.forEach(target => {
     $("btn-studio-" + target).addEventListener("click", () => {
       const textarea = getPanelSmilesTextarea(target);
       const { names, smiles } = parseSmilesLines(textarea ? textarea.value : "");
       const panelMolecules = smiles.map((value, i) => ({ name: names[i], smiles: value }));
-      if (studioParked) {
-        if (parkedStudioMatchesPanel(target, panelMolecules)) return resumeStudio();
-        if (studioParkedDialog) {
-          studioParkedPending = { target, molecules: panelMolecules };
-          const parkedCount = getParkedStudioMolecules().length;
-          $("studio-parked-summary").textContent = t("studio.parked_prompt_summary", {
-            parked: parkedCount,
-            panel: studioPanelLabel(target),
-            n: panelMolecules.length,
-          });
-          $("studio-parked-opt-replace-desc").textContent = t("studio.parked_opt_replace_desc", {
-            n: panelMolecules.length,
-          });
-          studioParkedDialog.showModal();
-          return;
-        }
-        return resumeStudio();
-      }
-      openStudio(target, panelMolecules);
+      requestOpenStudio(target, panelMolecules);
     });
   });
 
@@ -8617,6 +8670,7 @@
     const message = event.data;
     if (message?.kind === "studio-ready") {
       event.source.postMessage({kind: "studio-start", ...studioSource}, location.origin);
+      if (studioSource?.pendingQmRows) studioSource = { ...studioSource, pendingQmRows: null };
     } else if (message?.kind === "studio-chunk") {
       if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return;
       const total = studioFullMolecules.length;
@@ -11390,14 +11444,13 @@
         return false;
       }
       const returnTarget = studioPanels.includes(payload.returnTarget) ? payload.returnTarget : "encode";
-      openStudioModal({
-        target: returnTarget,
-        molecules: molecules.map((m, i) => ({
+      return requestOpenStudio(
+        returnTarget,
+        molecules.map((m, i) => ({
           name: (m.name && String(m.name).trim()) || `Mol_${i + 1}`,
           smiles: String(m.smiles).trim(),
-        })),
-      });
-      return true;
+        }))
+      );
     }
 
     return false;
