@@ -90,6 +90,8 @@ class BatchSearchBrowserTests(unittest.TestCase):
         self.search_payloads = []
         self.preflight_handler = None
         self.search_result = None
+        self.history_records = []
+        self.history_results = {}
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.page.route("http://workbench.test/**", self.route)
         self.page.goto("http://workbench.test/")
@@ -120,7 +122,15 @@ class BatchSearchBrowserTests(unittest.TestCase):
         if path == "/api/queue":
             return route.fulfill(json={"running": None, "queued": [], "background": [], "total": 0, "active_total": 0})
         if path == "/api/history":
-            return route.fulfill(json={"stats": {"total": 0, "by_status": {}, "by_kind": {}, "total_runtime_sec": 0}, "records": []})
+            return route.fulfill(json={
+                "stats": {"total": len(self.history_records), "by_status": {}, "by_kind": {}, "total_runtime_sec": 0},
+                "records": self.history_records,
+            })
+        if path.startswith("/api/history/") and path.endswith("/result"):
+            job_id = path.split("/")[3]
+            if job_id in self.history_results:
+                return route.fulfill(json={"ok": True, "result": self.history_results[job_id]})
+            return route.fulfill(status=404, json={"detail": "not found"})
         if path == "/api/libraries":
             return route.fulfill(json={
                 "libraries": [{"stem": "demo_lib", "valid_count": 20, "total_count": 20, "dim": 2048, "usable": True}],
@@ -519,6 +529,142 @@ class BatchSearchBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-search").click()
         self.page.locator("#search-hit-grid .search-hit-check").nth(1).uncheck()
         expect(self.page.locator("#search-bridge-meta")).to_have_text("3 of 4 hit(s) selected")
+
+    def test_batch_search_svg_by_index_dedup_fallback_and_legacy_reopen(self):
+        shared_svg = '<svg xmlns="http://www.w3.org/2000/svg" width="170" height="110"><circle data-mol="shared5" cx="50" cy="50" r="20"/></svg>'
+        unique_svg = '<svg xmlns="http://www.w3.org/2000/svg" width="170" height="110"><rect data-mol="unique8" x="10" y="10" width="40" height="40"/></svg>'
+        legacy_svg = '<svg xmlns="http://www.w3.org/2000/svg" width="170" height="110"><polygon data-mol="legacy1" points="10,10 50,10 30,45"/></svg>'
+
+        dedup_result = {
+            "ok": True,
+            "batch": True,
+            "library": "demo_lib",
+            "library_size": 200,
+            "query_is_new": True,
+            "query_count": 2,
+            "returned": 4,
+            "top_score": 0.95,
+            "svg_cap": 36,
+            "svg_rendered_count": 2,
+            "svg_by_index": {
+                "5": shared_svg,
+                "8": unique_svg,
+            },
+            "output_csv_name": "batch_dedup.csv",
+            "queries": [
+                {
+                    "query_index": 0,
+                    "query_name": "QueryA",
+                    "query_smiles": "CCO",
+                    "query_label": "QueryA",
+                    "query_svg": None,
+                    "ok": True,
+                    "top_score": 0.95,
+                    "hits": [
+                        {"rank": 1, "index": 8, "name": "UniqueHit", "smiles": "CCC", "score": 0.95},
+                        {"rank": 2, "index": 5, "name": "SharedHit", "smiles": "CCO", "score": 0.88},
+                    ],
+                },
+                {
+                    "query_index": 1,
+                    "query_name": "QueryB",
+                    "query_smiles": "CCCC",
+                    "query_label": "QueryB",
+                    "query_svg": None,
+                    "ok": True,
+                    "top_score": 0.91,
+                    "hits": [
+                        {"rank": 1, "index": 5, "name": "SharedHit", "smiles": "CCO", "score": 0.91},
+                        {"rank": 2, "index": 99, "name": "BeyondCapHit", "smiles": "CCCCC", "score": 0.70},
+                    ],
+                },
+            ],
+        }
+        legacy_result = {
+            "ok": True,
+            "batch": True,
+            "library": "demo_lib",
+            "library_size": 200,
+            "query_is_new": True,
+            "query_count": 1,
+            "returned": 1,
+            "top_score": 0.93,
+            "output_csv_name": "batch_legacy.csv",
+            "queries": [
+                {
+                    "query_index": 0,
+                    "query_name": "LegacyQ",
+                    "query_smiles": "CCO",
+                    "query_label": "LegacyQ",
+                    "query_svg": legacy_svg,
+                    "ok": True,
+                    "top_score": 0.93,
+                    "hits": [
+                        {"rank": 1, "index": 1, "name": "LegacyInlineHit", "smiles": "CCO", "score": 0.93, "svg": legacy_svg},
+                    ],
+                },
+            ],
+        }
+
+        self.search_result = dedup_result
+        self.history_records = [
+            {
+                "job_id": "hist_dedup",
+                "kind": "search",
+                "status": "done",
+                "label": "Batch dedup",
+                "created_at": 1700000001,
+                "finished_at": 1700000002,
+                "duration_sec": 1.0,
+                "has_result": True,
+                "params": {"库": "demo_lib", "Top-K": 2},
+                "summary": {},
+            },
+            {
+                "job_id": "hist_legacy",
+                "kind": "search",
+                "status": "done",
+                "label": "Batch legacy",
+                "created_at": 1700000000,
+                "finished_at": 1700000001,
+                "duration_sec": 1.0,
+                "has_result": True,
+                "params": {"库": "demo_lib", "Top-K": 1},
+                "summary": {},
+            },
+        ]
+        self.history_results = {
+            "hist_dedup": dedup_result,
+            "hist_legacy": legacy_result,
+        }
+
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-mode-new").click()
+        self.page.locator("#search-query-smiles").fill("QueryA,CCO\nQueryB,CCCC")
+        self.page.locator("#btn-run-search").click()
+
+        # Shared library molecule index=5 renders its 2D SVG on both QueryA and QueryB cards.
+        expect(self.page.locator('#search-hit-grid svg circle[data-mol="shared5"]')).to_have_count(2)
+        expect(self.page.locator('#search-hit-grid svg rect[data-mol="unique8"]')).to_have_count(1)
+        # Hit beyond cap (index=99) falls back to the existing t("search.not_rendered") plate.
+        cards = self.page.locator("#search-hit-grid .hit-card")
+        expect(cards).to_have_count(4)
+        expect(cards.nth(3).locator(".paper-plate")).to_contain_text("(not rendered)")
+
+        # Reopen legacy inline-SVG batch sidecar from history tab
+        self.page.locator("#tab-btn-history").click()
+        self.page.locator('.history-item[data-id="hist_legacy"] summary').click()
+        self.page.locator('[data-view-result="hist_legacy"]').click()
+        expect(self.page.locator('#search-hit-grid svg polygon[data-mol="legacy1"]')).to_have_count(2)
+
+        # Reopen deduplicated batch sidecar from history tab
+        self.page.locator("#tab-btn-history").click()
+        self.page.locator('.history-item[data-id="hist_dedup"] summary').click()
+        self.page.locator('[data-view-result="hist_dedup"]').click()
+        expect(self.page.locator('#search-hit-grid svg circle[data-mol="shared5"]')).to_have_count(2)
+        expect(self.page.locator("#search-hit-grid .hit-card").nth(3).locator(".paper-plate")).to_contain_text(
+            "(not rendered)"
+        )
 
 
 if __name__ == "__main__":

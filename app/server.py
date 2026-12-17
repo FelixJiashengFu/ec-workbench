@@ -19,6 +19,7 @@ import subprocess
 import threading
 import time
 import uuid
+import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -36,6 +37,10 @@ from rdkit.Chem import AllChem, Descriptors, rdMolDescriptors
 from rdkit.Chem.Draw import rdMolDraw2D
 from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
+try:
+    from sklearn.model_selection import StratifiedGroupKFold
+except ImportError:  # pragma: no cover - minimal test stub or older sklearn
+    StratifiedGroupKFold = None
 from zao import ZAOClassifier, ZAORegressor, ZAOTransformer, scaffold_groups
 from zao.predictors.estimator import default_features
 from zao.preprocess.standardize import standardize_smiles
@@ -46,12 +51,15 @@ from . import history as job_history
 from . import quantum
 from . import similarity as sim
 from .advisor import (
+    _clean_target_value,
     assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
+    build_regression_quantile_bins,
     compute_scaffold_split_diagnostics,
     infer_csv_target_profiles,
     infer_target_profile,
+    stratified_scaffold_train_test_split,
 )
 from .csv_safety import sanitize_csv_row, unsanitize_csv_cell
 from .decimer import router as decimer_router
@@ -73,7 +81,7 @@ from .egmof_bridge import (
     validate_egmof_config,
 )
 from .hf_cache import check_weights, resolve_hf_hub_dir
-from .holdout import build_predict_outputs
+from .holdout import build_predict_outputs, compute_classification_summary
 from .jobqueue import FifoJobLock, QueueFullError
 from .local_guard import (
     ALLOW_REMOTE_EGMOF_CONFIG_ENV,
@@ -134,6 +142,7 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 MAX_UPLOAD_BYTES = _env_positive_int("ZAO_MAX_UPLOAD_BYTES", 50 * 1024 * 1024)  # 50 MiB
 MAX_SMILES_PER_REQUEST = _env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
 MAX_BATCH_SEARCH_QUERIES = _env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
+MAX_BATCH_SEARCH_SVG_RENDER = _env_positive_int("ZAO_MAX_BATCH_SEARCH_SVG_RENDER", 36)
 MAX_QUEUE_SIZE = _env_positive_int("ZAO_MAX_QUEUE_SIZE", 32)
 MAX_RETAINED_JOBS = _env_positive_int("ZAO_MAX_RETAINED_JOBS", 50)
 LOCAL_PREDICT_CHUNK_SIZE = 256
@@ -1272,6 +1281,11 @@ def get_library(stem: str) -> dict[str, Any]:
         return entry
 
 
+def _render_library_hit_svg(smiles: str, name: str) -> str | None:
+    mol = Chem.MolFromSmiles(smiles) if smiles else None
+    return mol_to_svg(mol, 170, 110, label=name) if mol is not None else None
+
+
 def library_hit(entry: dict[str, Any], row: int, score: float, rank: int, with_svg: bool) -> dict[str, Any]:
     """One search/cluster row rendered for the UI."""
     orig = entry["valid_idx"][row]
@@ -1284,8 +1298,7 @@ def library_hit(entry: dict[str, Any], row: int, score: float, rank: int, with_s
         "score": sim.round_or_none(score, 5),
     }
     if with_svg:
-        mol = Chem.MolFromSmiles(smi) if smi else None
-        hit["svg"] = mol_to_svg(mol, 170, 110, label=hit["name"]) if mol is not None else None
+        hit["svg"] = _render_library_hit_svg(smi, hit["name"])
     return hit
 
 
@@ -1414,6 +1427,7 @@ class PreflightRequest(BaseModel):
     y: list[Any] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     model_name: str | None = None
+    mode: Literal["zao", "rdkit_only"] = "zao"
     max_rows: int = Field(default=500, ge=20, le=2000)
     include_groups: bool = False
     include_indices: bool = False
@@ -1552,6 +1566,7 @@ class ScaffoldRequest(BaseModel):
     n_splits: int = Field(default=5, ge=2, le=20)
     test_size: float = Field(default=0.2, gt=0.05, lt=0.95)
     seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    stratify_targets: bool = False
 
 
 class SearchRequest(BaseModel):
@@ -2101,6 +2116,7 @@ def preflight_audit(req: PreflightRequest):
         req.smiles,
         names=req.names,
         targets=req.y,
+        mode=req.mode,
         max_rows=None if req.full_audit else req.max_rows,
         max_seconds=None if req.full_audit else 4.0,
         include_groups=need_groups,
@@ -2129,6 +2145,9 @@ def preflight_audit(req: PreflightRequest):
         if not req.include_indices:
             result.pop("dedup_indices", None)
             result.pop("ineligible_indices", None)
+            result.pop("rdkit_invalid_indices", None)
+            result.pop("removal_preview", None)
+            result.pop("duplicate_preview", None)
         for key in ("dedup_parents", "gen_groups", "mur_groups"):
             result.pop(key, None)
     return result
@@ -2535,7 +2554,14 @@ def start_train(req: TrainRequest):
                         embedding_lookup: dict[str, Any] = {}
                         emb_dim = 2048
                         if library_stem:
-                            lib_info = sim.load_raw_library_embeddings(OUTPUTS_DIR, library_stem, req.smiles)
+                            lib_meta = get_library_index(library_stem)
+                            lib_info = sim.load_raw_library_embeddings(
+                                OUTPUTS_DIR,
+                                library_stem,
+                                req.smiles,
+                                lib_smiles=lib_meta["smiles"],
+                                valid_mask=lib_meta.get("valid_mask"),
+                            )
                             embedding_lookup.update(lib_info["embeddings"])
                             emb_dim = int(lib_info["dim"])
                             library_matched = int(lib_info["matched"])
@@ -2662,6 +2688,7 @@ def start_train(req: TrainRequest):
                     ]
                     metrics = {}
                     parity = []
+                    classification_summary = None
                     if req.task_type == "regression" and valid_pairs:
                         yt = np.array([a for a, _ in valid_pairs], dtype=float)
                         yp = np.array([b for _, b in valid_pairs], dtype=float)
@@ -2682,6 +2709,7 @@ def start_train(req: TrainRequest):
                             "accuracy": round(float(accuracy_score(yt, yp)), 4),
                             "f1_weighted": round(float(f1_score(yt, yp, average="weighted", zero_division=0)), 4),
                         }
+                        classification_summary = compute_classification_summary(yt, yp)
 
                     res = {
                         "ok": True,
@@ -2695,6 +2723,7 @@ def start_train(req: TrainRequest):
                         "parity": parity,
                         "elapsed_sec": round(elapsed, 2),
                         "peak_vram_mib": round(peak_vram, 1),
+                        **({"classification_summary": classification_summary} if classification_summary is not None else {}),
                         **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
                     }
                     append_job_log(job_id, f"训练完成：耗时 {elapsed:.2f}s，CV={cv_scores}，已保存至 {model_path.name}")
@@ -2874,7 +2903,14 @@ def start_predict(req: PredictRequest):
                     est = load_verified_model(model_path) if library_stem else _get_cached_verified_model(model_path)
                     library_matched: int | None = None
                     if library_stem:
-                        lib_info = sim.load_raw_library_embeddings(OUTPUTS_DIR, library_stem, req.smiles)
+                        lib_meta = get_library_index(library_stem)
+                        lib_info = sim.load_raw_library_embeddings(
+                            OUTPUTS_DIR,
+                            library_stem,
+                            req.smiles,
+                            lib_smiles=lib_meta["smiles"],
+                            valid_mask=lib_meta.get("valid_mask"),
+                        )
                         library_matched = int(lib_info["matched"])
                         msg = f"已从表征库 {library_stem} 复用 {lib_info['matched']}/{lib_info['total']} 个分子向量"
                         if lib_info["invalid_hits"]:
@@ -2929,6 +2965,8 @@ def start_predict(req: PredictRequest):
                         res["task_type"] = out["task_type"]
                         res["n_evaluated"] = out["n_evaluated"]
                         res["metrics"] = out["metrics"]
+                        if "classification_summary" in out:
+                            res["classification_summary"] = out["classification_summary"]
                     _set_job_progress(job_id, "done", total, total, 100.0)
                     append_job_log(job_id, f"预测完成：耗时 {elapsed:.2f}s，已导出 {out_csv.name}")
 
@@ -3063,32 +3101,132 @@ def split_scaffolds(req: ScaffoldRequest):
 
     n_unique = len(sorted_scaffolds)
     assignments = [""] * len(req.smiles)
+    split_seed = 42 if req.seed is None else req.seed
+    stratified = False
+    strategy = "group_kfold" if req.split_mode == "kfold" else "group_shuffle"
+    stratification_status = "unstratified"
+    stratification_note: str | None = None
+
     if req.split_mode == "kfold":
         if n_unique < req.n_splits:
             raise HTTPException(
                 status_code=400,
                 detail=f"独特骨架数 ({n_unique}) 少于折数 ({req.n_splits})，请减少折数",
             )
-        splitter = GroupKFold(n_splits=req.n_splits)
-        for fold_idx, (_, test_idx) in enumerate(splitter.split(req.smiles, groups=groups)):
-            for idx in test_idx:
-                assignments[idx] = f"Fold {fold_idx + 1}"
+        if req.stratify_targets:
+            if not has_targets:
+                stratification_status = "fallback_no_targets"
+                stratification_note = "Target column was not provided; fell back to unstratified GroupKFold."
+            elif StratifiedGroupKFold is None:
+                stratification_status = "fallback_unavailable"
+                stratification_note = "StratifiedGroupKFold is unavailable; fell back to unstratified GroupKFold."
+            else:
+                profile = infer_target_profile(req.targets, column=target_col_name)
+                y_strat: list[str] | None = None
+                cand_strategy = "stratified_group_kfold"
+                if profile["inferred_task"] == "classification":
+                    cleaned = [_clean_target_value(v) for v in req.targets]
+                    unique_classes = {c for c in cleaned if c is not None}
+                    if not unique_classes:
+                        stratification_status = "fallback_unlabeled"
+                        stratification_note = "No labeled target values found; fell back to unstratified GroupKFold."
+                    elif len(unique_classes) < 2:
+                        stratification_status = "fallback_insufficient_classes"
+                        stratification_note = "Fewer than two unique target classes; fell back to unstratified GroupKFold."
+                    else:
+                        y_strat = [c if c is not None else "__unlabeled__" for c in cleaned]
+                        cand_strategy = "stratified_group_kfold"
+                else:
+                    labeled_count = int(profile.get("non_empty_count") or 0)
+                    if labeled_count == 0:
+                        stratification_status = "fallback_unlabeled"
+                        stratification_note = "No finite numeric target values found; fell back to unstratified GroupKFold."
+                    else:
+                        labeled_groups = {
+                            str(g)
+                            for g, raw_t in zip(groups, req.targets, strict=True)
+                            if _clean_target_value(raw_t) is not None
+                        }
+                        n_bins = min(5, max(2, len(labeled_groups) // max(2, req.n_splits)))
+                        bin_labels, unique_bins = build_regression_quantile_bins(req.targets, n_bins=n_bins)
+                        if unique_bins < 2:
+                            stratification_status = "fallback_insufficient_bins"
+                            stratification_note = (
+                                "Fewer than two unique numeric target bins; fell back to unstratified GroupKFold."
+                            )
+                        else:
+                            y_strat = [b if b is not None else "__unlabeled__" for b in bin_labels]
+                            cand_strategy = "quantile_stratified_group_kfold"
+
+                if y_strat is not None:
+                    try:
+                        splitter = StratifiedGroupKFold(
+                            n_splits=req.n_splits, shuffle=True, random_state=split_seed
+                        )
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", UserWarning)
+                            fold_splits = [test_idx for _, test_idx in splitter.split(req.smiles, y_strat, groups=groups)]
+                        if len(fold_splits) == req.n_splits and all(len(t_idx) > 0 for t_idx in fold_splits):
+                            for fold_idx, test_idx in enumerate(fold_splits):
+                                for idx in test_idx:
+                                    assignments[idx] = f"Fold {fold_idx + 1}"
+                            stratified = True
+                            strategy = cand_strategy
+                            stratification_status = "applied"
+                        else:
+                            stratification_status = "fallback_degenerate_folds"
+                            stratification_note = (
+                                "StratifiedGroupKFold produced an empty fold; fell back to unstratified GroupKFold."
+                            )
+                    except ValueError:
+                        stratification_status = "fallback_degenerate_folds"
+                        stratification_note = (
+                            "Target distribution could not be stratified across the requested folds; "
+                            "fell back to unstratified GroupKFold."
+                        )
+
+        if not stratified:
+            splitter = GroupKFold(n_splits=req.n_splits)
+            for fold_idx, (_, test_idx) in enumerate(splitter.split(req.smiles, groups=groups)):
+                for idx in test_idx:
+                    assignments[idx] = f"Fold {fold_idx + 1}"
     else:
         if n_unique < 2:
             raise HTTPException(status_code=400, detail="独特骨架数少于 2，无法划分训练/测试集")
-        split_seed = 42 if req.seed is None else req.seed
-        splitter = GroupShuffleSplit(n_splits=1, test_size=req.test_size, random_state=split_seed)
-        try:
-            train_idx, test_idx = next(splitter.split(req.smiles, groups=groups))
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=f"测试集比例 {req.test_size:g} 无法划分 {n_unique} 个独特骨架，请降低测试集比例",
-            ) from exc
-        for idx in train_idx:
-            assignments[idx] = "Train"
-        for idx in test_idx:
-            assignments[idx] = "Test"
+        if req.stratify_targets:
+            if not has_targets:
+                stratification_status = "fallback_no_targets"
+                stratification_note = "Target column was not provided; fell back to unstratified GroupShuffleSplit."
+            else:
+                strat_res = stratified_scaffold_train_test_split(
+                    groups,
+                    req.targets,
+                    test_size=req.test_size,
+                    seed=split_seed,
+                    column=target_col_name,
+                )
+                if strat_res["applied"] and strat_res["assignments"] is not None:
+                    assignments = strat_res["assignments"]
+                    stratified = True
+                    strategy = strat_res["strategy"]
+                    stratification_status = "applied"
+                else:
+                    stratification_status = strat_res["status"]
+                    stratification_note = strat_res["note"]
+
+        if not stratified:
+            splitter = GroupShuffleSplit(n_splits=1, test_size=req.test_size, random_state=split_seed)
+            try:
+                train_idx, test_idx = next(splitter.split(req.smiles, groups=groups))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"测试集比例 {req.test_size:g} 无法划分 {n_unique} 个独特骨架，请降低测试集比例",
+                ) from exc
+            for idx in train_idx:
+                assignments[idx] = "Train"
+            for idx in test_idx:
+                assignments[idx] = "Test"
 
     top_scaffolds = []
     for scaf, cnt in sorted_scaffolds[:16]:
@@ -3143,13 +3281,25 @@ def split_scaffolds(req: ScaffoldRequest):
         "top_scaffolds": top_scaffolds,
         "rows": rows,
     }
+    warnings_cleared = True
     if has_targets:
         res["target_col"] = target_col_name
         diagnostics = compute_scaffold_split_diagnostics(assignments, req.targets, column=target_col_name)
         res["target_profile"] = diagnostics["target_profile"]
         res["split_stats"] = diagnostics["split_stats"]
         res["warnings"] = diagnostics["warnings"]
-    split_seed = 42 if req.seed is None else req.seed
+        warnings_cleared = len(diagnostics["warnings"]) == 0
+        if stratified and not warnings_cleared:
+            stratification_status = "applied_with_residual_warnings"
+            stratification_note = (
+                "Selected the lowest-penalty feasible scaffold partition; "
+                "full balance is impossible without breaking scaffold isolation."
+            )
+    res["stratified"] = stratified
+    res["strategy"] = strategy
+    res["warnings_cleared"] = warnings_cleared
+    res["stratification_status"] = stratification_status
+    res["stratification_note"] = stratification_note
     record_history(
         job_id,
         "scaffold",
@@ -3160,12 +3310,15 @@ def split_scaffolds(req: ScaffoldRequest):
             "骨架类型": req.scaffold_type,
             "划分方式": req.split_mode,
             "参数": req.n_splits if req.split_mode == "kfold" else req.test_size,
-            **({"随机种子": split_seed} if req.split_mode != "kfold" else {}),
+            **({"随机种子": split_seed} if req.split_mode != "kfold" or req.stratify_targets else {}),
+            **({"目标分层": True} if req.stratify_targets else {}),
         },
         result={
             "total": len(req.smiles),
             "n_scaffolds": n_unique,
             "mode": req.split_mode,
+            "stratified": stratified,
+            "strategy": strategy,
             "output_csv_name": out_csv.name,
         },
         replay={
@@ -3176,7 +3329,8 @@ def split_scaffolds(req: ScaffoldRequest):
             "split_mode": req.split_mode,
             "n_splits": req.n_splits,
             "test_size": req.test_size,
-            **({"seed": split_seed} if req.split_mode != "kfold" else {}),
+            "stratify_targets": req.stratify_targets,
+            **({"seed": split_seed} if req.split_mode != "kfold" or req.stratify_targets else {}),
             "source_csv": out_csv.name,
         },
         started_at=started,
@@ -3518,7 +3672,7 @@ def start_search(req: SearchRequest):
         eligible_indices: list[int] = []
         eligible_smiles: list[str] = []
         for q_idx, (q_smi, q_name) in enumerate(batch_pairs):
-            check = inspect_single_molecule(q_smi, q_name)
+            check = inspect_single_molecule(q_smi, q_name, render_svg=req.render_svg)
             inspected.append(check)
             if check["eligible"]:
                 eligible_indices.append(q_idx)
@@ -3592,7 +3746,7 @@ def start_search(req: SearchRequest):
                 score = float(scores[row_idx])
                 if score < req.min_score:
                     break
-                hit = library_hit(entry, row_idx, score, len(q_hits) + 1, req.render_svg)
+                hit = library_hit(entry, row_idx, score, len(q_hits) + 1, False)
                 q_hits.append(hit)
                 csv_rows.append(
                     [
@@ -3630,6 +3784,31 @@ def start_search(req: SearchRequest):
             raise RuntimeError("所有查询分子编码均失败（返回 NaN）")
 
         _check_cancelled(cancel_event)
+        svg_cap = MAX_BATCH_SEARCH_SVG_RENDER
+        svg_by_index: dict[str, str] = {}
+        if req.render_svg and svg_cap > 0:
+            attempted_indices: set[str] = set()
+            max_hits = max((len(q["hits"]) for q in queries_out), default=0)
+            for rank_idx in range(max_hits):
+                _check_cancelled(cancel_event)
+                if len(svg_by_index) >= svg_cap:
+                    break
+                for q in queries_out:
+                    q_hits = q["hits"]
+                    if rank_idx >= len(q_hits):
+                        continue
+                    hit = q_hits[rank_idx]
+                    idx_key = str(hit["index"])
+                    if idx_key in attempted_indices:
+                        continue
+                    attempted_indices.add(idx_key)
+                    svg = _render_library_hit_svg(hit["smiles"], hit["name"])
+                    if svg is not None:
+                        svg_by_index[idx_key] = svg
+                        if len(svg_by_index) >= svg_cap:
+                            break
+
+        _check_cancelled(cancel_event)
         csv_name = None
         if req.save_csv and csv_rows:
             out_csv = OUTPUTS_DIR / f"search_batch_{safe_filename(req.library)}_{_output_stamp(job_id)}.csv"
@@ -3655,6 +3834,9 @@ def start_search(req: SearchRequest):
             "returned": total_hits,
             "top_score": overall_top,
             "queries": queries_out,
+            "svg_by_index": svg_by_index,
+            "svg_rendered_count": len(svg_by_index),
+            "svg_cap": svg_cap,
             "output_csv_name": csv_name,
         }
 
@@ -4096,6 +4278,7 @@ def get_history(
     kind: str | None = None,
     status: str | None = None,
     q: str | None = None,
+    include_replay: bool = True,
 ):
     limit = max(1, min(int(limit), job_history.DEFAULT_KEEP))
     offset = max(0, int(offset))
@@ -4107,6 +4290,7 @@ def get_history(
         kind=kind,
         status=status,
         q=query,
+        include_replay=include_replay,
     )
     return {
         "records": records,

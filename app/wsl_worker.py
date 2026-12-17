@@ -21,9 +21,9 @@ except ImportError:
     from csv_safety import sanitize_csv_row
 
 try:
-    from .holdout import build_predict_outputs
+    from .holdout import build_predict_outputs, compute_classification_summary
 except ImportError:
-    from holdout import build_predict_outputs
+    from holdout import build_predict_outputs, compute_classification_summary
 
 try:
     from .similarity import load_raw_library_embeddings_from_paths as _load_raw_library_embeddings_from_paths
@@ -350,6 +350,7 @@ def run_train(req: dict, log_file: Path) -> dict:
     ]
     metrics = {}
     parity = []
+    classification_summary = None
     if task_type == "regression" and valid_pairs:
         yt = np.array([a for a, _ in valid_pairs], dtype=float)
         yp = np.array([b for _, b in valid_pairs], dtype=float)
@@ -370,6 +371,7 @@ def run_train(req: dict, log_file: Path) -> dict:
             "accuracy": round(float(accuracy_score(yt, yp)), 4),
             "f1_weighted": round(float(f1_score(yt, yp, average="weighted", zero_division=0)), 4),
         }
+        classification_summary = compute_classification_summary(yt, yp)
 
     emit_progress(log_file, "done", 4, 4, 100.0)
     log_line(log_file, f"训练完成：耗时 {elapsed:.2f}s，CV 得分={cv_scores}，模型已保存至 {model_path.name}")
@@ -386,6 +388,7 @@ def run_train(req: dict, log_file: Path) -> dict:
         "parity": parity,
         "elapsed_sec": round(elapsed, 2),
         "peak_vram_mib": round(peak_vram, 1),
+        **({"classification_summary": classification_summary} if classification_summary is not None else {}),
         **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
     }
 
@@ -471,6 +474,8 @@ def run_predict(req: dict, log_file: Path) -> dict:
         res["task_type"] = out["task_type"]
         res["n_evaluated"] = out["n_evaluated"]
         res["metrics"] = out["metrics"]
+        if "classification_summary" in out:
+            res["classification_summary"] = out["classification_summary"]
     return res
 
 

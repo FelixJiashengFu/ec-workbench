@@ -25,7 +25,10 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
 sys.path.insert(0, str(ROOT))
 
-from app.advisor import compute_scaffold_split_diagnostics  # noqa: E402
+from app.advisor import (  # noqa: E402
+    compute_scaffold_split_diagnostics,
+    stratified_scaffold_train_test_split,
+)
 from app.holdout import build_predict_outputs  # noqa: E402
 
 NEEDED_API = ("fastapi", "httpx", "rdkit", "numpy", "joblib", "sklearn")
@@ -424,6 +427,170 @@ class HoldoutAndBatchSearchApiTests(unittest.TestCase):
         )
         self.assertIn(resp.status_code, (400, 422))
 
+    def test_batch_search_svg_dedup_cap_and_rank_first_allocation(self):
+        queries = self.LIBRARY[:4]
+        smiles_list = [s for _, s in queries]
+        names_list = [n for n, _ in queries]
+
+        with mock.patch.object(self.server, "MAX_BATCH_SEARCH_SVG_RENDER", 4):
+            resp = self.client.post(
+                "/api/search",
+                json={
+                    "library": self.stem,
+                    "query_smiles_list": smiles_list,
+                    "query_names": names_list,
+                    "top_k": 6,
+                    "render_svg": True,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job = self.wait(resp.json()["job_id"])
+
+        self.assertEqual(job["status"], "done", job)
+        res = job["result"]
+        self.assertEqual(res["svg_cap"], 4)
+        self.assertIsInstance(res["svg_by_index"], dict)
+        self.assertEqual(res["svg_rendered_count"], len(res["svg_by_index"]))
+        self.assertLessEqual(res["svg_rendered_count"], 4)
+        self.assertGreater(res["svg_rendered_count"], 0)
+
+        for key, svg in res["svg_by_index"].items():
+            self.assertIsInstance(key, str)
+            self.assertIn("<svg", svg)
+
+        # No individual batch hit should carry inline svg, while query_svg is rendered.
+        rank1_indices: set[str] = set()
+        for q in res["queries"]:
+            self.assertTrue(q["ok"])
+            self.assertIsNotNone(q["query_svg"])
+            self.assertIn("<svg", q["query_svg"])
+            if q["hits"]:
+                rank1_indices.add(str(q["hits"][0]["index"]))
+            for h in q["hits"]:
+                self.assertNotIn("svg", h)
+
+        # Rank-first allocation: all distinct rank-1 hits (up to cap=4) must be rendered first.
+        self.assertLessEqual(len(rank1_indices), 4)
+        for idx_key in rank1_indices:
+            self.assertIn(idx_key, res["svg_by_index"])
+
+    def test_batch_search_render_svg_false_skips_query_and_hit_svgs(self):
+        queries = self.LIBRARY[:3]
+        resp = self.client.post(
+            "/api/search",
+            json={
+                "library": self.stem,
+                "query_smiles_list": [s for _, s in queries],
+                "query_names": [n for n, _ in queries],
+                "top_k": 4,
+                "render_svg": False,
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        job = self.wait(resp.json()["job_id"])
+        self.assertEqual(job["status"], "done", job)
+        res = job["result"]
+        self.assertEqual(res["svg_by_index"], {})
+        self.assertEqual(res["svg_rendered_count"], 0)
+        self.assertEqual(res["svg_cap"], self.server.MAX_BATCH_SEARCH_SVG_RENDER)
+        for q in res["queries"]:
+            self.assertIsNone(q["query_svg"])
+            for h in q["hits"]:
+                self.assertNotIn("svg", h)
+
+    def test_batch_search_50x200_sidecar_under_2mib_and_capped(self):
+        import numpy as np
+
+        rng = np.random.default_rng(42)
+        n_lib = 200
+        dim = 16
+        mat = rng.normal(size=(n_lib, dim)).astype(np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        unit = mat / np.where(norms == 0, 1.0, norms)
+        base_mols = self.LIBRARY
+        names = [f"LibMol_{i}" for i in range(n_lib)]
+        smiles = [base_mols[i % len(base_mols)][1] for i in range(n_lib)]
+        fake_entry = {
+            "stamp": (0, 0, 0, 0),
+            "names": names,
+            "smiles": smiles,
+            "valid_idx": list(range(n_lib)),
+            "valid_mask": np.ones(n_lib, dtype=bool),
+            "unit": unit,
+            "dim": dim,
+        }
+        q_count = 50
+        q_smiles = [base_mols[i % len(base_mols)][1] for i in range(q_count)]
+        q_names = [f"Q_{i}" for i in range(q_count)]
+        q_vecs = rng.normal(size=(q_count, dim)).astype(np.float32)
+
+        with (
+            mock.patch.object(self.server, "get_library_index", return_value=fake_entry),
+            mock.patch.object(self.server, "get_library", return_value=fake_entry),
+            mock.patch.object(self.fake_encoder, "transform", return_value=q_vecs),
+        ):
+            resp = self.client.post(
+                "/api/search",
+                json={
+                    "library": self.stem,
+                    "query_smiles_list": q_smiles,
+                    "query_names": q_names,
+                    "top_k": 200,
+                    "render_svg": True,
+                    "save_csv": False,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job_id = resp.json()["job_id"]
+            job = self.wait(job_id, timeout=30.0)
+
+        self.assertEqual(job["status"], "done", job)
+        res = job["result"]
+        self.assertEqual(res["query_count"], 50)
+        self.assertEqual(res["returned"], 10_000)
+        self.assertEqual(res["svg_cap"], 36)
+        self.assertEqual(res["svg_rendered_count"], len(res["svg_by_index"]))
+        self.assertLessEqual(res["svg_rendered_count"], 36)
+        self.assertGreater(res["svg_rendered_count"], 0)
+        for q in res["queries"]:
+            for h in q["hits"]:
+                self.assertNotIn("svg", h)
+
+        sidecar_path = self.server.JOBS_DIR / "history" / f"{job_id}.result.json"
+        self.assertTrue(sidecar_path.is_file(), f"Missing sidecar at {sidecar_path}")
+        sidecar_bytes = sidecar_path.stat().st_size
+        self.assertLess(
+            sidecar_bytes,
+            2 * 1024 * 1024,
+            f"50x200 batch sidecar unexpectedly large: {sidecar_bytes / (1024 * 1024):.2f} MiB",
+        )
+
+        hist_resp = self.client.get(f"/api/history/{job_id}/result")
+        self.assertEqual(hist_resp.status_code, 200)
+        self.assertLess(len(hist_resp.content), 2 * 1024 * 1024)
+
+    def test_single_query_search_schema_unchanged(self):
+        resp = self.client.post(
+            "/api/search",
+            json={
+                "library": self.stem,
+                "query_index": 0,
+                "top_k": 3,
+                "render_svg": True,
+                "save_csv": False,
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        job = self.wait(resp.json()["job_id"])
+        self.assertEqual(job["status"], "done", job)
+        res = job["result"]
+        self.assertNotIn("batch", res)
+        self.assertNotIn("svg_by_index", res)
+        self.assertNotIn("svg_cap", res)
+        self.assertNotIn("svg_rendered_count", res)
+        self.assertGreater(len(res["hits"]), 0)
+        self.assertIn("<svg", res["hits"][0]["svg"])
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class WorkflowChainingBrowserTests(unittest.TestCase):
@@ -531,30 +698,59 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         if path == "/api/scaffold":
             body = route.request.post_data_json
             self.scaffold_payloads.append(body)
-            splits = ["Train", "Train", "Test", "Test"]
+            scaffolds = [f"scaf_{i}" if body.get("stratify_targets") and len(body["smiles"]) >= 4 and "c1" not in smi and "N" in smi else ("c1ccccc1" if "c1" in smi else f"acyc_{i}") for i, smi in enumerate(body["smiles"])]
+            if hasattr(self, "scaffold_groups_override") and self.scaffold_groups_override is not None:
+                scaffolds = list(self.scaffold_groups_override)
+            stratified = False
+            strategy = "group_kfold" if body.get("split_mode") == "kfold" else "group_shuffle"
+            strat_status = "unstratified"
+            strat_note = None
+            if body.get("stratify_targets") and body.get("targets") is not None and body.get("split_mode") != "kfold":
+                sres = stratified_scaffold_train_test_split(
+                    scaffolds,
+                    body["targets"],
+                    test_size=float(body.get("test_size", 0.25)),
+                    seed=int(body.get("seed", 42)),
+                    column=body.get("target_col") or "target",
+                )
+                if sres["applied"] and sres["assignments"]:
+                    assignments = sres["assignments"]
+                    stratified = True
+                    strategy = sres["strategy"]
+                    strat_status = "applied"
+                else:
+                    splits = ["Train", "Train", "Test", "Test"]
+                    assignments = [splits[i % len(splits)] for i in range(len(body["smiles"]))]
+                    strat_status = sres["status"]
+                    strat_note = sres["note"]
+            else:
+                splits = ["Train", "Train", "Test", "Test"]
+                assignments = [splits[i % len(splits)] for i in range(len(body["smiles"]))]
             rows = []
-            assignments = []
             for i, smi in enumerate(body["smiles"]):
-                sp = splits[i % len(splits)]
-                assignments.append(sp)
                 r = {
                     "index": i,
                     "name": body["names"][i],
                     "smiles": smi,
-                    "scaffold": "c1ccccc1" if "c1" in smi else "(Acyclic)",
-                    "split": sp,
+                    "scaffold": scaffolds[i],
+                    "split": assignments[i],
                 }
                 if body.get("targets") is not None:
                     r["target"] = body["targets"][i]
                 rows.append(r)
             payload = {
                 "total_molecules": len(rows),
-                "unique_scaffolds": 2,
+                "unique_scaffolds": len(set(scaffolds)),
                 "max_cluster_count": 2,
                 "max_cluster_pct": 50.0,
                 "output_csv_name": "scaf_out.csv",
                 "top_scaffolds": [{"scaffold": "c1ccccc1", "label": "c1ccccc1", "count": 2, "svg": None}],
                 "rows": rows,
+                "stratified": stratified,
+                "strategy": strategy,
+                "warnings_cleared": True,
+                "stratification_status": strat_status,
+                "stratification_note": strat_note,
             }
             if body.get("targets") is not None:
                 tcol = body.get("target_col") or "target"
@@ -563,6 +759,13 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
                 payload["target_profile"] = diag["target_profile"]
                 payload["split_stats"] = diag["split_stats"]
                 payload["warnings"] = diag["warnings"]
+                payload["warnings_cleared"] = len(diag["warnings"]) == 0
+                if stratified and not payload["warnings_cleared"]:
+                    payload["stratification_status"] = "applied_with_residual_warnings"
+                    payload["stratification_note"] = (
+                        "Selected the lowest-penalty feasible scaffold partition; "
+                        "full balance is impossible without breaking scaffold isolation."
+                    )
             return route.fulfill(json=payload)
         if path == "/api/predict":
             body = route.request.post_data_json
@@ -832,10 +1035,14 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         badge = self.page.locator("#pred-holdout-badge-text")
         exclude = self.page.locator("#btn-exclude-pred-ineligible")
         exclude.click()
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
         expect(badge).to_have_text("Holdout labels: logS (1)")
         self.page.locator("#btn-undo-predict-clean").click()
         expect(badge).to_have_text("Holdout labels: logS (2)")
         exclude.click()
+        expect(self.page.locator("#clean-preview-dialog")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
         expect(badge).to_have_text("Holdout labels: logS (1)")
         self.page.locator("#btn-run-predict").click()
         expect(self.page.locator("#pred-results")).to_be_visible()
@@ -1421,6 +1628,80 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#btn-lang-toggle").click()
         expect(self.page.locator("#scaffold-diag-badge")).to_contain_text("回归")
         expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("均值偏移")
+
+    def test_scaffold_inline_stratified_recovery_unblocks_train_holdout_and_handles_dominant_scaffold(self):
+        self.page.locator("#tab-btn-scaffold").click()
+        # Checking stratify toggle in kfold mode reveals seed input
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_hidden()
+        self.page.locator("#scaf-stratify").check()
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_visible()
+        self.page.locator("#scaf-stratify").uncheck()
+        expect(self.page.locator("#scaf-seed-wrap")).to_be_hidden()
+
+        # Switch to shuffle mode with a 6-molecule dataset whose unstratified split collapses Train
+        self.page.locator("#scaf-mode").select_option("shuffle")
+        self.scaffold_groups_override = ["s1", "s2", "s3", "s4", "s5", "s6"]
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 6,
+            "rows": [
+                {"name": "M1", "smiles": "c1ccccc1", "active": "1"},
+                {"name": "M2", "smiles": "c1ccccc1C", "active": "1"},
+                {"name": "M3", "smiles": "CCO", "active": "0"},
+                {"name": "M4", "smiles": "CCCO", "active": "0"},
+                {"name": "M5", "smiles": "CCCCO", "active": "1"},
+                {"name": "M6", "smiles": "CCCCCO", "active": "1"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "recover.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_be_visible()
+        expect(self.page.locator("#btn-scaffold-train-holdout")).to_have_attribute("aria-disabled", "true")
+        recover_btn = self.page.locator("#btn-scaffold-stratify-recover")
+        expect(recover_btn).to_be_visible()
+        self.assertFalse(self.scaffold_payloads[-1]["stratify_targets"])
+
+        # Click inline recovery button -> checks toolbar checkbox, re-runs with stratify_targets=True, clears warnings, re-enables Train+Holdout
+        recover_btn.click()
+        expect(self.page.locator("#scaf-stratify")).to_be_checked()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_be_hidden()
+        expect(recover_btn).to_be_hidden()
+        expect(self.page.locator("#scaffold-stratify-note")).to_be_visible()
+        expect(self.page.locator("#scaffold-diag-badge")).to_contain_text("Stratified")
+        self.assertTrue(self.scaffold_payloads[-1]["stratify_targets"])
+        self.assertIsNone(self.page.locator("#btn-scaffold-train-holdout").get_attribute("aria-disabled"))
+
+        # Dominant scaffold scenario: uncheck stratify, run collapsed split, recover -> shows residual warning note and hides recover button
+        self.page.locator("#scaf-stratify").uncheck()
+        self.scaffold_groups_override = ["dom_pos", "dom_pos", "neg_1", "neg_2", "neg_3", "neg_4"]
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 6,
+            "rows": [
+                {"name": "P1", "smiles": "c1ccccc1", "active": "1"},
+                {"name": "P2", "smiles": "c1ccccc1C", "active": "1"},
+                {"name": "N1", "smiles": "CCO", "active": "0"},
+                {"name": "N2", "smiles": "CCCO", "active": "0"},
+                {"name": "N3", "smiles": "CCCCO", "active": "0"},
+                {"name": "N4", "smiles": "CCCCCO", "active": "0"},
+            ],
+        }
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "dominant.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(recover_btn).to_be_visible()
+        recover_btn.click()
+        expect(recover_btn).to_be_hidden()
+        expect(self.page.locator("#scaffold-warnings-banner")).to_be_visible()
+        expect(self.page.locator("#scaffold-stratify-note")).to_contain_text("dominant scaffold")
+        self.scaffold_groups_override = None
 
     def test_reload_during_active_encode_to_cluster_chain_restores_and_completes(self):
         self.hold_encode_running = True

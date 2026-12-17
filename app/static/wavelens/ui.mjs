@@ -206,9 +206,11 @@ export function translate() {
         el.dataset.zh ||= el.textContent;
         el.textContent = t(el.dataset.zh, el.dataset.en);
     }
-    for (const el of all("button[aria-label]")) {
-        const [zh, eng] = el.getAttribute("aria-label").split(" / ");
-        el.title = t(zh, eng || zh);
+    for (const el of all("[data-i18n-aria-label]")) {
+        el.dataset.ariaZh ||= el.getAttribute("aria-label") || "";
+        const label = t(el.dataset.ariaZh, el.dataset.i18nAriaLabel);
+        el.setAttribute("aria-label", label);
+        if (el.tagName === "BUTTON") el.title = label;
     }
     $("lang").textContent = t("EN", "中文");
     $("lang").setAttribute("aria-label", t("EN · Switch to English", "中文 · 切换为中文"));
