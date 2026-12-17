@@ -47,3 +47,32 @@ class ThemeTests(unittest.TestCase):
                     ("--control-border", "--control-border"), ("--focus-ring", "--focus-ring"),
                 ]:
                     self.assertEqual(offline[name], shared[source], (page.name, diagram, name))
+
+    def test_wavelens_stage_binds_polarity_matched_focus_and_accent_tokens(self):
+        common = (STATIC / "theme.css").read_text(encoding="utf-8")
+        workbench = (STATIC / "wavelens" / "workbench.css").read_text(encoding="utf-8")
+
+        root_tokens = tokens(common, ":root")
+        self.assertEqual(root_tokens["--stage-focus-dark"], "#f67e6a")
+        self.assertEqual(root_tokens["--stage-accent-dark"], "#f67e6a")
+        self.assertEqual(root_tokens["--stage-focus-light"], "#b03624")
+        self.assertEqual(root_tokens["--stage-accent-light"], "#b03624")
+
+        more_contrast = common.split("@media (prefers-contrast: more) {", 1)[1]
+        more_root = tokens(more_contrast, ":root")
+        self.assertEqual(more_root["--stage-focus-dark"], "#ff9684")
+        self.assertEqual(more_root["--stage-focus-light"], "#962c1c")
+
+        def rule_vars(css: str, selector: str) -> dict[str, str]:
+            body = css.split(selector + " {", 1)[1].split("}", 1)[0]
+            return dict(re.findall(r"(--[\w-]+):\s*([^;]+);", body))
+
+        dark_stage = rule_vars(workbench, ".stage")
+        self.assertEqual(dark_stage.get("--focus-ring"), "var(--stage-focus-dark)")
+        self.assertEqual(dark_stage.get("--accent"), "var(--stage-accent-dark)")
+        self.assertEqual(dark_stage.get("--accent-soft"), "var(--stage-accent-soft-dark)")
+
+        light_stage = rule_vars(workbench, ".stage.paper")
+        self.assertEqual(light_stage.get("--focus-ring"), "var(--stage-focus-light)")
+        self.assertEqual(light_stage.get("--accent"), "var(--stage-accent-light)")
+        self.assertEqual(light_stage.get("--accent-soft"), "var(--stage-accent-soft-light)")

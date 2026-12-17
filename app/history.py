@@ -686,6 +686,24 @@ def stats(jobs_dir: Path) -> dict[str, Any]:
     return compute_stats(_iter_valid_records(hist, resolved_prefix, DEFAULT_KEEP))
 
 
+def _record_has_replay(record: dict[str, Any]) -> bool:
+    replay = record.get("replay")
+    return isinstance(replay, dict) and bool(replay)
+
+
+def _project_record(record: dict[str, Any], *, include_replay: bool = True) -> dict[str, Any]:
+    """Clone a cached record, optionally omitting ``replay`` and adding ``has_replay``."""
+    if include_replay:
+        return _clone_json_value(record)
+    projected: dict[str, Any] = {}
+    for key, value in record.items():
+        if key == "replay":
+            continue
+        projected[key] = value if type(value) in _JSON_SCALAR_TYPES else _clone_json_value(value)
+    projected["has_replay"] = _record_has_replay(record)
+    return projected
+
+
 def query_records_with_stats(
     jobs_dir: Path,
     limit: int = 50,
@@ -694,6 +712,7 @@ def query_records_with_stats(
     *,
     offset: int = 0,
     q: str | None = None,
+    include_replay: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
     """Scan history once to return paginated filtered records, overall stats, and matched count."""
     hist = history_dir(jobs_dir)
@@ -714,7 +733,10 @@ def query_records_with_stats(
     total_matched = len(matched)
     if cap == 0 or skip >= total_matched:
         return [], summary, total_matched
-    page = [_clone_json_value(rec) for rec in matched[skip : skip + cap]]
+    page = [
+        _project_record(rec, include_replay=include_replay)
+        for rec in matched[skip : skip + cap]
+    ]
     return page, summary, total_matched
 
 

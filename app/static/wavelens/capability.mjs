@@ -356,6 +356,37 @@ export function evaluatePreflightRow(row, basis) {
     return { eligible: reasons.length === 0, ao, reasons };
 }
 
+// Suggest the largest smaller basis ("6-31g*" then "sto-3g") when one or more
+// batch preflight rows are blocked solely by ao_limit and a smaller basis unlocks them.
+export function suggestBatchBasis(rows, basis) {
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const idx = BASES.indexOf(basis);
+    if (idx <= 0) return null;
+    const current = rows.map((row) => evaluatePreflightRow(row, basis));
+    const currentReady = current.filter((ev) => ev.eligible).length;
+    const aoBlocked = current
+        .map((ev, i) => (!ev.eligible && ev.reasons.length === 1 && ev.reasons[0] === "ao_limit" ? i : -1))
+        .filter((i) => i >= 0);
+    if (!aoBlocked.length) return null;
+    const candidates = BASES.slice(0, idx).reverse();
+    for (const candidate of candidates) {
+        const next = rows.map((row) => evaluatePreflightRow(row, candidate));
+        const nextReady = next.filter((ev) => ev.eligible).length;
+        const unlocked = aoBlocked.filter((i) => next[i].eligible).length;
+        if (unlocked > 0 && nextReady > currentReady) {
+            return {
+                basis: candidate,
+                currentReady,
+                nextReady,
+                unlocked,
+                aoBlocked: aoBlocked.length,
+                total: rows.length,
+            };
+        }
+    }
+    return null;
+}
+
 // Shared in-memory cache for GET /api/quantum/status across dialog opens.
 let cachedStatus = null;
 let inflightStatus = null;

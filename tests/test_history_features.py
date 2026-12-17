@@ -159,6 +159,83 @@ class HistorySearchPaginationSidecarTests(unittest.TestCase):
         self.assertIsNone(history.load_log_sidecar(self.jobs, "log_c"))
         self.assertFalse(orphan.exists())
 
+    def test_query_records_with_stats_include_replay_projection(self):
+        from unittest import mock
+
+        rec_full = history.build_record(
+            "with_replay",
+            "encode",
+            "done",
+            params={"prefix": "p1", "nested": {"k": "v"}},
+            summary={"n": 2},
+            outputs=[{"folder": "outputs", "name": "a.npy"}],
+            replay={"engine": "windows", "smiles": ["CCO", "CCC"], "save_prefix": "p1"},
+        )
+        rec_empty = history.build_record(
+            "empty_replay",
+            "encode",
+            "done",
+            params={"prefix": "p2"},
+            replay={},
+        )
+        rec_none = history.build_record(
+            "no_replay",
+            "encode",
+            "done",
+            params={"prefix": "p3"},
+        )
+        for idx, rec in enumerate((rec_none, rec_empty, rec_full)):
+            history.save_record(self.jobs, rec)
+            p = history.history_dir(self.jobs) / f"{rec['job_id']}.json"
+            os.utime(p, (1_700_000_000 + idx, 1_700_000_000 + idx))
+
+        # Warm the cache first
+        history.query_records_with_stats(self.jobs, limit=50)
+
+        cloned_values = []
+        orig_clone = history._clone_json_value
+
+        def spy_clone(val):
+            cloned_values.append(val)
+            return orig_clone(val)
+
+        with mock.patch.object(history, "_clone_json_value", side_effect=spy_clone):
+            slim_recs, stats, total = history.query_records_with_stats(
+                self.jobs, limit=50, include_replay=False
+            )
+
+        self.assertEqual(total, 3)
+        self.assertEqual(stats["total"], 3)
+        by_id = {r["job_id"]: r for r in slim_recs}
+        for r in slim_recs:
+            self.assertNotIn("replay", r)
+            self.assertIn("has_replay", r)
+        self.assertTrue(by_id["with_replay"]["has_replay"])
+        self.assertFalse(by_id["empty_replay"]["has_replay"])
+        self.assertFalse(by_id["no_replay"]["has_replay"])
+
+        # Ensure _clone_json_value never cloned the replay payload or its smiles list
+        self.assertFalse(
+            any(isinstance(v, dict) and "smiles" in v for v in cloned_values),
+            "replay dict must not be cloned when include_replay=False",
+        )
+        self.assertFalse(
+            any(isinstance(v, list) and v == ["CCO", "CCC"] for v in cloned_values),
+            "replay bulk arrays must not be cloned when include_replay=False",
+        )
+
+        # Mutating projected nested fields must not leak into cached records
+        by_id["with_replay"]["params"]["nested"]["k"] = "mutated"
+        by_id["with_replay"]["outputs"][0]["name"] = "mutated.npy"
+
+        default_recs, _, _ = history.query_records_with_stats(self.jobs, limit=50)
+        default_by_id = {r["job_id"]: r for r in default_recs}
+        self.assertEqual(default_by_id["with_replay"]["params"]["nested"]["k"], "v")
+        self.assertEqual(default_by_id["with_replay"]["outputs"][0]["name"], "a.npy")
+        self.assertEqual(default_by_id["with_replay"]["replay"]["smiles"], ["CCO", "CCC"])
+        self.assertNotIn("has_replay", default_by_id["with_replay"])
+        self.assertNotIn("has_replay", default_by_id["no_replay"])
+
 
 @unittest.skipUnless(HAS_FASTAPI, "fastapi not installed")
 class BackendHistoryAndModelEndpointTests(unittest.TestCase):
@@ -244,6 +321,41 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
         filtered = self.server.get_history(limit=20, offset=0, q="model_55")
         self.assertEqual(filtered["total"], 1)
         self.assertEqual(filtered["records"][0]["job_id"], "h_055")
+
+    def test_get_history_include_replay_flag_and_detail_record(self):
+        rec_with = history.build_record(
+            "rep_1",
+            "encode",
+            "done",
+            params={"prefix": "enc1"},
+            replay={"engine": "windows", "smiles": ["CCO", "c1ccccc1"], "save_prefix": "enc1"},
+        )
+        rec_without = history.build_record(
+            "rep_0",
+            "encode",
+            "done",
+            params={"prefix": "enc0"},
+        )
+        history.save_record(self.server.JOBS_DIR, rec_without)
+        os.utime(history.history_dir(self.server.JOBS_DIR) / "rep_0.json", (1_700_000_001, 1_700_000_001))
+        history.save_record(self.server.JOBS_DIR, rec_with)
+        os.utime(history.history_dir(self.server.JOBS_DIR) / "rep_1.json", (1_700_000_002, 1_700_000_002))
+
+        slim = self.server.get_history(limit=10, include_replay=False)
+        slim_by_id = {r["job_id"]: r for r in slim["records"]}
+        self.assertNotIn("replay", slim_by_id["rep_1"])
+        self.assertTrue(slim_by_id["rep_1"]["has_replay"])
+        self.assertNotIn("replay", slim_by_id["rep_0"])
+        self.assertFalse(slim_by_id["rep_0"]["has_replay"])
+
+        full = self.server.get_history(limit=10)
+        full_by_id = {r["job_id"]: r for r in full["records"]}
+        self.assertEqual(full_by_id["rep_1"]["replay"]["smiles"], ["CCO", "c1ccccc1"])
+        self.assertNotIn("has_replay", full_by_id["rep_1"])
+        self.assertNotIn("replay", full_by_id["rep_0"])
+
+        detail = self.server.get_history_record("rep_1")
+        self.assertEqual(detail["replay"]["smiles"], ["CCO", "c1ccccc1"])
 
     def test_get_history_result_sidecar_legacy_and_missing_artifact(self):
         from fastapi import HTTPException
@@ -1633,6 +1745,250 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator("#tr-scoring").input_value(), "f1_macro")
         self.assertEqual(self.page.locator("#tr-trials").input_value(), "25")
         self.assertEqual(self.page.locator("#tr-cv").input_value(), "3")
+
+    def test_history_include_replay_false_and_on_demand_replay_fetch(self):
+        history_queries: list[dict[str, list[str]]] = []
+        detail_calls: list[tuple[str, bool]] = []
+
+        slim_records = [
+            {
+                "job_id": "slim_enc",
+                "kind": "encode",
+                "kind_label": "分子编码",
+                "status": "done",
+                "engine": "windows",
+                "finished_text": "2026-12-15 10:00:00",
+                "duration_sec": 3.0,
+                "params": {"前缀": "slim_prefix"},
+                "summary": {"分子数": 2},
+                "outputs": [],
+                "has_replay": True,
+            },
+            {
+                "job_id": "slim_no_rep",
+                "kind": "encode",
+                "kind_label": "分子编码",
+                "status": "done",
+                "engine": "windows",
+                "finished_text": "2026-12-15 09:59:00",
+                "duration_sec": 2.0,
+                "params": {"前缀": "no_replay_prefix"},
+                "summary": {"分子数": 1},
+                "outputs": [],
+                "has_replay": False,
+            },
+            {
+                "job_id": "slim_train_trunc",
+                "kind": "train",
+                "kind_label": "模型训练",
+                "status": "done",
+                "engine": "windows",
+                "finished_text": "2026-12-15 09:58:00",
+                "duration_sec": 12.0,
+                "params": {"模型": "slim_big_model"},
+                "summary": {"r2": 0.91},
+                "outputs": [],
+                "has_replay": True,
+            },
+            {
+                "job_id": "slim_scaf_trunc",
+                "kind": "scaffold",
+                "kind_label": "骨架划分",
+                "status": "done",
+                "engine": "windows",
+                "finished_text": "2026-12-15 09:57:00",
+                "duration_sec": 4.0,
+                "params": {},
+                "summary": {},
+                "outputs": [],
+                "has_replay": True,
+            },
+            {
+                "job_id": "slim_fail",
+                "kind": "encode",
+                "kind_label": "分子编码",
+                "status": "done",
+                "engine": "windows",
+                "finished_text": "2026-12-15 09:56:00",
+                "duration_sec": 1.0,
+                "params": {"前缀": "fail_prefix"},
+                "summary": {},
+                "outputs": [],
+                "has_replay": True,
+            },
+        ]
+
+        def slim_handler(route):
+            url = urlsplit(route.request.url)
+            path = url.path
+            qs = parse_qs(url.query)
+            if path == "/api/history":
+                history_queries.append(qs)
+                kind = qs.get("kind", [""])[0]
+                status = qs.get("status", [""])[0]
+                q = qs.get("q", [""])[0].strip().lower()
+                matched = [
+                    r for r in slim_records
+                    if (not kind or r["kind"] == kind)
+                    and (not status or r["status"] == status)
+                    and (not q or q in json.dumps(r, ensure_ascii=False).lower())
+                ]
+                return route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({
+                        "records": matched,
+                        "stats": {
+                            "total": len(slim_records),
+                            "by_kind": {"encode": 3, "train": 1, "scaffold": 1},
+                            "by_status": {"done": 5},
+                            "total_runtime_sec": 22.0,
+                        },
+                        "total": len(matched),
+                        "offset": 0,
+                        "limit": 50,
+                        "has_more": False,
+                    }),
+                )
+            if path.startswith("/api/history/"):
+                jid = path.removeprefix("/api/history/")
+                restore = qs.get("restore_inputs") == ["true"]
+                detail_calls.append((jid, restore))
+                if jid == "slim_enc":
+                    return route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            **slim_records[0],
+                            "replay": {
+                                "engine": "windows",
+                                "save_prefix": "slim_prefix",
+                                "smiles": ["CCO", "CCC"],
+                                "names": ["Ethanol", "Propane"],
+                            },
+                        }),
+                    )
+                if jid == "slim_train_trunc":
+                    replay = {
+                        "engine": "windows",
+                        "model_name": "slim_big_model",
+                        "task_type": "regression",
+                        "truncated": True,
+                        "total_rows": 520,
+                        "source_csv": "train_big.csv",
+                    }
+                    if restore:
+                        replay.update({
+                            "smiles": ["CCO"] * 520,
+                            "y": [1.0] * 520,
+                            "names": [f"M_{i}" for i in range(520)],
+                        })
+                    return route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({**slim_records[2], "replay": replay}),
+                    )
+                if jid == "slim_scaf_trunc":
+                    replay = {
+                        "engine": "windows",
+                        "scaffold_type": "murcko",
+                        "split_mode": "shuffle",
+                        "test_size": 0.2,
+                        "truncated": True,
+                        "total_rows": 2,
+                        "source_csv": "scaf_big.csv",
+                        "target_col": "logS",
+                        "csv_target_col": "logS",
+                    }
+                    if restore:
+                        replay.update({
+                            "smiles": ["CCO", "c1ccccc1"],
+                            "names": ["A", "B"],
+                            "targets": ["-1.5", "0.2"],
+                        })
+                    return route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({**slim_records[3], "replay": replay}),
+                    )
+                return route.fulfill(
+                    status=404,
+                    content_type="application/json",
+                    body=json.dumps({"detail": "找不到该历史记录"}),
+                )
+            return route.fallback()
+
+        self.page.route("http://workbench.test/api/history**", slim_handler)
+
+        # Open History tab, filter by kind, status, and search -> all must pass include_replay=false
+        with self.page.expect_response(lambda r: urlsplit(r.url).path == "/api/history"):
+            self.page.click("#tab-btn-history")
+        with self.page.expect_response(lambda r: urlsplit(r.url).path == "/api/history"):
+            self.page.click('#history-kind-chips button[data-kind="encode"]')
+        with self.page.expect_response(lambda r: urlsplit(r.url).path == "/api/history"):
+            self.page.select_option("#history-status", "done")
+        with self.page.expect_response(lambda r: urlsplit(r.url).path == "/api/history"):
+            self.page.fill("#history-search", "slim")
+            self.page.press("#history-search", "Enter")
+        # Reset filters to view all 5 slim records
+        with self.page.expect_response(lambda r: urlsplit(r.url).path == "/api/history"):
+            self.page.fill("#history-search", "")
+            self.page.press("#history-search", "Enter")
+        with self.page.expect_response(lambda r: urlsplit(r.url).path == "/api/history"):
+            self.page.click('#history-kind-chips button[data-kind=""]')
+
+        self.assertGreaterEqual(len(history_queries), 5)
+        for qs in history_queries:
+            self.assertEqual(qs.get("include_replay"), ["false"])
+
+        # Replay buttons shown for has_replay=True and hidden for has_replay=False
+        expect(self.page.locator('[data-replay-load="slim_enc"]')).to_have_count(1)
+        expect(self.page.locator('[data-replay-run="slim_enc"]')).to_have_count(1)
+        expect(self.page.locator('[data-replay-load="slim_no_rep"]')).to_have_count(0)
+        expect(self.page.locator('[data-replay-run="slim_no_rep"]')).to_have_count(0)
+
+        # Compare drawer shows Load params for slim records
+        self.page.locator('.history-select-cb[data-select-id="slim_enc"]').check()
+        self.page.locator('.history-select-cb[data-select-id="slim_fail"]').check()
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator('[data-compare-load-params="slim_enc"]')).to_be_visible()
+        self.page.click("#btn-history-compare-close")
+
+        # Command palette includes slim replayable records without error
+        self.page.keyboard.press("Control+k")
+        expect(self.page.locator("#command-palette-list")).to_contain_text("slim_prefix")
+        self.page.keyboard.press("Escape")
+
+        # 1. Load replay on slim encode record -> fetches /api/history/slim_enc on demand
+        self.page.click('.history-item[data-id="slim_enc"] summary')
+        self.page.click('[data-replay-load="slim_enc"]')
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        expect(self.page.locator("#enc-prefix")).to_have_value("slim_prefix")
+        self.assertIn(("slim_enc", False), detail_calls)
+
+        # 2. Load replay on slim truncated train record -> fetches detail then ?restore_inputs=true
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="slim_train_trunc"] summary')
+        self.page.click('[data-replay-load="slim_train_trunc"]')
+        expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
+        expect(self.page.locator("#tr-model-name")).to_have_value("slim_big_model")
+        self.assertIn(("slim_train_trunc", False), detail_calls)
+        self.assertIn(("slim_train_trunc", True), detail_calls)
+
+        # 3. Load replay on slim truncated scaffold record -> fetches detail then ?restore_inputs=true
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="slim_scaf_trunc"] summary')
+        self.page.click('[data-replay-load="slim_scaf_trunc"]')
+        expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
+        self.assertIn(("slim_scaf_trunc", False), detail_calls)
+        self.assertIn(("slim_scaf_trunc", True), detail_calls)
+
+        # 4. Failed detail fetch shows error toast
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="slim_fail"] summary')
+        self.page.click('[data-replay-load="slim_fail"]')
+        expect(self.page.locator(".toast.error").last).to_contain_text("找不到该历史记录")
+        self.assertIn(("slim_fail", False), detail_calls)
 
 
 if __name__ == "__main__":

@@ -826,6 +826,10 @@
                   <label for="scaf-seed" data-i18n="scaffold.seed_label">随机种子</label>
                   <input id="scaf-seed" type="number" min="0" max="2147483647" step="1" value="42" class="input-text input-xs" />
                 </span>
+                <label class="check-item" id="scaf-stratify-wrap">
+                  <input type="checkbox" id="scaf-stratify" />
+                  <span data-i18n="scaffold.stratify_label">目标分层划分</span>
+                </label>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-run-scaffold"><span data-i18n="scaffold.run_btn">执行划分</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>
               </div>
             </div>
@@ -882,6 +886,10 @@
                 <span id="scaffold-diag-badge" class="badge badge-info"></span>
               </div>
               <div id="scaffold-warnings-banner" class="scaffold-warnings-banner hidden" role="status" aria-live="polite"></div>
+              <div id="scaffold-diag-recovery" class="scaffold-diag-recovery hidden">
+                <p id="scaffold-stratify-note" class="scaffold-stratify-note hidden" role="status" aria-live="polite"></p>
+                <button type="button" class="btn btn-primary btn-sm hidden" id="btn-scaffold-stratify-recover" data-i18n="scaffold.stratify_recover_btn">一键目标分层重划</button>
+              </div>
               <div class="table-wrap" tabindex="0">
                 <table class="data-table compact" id="scaffold-split-stats-table">
                   <caption class="sr-only" data-i18n="scaffold.diag_caption">各数据集划分的目标分布统计与告警摘要</caption>
@@ -1686,7 +1694,7 @@
         </section>
 
         <section id="panel-wavelens" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-wavelens" tabindex="-1">
-          <iframe id="wavelens-frame" title="ZAO WaveLens · 波函数分析" allow="fullscreen"></iframe>
+          <iframe id="wavelens-frame" title="ZAO WaveLens · 波函数分析" data-i18n-title="wavelens.frame_title" allow="fullscreen"></iframe>
         </section>
         <!-- TAB 5: Theory & Formulas (offline MathML, rendered by theory.js) -->
         <section id="panel-theory" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-theory" tabindex="-1">
