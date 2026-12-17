@@ -14,10 +14,15 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 _CLIENTS = Path(__file__).resolve().parents[1] / "integrations" / "science-skills"
+_LOOKUP_TIMEOUT = 25.0
+_MAX_RESPONSE_BYTES = 2_000_000
+_LOADED_CLIENTS: dict[str, Any] = {}
 _gate = threading.Lock()
 _last_request = 0.0
 
@@ -34,41 +39,131 @@ def _arguments(source: str, text: str) -> list[str]:
     if source == "pubchem":
         if re.fullmatch("[0-9]{1,10}", text):
             return ["query", "--path", f"pug/compound/cid/{text}/property/SMILES,InChIKey/JSON"]
-        return ["resolve", "--name", text]
+        encoded_name = urllib.parse.quote(text, safe="")
+        return ["query", "--path", f"pug/compound/name/{encoded_name}/property/CanonicalSMILES,IsomericSMILES,InChIKey/JSON"]
     if re.fullmatch(r"CHEMBL[0-9]{1,10}", text.upper()):
         return ["molecule", "--id", text.upper()]
     return ["molecule", "--search", text, "--limit", "6"]
 
 
-def _invoke(source: str, args: list[str]) -> dict[str, Any]:
+def _load_client(source: str) -> Any:
+    module = _LOADED_CLIENTS.get(source)
+    if module is not None:
+        return module
+    client_path = _CLIENTS / f"{source}_api.py"
+    spec = importlib.util.spec_from_file_location(f"_zao_catalog_{source}_api", client_path)
+    if spec is None or spec.loader is None:
+        raise LookupError(503, "Install polite-http==0.1.5 in the workbench environment.")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except ImportError as exc:
+        raise LookupError(503, "Install polite-http==0.1.5 in the workbench environment.") from exc
+    _LOADED_CLIENTS[source] = module
+    return module
+
+
+def _call_with_timeout(fn: Callable[[], Any], timeout: float = _LOOKUP_TIMEOUT) -> Any:
+    done = threading.Event()
+    result_box: list[Any] = []
+    error_box: list[BaseException] = []
+
+    def runner() -> None:
+        try:
+            result_box.append(fn())
+        except BaseException as exc:
+            error_box.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=runner, name="zao-catalog-lookup", daemon=True)
+    thread.start()
+    if not done.wait(timeout):
+        raise LookupError(504, "Database timed out.")
+    if error_box:
+        raise error_box[0]
+    return result_box[0]
+
+
+def _check_response_size(data: Any) -> None:
+    if isinstance(data, (bytes, bytearray)):
+        size = len(data)
+    elif isinstance(data, str):
+        size = len(data.encode("utf-8"))
+    else:
+        try:
+            size = len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        except (TypeError, ValueError) as exc:
+            raise LookupError(502, "Could not read database response.") from exc
+    if size > _MAX_RESPONSE_BYTES:
+        raise LookupError(413, "Try a more specific compound name or ID.")
+
+
+def _validate_payload(source: str, data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict) or data.get("error") or data.get("status") == "error":
+        raise LookupError(502, "Lookup failed. Check the identifier or connection.")
+    if source == "pubchem" and isinstance(data.get("properties"), dict) and data["properties"].get("error"):
+        raise LookupError(502, "PubChem could not retrieve structures for that name.")
+    return data
+
+
+def _invoke_in_process(source: str, args: list[str]) -> dict[str, Any]:
+    client = _load_client(source)
+
+    def call_client() -> Any:
+        if source == "pubchem":
+            if len(args) == 3 and args[0] == "query" and args[1] == "--path":
+                return client.query(args[2])
+            raise LookupError(400, "Enter a short compound name, PubChem CID or ChEMBL ID.")
+        if len(args) == 3 and args[0] == "molecule" and args[1] == "--id":
+            url = client._build_url("molecule", resource_id=args[2])
+            return client._make_request(url)
+        if len(args) == 5 and args[0] == "molecule" and args[1] == "--search" and args[3] == "--limit":
+            url = client._build_url("molecule", search=args[2], limit=int(args[4]))
+            return client._make_request(url)
+        raise LookupError(400, "Enter a short compound name, PubChem CID or ChEMBL ID.")
+
+    try:
+        data = _call_with_timeout(call_client, timeout=_LOOKUP_TIMEOUT)
+    except LookupError:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        raise LookupError(502, "Could not read database response.") from exc
+    except Exception as exc:
+        raise LookupError(502, "Lookup failed. Check the identifier or connection.") from exc
+    _check_response_size(data)
+    return _validate_payload(source, data)
+
+
+def _invoke_subprocess(source: str, args: list[str]) -> dict[str, Any]:
     client = _CLIENTS / f"{source}_api.py"
-    command = [sys.executable, "-I", str(client)]
-    if importlib.util.find_spec("polite_http") is None:
-        uv = shutil.which("uv")
-        if not uv:
-            raise LookupError(503, "Install polite-http==0.1.5 in the workbench environment.")
-        command = [uv, "run", "--offline", "--no-config", "--no-project", "--python", sys.executable,
-                   "--with", "polite-http==0.1.5", "python", "-I", str(client)]
+    uv = shutil.which("uv")
+    if not uv:
+        raise LookupError(503, "Install polite-http==0.1.5 in the workbench environment.")
+    command = [uv, "run", "--offline", "--no-config", "--no-project", "--python", sys.executable,
+               "--with", "polite-http==0.1.5", "python", "-I", str(client)]
     with tempfile.TemporaryDirectory(prefix="zao-lookup-") as tmp:
         output = Path(tmp) / "result.json"
         try:
             proc = subprocess.run([*command, *args, "--output", str(output)], cwd=tmp,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  timeout=25, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                  timeout=_LOOKUP_TIMEOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if proc.returncode and not output.exists():
                 raise LookupError(503, "Check the database connection and install polite-http==0.1.5.")
-            if output.stat().st_size > 2_000_000:
+            if output.stat().st_size > _MAX_RESPONSE_BYTES:
                 raise LookupError(413, "Try a more specific compound name or ID.")
             data = json.loads(output.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or data.get("error") or data.get("status") == "error":
-                raise LookupError(502, "Lookup failed. Check the identifier or connection.")
-            if source == "pubchem" and isinstance(data.get("properties"), dict) and data["properties"].get("error"):
-                raise LookupError(502, "PubChem could not retrieve structures for that name.")
-            return data
+            return _validate_payload(source, data)
         except subprocess.TimeoutExpired as exc:
             raise LookupError(504, "Database timed out.") from exc
         except (OSError, ValueError) as exc:
             raise LookupError(502, "Could not read database response.") from exc
+
+
+def _invoke(source: str, args: list[str]) -> dict[str, Any]:
+    if importlib.util.find_spec("polite_http") is not None:
+        return _invoke_in_process(source, args)
+    return _invoke_subprocess(source, args)
 
 
 def _rows(source: str, query: str, data: dict[str, Any]) -> list[dict[str, str]]:
