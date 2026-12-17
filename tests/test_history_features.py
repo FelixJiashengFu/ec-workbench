@@ -379,12 +379,26 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
         self.assertEqual(reopened["source"], "sidecar")
         self.assertEqual(reopened["result"]["metrics"]["r2"], 0.93)
 
-        # Deleting the underlying model file triggers a clear 404
+        # Deleting the underlying model file still returns the saved sidecar with missing_files populated
         (self.server.MODELS_DIR / "m1.joblib").unlink()
+        reopened_missing = self.server.get_history_result("sidecar_1")
+        self.assertEqual(reopened_missing["source"], "sidecar")
+        self.assertEqual(reopened_missing["result"]["metrics"]["r2"], 0.93)
+        self.assertEqual(reopened_missing["missing_files"], ["m1.joblib"])
+
+        # A legacy record without a sidecar whose output file is missing still triggers HTTP 404
+        missing_rec = history.build_record(
+            "legacy_missing",
+            "predict",
+            "done",
+            params={"模型": "m_gone"},
+            outputs=[{"folder": "outputs", "name": "gone.csv"}],
+        )
+        history.save_record(self.server.JOBS_DIR, missing_rec)
         with self.assertRaises(HTTPException) as ctx:
-            self.server.get_history_result("sidecar_1")
+            self.server.get_history_result("legacy_missing")
         self.assertEqual(ctx.exception.status_code, 404)
-        self.assertIn("m1.joblib", ctx.exception.detail)
+        self.assertIn("gone.csv", ctx.exception.detail)
 
         # 2. Legacy predict record without sidecar -> reconstructs from outputs CSV
         pred_csv = self.server.OUTPUTS_DIR / "pred_legacy.csv"

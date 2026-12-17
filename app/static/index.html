@@ -1704,30 +1704,55 @@
             <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-system" data-i18n="system.refresh_btn">刷新全部状态</button>
           </div>
 
-          <div class="two-col-grid">
-            <div class="card">
-              <h3 data-i18n="system.hw_title">硬件与引擎状态</h3>
-              <div id="system-cards-body" class="sys-kv-list" data-i18n="common.loading">加载中…</div>
+          <div class="card">
+            <h3 data-i18n="system.hw_title">硬件与引擎状态</h3>
+            <div id="system-cards-body" class="sys-kv-list" data-i18n="common.loading">加载中…</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header-row">
+              <h3 data-i18n="system.models_title">已保存预测模型 (models/)</h3>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-open-models-dir" data-i18n="common.open_dir">打开目录</button>
             </div>
-            <div class="card">
-              <div class="card-header-row">
-                <h3 data-i18n="system.models_title">已保存预测模型 (models/)</h3>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-open-models-dir" data-i18n="common.open_dir">打开目录</button>
-              </div>
-              <div class="table-wrap" tabindex="0">
-                <table class="data-table">
-                  <caption class="sr-only" data-i18n="system.models_table_caption">本地已保存的预测模型列表</caption>
-                  <thead><tr><th scope="col" data-i18n="system.col_model_name">模型名</th><th scope="col" data-i18n="system.col_model_type">类型</th><th scope="col" data-i18n="system.col_model_engine">引擎</th><th scope="col" data-i18n="system.col_model_metrics">指标</th><th scope="col" data-i18n="system.col_model_action">操作</th></tr></thead>
-                  <tbody id="sys-models-tbody"></tbody>
-                </table>
-              </div>
+            <div id="sys-models-orphans" class="sys-orphan-banner hidden" role="status"></div>
+            <div class="table-wrap" tabindex="0">
+              <table class="data-table">
+                <caption class="sr-only" data-i18n="system.models_table_caption">本地已保存的预测模型列表</caption>
+                <thead><tr><th scope="col" data-i18n="system.col_model_name">模型名</th><th scope="col" data-i18n="system.col_model_type">类型</th><th scope="col" data-i18n="system.col_model_metrics">指标</th><th scope="col" data-i18n="system.col_model_provenance">来源与谱系</th><th scope="col" data-i18n="system.col_model_health">签名状态</th><th scope="col" data-i18n="system.col_model_action">操作</th></tr></thead>
+                <tbody id="sys-models-tbody"></tbody>
+              </table>
             </div>
           </div>
 
           <div class="card">
             <div class="card-header-row">
-              <h3 data-i18n="system.outputs_title">最近输出文件 (outputs/)</h3>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-open-outputs-dir" data-i18n="common.open_dir">打开目录</button>
+              <h3 data-i18n="system.libraries_title">表征库 (outputs/)</h3>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-sys-libraries" data-i18n="system.refresh_libraries_btn">刷新表征库</button>
+            </div>
+            <div class="table-wrap" tabindex="0">
+              <table class="data-table">
+                <caption class="sr-only" data-i18n="system.libraries_table_caption">本地已保存的分子表征库及其配对健康状态</caption>
+                <thead><tr><th scope="col" data-i18n="system.col_lib_stem">表征库</th><th scope="col" data-i18n="system.col_lib_shape">分子数 / 维度</th><th scope="col" data-i18n="system.col_lib_health">配对健康</th><th scope="col" data-i18n="system.col_lib_action">操作</th></tr></thead>
+                <tbody id="sys-libraries-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header-row">
+              <h3 data-i18n="system.other_outputs_title">其他输出文件 (outputs/)</h3>
+              <div class="sys-outputs-toolbar">
+                <input
+                  type="search"
+                  id="sys-outputs-search"
+                  class="input-text sys-outputs-search"
+                  placeholder="按文件名筛选…"
+                  data-i18n-placeholder="system.outputs_search_ph"
+                  aria-label="按文件名筛选输出文件"
+                  data-i18n-aria-label="system.outputs_search_aria"
+                />
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-open-outputs-dir" data-i18n="common.open_dir">打开目录</button>
+              </div>
             </div>
             <div class="table-wrap" tabindex="0">
               <table class="data-table">
@@ -1735,6 +1760,13 @@
                 <thead><tr><th scope="col" data-i18n="system.col_file_name">文件名</th><th scope="col" data-i18n="system.col_file_size">大小</th><th scope="col" data-i18n="system.col_file_time">生成时间</th><th scope="col" data-i18n="system.col_file_dl">下载</th></tr></thead>
                 <tbody id="sys-outputs-tbody"></tbody>
               </table>
+            </div>
+            <div id="sys-outputs-pager" class="mol-pager hidden">
+              <span id="sys-outputs-page-info" class="muted-text"></span>
+              <div class="mol-pager-btns">
+                <button type="button" class="btn btn-secondary btn-sm" id="sys-outputs-prev" data-i18n="common.prev_page">上一页</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="sys-outputs-next" data-i18n="common.next_page">下一页</button>
+              </div>
             </div>
           </div>
         </section>
@@ -2016,6 +2048,25 @@
       </div>
     </div>
   </template>
+
+  <dialog id="asset-action-dialog" class="asset-action-dialog" aria-labelledby="asset-action-title">
+    <form method="dialog" class="asset-action-form" id="asset-action-form">
+      <div class="asset-action-header">
+        <h3 id="asset-action-title"></h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="asset-action-close" data-i18n="common.close">关闭</button>
+      </div>
+      <p id="asset-action-desc" class="muted-text"></p>
+      <div id="asset-action-input-wrap" class="asset-action-input-wrap hidden">
+        <label for="asset-action-input" id="asset-action-input-label" data-i18n="system.dialog_new_name_label">新名称</label>
+        <input type="text" id="asset-action-input" class="input-text" autocomplete="off" spellcheck="false" />
+      </div>
+      <p id="asset-action-error" class="field-error hidden" role="alert"></p>
+      <div class="asset-action-footer">
+        <button type="button" class="btn btn-secondary" id="asset-action-cancel" data-i18n="common.cancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="asset-action-confirm"></button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/static/decimer.js"></script>
   <script src="/static/app.js"></script>

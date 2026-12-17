@@ -138,6 +138,9 @@ def _stub_missing_server_deps() -> tuple[dict[str, object | None], bool]:
             def post(self, path: str, **k):
                 return self._route("POST", path)
 
+            def patch(self, path: str, **k):
+                return self._route("PATCH", path)
+
             def delete(self, path: str, **k):
                 return self._route("DELETE", path)
 

@@ -16,10 +16,17 @@
     domSigs: {
       systemCards: null,
       systemModels: null,
+      systemLibraries: null,
       systemOutputs: null,
       modelsDropdown: null,
       queuePanel: null,
     },
+    systemOrphanedModels: [],
+    systemOutputsQuery: "",
+    systemOutputsOffset: 0,
+    systemOutputsLimit: 25,
+    systemOutputsPage: null,
+    systemOutputsTimer: null,
     manualSystemRefreshPending: false,
     egmofStatus: null,
     egmofMofs: [],
@@ -2105,6 +2112,10 @@
           tabLoaderInFlight.history = false;
         });
       }
+    } else if (tabBtnId === "tab-btn-system") {
+      ensureLibrariesLoaded({ loadMolecules: false });
+      loadSystemModelsHealth();
+      loadSystemOutputs();
     }
   }
 
@@ -5042,6 +5053,13 @@
       state.lastOutputsSig = outputsSig;
 
       renderSystemTab(data);
+      if ($("panel-system")?.classList.contains("active")) {
+        loadSystemModelsHealth();
+        loadSystemOutputs();
+        if (refreshWsl || state.librariesStale || !state.librariesLoaded) {
+          loadLibraries(undefined, { loadMolecules: false });
+        }
+      }
       renderModelsDropdown(data.models || [], preferredModelName);
       renderEncodeRecommendations();
       renderTrainRecommendations();
@@ -5099,11 +5117,211 @@
     state.domSigs.systemCards = cardsSig;
   }
 
+  async function loadSystemModelsHealth() {
+    try {
+      const res = await apiJson("/api/models");
+      state.systemOrphanedModels = Array.isArray(res.orphaned_files) ? res.orphaned_files : [];
+      if (state.lastSystem && Array.isArray(res.models)) {
+        state.lastSystem = { ...state.lastSystem, models: res.models };
+        renderModelsDropdown(res.models);
+      }
+      renderSystemOrphanModelsBanner();
+      if (state.lastSystem && $("panel-system")?.classList.contains("active")) {
+        renderSystemTab(state.lastSystem, true);
+      }
+    } catch (_err) {
+      // Keep cached /api/system models if /api/models is not available
+    }
+  }
+
+  async function loadSystemOutputs({ resetOffset = false } = {}) {
+    if (resetOffset) state.systemOutputsOffset = 0;
+    const params = new URLSearchParams({
+      offset: String(state.systemOutputsOffset),
+      limit: String(state.systemOutputsLimit),
+      exclude_libraries: "true",
+    });
+    const q = (state.systemOutputsQuery || "").trim();
+    if (q) params.set("q", q);
+    try {
+      const res = await apiJson(`/api/outputs?${params.toString()}`);
+      if (res && Array.isArray(res.files)) {
+        state.systemOutputsPage = res;
+        renderSystemOutputsTable(true);
+      }
+    } catch (_err) {
+      // Fallback to /api/system outputs list when /api/outputs is unavailable
+    }
+  }
+
+  function renderSystemOrphanModelsBanner() {
+    const el = $("sys-models-orphans");
+    if (!el) return;
+    const orphans = state.systemOrphanedModels || [];
+    if (!orphans.length) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.classList.remove("hidden");
+    const chips = orphans
+      .map(
+        (o) => `<span class="sys-orphan-chip"><span>${escapeHtml(o.name)}</span><button type="button" class="btn btn-danger-outline btn-sm" data-clean-orphan="${escapeHtml(o.stem)}" data-orphan-file="${escapeHtml(o.name)}">${escapeHtml(t("system.clean_orphan_btn"))}</button></span>`
+      )
+      .join("");
+    el.innerHTML = `<span>${escapeHtml(t("system.orphans_warning", { n: orphans.length }))}</span>${chips}`;
+  }
+
+  function renderModelHealthBadge(m) {
+    const sig = m.signature_status || (m.has_sig === false ? "missing_sig" : "valid");
+    let cls = "badge-ok";
+    let label = t("system.sig_valid");
+    if (sig === "missing_sig") {
+      cls = "badge-warn";
+      label = t("system.sig_missing");
+    } else if (sig === "invalid_sig") {
+      cls = "badge-err";
+      label = t("system.sig_invalid");
+    }
+    const extra = m.has_meta === false
+      ? `<div class="sys-submeta">${escapeHtml(t("system.warn_missing_meta"))}</div>`
+      : "";
+    return `<span class="sys-health-badge ${cls}">${escapeHtml(label)}</span>${extra}`;
+  }
+
+  function renderModelProvenanceCell(m) {
+    const parts = [];
+    if (m.source_dataset) {
+      parts.push(`<span>${escapeHtml(t("system.prov_dataset", { name: m.source_dataset }))}</span>`);
+    }
+    if (m.library_stem) {
+      parts.push(`<span>${escapeHtml(t("system.prov_library", { name: m.library_stem }))}</span>`);
+    }
+    if (m.job_id) {
+      parts.push(
+        `<button type="button" class="sys-prov-link" data-jump-job-id="${escapeHtml(m.job_id)}">${escapeHtml(t("system.prov_job", { id: m.job_id }))}</button>`
+      );
+    }
+    if (!parts.length) {
+      return `<span class="muted-text">${escapeHtml(t("system.prov_none"))}</span>`;
+    }
+    return `<div class="sys-prov-list">${parts.join("")}</div>`;
+  }
+
+  function renderSystemLibrariesTable(force = false) {
+    const panel = $("panel-system");
+    const tbody = $("sys-libraries-tbody");
+    if (!panel || !panel.classList.contains("active") || !tbody) return;
+    const lang = currentLang();
+    const libs = state.libraries || [];
+    const sig = JSON.stringify({ lang, libs });
+    if (!force && sig === state.domSigs.systemLibraries) return;
+    tbody.innerHTML = libs.length
+      ? libs
+          .map((lib) => {
+            const health = lib.health || (lib.usable ? "healthy" : "invalid");
+            let badgeCls = "badge-ok";
+            let badgeText = t("system.lib_healthy");
+            if (health === "unpaired_npy") {
+              badgeCls = "badge-warn";
+              badgeText = t("system.lib_unpaired_npy");
+            } else if (health === "orphaned_csv") {
+              badgeCls = "badge-warn";
+              badgeText = t("system.lib_orphaned_csv");
+            } else if (health !== "healthy") {
+              badgeCls = "badge-err";
+              badgeText = t("system.lib_invalid");
+            }
+            const filesMeta = [lib.npy_name, lib.csv_name].filter(Boolean).join(" + ");
+            const shapeTxt =
+              lib.n_molecules != null && lib.dim != null
+                ? t("system.lib_shape_val", { n: lib.n_molecules, dim: lib.dim })
+                : lib.n_molecules != null
+                  ? String(lib.n_molecules)
+                  : "—";
+            const actionBtns = [];
+            if (lib.usable) {
+              actionBtns.push(
+                `<button type="button" class="btn btn-primary btn-sm" data-library="${escapeHtml(lib.stem)}" data-handoff="search">${escapeHtml(t("system.open_in_search"))}</button>`,
+                `<button type="button" class="btn btn-secondary btn-sm" data-library="${escapeHtml(lib.stem)}" data-handoff="cluster">${escapeHtml(t("system.open_in_cluster"))}</button>`
+              );
+            }
+            actionBtns.push(
+              `<button type="button" class="btn btn-secondary btn-sm" data-rename-library="${escapeHtml(lib.stem)}">${escapeHtml(t("system.rename_btn"))}</button>`,
+              `<button type="button" class="btn btn-danger-outline btn-sm" data-delete-library="${escapeHtml(lib.stem)}">${escapeHtml(t("system.delete_btn"))}</button>`
+            );
+            if (lib.npy_name) {
+              actionBtns.push(
+                `<a class="btn btn-secondary btn-sm" href="/api/download/outputs/${encodeURIComponent(lib.npy_name)}" download>${escapeHtml(t("common.download"))}</a>`
+              );
+            }
+            const reasonHtml = !lib.usable && lib.reason
+              ? `<div class="sys-submeta">${escapeHtml(tx(lib.reason))}</div>`
+              : "";
+            return `<tr>
+              <td><strong>${escapeHtml(lib.stem)}</strong><div class="sys-submeta mono-cell">${escapeHtml(filesMeta)}</div></td>
+              <td><div>${escapeHtml(shapeTxt)}</div><div class="sys-submeta">${escapeHtml(`${lib.size_kb ?? 0} KB · ${lib.mtime || ""}`)}</div></td>
+              <td><span class="sys-health-badge ${badgeCls}">${escapeHtml(badgeText)}</span>${reasonHtml}</td>
+              <td><div class="table-actions">${actionBtns.join("")}</div></td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="4" class="muted-text">${escapeHtml(t("system.no_libraries"))}</td></tr>`;
+    state.domSigs.systemLibraries = sig;
+  }
+
+  function renderSystemOutputsTable(force = false) {
+    const panel = $("panel-system");
+    const tbody = $("sys-outputs-tbody");
+    if (!panel || !panel.classList.contains("active") || !tbody) return;
+    const lang = currentLang();
+    const page = state.systemOutputsPage;
+    const files = page ? page.files : (state.lastSystem?.outputs || []);
+    const total = page ? page.total : files.length;
+    const offset = page ? page.offset : 0;
+    const hasMore = page ? Boolean(page.has_more) : false;
+    const outputsSig = JSON.stringify({ lang, files, total, offset, hasMore });
+    if (!force && outputsSig === state.domSigs.systemOutputs) return;
+
+    tbody.innerHTML = files.length
+      ? files
+          .map((f) => {
+            const name = String(f.name || "");
+            return `<tr>
+            <td class="mono-cell">${escapeHtml(name)}</td>
+            <td>${f.size_kb} KB</td>
+            <td>${escapeHtml(f.mtime)}</td>
+            <td><div class="table-actions"><a class="btn btn-secondary btn-sm" href="/api/download/outputs/${encodeURIComponent(name)}" download>${escapeHtml(t("common.download"))}</a></div></td>
+          </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="4" class="muted-text">${escapeHtml(t("system.no_outputs"))}</td></tr>`;
+
+    const pager = $("sys-outputs-pager");
+    const info = $("sys-outputs-page-info");
+    const prevBtn = $("sys-outputs-prev");
+    const nextBtn = $("sys-outputs-next");
+    if (pager && info && prevBtn && nextBtn) {
+      if (page && total > state.systemOutputsLimit) {
+        pager.classList.remove("hidden");
+        const from = total ? offset + 1 : 0;
+        const to = offset + files.length;
+        info.textContent = t("system.outputs_page_info", { from, to, total });
+        prevBtn.disabled = offset <= 0;
+        nextBtn.disabled = !hasMore;
+      } else {
+        pager.classList.add("hidden");
+      }
+    }
+    state.domSigs.systemOutputs = outputsSig;
+  }
+
   function renderSystemTab(data, force = false) {
     const panel = $("panel-system");
     if (!panel || !panel.classList.contains("active")) return;
 
     renderSystemCards(data, force);
+    renderSystemOrphanModelsBanner();
 
     const lang = currentLang();
     const models = data.models || [];
@@ -5115,53 +5333,249 @@
               const metricTxt = Object.entries(m.metrics || {})
                 .map(([k, v]) => `${k}=${v}`)
                 .join(", ") || "-";
+              const subParts = [];
+              if (m.n_samples !== null && m.n_samples !== undefined) {
+                subParts.push(t("system.model_samples", { n: m.n_samples }));
+              }
+              if (m.size_kb !== null && m.size_kb !== undefined) {
+                subParts.push(`${m.size_kb} KB`);
+              }
+              if (m.created_at) {
+                subParts.push(m.created_at);
+              }
+              const taskTxt = m.task_type || "—";
+              const engTxt = m.engine ? engineLabel(m.engine) : "";
               return `<tr>
-              <td><strong>${escapeHtml(m.name)}</strong></td>
-              <td>${escapeHtml(m.task_type)}</td>
-              <td><code>${escapeHtml(engineLabel(m.engine))}</code></td>
+              <td><strong>${escapeHtml(m.name)}</strong>${subParts.length ? `<div class="sys-submeta">${escapeHtml(subParts.join(" · "))}</div>` : ""}</td>
+              <td><div>${escapeHtml(taskTxt)}</div>${engTxt ? `<div class="sys-submeta"><code>${escapeHtml(engTxt)}</code></div>` : ""}</td>
               <td class="mono-cell">${escapeHtml(metricTxt)}</td>
-              <td><div class="table-actions"><button type="button" class="btn btn-primary btn-sm" data-model-name="${escapeHtml(m.name)}">${escapeHtml(t("system.use_in_predict"))}</button><a class="btn btn-secondary btn-sm" href="/api/download/models/${encodeURIComponent(m.filename)}" download>${escapeHtml(t("common.download"))}</a></div></td>
+              <td>${renderModelProvenanceCell(m)}</td>
+              <td>${renderModelHealthBadge(m)}</td>
+              <td><div class="table-actions"><button type="button" class="btn btn-primary btn-sm" data-model-name="${escapeHtml(m.name)}">${escapeHtml(t("system.use_in_predict"))}</button><button type="button" class="btn btn-secondary btn-sm" data-rename-model="${escapeHtml(m.name)}">${escapeHtml(t("system.rename_btn"))}</button><button type="button" class="btn btn-danger-outline btn-sm" data-delete-model="${escapeHtml(m.name)}">${escapeHtml(t("system.delete_btn"))}</button><a class="btn btn-secondary btn-sm" href="/api/download/models/${encodeURIComponent(m.filename)}" download>${escapeHtml(t("common.download"))}</a></div></td>
             </tr>`;
             })
             .join("")
-        : `<tr><td colspan="5" class="muted-text">${escapeHtml(t("system.no_models"))}</td></tr>`;
+        : `<tr><td colspan="6" class="muted-text">${escapeHtml(t("system.no_models"))}</td></tr>`;
       state.domSigs.systemModels = modelsSig;
     }
 
-    const outputs = data.outputs || [];
-    const outputsSig = JSON.stringify({ lang, outputs });
-    if (force || outputsSig !== state.domSigs.systemOutputs) {
-      const outputNames = new Set(outputs.map((f) => f.name));
-      $("sys-outputs-tbody").innerHTML = outputs.length
-        ? outputs
-            .map((f) => {
-              const name = String(f.name || "");
-              const stem = name.endsWith(".npy") && !name.startsWith("._") ? name.slice(0, -4) : "";
-              const isLibrary = Boolean(
-                stem && (outputNames.has(`${stem}.csv`) || outputNames.has(`${stem}_index.csv`))
-              );
-              const libBtns = isLibrary
-                ? `<button type="button" class="btn btn-primary btn-sm" data-library="${escapeHtml(stem)}" data-handoff="search">${escapeHtml(t("system.open_in_search"))}</button><button type="button" class="btn btn-secondary btn-sm" data-library="${escapeHtml(stem)}" data-handoff="cluster">${escapeHtml(t("system.open_in_cluster"))}</button>`
-                : "";
-              return `<tr>
-              <td class="mono-cell">${escapeHtml(name)}</td>
-              <td>${f.size_kb} KB</td>
-              <td>${escapeHtml(f.mtime)}</td>
-              <td><div class="table-actions">${libBtns}<a class="btn btn-secondary btn-sm" href="/api/download/outputs/${encodeURIComponent(name)}" download>${escapeHtml(t("common.download"))}</a></div></td>
-            </tr>`;
-            })
-            .join("")
-        : `<tr><td colspan="4" class="muted-text">${escapeHtml(t("system.no_outputs"))}</td></tr>`;
-      state.domSigs.systemOutputs = outputsSig;
+    renderSystemLibrariesTable(force);
+    renderSystemOutputsTable(force);
+  }
+
+  let activeAssetDialogConfig = null;
+
+  function closeAssetActionDialog() {
+    const dlg = $("asset-action-dialog");
+    if (dlg?.open) dlg.close();
+    activeAssetDialogConfig = null;
+  }
+
+  function openAssetActionDialog(config) {
+    const dlg = $("asset-action-dialog");
+    if (!dlg) return;
+    activeAssetDialogConfig = config;
+    $("asset-action-title").textContent = config.title;
+    $("asset-action-desc").textContent = config.desc;
+    const inputWrap = $("asset-action-input-wrap");
+    const input = $("asset-action-input");
+    const errEl = $("asset-action-error");
+    const confirmBtn = $("asset-action-confirm");
+    errEl.classList.add("hidden");
+    errEl.textContent = "";
+    if (config.mode === "rename") {
+      inputWrap.classList.remove("hidden");
+      input.value = config.initialValue || "";
+      confirmBtn.className = "btn btn-primary";
+      confirmBtn.textContent = t("system.rename_btn");
+    } else {
+      inputWrap.classList.add("hidden");
+      input.value = "";
+      confirmBtn.className = "btn btn-danger-outline";
+      confirmBtn.textContent = t("system.delete_btn");
+    }
+    confirmBtn.disabled = false;
+    dlg.showModal();
+    if (config.mode === "rename") {
+      input.focus();
+      input.select();
+    } else {
+      confirmBtn.focus();
     }
   }
 
+  $("asset-action-close")?.addEventListener("click", closeAssetActionDialog);
+  $("asset-action-cancel")?.addEventListener("click", closeAssetActionDialog);
+
+  $("asset-action-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const cfg = activeAssetDialogConfig;
+    if (!cfg) return;
+    const errEl = $("asset-action-error");
+    const confirmBtn = $("asset-action-confirm");
+    const input = $("asset-action-input");
+    errEl.classList.add("hidden");
+    errEl.textContent = "";
+
+    let value = "";
+    if (cfg.mode === "rename") {
+      value = (input.value || "").trim();
+      if (!value) {
+        errEl.textContent = t("system.err_empty_name");
+        errEl.classList.remove("hidden");
+        input.focus();
+        return;
+      }
+    }
+
+    confirmBtn.disabled = true;
+    try {
+      await cfg.onConfirm(value);
+      closeAssetActionDialog();
+    } catch (err) {
+      errEl.textContent = err?.message || t("common.job_failed");
+      errEl.classList.remove("hidden");
+      confirmBtn.disabled = false;
+    }
+  });
+
+  async function afterAssetMutation({ preferredModelName = null, refreshLibs = false } = {}) {
+    state.librariesStale = true;
+    await refreshSystem(false, { preferredModelName });
+    if (refreshLibs) {
+      await loadLibraries(undefined, { loadMolecules: activePanelId() === "panel-search" });
+    }
+    await loadSystemOutputs();
+  }
+
+  $("sys-models-orphans")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-clean-orphan]");
+    if (!btn) return;
+    const stem = btn.dataset.cleanOrphan;
+    const fileName = btn.dataset.orphanFile || stem;
+    if (!stem) return;
+    try {
+      await apiJson(`/api/models/${encodeURIComponent(stem)}`, { method: "DELETE" });
+      const msg = t("system.toast_orphan_deleted", { name: fileName });
+      showToast(msg);
+      ZAO_ANNOUNCE.status(msg);
+      await loadSystemModelsHealth();
+    } catch (err) {
+      showToast(err?.message || t("common.job_failed"), "error");
+    }
+  });
+
   $("sys-models-tbody")?.addEventListener("click", (e) => {
+    const jumpBtn = e.target.closest("button[data-jump-job-id]");
+    if (jumpBtn) {
+      const jobId = jumpBtn.dataset.jumpJobId;
+      if (jobId) {
+        const searchInput = $("history-search-input");
+        if (searchInput) searchInput.value = jobId;
+        activateTab("tab-btn-history", { focusTarget: "panel" });
+        loadHistory({ resetOffset: true });
+      }
+      return;
+    }
+    const renameBtn = e.target.closest("button[data-rename-model]");
+    if (renameBtn) {
+      const name = renameBtn.dataset.renameModel;
+      if (!name) return;
+      openAssetActionDialog({
+        mode: "rename",
+        title: t("system.rename_model_title"),
+        desc: t("system.rename_model_desc", { name }),
+        initialValue: name,
+        onConfirm: async (newName) => {
+          const res = await apiJson(`/api/models/${encodeURIComponent(name)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ new_name: newName }),
+          });
+          const finalName = res.new_name || newName;
+          const msg = t("system.toast_model_renamed", { name: finalName });
+          showToast(msg);
+          ZAO_ANNOUNCE.status(msg);
+          await afterAssetMutation({ preferredModelName: finalName });
+        },
+      });
+      return;
+    }
+    const deleteBtn = e.target.closest("button[data-delete-model]");
+    if (deleteBtn) {
+      const name = deleteBtn.dataset.deleteModel;
+      if (!name) return;
+      openAssetActionDialog({
+        mode: "delete",
+        title: t("system.delete_model_title"),
+        desc: t("system.delete_model_desc", { name }),
+        onConfirm: async () => {
+          await apiJson(`/api/models/${encodeURIComponent(name)}`, { method: "DELETE" });
+          const msg = t("system.toast_model_deleted", { name });
+          showToast(msg);
+          ZAO_ANNOUNCE.status(msg);
+          await afterAssetMutation();
+        },
+      });
+      return;
+    }
     const btn = e.target.closest("button[data-model-name]");
     if (!btn) return;
     const modelName = btn.dataset.modelName;
     if (modelName) {
       handoffToPanel("predict", { modelName, focusInput: true });
+    }
+  });
+
+  $("sys-libraries-tbody")?.addEventListener("click", (e) => {
+    const renameBtn = e.target.closest("button[data-rename-library]");
+    if (renameBtn) {
+      const stem = renameBtn.dataset.renameLibrary;
+      if (!stem) return;
+      openAssetActionDialog({
+        mode: "rename",
+        title: t("system.rename_lib_title"),
+        desc: t("system.rename_lib_desc", { name: stem }),
+        initialValue: stem,
+        onConfirm: async (newName) => {
+          const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ new_name: newName }),
+          });
+          const finalStem = res.new_stem || newName;
+          const msg = t("system.toast_lib_renamed", { name: finalStem });
+          showToast(msg);
+          ZAO_ANNOUNCE.status(msg);
+          await afterAssetMutation({ refreshLibs: true });
+        },
+      });
+      return;
+    }
+    const deleteBtn = e.target.closest("button[data-delete-library]");
+    if (deleteBtn) {
+      const stem = deleteBtn.dataset.deleteLibrary;
+      if (!stem) return;
+      openAssetActionDialog({
+        mode: "delete",
+        title: t("system.delete_lib_title"),
+        desc: t("system.delete_lib_desc", { name: stem }),
+        onConfirm: async () => {
+          await apiJson(`/api/libraries/${encodeURIComponent(stem)}`, { method: "DELETE" });
+          const msg = t("system.toast_lib_deleted", { name: stem });
+          showToast(msg);
+          ZAO_ANNOUNCE.status(msg);
+          await afterAssetMutation({ refreshLibs: true });
+        },
+      });
+      return;
+    }
+    const btn = e.target.closest("button[data-library]");
+    if (!btn) return;
+    const library = btn.dataset.library;
+    const target = btn.dataset.handoff;
+    if (library && (target === "search" || target === "cluster")) {
+      handoffToPanel(target, { library });
     }
   });
 
@@ -5173,6 +5587,28 @@
     if (library && (target === "search" || target === "cluster")) {
       handoffToPanel(target, { library });
     }
+  });
+
+  $("btn-refresh-sys-libraries")?.addEventListener("click", () => {
+    loadLibraries(undefined, { loadMolecules: false });
+  });
+
+  $("sys-outputs-search")?.addEventListener("input", (e) => {
+    state.systemOutputsQuery = e.target.value || "";
+    clearTimeout(state.systemOutputsTimer);
+    state.systemOutputsTimer = setTimeout(() => {
+      loadSystemOutputs({ resetOffset: true });
+    }, 180);
+  });
+
+  $("sys-outputs-prev")?.addEventListener("click", () => {
+    state.systemOutputsOffset = Math.max(0, state.systemOutputsOffset - state.systemOutputsLimit);
+    loadSystemOutputs();
+  });
+
+  $("sys-outputs-next")?.addEventListener("click", () => {
+    state.systemOutputsOffset += state.systemOutputsLimit;
+    loadSystemOutputs();
   });
 
   function formatModelPrimaryScore(m) {
@@ -8069,6 +8505,13 @@
     applyJobBadge($("train-status-badge"), "queued", 0);
     $("train-log-box").textContent = t("train.log_start");
 
+    const sourceDataset =
+      state.lastTrainDatasetInfo?.mode === "esol"
+        ? "ESOL Demo"
+        : state.lastTrainDatasetInfo?.mode === "handoff" && state.lastTrainDatasetInfo?.source
+          ? String(state.lastTrainDatasetInfo.source)
+          : state.trainCsvFileName || null;
+
     try {
       const { job_id } = await apiJson("/api/train", {
         method: "POST",
@@ -8089,6 +8532,7 @@
           chunk_size: Number(state.hardwareProfile?.chunk_size) || (state.engine === "wsl2" ? 200 : 500),
           n_jobs: Number($("tr-jobs").value) || 4,
           library: trainLibrary,
+          source_dataset: sourceDataset,
         }),
       });
       refreshQueue();
@@ -12921,6 +13365,7 @@
     state.librariesLoadedAt = Date.now();
     state.librariesStale = false;
     renderLibraryDropdowns(selectedStem);
+    renderSystemLibrariesTable(true);
     if (loadMolecules) {
       await loadLibraryMolecules();
     }
@@ -15744,8 +16189,27 @@
       showToast(t("history.toast_reopen_failed", { msg: t("common.job_failed") }), "error");
       return;
     }
+    const missingFiles = Array.isArray(payload.missing_files) ? payload.missing_files.filter(Boolean) : [];
     const tabBtnId = jobKindToTabBtnId(kind);
     activateTab(tabBtnId, { focusTarget: "panel" });
+    const targetPanel = document.querySelector(".tab-panel.active");
+    if (targetPanel) {
+      const prevBanner = targetPanel.querySelector(".history-missing-banner");
+      if (prevBanner) prevBanner.remove();
+      if (missingFiles.length) {
+        const banner = document.createElement("div");
+        banner.className = "history-missing-banner";
+        banner.setAttribute("role", "status");
+        banner.innerHTML = `<span>${escapeHtml(t("history.missing_files_banner", { files: missingFiles.join(", ") }))}</span><button type="button" class="btn btn-secondary btn-sm">${escapeHtml(t("common.close"))}</button>`;
+        banner.querySelector("button")?.addEventListener("click", () => banner.remove());
+        const header = targetPanel.querySelector(".panel-header");
+        if (header && header.nextSibling) {
+          targetPanel.insertBefore(banner, header.nextSibling);
+        } else {
+          targetPanel.prepend(banner);
+        }
+      }
+    }
     if (kind === "quantum") {
       sendLens({kind:"wl-result",job:rec.job_id,result:res});
     } else if (kind === "encode") {
@@ -15783,7 +16247,13 @@
         }
       }
     }
-    showToast(t("history.toast_reopened", { panel: kindLabel(kind) }));
+    if (missingFiles.length) {
+      const msg = t("history.toast_reopened_missing", { panel: kindLabel(kind) });
+      showToast(msg, "info");
+      ZAO_ANNOUNCE.status(msg);
+    } else {
+      showToast(t("history.toast_reopened", { panel: kindLabel(kind) }));
+    }
   }
 
   function updateHistoryCompareBar() {
@@ -16875,6 +17345,9 @@
     } else if (panelId === "panel-system") {
       if (state.lastSystem && state.lastSystemOk) {
         renderSystemTab(state.lastSystem, true);
+      } else {
+        renderSystemLibrariesTable(true);
+        renderSystemOutputsTable(true);
       }
     }
     refreshPanelStatusBadge(panelId);
