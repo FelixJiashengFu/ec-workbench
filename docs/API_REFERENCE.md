@@ -179,7 +179,7 @@
 
 单条检索返回 `{library, library_size, query_label, query_svg, query_is_new, returned, top_score, hits: [{rank, index, name, smiles, score, svg}], output_csv_name}`。
 
-批量检索结果中 `batch` 为 `true`，`query_count` 是查询数，`queries` 包含各查询的命中结果，`returned` 为总命中数。
+批量检索结果中 `batch` 为 `true`，`query_count` 是查询数，`queries` 包含各查询的命中结果，`returned` 为总命中数。为避免大批量检索响应与历史侧车膨胀，命中的 2D SVG 按库行号去重并放入顶层 `svg_by_index` 映射（单条命中对象不再重复内联 `svg`），按排名优先顺序最多渲染 `svg_cap` 个唯一结构（默认 36，可通过 `ZAO_MAX_BATCH_SEARCH_SVG_RENDER` 调整），实际渲染数量通过 `svg_rendered_count` 返回。
 
 ### `GET /api/cluster/members`
 

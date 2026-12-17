@@ -127,6 +127,7 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 MAX_UPLOAD_BYTES = _env_positive_int("ZAO_MAX_UPLOAD_BYTES", 50 * 1024 * 1024)  # 50 MiB
 MAX_SMILES_PER_REQUEST = _env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
 MAX_BATCH_SEARCH_QUERIES = _env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
+MAX_BATCH_SEARCH_SVG_RENDER = _env_positive_int("ZAO_MAX_BATCH_SEARCH_SVG_RENDER", 36)
 MAX_QUEUE_SIZE = _env_positive_int("ZAO_MAX_QUEUE_SIZE", 32)
 MAX_RETAINED_JOBS = _env_positive_int("ZAO_MAX_RETAINED_JOBS", 50)
 LOCAL_PREDICT_CHUNK_SIZE = 256
@@ -1183,6 +1184,11 @@ def get_library(stem: str) -> dict[str, Any]:
         return entry
 
 
+def _render_library_hit_svg(smiles: str, name: str) -> str | None:
+    mol = Chem.MolFromSmiles(smiles) if smiles else None
+    return mol_to_svg(mol, 170, 110, label=name) if mol is not None else None
+
+
 def library_hit(entry: dict[str, Any], row: int, score: float, rank: int, with_svg: bool) -> dict[str, Any]:
     """One search/cluster row rendered for the UI."""
     orig = entry["valid_idx"][row]
@@ -1195,8 +1201,7 @@ def library_hit(entry: dict[str, Any], row: int, score: float, rank: int, with_s
         "score": sim.round_or_none(score, 5),
     }
     if with_svg:
-        mol = Chem.MolFromSmiles(smi) if smi else None
-        hit["svg"] = mol_to_svg(mol, 170, 110, label=hit["name"]) if mol is not None else None
+        hit["svg"] = _render_library_hit_svg(smi, hit["name"])
     return hit
 
 
@@ -3417,7 +3422,7 @@ def start_search(req: SearchRequest):
         eligible_indices: list[int] = []
         eligible_smiles: list[str] = []
         for q_idx, (q_smi, q_name) in enumerate(batch_pairs):
-            check = inspect_single_molecule(q_smi, q_name)
+            check = inspect_single_molecule(q_smi, q_name, render_svg=req.render_svg)
             inspected.append(check)
             if check["eligible"]:
                 eligible_indices.append(q_idx)
@@ -3491,7 +3496,7 @@ def start_search(req: SearchRequest):
                 score = float(scores[row_idx])
                 if score < req.min_score:
                     break
-                hit = library_hit(entry, row_idx, score, len(q_hits) + 1, req.render_svg)
+                hit = library_hit(entry, row_idx, score, len(q_hits) + 1, False)
                 q_hits.append(hit)
                 csv_rows.append(
                     [
@@ -3529,6 +3534,31 @@ def start_search(req: SearchRequest):
             raise RuntimeError("所有查询分子编码均失败（返回 NaN）")
 
         _check_cancelled(cancel_event)
+        svg_cap = MAX_BATCH_SEARCH_SVG_RENDER
+        svg_by_index: dict[str, str] = {}
+        if req.render_svg and svg_cap > 0:
+            attempted_indices: set[str] = set()
+            max_hits = max((len(q["hits"]) for q in queries_out), default=0)
+            for rank_idx in range(max_hits):
+                _check_cancelled(cancel_event)
+                if len(svg_by_index) >= svg_cap:
+                    break
+                for q in queries_out:
+                    q_hits = q["hits"]
+                    if rank_idx >= len(q_hits):
+                        continue
+                    hit = q_hits[rank_idx]
+                    idx_key = str(hit["index"])
+                    if idx_key in attempted_indices:
+                        continue
+                    attempted_indices.add(idx_key)
+                    svg = _render_library_hit_svg(hit["smiles"], hit["name"])
+                    if svg is not None:
+                        svg_by_index[idx_key] = svg
+                        if len(svg_by_index) >= svg_cap:
+                            break
+
+        _check_cancelled(cancel_event)
         csv_name = None
         if req.save_csv and csv_rows:
             out_csv = OUTPUTS_DIR / f"search_batch_{safe_filename(req.library)}_{_output_stamp(job_id)}.csv"
@@ -3554,6 +3584,9 @@ def start_search(req: SearchRequest):
             "returned": total_hits,
             "top_score": overall_top,
             "queries": queries_out,
+            "svg_by_index": svg_by_index,
+            "svg_rendered_count": len(svg_by_index),
+            "svg_cap": svg_cap,
             "output_csv_name": csv_name,
         }
 

@@ -424,6 +424,170 @@ class HoldoutAndBatchSearchApiTests(unittest.TestCase):
         )
         self.assertIn(resp.status_code, (400, 422))
 
+    def test_batch_search_svg_dedup_cap_and_rank_first_allocation(self):
+        queries = self.LIBRARY[:4]
+        smiles_list = [s for _, s in queries]
+        names_list = [n for n, _ in queries]
+
+        with mock.patch.object(self.server, "MAX_BATCH_SEARCH_SVG_RENDER", 4):
+            resp = self.client.post(
+                "/api/search",
+                json={
+                    "library": self.stem,
+                    "query_smiles_list": smiles_list,
+                    "query_names": names_list,
+                    "top_k": 6,
+                    "render_svg": True,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job = self.wait(resp.json()["job_id"])
+
+        self.assertEqual(job["status"], "done", job)
+        res = job["result"]
+        self.assertEqual(res["svg_cap"], 4)
+        self.assertIsInstance(res["svg_by_index"], dict)
+        self.assertEqual(res["svg_rendered_count"], len(res["svg_by_index"]))
+        self.assertLessEqual(res["svg_rendered_count"], 4)
+        self.assertGreater(res["svg_rendered_count"], 0)
+
+        for key, svg in res["svg_by_index"].items():
+            self.assertIsInstance(key, str)
+            self.assertIn("<svg", svg)
+
+        # No individual batch hit should carry inline svg, while query_svg is rendered.
+        rank1_indices: set[str] = set()
+        for q in res["queries"]:
+            self.assertTrue(q["ok"])
+            self.assertIsNotNone(q["query_svg"])
+            self.assertIn("<svg", q["query_svg"])
+            if q["hits"]:
+                rank1_indices.add(str(q["hits"][0]["index"]))
+            for h in q["hits"]:
+                self.assertNotIn("svg", h)
+
+        # Rank-first allocation: all distinct rank-1 hits (up to cap=4) must be rendered first.
+        self.assertLessEqual(len(rank1_indices), 4)
+        for idx_key in rank1_indices:
+            self.assertIn(idx_key, res["svg_by_index"])
+
+    def test_batch_search_render_svg_false_skips_query_and_hit_svgs(self):
+        queries = self.LIBRARY[:3]
+        resp = self.client.post(
+            "/api/search",
+            json={
+                "library": self.stem,
+                "query_smiles_list": [s for _, s in queries],
+                "query_names": [n for n, _ in queries],
+                "top_k": 4,
+                "render_svg": False,
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        job = self.wait(resp.json()["job_id"])
+        self.assertEqual(job["status"], "done", job)
+        res = job["result"]
+        self.assertEqual(res["svg_by_index"], {})
+        self.assertEqual(res["svg_rendered_count"], 0)
+        self.assertEqual(res["svg_cap"], self.server.MAX_BATCH_SEARCH_SVG_RENDER)
+        for q in res["queries"]:
+            self.assertIsNone(q["query_svg"])
+            for h in q["hits"]:
+                self.assertNotIn("svg", h)
+
+    def test_batch_search_50x200_sidecar_under_2mib_and_capped(self):
+        import numpy as np
+
+        rng = np.random.default_rng(42)
+        n_lib = 200
+        dim = 16
+        mat = rng.normal(size=(n_lib, dim)).astype(np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        unit = mat / np.where(norms == 0, 1.0, norms)
+        base_mols = self.LIBRARY
+        names = [f"LibMol_{i}" for i in range(n_lib)]
+        smiles = [base_mols[i % len(base_mols)][1] for i in range(n_lib)]
+        fake_entry = {
+            "stamp": (0, 0, 0, 0),
+            "names": names,
+            "smiles": smiles,
+            "valid_idx": list(range(n_lib)),
+            "valid_mask": np.ones(n_lib, dtype=bool),
+            "unit": unit,
+            "dim": dim,
+        }
+        q_count = 50
+        q_smiles = [base_mols[i % len(base_mols)][1] for i in range(q_count)]
+        q_names = [f"Q_{i}" for i in range(q_count)]
+        q_vecs = rng.normal(size=(q_count, dim)).astype(np.float32)
+
+        with (
+            mock.patch.object(self.server, "get_library_index", return_value=fake_entry),
+            mock.patch.object(self.server, "get_library", return_value=fake_entry),
+            mock.patch.object(self.fake_encoder, "transform", return_value=q_vecs),
+        ):
+            resp = self.client.post(
+                "/api/search",
+                json={
+                    "library": self.stem,
+                    "query_smiles_list": q_smiles,
+                    "query_names": q_names,
+                    "top_k": 200,
+                    "render_svg": True,
+                    "save_csv": False,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job_id = resp.json()["job_id"]
+            job = self.wait(job_id, timeout=30.0)
+
+        self.assertEqual(job["status"], "done", job)
+        res = job["result"]
+        self.assertEqual(res["query_count"], 50)
+        self.assertEqual(res["returned"], 10_000)
+        self.assertEqual(res["svg_cap"], 36)
+        self.assertEqual(res["svg_rendered_count"], len(res["svg_by_index"]))
+        self.assertLessEqual(res["svg_rendered_count"], 36)
+        self.assertGreater(res["svg_rendered_count"], 0)
+        for q in res["queries"]:
+            for h in q["hits"]:
+                self.assertNotIn("svg", h)
+
+        sidecar_path = self.server.JOBS_DIR / "history" / f"{job_id}.result.json"
+        self.assertTrue(sidecar_path.is_file(), f"Missing sidecar at {sidecar_path}")
+        sidecar_bytes = sidecar_path.stat().st_size
+        self.assertLess(
+            sidecar_bytes,
+            2 * 1024 * 1024,
+            f"50x200 batch sidecar unexpectedly large: {sidecar_bytes / (1024 * 1024):.2f} MiB",
+        )
+
+        hist_resp = self.client.get(f"/api/history/{job_id}/result")
+        self.assertEqual(hist_resp.status_code, 200)
+        self.assertLess(len(hist_resp.content), 2 * 1024 * 1024)
+
+    def test_single_query_search_schema_unchanged(self):
+        resp = self.client.post(
+            "/api/search",
+            json={
+                "library": self.stem,
+                "query_index": 0,
+                "top_k": 3,
+                "render_svg": True,
+                "save_csv": False,
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        job = self.wait(resp.json()["job_id"])
+        self.assertEqual(job["status"], "done", job)
+        res = job["result"]
+        self.assertNotIn("batch", res)
+        self.assertNotIn("svg_by_index", res)
+        self.assertNotIn("svg_cap", res)
+        self.assertNotIn("svg_rendered_count", res)
+        self.assertGreater(len(res["hits"]), 0)
+        self.assertIn("<svg", res["hits"][0]["svg"])
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class WorkflowChainingBrowserTests(unittest.TestCase):

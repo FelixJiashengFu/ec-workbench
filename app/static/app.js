@@ -12035,6 +12035,7 @@
         </div>`;
       $("search-result-meta").textContent = res.top_score !== null && res.top_score !== undefined ? t("search.top_score", { score: fmtScore(res.top_score) }) : "";
       updateSearchBridgeBar({ announce: false });
+      const svgByIndex = res.svg_by_index && typeof res.svg_by_index === "object" ? res.svg_by_index : null;
       let selCursor = 0;
       gridEl.innerHTML = res.queries
         .map((q) => {
@@ -12051,7 +12052,15 @@
             ? `<div class="hit-grid">${qHits
                 .map((h) => {
                   const idx = selCursor++;
-                  return hitCard(h, {
+                  const resolvedSvg =
+                    h.svg ||
+                    (svgByIndex &&
+                    h.index !== undefined &&
+                    h.index !== null &&
+                    Object.prototype.hasOwnProperty.call(svgByIndex, String(h.index))
+                      ? svgByIndex[String(h.index)]
+                      : null);
+                  return hitCard(resolvedSvg === h.svg ? h : { ...h, svg: resolvedSvg }, {
                     library: res.library,
                     selectable: Boolean(h.smiles),
                     checkClass: "search-hit-check",
