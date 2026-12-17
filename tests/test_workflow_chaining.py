@@ -557,6 +557,11 @@ class HoldoutAndBatchSearchApiTests(unittest.TestCase):
                 self.assertNotIn("svg", h)
 
         sidecar_path = self.server.JOBS_DIR / "history" / f"{job_id}.result.json"
+        # The worker marks the job done before it writes the history sidecar, so the
+        # file can land a moment after the status flips. Wait for it instead of racing.
+        deadline = time.monotonic() + 10.0
+        while not sidecar_path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
         self.assertTrue(sidecar_path.is_file(), f"Missing sidecar at {sidecar_path}")
         sidecar_bytes = sidecar_path.stat().st_size
         self.assertLess(
