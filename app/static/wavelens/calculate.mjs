@@ -13,6 +13,10 @@ import {
     emit,
     download,
     disableWithFallback,
+    hideWithFallback,
+    focusControl,
+    announceStatus,
+    announceAlert,
     setBusy,
     isBusy,
 } from "./ui.mjs";
@@ -78,7 +82,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
     let jobID = null,
         timer = null,
         failures = 0,
-        solver = null;
+        solver = null,
+        lastJobAnnouncement = "";
     const seen = new Map();
     const stateText = $("job").querySelector("span"),
         progress = $("job").querySelector("progress");
@@ -86,7 +91,11 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         jobID = job;
         setBusy($("cancel-job"), false);
         disableWithFallback($("cancel-job"), !job, $("compute"));
-        $("job").hidden = !job;
+        hideWithFallback($("job"), !job, $("compute"));
+        if (!job) {
+            stateText.textContent = t("计算进度", "Calculation progress");
+            lastJobAnnouncement = "";
+        }
         if (job !== "browser") emit({ kind: "wl-queue" });
     };
     async function restore(result, job, { select = true } = {}) {
@@ -137,15 +146,21 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 const status = await api("jobs/" + encodeURIComponent(id));
                 if (id !== jobID) return;
                 failures = 0;
-                stateText.textContent = "PySCF · " + id + "   /   " + (status.progress?.phase || status.status);
+                const nextText = "PySCF · " + id + "   /   " + (status.progress?.phase || status.status);
+                stateText.textContent = nextText;
                 progress.value = status.progress?.percent || 0;
                 if (["done", "cancelled", "error"].includes(status.status)) {
                     setJob(null);
                     if (status.status === "done") {
                         const m = await restore(status.result, id);
                         onResult?.(m);
+                        announceStatus(t("PySCF 计算已完成。", "PySCF calculation complete."));
                     } else notice(status.error || t("计算已取消", "Calculation cancelled"));
                     return;
+                }
+                if (nextText !== lastJobAnnouncement) {
+                    lastJobAnnouncement = nextText;
+                    announceStatus(nextText);
                 }
             } catch (e) {
                 if (!jobID || ++failures >= 4) {
@@ -166,6 +181,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         setJob("browser");
         progress.value = 0;
         stateText.textContent = "RHF / STO-3G";
+        lastJobAnnouncement = stateText.textContent;
+        announceStatus(stateText.textContent);
         function finish() {
             w.terminate();
             solver = null;
@@ -174,8 +191,13 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         w.onmessage = async ({ data }) => {
             if (w !== solver) return;
             if (data.percent != null) {
-                stateText.textContent = "RHF / STO-3G · " + (data.percent < 85 ? t("电子积分", "Integrals") : "SCF");
+                const nextText = "RHF / STO-3G · " + (data.percent < 85 ? t("电子积分", "Integrals") : "SCF");
+                stateText.textContent = nextText;
                 progress.value = data.percent;
+                if (nextText !== lastJobAnnouncement) {
+                    lastJobAnnouncement = nextText;
+                    announceStatus(nextText);
+                }
                 return;
             }
             finish();
@@ -183,6 +205,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             try {
                 const m = await restore(data.result);
                 onResult?.(m);
+                announceStatus(t("浏览器 RHF 计算已完成。", "Browser RHF calculation complete."));
             } catch (e) {
                 notice(e.message);
             }
@@ -271,8 +294,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         const state = node("p");
         const advisor = node("div", null, "advisor");
         advisor.id = "calc-advisor";
-        advisor.setAttribute("role", "status");
         advisor.hidden = true;
+        let lastAdvisorAnnouncement = "";
         const esp = node("input");
         esp.type = "checkbox";
         const espChoice = add(
@@ -282,7 +305,14 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 t("计算静电势 · 40³ 网格，需额外时间", "Compute electrostatic potential · 40³ grid, extra time"),
             ),
         );
+        function hideAdvisor() {
+            hideWithFallback(advisor, true, [engine, basis, run]);
+            lastAdvisorAnnouncement = "";
+        }
         function renderAdvisor(cap, parseError = null) {
+            if (advisor.contains(document.activeElement)) {
+                focusControl(engine) || focusControl(basis);
+            }
             advisor.replaceChildren();
             advisor.className = "advisor";
             if (parseError) {
@@ -290,13 +320,17 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                     advisor.className = "advisor error";
                     advisor.hidden = false;
                     advisor.append(node("p", parseError));
+                    if (parseError !== lastAdvisorAnnouncement) {
+                        lastAdvisorAnnouncement = parseError;
+                        announceAlert(parseError);
+                    }
                 } else {
-                    advisor.hidden = true;
+                    hideAdvisor();
                 }
                 return;
             }
             if (!cap) {
-                advisor.hidden = true;
+                hideAdvisor();
                 return;
             }
             const lines = [];
@@ -319,6 +353,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t(`改用 ${target}`, `Use ${target}`), () => {
                         basis.value = lastLocalBasis = target;
+                        focusControl(basis) || focusControl(engine);
                         preview();
                     }),
                 );
@@ -332,6 +367,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t("切换到本机 PySCF", "Switch to Desktop PySCF"), () => {
                         engine.value = "local";
+                        focusControl(engine);
                         configure();
                     }),
                 );
@@ -345,6 +381,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t("切换到浏览器 RHF", "Switch to Browser RHF"), () => {
                         engine.value = "browser";
+                        focusControl(engine);
                         configure();
                     }),
                 );
@@ -357,12 +394,17 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 );
             }
             if (!lines.length) {
-                advisor.hidden = true;
+                hideAdvisor();
                 return;
             }
             advisor.hidden = false;
             for (const line of lines) advisor.append(node("p", line));
             if (actions.childElementCount) advisor.append(actions);
+            const msg = lines.join(" ");
+            if (msg !== lastAdvisorAnnouncement) {
+                lastAdvisorAnnouncement = msg;
+                announceStatus(msg);
+            }
         }
         function configure() {
             const native = engine.value === "local",
