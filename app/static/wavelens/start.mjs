@@ -16,11 +16,15 @@ import {
     short,
     translate,
     initStatic,
+    initTablist,
     disableWithFallback,
+    hideWithFallback,
+    announceStatus,
+    announceAlert,
     setBusy,
     isBusy,
 } from "./ui.mjs";
-import { frontier, EV, check } from "./model.mjs";
+import { frontier, EV, check, fieldKind, fieldRole, defaultFieldKey, resolveFieldKey } from "./model.mjs";
 import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
 import { display, updateAppearance, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
 import { slice, initSlice } from "./slice.mjs";
@@ -35,12 +39,17 @@ let worker,
     frame = null,
     turn = 0,
     iso = null,
+    isoLocked = false,
+    currentMolecule = null,
     rendering = false,
     rerun = false,
     cancelling = false,
     activeRenderRpcId = null,
     isoTimer = null,
     busyState = null,
+    lastBusyKind = null,
+    lastBusyQuartile = -1,
+    suppressBusyComplete = false,
     loading = 0,
     studioParked = false,
     lastBatchResults = [];
@@ -66,24 +75,35 @@ function renderBusy() {
         bar = $("busy-progress"),
         cancelBtn = $("cancel-render");
     const hideCancel = () => {
-        if (document.activeElement === cancelBtn) {
-            const fallback = !$("iso")?.hidden ? $("iso") : $("system");
-            fallback?.focus?.();
-        }
-        cancelBtn.hidden = true;
+        hideWithFallback(cancelBtn, true, [$("iso"), $("system")]);
         setBusy(cancelBtn, false);
     };
     if (!busyState) {
-        box.hidden = true;
+        hideWithFallback(box, true, [$("iso"), $("system")]);
         bar.hidden = true;
-        hideCancel();
+        cancelBtn.hidden = true;
+        setBusy(cancelBtn, false);
+        if (lastBusyKind && !suppressBusyComplete) {
+            if (lastBusyKind === "cancelling") announceStatus(t("已取消渲染。", "Render cancelled."));
+            else if (lastBusyKind === "evaluating") announceStatus(t("渲染完成。", "Render complete."));
+            else if (lastBusyKind === "loading") announceStatus(t("载入完成。", "Loading complete."));
+        }
+        lastBusyKind = null;
+        lastBusyQuartile = -1;
+        suppressBusyComplete = false;
         return;
     }
+    suppressBusyComplete = false;
     box.hidden = false;
     if (busyState.kind === "loading") {
         text.textContent = t("正在解析…", "Reading…");
         bar.hidden = true;
         hideCancel();
+        if (lastBusyKind !== "loading") {
+            announceStatus(text.textContent);
+            lastBusyKind = "loading";
+            lastBusyQuartile = -1;
+        }
         return;
     }
     const pct = Math.max(0, Math.min(100, Math.round((busyState.ratio || 0) * 100)));
@@ -93,9 +113,19 @@ function renderBusy() {
     if (busyState.kind === "cancelling") {
         text.textContent = t("正在取消…", "Cancelling…");
         setBusy(cancelBtn, true);
+        if (lastBusyKind !== "cancelling") {
+            announceStatus(text.textContent);
+            lastBusyKind = "cancelling";
+        }
     } else {
         text.textContent = t("计算网格中… ", "Evaluating… ") + pct + "%";
         setBusy(cancelBtn, false);
+        const quartile = Math.floor(pct / 25);
+        if (lastBusyKind !== "evaluating" || quartile > lastBusyQuartile) {
+            announceStatus(text.textContent);
+            lastBusyKind = "evaluating";
+            lastBusyQuartile = quartile;
+        }
     }
 }
 function setStageBusy(state) {
@@ -163,12 +193,15 @@ function singleStudioPayload(m) {
 function syncStudioPlot() {
     const singleBtn = $("plot-single-studio");
     if (singleBtn) {
-        singleBtn.hidden = !(embedded && local && Boolean(singleStudioPayload(active())));
+        hideWithFallback(singleBtn, !(embedded && local && Boolean(singleStudioPayload(active()))), [
+            $("system"),
+            $("open"),
+        ]);
     }
     const batchBtn = $("plot-batch-studio");
     if (batchBtn) {
         const count = lastBatchResults.length;
-        batchBtn.hidden = !(embedded && local && count > 0);
+        hideWithFallback(batchBtn, !(embedded && local && count > 0), [$("system"), $("open")]);
         if (count > 0) {
             batchBtn.textContent = t(`写回批量结果 (${count})`, `Plot batch (${count}) in Studio`);
         }
@@ -188,10 +221,7 @@ function fieldOptions(m) {
     return options;
 }
 function defaultKey(m, idx = 0, spin = "α") {
-    if (!m) return null;
-    if (m.grid) return idx && m.grid.channels.length > 1 ? 1 : 0;
-    const f = frontier(m.mos, spin);
-    return (idx ? f.l || f.h : f.h || f.l)?.index ?? 0;
+    return defaultFieldKey(m, idx, spin);
 }
 function fillFields(reset = false) {
     const m = active();
@@ -210,6 +240,66 @@ function fillFields(reset = false) {
         reset ? defaultKey(other(), other() === m ? 1 : 0) : $("field-b").value,
     );
     if (!available(m)) mode = "single";
+}
+function syncFieldsForSwitch(m, prev, explicitSpin = null) {
+    const options = entries()
+        .filter(available)
+        .map((x) => [x.id, title(x)]);
+    if (!prev) {
+        const b = (m.grid?.channels.length === 1 ? options.find(([id]) => id !== m.id)?.[0] : null) || m.id;
+        choose($("system-b"), options, b);
+        const spin = m.unrestricted ? explicitSpin || "α" : "α";
+        choose($("field-a"), fieldOptions(m), defaultKey(m, 0, spin));
+        choose(
+            $("field-b"),
+            fieldOptions(other()),
+            defaultKey(other(), other() === m ? 1 : 0, other() === m ? spin : "α"),
+        );
+        if (!available(m)) mode = "single";
+        return;
+    }
+    const prevKeyA = $("field-a").value;
+    const prevKeyB = $("field-b").value;
+    const prevBId = $("system-b").value;
+    const roleA = fieldRole(prev, prevKeyA);
+    const wasSelfB = prevBId === prev.id || !prevBId;
+    const prevB = wasSelfB ? prev : items.get(prevBId);
+    const roleB = prevB ? fieldRole(prevB, prevKeyB) : null;
+
+    let nextBId;
+    if (wasSelfB) {
+        nextBId = available(m)
+            ? (m.grid?.channels.length === 1 ? options.find(([id]) => id !== m.id)?.[0] : null) || m.id
+            : options[0]?.[0] || "";
+    } else if (prevB && available(prevB) && items.has(prevB.id)) {
+        nextBId = prevB.id;
+    } else {
+        nextBId = available(m) ? m.id : options[0]?.[0] || "";
+    }
+    choose($("system-b"), options, nextBId);
+
+    const effectiveSpinA = m.unrestricted ? explicitSpin || roleA?.spin || "α" : "α";
+    const nextKeyA = available(m) ? resolveFieldKey(m, roleA, effectiveSpinA, 0) : null;
+    choose($("field-a"), fieldOptions(m), nextKeyA);
+
+    const nextB = other();
+    if (nextB && available(nextB)) {
+        const nextKeyB =
+            nextB.id === m.id
+                ? resolveFieldKey(nextB, roleB, effectiveSpinA, 1)
+                : prevB && nextB.id === prevB.id
+                  ? prevKeyB
+                  : resolveFieldKey(nextB, roleB, null, 0);
+        choose($("field-b"), fieldOptions(nextB), nextKeyB);
+    } else {
+        choose($("field-b"), [], null);
+    }
+
+    if (!available(m)) {
+        mode = "single";
+    } else if (multi() && !(nextB && available(nextB))) {
+        mode = "single";
+    }
 }
 function setControls() {
     const m = active(),
@@ -262,7 +352,47 @@ function selectOrbital(mo, where) {
     schedule(true);
 }
 function refreshLedger(m = active()) {
-    if (m) ledger(entries(), m, activate, removeDataset);
+    if (m) ledger(entries(), m, activate, removeDataset, compareDataset);
+}
+function syncDatasetLists() {
+    const cur = active();
+    if (!cur) return;
+    choose(
+        $("system"),
+        entries().map((x) => [x.id, title(x)]),
+        cur.id,
+    );
+    const availableOpts = entries()
+        .filter(available)
+        .map((x) => [x.id, title(x)]);
+    choose($("system-b"), availableOpts, $("system-b").value || cur.id);
+    const grid = available(cur);
+    const b = other();
+    const hasB = grid && b && available(b);
+    for (const el of all("[data-mode]")) {
+        el.disabled = el.dataset.mode !== "single" && (!grid || (el.dataset.mode !== "slice" && !hasB));
+    }
+    disableWithFallback($("remove"), items.size < 2, $("system"));
+    disableWithFallback($("clear-inactive"), items.size < 2, $("system"));
+    $("clear-inactive").hidden = items.size < 2;
+    refreshLedger(cur);
+}
+function compareDataset(target, spin = "α") {
+    const cur = active();
+    if (!cur || !target || !available(cur) || !available(target)) return;
+    const roleA = fieldRole(cur, $("field-a").value);
+    const effectiveSpin = target.unrestricted ? spin : "α";
+    const bKey = resolveFieldKey(target, roleA, effectiveSpin, target.id === cur.id ? 1 : 0);
+    const availableOpts = entries()
+        .filter(available)
+        .map((x) => [x.id, title(x)]);
+    choose($("system-b"), availableOpts, target.id);
+    choose($("field-b"), fieldOptions(target), bKey);
+    mode = "split";
+    const kindA = fieldKind(cur, $("field-a").value);
+    const kindB = fieldKind(target, $("field-b").value);
+    const keepIso = Boolean(isoLocked && iso != null && kindA != null && kindA === kindB);
+    schedule(!keepIso);
 }
 async function removeDataset(id) {
     if (items.size < 2 || !items.has(id)) return false;
@@ -311,25 +441,27 @@ async function clearInactive() {
     if (wasOtherRemoved && multi()) schedule(true);
     return toRemove.length;
 }
-function activate(m, spin = "α", keepMode = false) {
+function activate(m, spin = null, keepMode = true) {
+    const prev = currentMolecule;
+    const prevKind = prev ? fieldKind(prev, $("field-a").value) : null;
     choose(
         $("system"),
         entries().map((x) => [x.id, title(x)]),
         m.id,
     );
     if (!keepMode) mode = "single";
-    $("align").checked = $("interpolate").checked = false;
-    $("style").value = "ball";
-    $("operation").value = m.grid ? "raw" : "squared";
-    fillFields(true);
+    if (m.grid) $("operation").value = "raw";
+    syncFieldsForSwitch(m, prev, spin);
+    currentMolecule = m;
     inspect(m, selectOrbital, true);
-    if (spin !== "α") {
-        $("spin").value = spin;
-        $("field-a").value = String(defaultKey(m, 0, spin));
-        $("field-b").value = String(defaultKey(m, 1, spin));
+    const effectiveSpin = m.unrestricted ? spin || (m.mos?.[+$("field-a").value]?.spin ?? "α") : "α";
+    if (m.unrestricted && effectiveSpin !== "α") {
+        $("spin").value = effectiveSpin;
     }
     refreshLedger(m);
-    schedule(true);
+    const nextKind = fieldKind(m, $("field-a").value);
+    const keepIso = Boolean(prev && isoLocked && iso != null && prevKind != null && prevKind === nextKind);
+    schedule(!keepIso);
 }
 async function load(blob, name, sample = null, select = true) {
     loading++;
@@ -340,6 +472,7 @@ async function load(blob, name, sample = null, select = true) {
         const m = { ...info, id: key, blob, sample };
         items.set(key, m);
         if (select) activate(m);
+        else if (active()) syncDatasetLists();
         return m;
     } finally {
         if (!--loading && !rendering) setStageBusy(null);
@@ -415,7 +548,7 @@ function examples() {
                 $("dialog").close();
                 try {
                     for (const k of Object.keys(samples)) await sample(k, false);
-                    activate(active() || entries()[0]);
+                    if (!active() && entries().length) activate(entries()[0]);
                 } catch (e) {
                     notice(e.message);
                 }
@@ -590,8 +723,12 @@ function readings() {
                 ),
             );
     }
-    $("analysis-note").hidden = !notes.length;
-    $("analysis-note").textContent = notes.join(" ");
+    const noteEl = $("analysis-note");
+    const noteText = notes.join(" ");
+    const changed = Boolean(noteText) && (noteEl.hidden || noteEl.textContent !== noteText);
+    noteEl.hidden = !notes.length;
+    noteEl.textContent = noteText;
+    if (changed) announceStatus(noteText);
 }
 async function repaint(reset = false) {
     if (!frame || !active()) return;
@@ -607,11 +744,13 @@ async function repaint(reset = false) {
         await display({ items: mode === "split" ? [active(), other()] : [active()], meshes: frame.meshes }, reset);
     } catch (e) {
         clearModels();
-        $("stage-note").hidden = false;
-        $("stage-note").textContent = t(
+        const msg = t(
             "三维预览不可用，请启用 WebGL，或使用切片与数据导出。",
             "3D preview unavailable. Enable WebGL or use slices and data export.",
         );
+        $("stage-note").hidden = false;
+        $("stage-note").textContent = msg;
+        announceAlert(msg);
         console.warn("WaveLens WebGL", e);
     }
 }
@@ -661,9 +800,11 @@ async function render() {
         clearModels();
         $("reads").replaceChildren();
         $("legend").replaceChildren();
+        suppressBusyComplete = true;
         $("analysis-note").hidden = true;
         $("stage-note").hidden = false;
         $("stage-note").textContent = e.message;
+        announceAlert(e.message);
         $("grid-info").textContent = "";
         $("caption-a").replaceChildren();
         $("caption-b").replaceChildren();
@@ -683,7 +824,10 @@ async function render() {
 }
 function schedule(auto = false) {
     cancelIsoDebounce();
-    if (auto) iso = null;
+    if (auto) {
+        iso = null;
+        isoLocked = false;
+    }
     turn++;
     cancelling = false;
     if (rendering) cancelWorkerRender();
@@ -777,7 +921,9 @@ function bind() {
         $("system-b").value = a.id;
         choose($("field-a"), fieldOptions(b), kb);
         choose($("field-b"), fieldOptions(a), ka);
+        currentMolecule = b;
         inspect(b, selectOrbital, true);
+        if (b.unrestricted && b.mos?.[+kb]?.spin) $("spin").value = b.mos[+kb].spin;
         refreshLedger(b);
         schedule(true);
     };
@@ -799,7 +945,7 @@ function bind() {
                         : "squared";
             schedule(["diff", "map"].includes(mode) || ["diff", "map"].includes(was));
         };
-    for (const el of all("[data-panel]")) el.onclick = () => panel(el.dataset.panel);
+    initTablist(document.querySelector(".tabs"), (tab) => panel(tab.dataset.panel));
     for (const id of ["field-a", "field-b", "operation", "interpolate", "align", "resolution"])
         $(id).onchange = () => schedule(id !== "resolution");
     for (const id of ["assign", "sigma"]) $(id).onchange = () => inspect(active(), selectOrbital);
@@ -815,6 +961,7 @@ function bind() {
     $("cancel-render").onclick = cancelRender;
     $("iso").oninput = () => {
         iso = Number((10 ** Number($("iso").value)).toPrecision(3));
+        isoLocked = true;
         $("iso-value").value = iso;
         cancelIsoDebounce();
         isoTimer = setTimeout(() => {
@@ -824,7 +971,12 @@ function bind() {
     };
     $("iso-value").onchange = () => {
         iso = +$("iso-value").value;
-        if (!Number.isFinite(iso) || iso <= 0) iso = null;
+        if (!Number.isFinite(iso) || iso <= 0) {
+            iso = null;
+            isoLocked = false;
+        } else {
+            isoLocked = true;
+        }
         schedule();
     };
     for (const id of ["wire", "style", "map-limit", "opacity"])
@@ -846,6 +998,7 @@ function bind() {
             syncStudioPlot();
         },
         clearInactive,
+        activate,
     });
     $("compute").onclick = () => calc.open();
     if (embedded && local) {
@@ -865,7 +1018,7 @@ function bind() {
             try {
                 if (msg?.kind === "wl-settings") {
                     studioParked = Boolean(msg.studioParked);
-                    $("back-studio").hidden = !studioParked;
+                    hideWithFallback($("back-studio"), !studioParked, [$("system"), $("open")]);
                     syncStudioPlot();
                     if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
                 }

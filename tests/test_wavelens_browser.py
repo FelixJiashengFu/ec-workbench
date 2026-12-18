@@ -318,6 +318,104 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#dialog")).not_to_be_visible()
         self.assertNotEqual(active_info()["tag"], "BODY")
 
+    def test_expanded_stage_inert_containment_sticky_footer_and_dialog_labels(self):
+        p = self.page
+        p.set_viewport_size({"width": 1280, "height": 800})
+        expand = p.locator("#expand")
+        regions = [
+            "header.top",
+            "#notice",
+            "#job",
+            "#batch-status",
+            ".ribbon",
+            ".modes",
+            ".controls",
+            "aside.inspector",
+            ".ledger",
+            "footer",
+        ]
+
+        # 1. Expanded stage sets aria-pressed/label/title, marks all background regions inert, and contains Tab/Shift+Tab.
+        expect(expand).to_have_attribute("aria-pressed", "false")
+        expect(expand).to_have_attribute("aria-label", "Expand view")
+        expect(expand).to_have_attribute("title", "Expand view")
+        expand.click()
+        expect(expand).to_have_attribute("aria-pressed", "true")
+        expect(expand).to_have_attribute("aria-label", "Collapse view")
+        expect(expand).to_have_attribute("title", "Collapse view")
+        inert_on = p.evaluate("(sels) => sels.map((s) => [s, Boolean(document.querySelector(s)?.inert)])", regions)
+        self.assertTrue(all(flag for _, flag in inert_on), inert_on)
+
+        for key in ("Tab",) * 8 + ("Shift+Tab",) * 8:
+            p.keyboard.press(key)
+            inside = p.evaluate("() => Boolean(document.getElementById('stage')?.contains(document.activeElement))")
+            self.assertTrue(inside, f"Focus left #stage on {key}")
+
+        # 2. Escape collapses stage, removes inert, resets aria-pressed/label, and restores focus to #expand.
+        p.keyboard.press("Escape")
+        expect(expand).to_have_attribute("aria-pressed", "false")
+        expect(expand).to_have_attribute("aria-label", "Expand view")
+        expect(expand).to_be_focused()
+        inert_off = p.evaluate("(sels) => sels.map((s) => [s, Boolean(document.querySelector(s)?.inert)])", regions)
+        self.assertTrue(all(not flag for _, flag in inert_off), inert_off)
+
+        # Language switch updates #expand accessible name and title in both collapsed and expanded states.
+        p.locator("#lang").click()
+        expect(expand).to_have_attribute("aria-label", "放大视图")
+        expect(expand).to_have_attribute("title", "放大视图")
+        expand.click()
+        expect(expand).to_have_attribute("aria-label", "退出放大视图")
+        expect(expand).to_have_attribute("title", "退出放大视图")
+        p.keyboard.press("Escape")
+        expect(expand).to_have_attribute("aria-label", "放大视图")
+        p.locator("#lang").click()
+
+        # 3. At 320x568, Calculate dialog has visible associated labels and zero sticky-footer overlap on Tab.
+        p.set_viewport_size({"width": 320, "height": 568})
+        p.locator("#compute").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        body = p.locator("#dialog-body")
+        for label_text in ("Engine", "Name", "XYZ · Å", "Method", "Basis", "Charge", "Multiplicity"):
+            ctrl = body.get_by_label(label_text)
+            expect(ctrl).to_be_visible()
+            self.assertEqual(
+                ctrl.evaluate("(el) => Boolean(el.labels?.length && el.labels[0].getBoundingClientRect().height > 0)"),
+                True,
+                f"Expected visible <label> for {label_text}",
+            )
+
+        p.locator("#dismiss").focus()
+        for _ in range(16):
+            p.keyboard.press("Tab")
+            overlap = p.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    const body = document.getElementById("dialog-body");
+                    const bar = document.querySelector("#dialog-body .actions.end");
+                    if (!el || !body || !body.contains(el) || !bar || bar.contains(el)) return 0;
+                    const r = el.getBoundingClientRect();
+                    const b = bar.getBoundingClientRect();
+                    return Math.max(0, Math.min(r.bottom, b.bottom) - Math.max(r.top, b.top));
+                }"""
+            )
+            self.assertEqual(overlap, 0, "Sticky dialog footer overlapped focused control")
+        p.locator("#dismiss").click()
+
+        # 4. Regression Targets dialog exposes visible associated labels in both English and Chinese modes.
+        p.set_viewport_size({"width": 1280, "height": 800})
+        p.evaluate("() => { document.getElementById('batch-send').hidden = false; document.getElementById('batch-send').click(); }")
+        expect(p.locator("#dialog")).to_be_visible()
+        expect(body.get_by_label("Method", exact=True)).to_be_visible()
+        expect(body.get_by_label("Target", exact=True)).to_be_visible()
+        p.locator("#dismiss").click()
+
+        p.locator("#lang").click()
+        p.evaluate("() => { document.getElementById('batch-send').hidden = false; document.getElementById('batch-send').click(); }")
+        expect(p.locator("#dialog")).to_be_visible()
+        expect(body.get_by_label("计算方法")).to_be_visible()
+        expect(body.get_by_label("目标性质")).to_be_visible()
+        p.locator("#dismiss").click()
+
     def test_progress_cancel_debounce_lru_cache_and_inplace_viewer(self):
         p = self.page
         p.add_init_script(
@@ -663,6 +761,108 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#calc-advisor")).to_contain_text("36")
         p.locator("#dismiss").click()
 
+    def test_live_announcers_progress_names_and_standalone_focus_helpers(self):
+        p = self.page
+        # 1. Permanent .sr-only live regions exist at initial load and never use hidden / display: none.
+        for sel, expected_role, expected_live in (
+            ("#wl-status-announcer", "status", "polite"),
+            ("#wl-alert-announcer", "alert", "assertive"),
+        ):
+            el = p.locator(sel)
+            expect(el).to_have_count(1)
+            expect(el).to_have_attribute("role", expected_role)
+            expect(el).to_have_attribute("aria-live", expected_live)
+            expect(el).to_have_attribute("aria-atomic", "true")
+            info = el.evaluate("e => ({ hidden: e.hidden, display: getComputedStyle(e).display })")
+            self.assertFalse(info["hidden"])
+            self.assertNotEqual(info["display"], "none")
+
+        # 2. Visual containers that toggle hidden or wrap buttons do not carry live roles.
+        for sel in ("#notice", "#job", "#busy", "#stage-note", "#analysis-note", "#batch-status"):
+            role = p.locator(sel).get_attribute("role")
+            self.assertNotIn(role, ("status", "alert"), f"{sel} must not have role={role!r}")
+
+        # 3. Both <progress> bars expose non-empty accessible names in English and Chinese modes.
+        def progress_names():
+            return p.evaluate(
+                """() => {
+                    const nameOf = (el) => {
+                        const labelledBy = el.getAttribute("aria-labelledby");
+                        if (labelledBy) {
+                            return labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.textContent?.trim() || "").join(" ").trim();
+                        }
+                        return (el.getAttribute("aria-label") || "").trim();
+                    };
+                    return {
+                        job: nameOf(document.querySelector("#job progress")),
+                        busy: nameOf(document.getElementById("busy-progress")),
+                    };
+                }"""
+            )
+
+        en_names = progress_names()
+        self.assertTrue(en_names["job"], en_names)
+        self.assertTrue(en_names["busy"], en_names)
+        self.assertIn("Calculation", en_names["job"])
+        p.locator("#lang").click()
+        zh_names = progress_names()
+        self.assertTrue(zh_names["job"], zh_names)
+        self.assertTrue(zh_names["busy"], zh_names)
+        self.assertNotEqual(zh_names["job"], en_names["job"])
+        p.locator("#lang").click()
+
+        # 4. Dismissing #notice announces via #wl-alert-announcer and restores focus (never document.body).
+        p.locator("#open").focus()
+        p.locator("#files").set_input_files({"name": "bad.cube", "mimeType": "text/plain", "buffer": b"truncated"})
+        expect(p.locator("#notice")).to_be_visible()
+        expect(p.locator("#wl-alert-announcer")).to_contain_text("bad.cube")
+        dismiss_btn = p.locator("#notice button")
+        dismiss_btn.focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#notice")).to_be_hidden()
+        active_after_notice = p.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertNotEqual(active_after_notice["tag"], "BODY", active_after_notice)
+        self.assertIn(active_after_notice["id"], ("open", "system"), active_after_notice)
+
+        # 5. Cancelling #cancel-render in slice mode (where #iso-options is hidden) falls back to #system
+        #    and renderBusy() throttles polite status announcements instead of announcing every 1% tick.
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Pyridine").click()
+        expect(p.locator("#system option:checked")).to_have_text("Pyridine")
+        self.ready()
+        self.mode("slice")
+        expect(p.locator("#iso-options")).to_be_hidden()
+
+        p.evaluate(
+            """() => {
+                window.__wlStatusLog = [];
+                const el = document.getElementById("wl-status-announcer");
+                const obs = new MutationObserver(() => {
+                    const txt = el.textContent.trim();
+                    if (txt) window.__wlStatusLog.push(txt);
+                });
+                obs.observe(el, { childList: true, characterData: true, subtree: true });
+                window.__wlStatusObs = obs;
+            }"""
+        )
+        p.locator("#field-a").select_option("rho")
+        self.ready()
+        p.evaluate("() => { window.__wlStatusLog = []; }")
+        p.locator("#resolution").select_option("128")
+        cancel_btn = p.locator("#cancel-render")
+        expect(cancel_btn).to_be_visible(timeout=10000)
+        p.wait_for_function("() => document.getElementById('busy-progress').value > 0", timeout=15000)
+        cancel_btn.focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#busy")).to_be_hidden(timeout=15000)
+        active_after_cancel = p.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertEqual(active_after_cancel["id"], "system", active_after_cancel)
+        expect(p.locator("#wl-status-announcer")).to_contain_text("Render cancelled")
+        log = p.evaluate("() => { window.__wlStatusObs?.disconnect(); return window.__wlStatusLog; }")
+        eval_msgs = [m for m in log if m.startswith("Evaluating")]
+        self.assertLessEqual(len(eval_msgs), 5, f"Expected throttled quartile announcements, got: {log}")
+        self.assertTrue(any("Cancelling" in m or "Render cancelled" in m for m in log), log)
+
     def test_localized_aria_labels_across_language_toggles(self):
         p = self.page
         expected_pairs = {
@@ -678,7 +878,7 @@ class WaveLensBrowserTests(BrowserCase):
             "#rotate": ("旋转", "Spin"),
             "#background": ("切换背景", "Contrast"),
             "#snapshot": ("下载 PNG", "Save PNG"),
-            "#expand": ("放大视图", "Expand"),
+            "#expand": ("放大视图", "Expand view"),
             "#field-a": ("场 A", "Field A"),
             "#swap": ("交换 A 和 B", "Swap"),
             "#system-b": ("体系 B", "System B"),
@@ -688,7 +888,7 @@ class WaveLensBrowserTests(BrowserCase):
             "#map-limit": ("色标", "Scale"),
             "#iso-value": ("等值数值", "Isovalue"),
             "#style": ("结构样式", "Molecular style"),
-            'div.tabs[role="group"]': ("数据", "Inspector"),
+            'div.tabs[role="tablist"]': ("数据", "Inspector"),
             "#spin": ("自旋", "Spin"),
             "#assign": ("赋值", "Assign"),
             "#dismiss": ("关闭", "Close"),
@@ -731,6 +931,340 @@ class WaveLensBrowserTests(BrowserCase):
         assert_language("en")
         p.locator("#lang").click()
         assert_language("zh-CN")
+
+    def test_aria_semantics_tables_tabs_scroll_and_canvases(self):
+        p = self.page
+
+        # 1. WAI-ARIA Tabs semantics and keyboard navigation (ArrowRight, ArrowLeft, Home, End)
+        tablist = p.locator(".tabs")
+        expect(tablist).to_have_attribute("role", "tablist")
+        tab_levels = p.locator("#tab-levels")
+        tab_charges = p.locator("#tab-charges")
+        tab_summary = p.locator("#tab-summary")
+        for tab, panel_id, selected, tabindex in [
+            (tab_levels, "levels", "true", "0"),
+            (tab_charges, "charges", "false", "-1"),
+            (tab_summary, "summary", "false", "-1"),
+        ]:
+            expect(tab).to_have_attribute("role", "tab")
+            expect(tab).to_have_attribute("aria-controls", panel_id)
+            expect(tab).to_have_attribute("aria-selected", selected)
+            expect(tab).to_have_attribute("tabindex", tabindex)
+            panel_el = p.locator(f"#{panel_id}")
+            expect(panel_el).to_have_attribute("role", "tabpanel")
+            expect(panel_el).to_have_attribute("aria-labelledby", f"tab-{panel_id}")
+
+        tab_levels.focus()
+        p.keyboard.press("ArrowRight")
+        expect(tab_charges).to_be_focused()
+        expect(tab_charges).to_have_attribute("aria-selected", "true")
+        expect(tab_charges).to_have_attribute("tabindex", "0")
+        expect(tab_levels).to_have_attribute("aria-selected", "false")
+        expect(tab_levels).to_have_attribute("tabindex", "-1")
+        expect(p.locator("#charges")).to_be_visible()
+        expect(p.locator("#levels")).to_be_hidden()
+
+        # 2. #charges heading hierarchy (h1 -> h2 -> h3, no skipped levels), tables, and .scroll regions
+        headings = p.evaluate(
+            """() => {
+                const h1 = document.querySelector("h1");
+                const charges = [...document.querySelectorAll("#charges h2, #charges h3")];
+                return [h1?.tagName, ...charges.map((el) => el.tagName)];
+            }"""
+        )
+        self.assertEqual(headings, ["H1", "H2", "H3"])
+        expect(p.locator("#charges h2")).to_have_text("Population charges")
+
+        for panel_id, expected_tables in [("charges", 2), ("summary", 1)]:
+            if panel_id == "summary":
+                p.keyboard.press("End")
+                expect(tab_summary).to_be_focused()
+                expect(tab_summary).to_have_attribute("aria-selected", "true")
+                expect(p.locator("#summary")).to_be_visible()
+            audit = p.evaluate(
+                """(id) => {
+                    const root = document.getElementById(id);
+                    const tables = [...root.querySelectorAll("table")].map((tbl) => ({
+                        caption: tbl.querySelector("caption")?.textContent?.trim() || "",
+                        captionSrOnly: Boolean(tbl.querySelector("caption")?.classList.contains("sr-only")),
+                        ths: [...tbl.querySelectorAll("th")].map((th) => th.getAttribute("scope")),
+                    }));
+                    const scrolls = [...root.querySelectorAll(".scroll")].map((el) => ({
+                        tabindex: el.getAttribute("tabindex"),
+                        role: el.getAttribute("role"),
+                        ariaLabel: el.getAttribute("aria-label") || "",
+                    }));
+                    return { tables, scrolls };
+                }""",
+                panel_id,
+            )
+            self.assertEqual(len(audit["tables"]), expected_tables, audit)
+            for tbl in audit["tables"]:
+                self.assertTrue(tbl["caption"], tbl)
+                self.assertTrue(tbl["captionSrOnly"], tbl)
+                self.assertTrue(tbl["ths"] and all(s == "col" for s in tbl["ths"]), tbl)
+            self.assertEqual(len(audit["scrolls"]), expected_tables, audit)
+            for box in audit["scrolls"]:
+                self.assertEqual(box["tabindex"], "0")
+                self.assertEqual(box["role"], "region")
+                self.assertTrue(box["ariaLabel"], box)
+
+        # Wrap around with ArrowRight -> tab-levels, ArrowLeft -> tab-summary, Home -> tab-levels
+        p.keyboard.press("ArrowRight")
+        expect(tab_levels).to_be_focused()
+        expect(tab_levels).to_have_attribute("aria-selected", "true")
+        p.keyboard.press("ArrowLeft")
+        expect(tab_summary).to_be_focused()
+        p.keyboard.press("Home")
+        expect(tab_levels).to_be_focused()
+
+        # Verify keyboard focus on a .scroll container produces a visible outline
+        p.locator("#summary").evaluate("el => el")
+        ledger_scroll = p.locator(".ledger .scroll")
+        expect(ledger_scroll).to_have_attribute("tabindex", "0")
+        expect(ledger_scroll).to_have_attribute("role", "region")
+        expect(ledger_scroll).to_have_attribute("aria-label", "Comparison table")
+        ledger_scroll.focus()
+        outline_style = ledger_scroll.evaluate("el => getComputedStyle(el).outlineStyle")
+        self.assertNotEqual(outline_style, "none")
+
+        # 3. #ledger table caption, scope="col", and aria-current="true" on active row only
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Water").click()
+        self.ready()
+        expect(p.locator("#ledger caption.sr-only")).to_have_text("System comparison table")
+        ledger_ths = p.evaluate('() => [...document.querySelectorAll("#ledger th")].map((th) => th.getAttribute("scope"))')
+        self.assertTrue(ledger_ths and all(s == "col" for s in ledger_ths), ledger_ths)
+        active_btns = p.locator('#ledger tbody tr.active td:first-child button')
+        inactive_btns = p.locator('#ledger tbody tr:not(.active) td:first-child button')
+        expect(active_btns).to_have_count(1)
+        expect(active_btns).to_have_attribute("aria-current", "true")
+        expect(inactive_btns).to_have_count(1)
+        self.assertIsNone(inactive_btns.first.get_attribute("aria-current"))
+        inactive_btns.first.click()
+        self.ready()
+        expect(p.locator('#ledger tbody button[aria-current="true"]')).to_have_count(1)
+        expect(p.locator('#ledger tbody tr.active td:first-child button')).to_have_attribute("aria-current", "true")
+
+        # 4. #b-ref is a div[role="group"] (not a <label>) and #canvas-a/#canvas-b have role="application"
+        self.mode("split")
+        b_ref_info = p.evaluate(
+            """() => {
+                const el = document.getElementById("b-ref");
+                return {
+                    tag: el.tagName,
+                    role: el.getAttribute("role"),
+                    ariaLabel: el.getAttribute("aria-label"),
+                    systemBLabel: document.getElementById("system-b").getAttribute("aria-label"),
+                    fieldBLabel: document.getElementById("field-b").getAttribute("aria-label"),
+                };
+            }"""
+        )
+        self.assertEqual(b_ref_info["tag"], "DIV")
+        self.assertEqual(b_ref_info["role"], "group")
+        self.assertTrue(b_ref_info["ariaLabel"])
+        self.assertTrue(b_ref_info["systemBLabel"])
+        self.assertTrue(b_ref_info["fieldBLabel"])
+
+        for cid in ("canvas-a", "canvas-b"):
+            canvas = p.locator(f"#{cid}")
+            expect(canvas).to_have_attribute("role", "application")
+            expect(canvas).to_have_attribute("aria-roledescription", "3D molecular viewer")
+            expect(canvas).to_have_attribute("aria-describedby", "viewer-keys")
+        expect(p.locator("#viewer-keys")).to_contain_text("arrow keys")
+        p.locator("#canvas-a").focus()
+        p.keyboard.press("ArrowRight")
+        p.keyboard.press("+")
+        p.keyboard.press("Home")
+
+        # 5. #slice has role="application", localized aria-roledescription, aria-describedby, and live #probe
+        self.mode("slice")
+        slice_el = p.locator("#slice")
+        expect(slice_el).to_have_attribute("role", "application")
+        expect(slice_el).to_have_attribute("aria-roledescription", "2D field slice probe")
+        expect(slice_el).to_have_attribute("aria-describedby", "slice-keys")
+        expect(p.locator("#slice-keys")).to_contain_text("arrow keys")
+        before_probe = p.locator("#probe").text_content()
+        slice_el.focus()
+        p.keyboard.press("ArrowRight")
+        self.assertNotEqual(before_probe, p.locator("#probe").text_content())
+
+        # 6. Bilingual switch updates localized ARIA attributes, captions, scroll labels, and hints
+        p.locator("#lang").click()
+        expect(p.locator("#canvas-a")).to_have_attribute("aria-roledescription", "三维分子模型查看器")
+        expect(p.locator("#canvas-b")).to_have_attribute("aria-roledescription", "三维分子模型查看器")
+        expect(p.locator("#slice")).to_have_attribute("aria-roledescription", "二维场切片探针")
+        expect(p.locator("#viewer-keys")).to_contain_text("方向键")
+        expect(p.locator("#slice-keys")).to_contain_text("方向键")
+        expect(ledger_scroll).to_have_attribute("aria-label", "体系对照表")
+        expect(p.locator("#ledger caption.sr-only")).to_have_text("体系对照表")
+        tab_charges.click()
+        expect(p.locator("#charges h2")).to_have_text("布居电荷")
+        expect(p.locator("#charges .scroll").first).to_have_attribute("aria-label", "原子电荷表")
+        expect(p.locator("#charges table caption.sr-only").first).to_have_text("Mulliken 与 Löwdin 原子电荷")
+
+    def test_sticky_view_preferences_semantic_fields_and_swap(self):
+        p = self.page
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(p.locator("#total")).to_have_text("· 5", timeout=30000)
+
+        # Configure sticky preferences on 1,3-Butadiene: Sticks, Wireframe, Quick 40, Opacity 55, LUMO, locked iso, Population tab
+        p.locator("#resolution").select_option("40")
+        self.ready()
+        p.locator("#style").select_option("stick")
+        p.locator("#wire").check()
+        p.locator("#opacity").evaluate("el => { el.value = '55'; el.dispatchEvent(new Event('input', { bubbles: true })); }")
+        lumo_val = p.evaluate(
+            """() => [...document.getElementById("field-a").options].find(o => o.textContent.startsWith("LUMO"))?.value"""
+        )
+        self.assertIsNotNone(lumo_val)
+        p.locator("#field-a").select_option(lumo_val)
+        self.ready()
+        p.locator("#iso-value").fill("0.03")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        p.locator('[data-panel="charges"]').click()
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
+
+        # Switch molecule via #system dropdown to Pyridine
+        pyridine_id = p.evaluate(
+            """() => [...document.getElementById("system").options].find(o => o.textContent === "Pyridine")?.value"""
+        )
+        self.assertIsNotNone(pyridine_id)
+        p.locator("#system").select_option(pyridine_id)
+        self.ready()
+        expect(p.locator("#system option:checked")).to_have_text("Pyridine")
+        expect(p.locator("#style")).to_have_value("stick")
+        expect(p.locator("#wire")).to_be_checked()
+        expect(p.locator("#resolution")).to_have_value("40")
+        expect(p.locator("#opacity")).to_have_value("55")
+        expect(p.locator("#iso-value")).to_have_value("0.03")
+        expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
+
+        # Switch molecule via #ledger row button to Water
+        p.locator("#ledger tbody button").filter(has_text="Water").first.click()
+        self.ready()
+        expect(p.locator("#system option:checked")).to_have_text("Water")
+        expect(p.locator("#style")).to_have_value("stick")
+        expect(p.locator("#wire")).to_be_checked()
+        expect(p.locator("#resolution")).to_have_value("40")
+        expect(p.locator("#iso-value")).to_have_value("0.03")
+        expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
+
+        # Enter split mode and click #swap: active inspector tab (Population) stays active
+        self.mode("split")
+        p.locator("#swap").click()
+        self.ready()
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
+
+        # Switch to Orbitals tab and load an orbital-less XYZ -> falls back to Details (summary) and single mode
+        p.locator('[data-panel="levels"]').click()
+        expect(p.locator('[data-panel="levels"]')).to_have_attribute("aria-selected", "true")
+        p.locator("#files").set_input_files(
+            {
+                "name": "bare.xyz",
+                "mimeType": "text/plain",
+                "buffer": b"2\nH2\nH 0 0 0\nH 0 0 0.74\n",
+            }
+        )
+        self.ready()
+        expect(p.locator("#system option:checked")).to_have_text("bare.xyz")
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator('[data-panel="summary"]')).to_have_attribute("aria-selected", "true")
+
+    def test_ledger_sorting_and_direct_row_compare(self):
+        p = self.page
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(p.locator("#total")).to_have_text("· 5", timeout=30000)
+
+        # Also add an orbital-less XYZ (null HOMO/LUMO/gap) and return to 1,3-Butadiene
+        p.locator("#files").set_input_files(
+            {
+                "name": "bare.xyz",
+                "mimeType": "text/plain",
+                "buffer": b"2\nH2\nH 0 0 0\nH 0 0 0.74\n",
+            }
+        )
+        self.ready()
+        p.locator("#ledger tbody button").filter(has_text="1,3-Butadiene").first.click()
+        self.ready()
+        expect(p.locator("#total")).to_have_text("· 6")
+
+        # Capture default row order before sorting
+        default_names = p.evaluate(
+            """() => [...document.querySelectorAll("#ledger tbody tr td:first-child button")].map(b => b.textContent)"""
+        )
+
+        # Click Δε / eV header -> ascending, null row last, focus preserved
+        gap_btn = p.locator('#ledger thead button[data-sort-key="gap"]')
+        gap_btn.focus()
+        p.keyboard.press("Enter")
+        expect(p.locator('#ledger thead th[aria-sort="ascending"]')).to_have_count(1)
+        self.assertEqual(p.evaluate("() => document.activeElement?.dataset?.focusKey"), "sort:gap")
+        asc_rows = p.evaluate(
+            """() => [...document.querySelectorAll("#ledger tbody tr")].map(tr => ({
+                name: tr.children[0].textContent.trim(),
+                gap: tr.children[5].textContent.trim(),
+            }))"""
+        )
+        self.assertEqual(asc_rows[-1]["name"], "bare.xyz")
+        self.assertEqual(asc_rows[-1]["gap"], "—")
+        numeric_asc = [float(r["gap"]) for r in asc_rows[:-1]]
+        self.assertEqual(numeric_asc, sorted(numeric_asc))
+
+        # Click Δε / eV header again -> descending, null row STILL last
+        p.keyboard.press("Enter")
+        expect(p.locator('#ledger thead th[aria-sort="descending"]')).to_have_count(1)
+        self.assertEqual(p.evaluate("() => document.activeElement?.dataset?.focusKey"), "sort:gap")
+        desc_rows = p.evaluate(
+            """() => [...document.querySelectorAll("#ledger tbody tr")].map(tr => ({
+                name: tr.children[0].textContent.trim(),
+                gap: tr.children[5].textContent.trim(),
+            }))"""
+        )
+        self.assertEqual(desc_rows[-1]["name"], "bare.xyz")
+        numeric_desc = [float(r["gap"]) for r in desc_rows[:-1]]
+        self.assertEqual(numeric_desc, sorted(numeric_desc, reverse=True))
+
+        # Third click resets to default insertion order
+        p.keyboard.press("Enter")
+        expect(p.locator('#ledger thead th[aria-sort="ascending"]')).to_have_count(0)
+        expect(p.locator('#ledger thead th[aria-sort="descending"]')).to_have_count(0)
+        reset_names = p.evaluate(
+            """() => [...document.querySelectorAll("#ledger tbody tr td:first-child button")].map(b => b.textContent)"""
+        )
+        self.assertEqual(reset_names, default_names)
+
+        # Active row Compare button is disabled; orbital-less bare.xyz Compare button is disabled
+        expect(p.locator("#ledger tbody tr.active .row-compare")).to_be_disabled()
+        bare_row = p.locator("#ledger tbody tr").filter(has_text="bare.xyz")
+        expect(bare_row.locator(".row-compare")).to_be_disabled()
+
+        # Set sticky style + Population tab + LUMO on A, then click Compare on Pyridine row
+        p.locator("#resolution").select_option("40")
+        self.ready()
+        p.locator("#style").select_option("stick")
+        lumo_val = p.evaluate(
+            """() => [...document.getElementById("field-a").options].find(o => o.textContent.startsWith("LUMO"))?.value"""
+        )
+        p.locator("#field-a").select_option(lumo_val)
+        self.ready()
+        p.locator('[data-panel="charges"]').click()
+
+        pyridine_row = p.locator("#ledger tbody tr").filter(has_text="Pyridine")
+        expect(pyridine_row.locator(".row-compare")).to_be_enabled()
+        pyridine_row.locator(".row-compare").click()
+        self.ready()
+        expect(p.locator('[data-mode="split"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator("#system option:checked")).to_have_text("1,3-Butadiene")
+        expect(p.locator("#system-b option:checked")).to_have_text("Pyridine")
+        expect(p.locator("#field-b option:checked")).to_contain_text("LUMO")
+        expect(p.locator("#style")).to_have_value("stick")
+        expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
 
 
 class WaveLensStudioTests(BrowserCase):
@@ -1115,6 +1649,8 @@ class WaveLensStudioTests(BrowserCase):
         st.get_by_role("button", name="Use this conformer in WaveLens").click()
         run = wl.get_by_role("button", name="Run PySCF")
         expect(run).to_be_enabled(timeout=60000)
+        for label_text in ("Engine", "Name", "SMILES", "Conformer", "XYZ · Å", "Method", "Basis", "Charge", "Multiplicity"):
+            expect(wl.locator("#dialog-body").get_by_label(label_text)).to_be_visible()
         self.assertEqual(self.status_calls, 1)
         # Re-opening single-point dialog reuses cached quantum/status without extra request or unavailable flash
         wl.locator("#dismiss").click()
@@ -1148,9 +1684,18 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#dialog-body")).to_contain_text("Ready")
         expect(wl.locator("#dialog-body")).to_contain_text("Skip")
         expect(wl.locator("#dialog-body")).to_contain_text("Unspecified stereochemistry")
+        expect(wl.locator("#dialog-body .scroll")).to_have_attribute("tabindex", "0")
+        expect(wl.locator("#dialog-body .scroll")).to_have_attribute("role", "region")
+        expect(wl.locator("#dialog-body table caption.sr-only")).to_have_text("Batch preflight status")
+        expect(wl.locator('#dialog-body table th[scope="col"]')).to_have_count(3)
         # Launch runs only the 1 eligible row
         wl.locator("#start-batch").click()
-        wl.locator("#plot-in-studio").click(timeout=60000)
+        wl.locator("#plot-in-studio").wait_for(state="visible", timeout=60000)
+        expect(wl.locator("#batch-status .scroll")).to_have_attribute("tabindex", "0")
+        expect(wl.locator("#batch-status .scroll")).to_have_attribute("role", "region")
+        expect(wl.locator("#batch-status table caption.sr-only")).to_have_text("Batch calculation row results")
+        expect(wl.locator('#batch-status table th[scope="col"]')).to_have_count(4)
+        wl.locator("#plot-in-studio").click()
         self.assertEqual(len(self.submitted), 1)
         self.assertEqual(self.submitted[0]["smiles"], "O")
 
@@ -1177,6 +1722,148 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#start-batch")).to_be_enabled()
         expect(wl.locator("#total")).to_have_text("· 1")
         wl.locator("#dismiss").click()
+
+    def test_advisor_batch_inplace_and_embedded_focus_helpers(self):
+        p, st, wl = self.page, self.studio, self.lens
+        frame = None
+
+        # 1. Open single-point dialog and verify #calc-advisor has no role="status" and action buttons restore focus.
+        st.locator("#view").click()
+        st.get_by_role("button", name="Use this conformer in WaveLens").click()
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        frame = self.page.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+        self.assertNotIn(wl.locator("#calc-advisor").get_attribute("role"), ("status", "alert"))
+
+        # Switch to Browser RHF on an 8-carbon chain (40 STO-3G AOs > 36) -> "Switch to Desktop PySCF" button appears.
+        engine_sel = wl.locator('#dialog select[aria-label="Engine"]')
+        basis_sel = wl.locator('#dialog select[aria-label="Basis"]')
+        engine_sel.select_option("browser")
+        c8_xyz = "\n".join(["8", "C8"] + [f"C {i * 1.5:.2f} 0 0" for i in range(8)]) + "\n"
+        wl.locator("#dialog textarea").fill(c8_xyz)
+        switch_btn = wl.locator("#calc-advisor button").filter(has_text="Switch to Desktop PySCF")
+        expect(switch_btn).to_be_visible()
+        expect(wl.locator("#wl-status-announcer")).to_contain_text("Desktop PySCF")
+        switch_btn.focus()
+        p.keyboard.press("Enter")
+        expect(engine_sel).to_have_value("local")
+        active_engine = frame.evaluate("() => ({ tag: document.activeElement?.tagName, label: document.activeElement?.getAttribute('aria-label') })")
+        self.assertEqual(active_engine["tag"], "SELECT", active_engine)
+        self.assertEqual(active_engine["label"], "Engine", active_engine)
+
+        # 30 boron atoms (150 e <= 160) at 6-31g* exceeds 400 AOs (420 > 400) -> "Use sto-3g" button appears.
+        b30_xyz = "\n".join(["30", "B30"] + [f"B {i * 1.5:.2f} 0 0" for i in range(30)]) + "\n"
+        wl.locator("#dialog textarea").fill(b30_xyz)
+        use_sto_btn = wl.locator("#calc-advisor button").filter(has_text="Use sto-3g")
+        expect(use_sto_btn).to_be_visible()
+        use_sto_btn.focus()
+        p.keyboard.press("Enter")
+        expect(basis_sel).to_have_value("sto-3g")
+        active_basis = frame.evaluate("() => ({ tag: document.activeElement?.tagName, label: document.activeElement?.getAttribute('aria-label') })")
+        self.assertEqual(active_basis["tag"], "SELECT", active_basis)
+        self.assertEqual(active_basis["label"], "Basis", active_basis)
+        wl.locator("#dismiss").click()
+
+        # 2. Batch preflight: #batch-hint has no role="status", and #clear-inactive-batch restores focus to #start-batch.
+        wl.locator("#examples").click()
+        wl.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(wl.locator("#total")).to_have_text("· 5", timeout=30000)
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#sv-conformers").press("Escape")
+        expect(st.locator("#sv-conformers")).to_have_count(0)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-encode").click()
+        twelve = "\n".join(f"M{i},{'C' * (i + 1)}" for i in range(12))
+        self.draft.fill(twelve)
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(12)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        clear_btn = wl.locator("#clear-inactive-batch")
+        expect(clear_btn).to_be_visible(timeout=60000)
+        self.assertNotIn(wl.locator("#batch-hint").get_attribute("role"), ("status", "alert"))
+        clear_btn.focus()
+        p.keyboard.press("Enter")
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        active_after_clear = frame.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertEqual(active_after_clear["id"], "start-batch", active_after_clear)
+        wl.locator("#dismiss").click()
+
+        # 3. Batch run updates #batch-status in place without collapsing <details> or dropping focus,
+        #    and wl-settings removing #plot-in-studio + Dismiss button both restore focus cleanly.
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("Water,O\nMethane,C")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        # Gate the second job poll so we can open <details> and focus <summary> mid-batch.
+        frame.evaluate(
+            """() => {
+                const orig = window.fetch.bind(window);
+                let jobPolls = 0;
+                let releaseSecond;
+                window.__batchSecondPoll = new Promise((r) => { releaseSecond = r; });
+                window.__releaseBatchSecond = () => releaseSecond();
+                window.fetch = async (url, opts) => {
+                    const s = String(url);
+                    if (s.includes("/api/jobs/")) {
+                        jobPolls++;
+                        if (jobPolls === 2) await window.__batchSecondPoll;
+                    }
+                    return orig(url, opts);
+                };
+            }"""
+        )
+        wl.locator("#start-batch").click()
+        summary_el = wl.locator("#batch-status details summary")
+        expect(summary_el).to_be_visible(timeout=15000)
+        summary_el.click()
+        summary_el.focus()
+        self.assertTrue(frame.evaluate("() => document.querySelector('#batch-status details').open"))
+        self.assertEqual(frame.evaluate("() => document.activeElement?.tagName"), "SUMMARY")
+
+        # Release the second row; batch completes and updates #batch-status in place.
+        frame.evaluate("() => window.__releaseBatchSecond()")
+        plot_btn = wl.locator("#plot-in-studio")
+        expect(plot_btn).to_be_visible(timeout=60000)
+        expect(wl.locator("#wl-status-announcer")).to_contain_text("Batch complete")
+        self.assertTrue(frame.evaluate("() => document.querySelector('#batch-status details').open"))
+        self.assertEqual(frame.evaluate("() => document.activeElement?.tagName"), "SUMMARY")
+
+        # Focusing #back-studio and receiving wl-settings { studioParked: false } hides it without dropping to BODY.
+        back_btn = wl.locator("#back-studio")
+        back_btn.focus()
+        self.assertEqual(frame.evaluate("() => document.activeElement?.id"), "back-studio")
+        p.evaluate(
+            """() => {
+                const f = document.getElementById("wavelens-frame");
+                f.contentWindow.postMessage({ kind: "wl-settings", studioParked: false }, location.origin);
+            }"""
+        )
+        expect(back_btn).to_be_hidden()
+        expect(plot_btn).to_be_visible()
+        active_after_hide = frame.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertNotEqual(active_after_hide["tag"], "BODY", active_after_hide)
+        self.assertEqual(active_after_hide["id"], "system", active_after_hide)
+
+        # Pressing Enter on #batch-status Dismiss hides #batch-status and restores focus (never BODY).
+        dismiss_batch = wl.locator("#batch-status button").filter(has_text="Dismiss")
+        dismiss_batch.focus()
+        p.keyboard.press("Enter")
+        expect(wl.locator("#batch-status")).to_be_hidden()
+        active_after_dismiss = frame.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertNotEqual(active_after_dismiss["tag"], "BODY", active_after_dismiss)
+        self.assertEqual(active_after_dismiss["id"], "system", active_after_dismiss)
 
     def test_localized_iframe_title_and_modal_select_labels(self):
         p, st, wl = self.page, self.studio, self.lens
@@ -1215,7 +1902,7 @@ class WaveLensStudioTests(BrowserCase):
 
         # Open regression targets dialog in Chinese mode: selects expose localized aria-labels.
         wl.locator("#batch-send").click()
-        expect(wl.locator('#dialog select[aria-label="回归目标"]')).to_be_visible()
+        expect(wl.locator('#dialog select[aria-label="目标性质"]')).to_be_visible()
         expect(wl.locator('#dialog select[aria-label="计算方法"]')).to_be_visible()
         wl.locator("#dismiss").click()
 
@@ -1231,3 +1918,53 @@ class WaveLensStudioTests(BrowserCase):
         self.assertIsNone(zh_method.get_attribute("aria-label"))
         self.assertIsNone(zh_basis.get_attribute("aria-label"))
         wl.locator("#dismiss").click()
+
+    def test_silent_batch_ingestion_and_inspect_action(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Open WaveLens first and wait for initial 1,3-Butadiene render to complete
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#system option:checked")).to_have_text("1,3-Butadiene")
+
+        # Instrument WaveLens worker posts to count renders triggered during batch ingestion
+        frame = p.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+        frame.evaluate(
+            """() => {
+                window.__batchRenderCount = 0;
+                const origPost = Worker.prototype.postMessage;
+                Worker.prototype.postMessage = function(msg, ...rest) {
+                    if (msg && msg.op === "render") window.__batchRenderCount++;
+                    return origPost.call(this, msg, ...rest);
+                };
+            }"""
+        )
+
+        # Send a 2-molecule batch from Studio to WaveLens
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("WaterA,O\nWaterB,CO")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        frame.evaluate("() => { window.__batchRenderCount = 0; }")
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=60000)
+
+        # Active molecule stayed on 1,3-Butadiene with zero intermediate 3D grid renders
+        expect(wl.locator("#system option:checked")).to_have_text("1,3-Butadiene")
+        self.assertEqual(frame.evaluate("() => window.__batchRenderCount"), 0)
+        # Comparison table and system selector gained both batch molecules immediately
+        expect(wl.locator("#total")).to_have_text("· 3")
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(2)
+
+        # Clicking Inspect in #batch-status jumps to the finished batch molecule on demand
+        wl.locator("#batch-status .batch-inspect").first.click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#system option:checked")).to_have_text("Water")
+        self.assertGreaterEqual(frame.evaluate("() => window.__batchRenderCount"), 1)

@@ -151,6 +151,7 @@ def describe_library(npy_path: Path) -> dict[str, Any]:
         "n_molecules": None,
         "dim": None,
         "usable": False,
+        "health": "unpaired_npy" if csv_path is None else "invalid",
         "reason": "缺少同名 .csv 或 _index.csv 索引（名称与 SMILES），无法回溯分子",
     }
     if csv_path is None:
@@ -202,7 +203,7 @@ def describe_library(npy_path: Path) -> dict[str, Any]:
     elif shape and shape[0] != rows:
         info["reason"] = f".npy 有 {shape[0]} 行，索引有 {rows} 行，两者不匹配"
     else:
-        info.update({"usable": True, "reason": "可用"})
+        info.update({"usable": True, "health": "healthy", "reason": "可用"})
     with _DESCRIBE_CACHE_LOCK:
         if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
             _DESCRIBE_CACHE.clear()
@@ -210,8 +211,110 @@ def describe_library(npy_path: Path) -> dict[str, Any]:
     return info
 
 
-def discover_libraries(outputs_dir: Path, limit: int = 60) -> list[dict[str, Any]]:
-    """All usable-looking embedding libraries in ``outputs/``, newest first."""
+def describe_orphaned_library_csv(csv_path: Path) -> dict[str, Any] | None:
+    """Return metadata if ``csv_path`` looks like a library index CSV whose ``.npy`` is missing."""
+    name = csv_path.name
+    if name.startswith("._") or not name.endswith(".csv"):
+        return None
+    if name.endswith("_index.csv"):
+        stem = name[: -len("_index.csv")]
+        layout = "index_csv"
+    else:
+        stem = csv_path.stem
+        layout = "embedding_csv"
+    if not stem:
+        return None
+
+    try:
+        stat = csv_path.stat()
+    except OSError:
+        return None
+
+    cache_key = csv_path.resolve()
+    cache_sig = ("orphan_csv", layout, stat.st_mtime_ns, stat.st_size)
+    with _DESCRIBE_CACHE_LOCK:
+        cached = _DESCRIBE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == cache_sig:
+            return dict(cached[1]) if cached[1] else None
+
+    try:
+        header = read_library_header(csv_path)
+    except (OSError, UnicodeDecodeError, csv.Error):
+        header = []
+
+    is_lib_csv = False
+    dim: int | None = None
+    if layout == "index_csv":
+        is_lib_csv = "name" in header and "smiles" in header
+    else:
+        d = header_dim(header)
+        if len(header) >= 2 and header[0] == "name" and header[1] == "smiles" and d > 0:
+            is_lib_csv = True
+            dim = d
+
+    if not is_lib_csv:
+        with _DESCRIBE_CACHE_LOCK:
+            if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
+                _DESCRIBE_CACHE.clear()
+            _DESCRIBE_CACHE[cache_key] = (cache_sig, {})
+        return None
+
+    try:
+        rows = _count_csv_rows(csv_path)
+    except OSError:
+        rows = None
+
+    info: dict[str, Any] = {
+        "stem": stem,
+        "npy_name": None,
+        "csv_name": name,
+        "layout": layout,
+        "size_kb": round(stat.st_size / 1024, 1),
+        "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
+        "mtime_epoch": stat.st_mtime,
+        "n_molecules": rows,
+        "dim": dim,
+        "usable": False,
+        "health": "orphaned_csv",
+        "reason": f"缺少配套的 {stem}.npy 向量文件（孤立索引 CSV）",
+    }
+    with _DESCRIBE_CACHE_LOCK:
+        if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
+            _DESCRIBE_CACHE.clear()
+        _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+    return info
+
+
+def discover_orphaned_library_csvs(outputs_dir: Path) -> list[dict[str, Any]]:
+    """Detect library ``.csv`` / ``_index.csv`` files in ``outputs/`` without a matching ``.npy``."""
+    if not outputs_dir.is_dir():
+        return []
+    npy_stems = {
+        p.stem
+        for p in outputs_dir.glob("*.npy")
+        if not p.name.startswith("._") and p.is_file()
+    }
+    orphans: list[dict[str, Any]] = []
+    for p in outputs_dir.glob("*.csv"):
+        if p.name.startswith("._") or not p.is_file():
+            continue
+        stem = p.name[: -len("_index.csv")] if p.name.endswith("_index.csv") else p.stem
+        if stem in npy_stems:
+            continue
+        desc = describe_orphaned_library_csv(p)
+        if desc:
+            orphans.append(desc)
+    orphans.sort(key=lambda item: item.get("mtime_epoch", 0), reverse=True)
+    return orphans
+
+
+def discover_libraries(
+    outputs_dir: Path,
+    limit: int = 60,
+    *,
+    include_orphans: bool = True,
+) -> list[dict[str, Any]]:
+    """All embedding libraries (and optional orphaned library CSVs) in ``outputs/``, newest first."""
     if not outputs_dir.is_dir():
         return []
     pairs = sorted(
@@ -219,7 +322,14 @@ def discover_libraries(outputs_dir: Path, limit: int = 60) -> list[dict[str, Any
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    return [describe_library(p) for p in pairs[:limit]]
+    items = [describe_library(p) for p in pairs[:limit]]
+    if include_orphans:
+        orphans = discover_orphaned_library_csvs(outputs_dir)
+        if orphans:
+            items.extend(orphans)
+            items.sort(key=lambda item: item.get("mtime_epoch", 0), reverse=True)
+            items = items[:limit]
+    return items
 
 
 def resolve_library(outputs_dir: Path, stem: str) -> tuple[Path, Path]:
@@ -328,12 +438,11 @@ def finite_row_mask(mat):
     return valid_row_mask(mat)
 
 
-def match_library_smiles(
+def build_library_smiles_lookup(
     lib_smiles: list[str],
     valid_mask: Any,
-    query_smiles: list[str],
-) -> dict[str, Any]:
-    """Match ``query_smiles`` against a library's index and validity mask without loading vectors."""
+) -> tuple[dict[str, int], set[str]]:
+    """Build ``(valid_lookup, all_seen)`` for repeated SMILES matching against a library."""
     valid_lookup: dict[str, int] = {}
     all_seen: set[str] = set()
     for idx, raw_smi in enumerate(lib_smiles):
@@ -343,6 +452,21 @@ def match_library_smiles(
         all_seen.add(smi)
         if bool(valid_mask[idx]) and smi not in valid_lookup:
             valid_lookup[smi] = idx
+    return valid_lookup, all_seen
+
+
+def match_library_smiles(
+    lib_smiles: list[str],
+    valid_mask: Any,
+    query_smiles: list[str],
+    *,
+    lookup: tuple[dict[str, int], set[str]] | None = None,
+) -> dict[str, Any]:
+    """Match ``query_smiles`` against a library's index and validity mask without loading vectors."""
+    if lookup is None:
+        valid_lookup, all_seen = build_library_smiles_lookup(lib_smiles, valid_mask)
+    else:
+        valid_lookup, all_seen = lookup
 
     matched_indices: dict[str, int] = {}
     unmatched_smiles: list[str] = []

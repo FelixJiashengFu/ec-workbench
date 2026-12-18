@@ -85,6 +85,8 @@ def _evict_record_cache(
 HISTORY_DIRNAME = "history"
 DEFAULT_KEEP = 300
 MAX_INLINE_REPLAY_ROWS = 500
+MAX_LOG_LINES = 500
+MAX_LOG_BYTES = 128 * 1024
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 
 _BULK_REPLAY_KEYS = ("smiles", "names", "y", "mof_names", "targets")
@@ -185,6 +187,135 @@ def _unlink_result_sidecar(hist: Path, job_id: str) -> None:
         pass
 
 
+def _log_sidecar_path(hist_dir: Path, job_id: str) -> Path:
+    if not JOB_ID_RE.fullmatch(job_id or ""):
+        raise ValueError(f"非法的任务 ID: {job_id!r}")
+    return hist_dir / f"{job_id}.log.txt"
+
+
+def bound_log_lines(
+    lines: list[str] | tuple[str, ...],
+    *,
+    max_lines: int = MAX_LOG_LINES,
+    max_bytes: int = MAX_LOG_BYTES,
+) -> tuple[list[str], bool]:
+    """Bound execution log lines to ``max_lines`` and ``max_bytes`` (UTF-8), preserving the tail."""
+    line_cap = max(int(max_lines), 1)
+    byte_cap = max(int(max_bytes), 1)
+
+    flat: list[str] = []
+    for entry in lines:
+        text = str(entry).replace("\r\n", "\n").replace("\r", "\n")
+        flat.extend(text.split("\n"))
+    if not flat:
+        return [], False
+
+    total_bytes = sum(len(line.encode("utf-8")) for line in flat) + max(len(flat) - 1, 0)
+    if len(flat) <= line_cap and total_bytes <= byte_cap:
+        return flat, False
+
+    def _fit_utf8(text: str, budget: int) -> str:
+        if budget <= 0:
+            return ""
+        raw = text.encode("utf-8")
+        if len(raw) <= budget:
+            return text
+        return raw[:budget].decode("utf-8", errors="ignore")
+
+    def _fit_utf8_tail(text: str, budget: int) -> str:
+        if budget <= 0:
+            return ""
+        raw = text.encode("utf-8")
+        if len(raw) <= budget:
+            return text
+        return raw[-budget:].decode("utf-8", errors="ignore")
+
+    if line_cap == 1:
+        notice = _fit_utf8(f"[... truncated {len(flat)} log lines (limit: 1 line / {byte_cap} bytes) ...]", byte_cap)
+        return ([notice] if notice else []), True
+
+    placeholder_notice = f"[... truncated {len(flat)} earlier log lines (limit: {line_cap} lines / {byte_cap} bytes) ...]"
+    placeholder_bytes = len(placeholder_notice.encode("utf-8"))
+    if placeholder_bytes >= byte_cap:
+        notice = _fit_utf8(placeholder_notice, byte_cap)
+        return ([notice] if notice else []), True
+
+    kept_reversed: list[str] = []
+    used_bytes = placeholder_bytes
+    max_tail_lines = line_cap - 1
+    for line in reversed(flat):
+        if len(kept_reversed) >= max_tail_lines:
+            break
+        line_bytes = len(line.encode("utf-8"))
+        needed = 1 + line_bytes
+        if used_bytes + needed <= byte_cap:
+            kept_reversed.append(line)
+            used_bytes += needed
+        elif not kept_reversed:
+            rem = byte_cap - used_bytes - 1
+            if rem > 0:
+                kept_reversed.append(_fit_utf8_tail(line, rem))
+            break
+        else:
+            break
+
+    kept = list(reversed(kept_reversed))
+    omitted = max(len(flat) - len(kept), 0)
+    if omitted > 0:
+        notice = f"[... truncated {omitted} earlier log lines (limit: {line_cap} lines / {byte_cap} bytes) ...]"
+    else:
+        notice = f"[... truncated log output to fit {byte_cap} bytes limit ...]"
+    if len(notice.encode("utf-8")) > placeholder_bytes:
+        notice = _fit_utf8(notice, placeholder_bytes)
+    return [notice, *kept], True
+
+
+def save_log_sidecar(
+    jobs_dir: Path,
+    job_id: str,
+    lines: list[str] | tuple[str, ...],
+    *,
+    max_lines: int = MAX_LOG_LINES,
+    max_bytes: int = MAX_LOG_BYTES,
+) -> Path:
+    """Atomically store bounded timestamped execution logs for one job."""
+    hist = history_dir(jobs_dir)
+    path = _log_sidecar_path(hist, job_id)
+    bounded, _truncated = bound_log_lines(lines, max_lines=max_lines, max_bytes=max_bytes)
+    payload = "\n".join(bounded)
+    fd, name = tempfile.mkstemp(dir=hist, prefix=f".{path.stem}-", suffix=".log.tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def load_log_sidecar(jobs_dir: Path, job_id: str) -> list[str] | None:
+    """Load saved execution log lines if present and readable."""
+    hist = history_dir(jobs_dir)
+    path = _log_sidecar_path(hist, job_id)
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+        return text.splitlines()
+    except (UnicodeDecodeError, OSError):
+        return None
+
+
+def _unlink_log_sidecar(hist: Path, job_id: str) -> None:
+    if not JOB_ID_RE.fullmatch(job_id or ""):
+        return
+    try:
+        _log_sidecar_path(hist, job_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def build_record(
     job_id: str,
     kind: str,
@@ -196,6 +327,8 @@ def build_record(
     outputs: list[dict[str, str]] | None = None,
     replay: dict[str, Any] | None = None,
     error: str | None = None,
+    has_logs: bool = False,
+    log_lines: int = 0,
     started_at: float | None = None,
     finished_at: float | None = None,
 ) -> dict[str, Any]:
@@ -214,6 +347,8 @@ def build_record(
         "summary": summary or {},
         "outputs": outputs or [],
         "error": error,
+        "has_logs": bool(has_logs),
+        "log_lines": max(int(log_lines), 0),
         "started_at": round(started_at, 3) if started_at is not None else None,
         "finished_at": round(finished, 3),
         "finished_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(finished)),
@@ -243,7 +378,12 @@ def save_record(jobs_dir: Path, record: dict[str, Any]) -> Path:
 
 def _is_history_json_name(name: str) -> bool:
     norm = os.path.normcase(name)
-    return norm.endswith(".json") and not norm.endswith(".result.json") and not name.startswith("._")
+    return (
+        norm.endswith(".json")
+        and not norm.endswith(".result.json")
+        and not norm.endswith(".log.txt")
+        and not name.startswith("._")
+    )
 
 
 def _iter_search_fragments(value: Any) -> list[str]:
@@ -444,9 +584,11 @@ def delete_record(jobs_dir: Path, job_id: str) -> bool:
     except (FileNotFoundError, IsADirectoryError):
         _evict_record_cache(path, resolved_prefix=resolved_prefix, name=path.name)
         _unlink_result_sidecar(hist, job_id)
+        _unlink_log_sidecar(hist, job_id)
         return False
     _evict_record_cache(path, resolved_prefix=resolved_prefix, name=path.name)
     _unlink_result_sidecar(hist, job_id)
+    _unlink_log_sidecar(hist, job_id)
     return True
 
 
@@ -459,13 +601,14 @@ def clear_records(jobs_dir: Path) -> int:
             path.unlink()
             _evict_record_cache(path, resolved_prefix=resolved_prefix, name=path.name)
             _unlink_result_sidecar(hist, path.stem)
+            _unlink_log_sidecar(hist, path.stem)
             removed += 1
         except OSError:
             continue
-    # Clean up any orphaned result sidecar files as well.
+    # Clean up any orphaned result or log sidecar files as well.
     with os.scandir(hist) as it:
         for entry in it:
-            if os.path.normcase(entry.name).endswith(".result.json"):
+            if os.path.normcase(entry.name).endswith((".result.json", ".log.txt")):
                 try:
                     os.unlink(entry.path)
                 except OSError:
@@ -501,7 +644,9 @@ def prune_records(jobs_dir: Path, keep: int = DEFAULT_KEEP) -> int:
         try:
             os.unlink(entry_path)
             _evict_record_cache(entry_path, resolved_prefix=resolved_prefix, name=name)
-            _unlink_result_sidecar(hist, Path(name).stem)
+            stem = Path(name).stem
+            _unlink_result_sidecar(hist, stem)
+            _unlink_log_sidecar(hist, stem)
             removed += 1
         except OSError:
             continue
@@ -614,3 +759,49 @@ def list_records_with_stats(
         q=q,
     )
     return records, summary
+
+
+def rename_output_references(
+    jobs_dir: Path,
+    *,
+    folder: str,
+    renames: dict[str, str],
+) -> int:
+    """Update matching ``outputs`` filenames across stored history records after an in-app rename.
+
+    Returns the number of history records updated.
+    """
+    if not renames:
+        return 0
+    hist = history_dir(jobs_dir)
+    resolved_prefix = _resolved_dir_prefix(hist)
+    updated = 0
+    for path in _history_files(hist):
+        rec = _read_record_cached(path, resolved_prefix=resolved_prefix, name=path.name, copy=True)
+        if rec is None:
+            continue
+        outputs = rec.get("outputs")
+        if not isinstance(outputs, list) or not outputs:
+            continue
+        changed = False
+        for item in outputs:
+            if not isinstance(item, dict):
+                continue
+            if item.get("folder") == folder and item.get("name") in renames:
+                item["name"] = renames[item["name"]]
+                changed = True
+        if not changed:
+            continue
+        fd, tmp_name = tempfile.mkstemp(dir=hist, prefix=f".{path.stem}-", suffix=".json.tmp")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(rec, stream, ensure_ascii=False, indent=2)
+            tmp.replace(path)
+        except OSError:
+            continue
+        finally:
+            tmp.unlink(missing_ok=True)
+        _evict_record_cache(path, resolved_prefix=resolved_prefix, name=path.name)
+        updated += 1
+    return updated

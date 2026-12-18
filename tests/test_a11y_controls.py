@@ -139,7 +139,7 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         parser = _AttrsByIdParser()
         parser.feed(self.studio_html)
         expected = {
-            "find": ("名称 / SMILES / InChIKey", "Name / SMILES / InChIKey"),
+            "find": ("名称 / SMILES / InChIKey / 骨架", "Name / SMILES / InChIKey / Scaffold"),
             "all": ("选择全部可见分子", "Select visible"),
             "format": ("导出格式", "Export format"),
             "target": ("追加目标", "Append to"),

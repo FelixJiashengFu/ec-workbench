@@ -96,7 +96,14 @@ from .train_cache import (
     predict_with_cached_features,
     serialize_scaffold_groups,
 )
-from .model_io import load_verified_model, resolve_key_path, save_signed_model, signature_path_for
+from .model_io import (
+    ModelIntegrityError,
+    load_verified_model,
+    resolve_key_path,
+    save_signed_model,
+    signature_path_for,
+    verify_model_signature,
+)
 from .precomputed_zao import PrecomputedZAOTransformer, replace_transformer_instances
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
@@ -138,6 +145,8 @@ MAX_BATCH_SEARCH_QUERIES = _env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
 MAX_BATCH_SEARCH_SVG_RENDER = _env_positive_int("ZAO_MAX_BATCH_SEARCH_SVG_RENDER", 36)
 MAX_QUEUE_SIZE = _env_positive_int("ZAO_MAX_QUEUE_SIZE", 32)
 MAX_RETAINED_JOBS = _env_positive_int("ZAO_MAX_RETAINED_JOBS", 50)
+MAX_HISTORY_LOG_LINES = _env_positive_int("ZAO_MAX_HISTORY_LOG_LINES", job_history.MAX_LOG_LINES)
+MAX_HISTORY_LOG_BYTES = _env_positive_int("ZAO_MAX_HISTORY_LOG_BYTES", job_history.MAX_LOG_BYTES)
 LOCAL_PREDICT_CHUNK_SIZE = 256
 _TERMINAL_JOB_STATUSES = frozenset({"done", "error", "cancelled"})
 
@@ -151,7 +160,7 @@ _LIBRARY_INDEX_CACHE_MAX_ENTRIES = 16
 # Cache of loaded embedding libraries: stem -> {stamp, names, smiles, valid_idx, valid_mask, unit, dim}.
 _library_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _library_cache_lock = threading.Lock()
-# Lightweight metadata-only LRU cache for browsing: stem -> {stamp, names, smiles, valid_idx, valid_mask, dim}.
+# Lightweight metadata-only LRU cache for browsing/matching: stem -> {stamp, names, smiles, valid_idx, valid_mask, dim, [smiles_lookup]}.
 _library_index_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _library_index_cache_lock = threading.Lock()
 # Per-stem single-flight locks to deduplicate concurrent disk loads while releasing global cache locks.
@@ -778,6 +787,59 @@ def _read_model_meta_cached(meta_path: Path, meta_st: os.stat_result | None) -> 
     return meta
 
 
+def _check_model_signature_status(model_path: Path, sig_st: os.stat_result | None) -> str:
+    if sig_st is None:
+        return "missing_sig"
+    try:
+        verify_model_signature(model_path)
+        return "valid"
+    except (ModelIntegrityError, FileNotFoundError, OSError):
+        return "invalid_sig"
+
+
+def list_orphaned_model_files() -> list[dict[str, Any]]:
+    """Return ``.joblib.sig`` and ``.meta.json`` files in ``models/`` without a matching ``.joblib``."""
+    if not MODELS_DIR.is_dir():
+        return []
+    joblib_stems: set[str] = set()
+    candidates: list[tuple[str, str, str, os.stat_result]] = []
+    try:
+        with os.scandir(MODELS_DIR) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("._"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if name.endswith(".joblib"):
+                    joblib_stems.add(name[: -len(".joblib")])
+                elif name.endswith(".joblib.sig"):
+                    candidates.append((name, name[: -len(".joblib.sig")], "orphaned_sig", st))
+                elif name.endswith(".meta.json"):
+                    candidates.append((name, name[: -len(".meta.json")], "orphaned_meta", st))
+    except OSError:
+        return []
+
+    orphans = [
+        {
+            "name": name,
+            "stem": stem,
+            "kind": kind,
+            "size_kb": round(st.st_size / 1024, 1),
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+            "mtime_epoch": st.st_mtime,
+        }
+        for name, stem, kind, st in candidates
+        if stem and stem not in joblib_stems
+    ]
+    orphans.sort(key=lambda item: item["mtime_epoch"], reverse=True)
+    return orphans
+
+
 def list_saved_models() -> list[dict[str, Any]]:
     resolved_dir = MODELS_DIR.resolve()
     try:
@@ -785,7 +847,13 @@ def list_saved_models() -> list[dict[str, Any]]:
     except OSError:
         return []
 
-    raw_entries: list[tuple[Path, os.stat_result, Path, os.stat_result | None]] = []
+    try:
+        key_st = resolve_key_path().stat()
+        key_sig: tuple[int, int] | None = (key_st.st_mtime_ns, key_st.st_size)
+    except OSError:
+        key_sig = None
+
+    raw_entries: list[tuple[Path, os.stat_result, Path, os.stat_result | None, os.stat_result | None]] = []
     try:
         with os.scandir(MODELS_DIR) as it:
             for entry in it:
@@ -804,13 +872,19 @@ def list_saved_models() -> list[dict[str, Any]]:
                     meta_st: os.stat_result | None = meta_path.stat()
                 except OSError:
                     meta_st = None
-                raw_entries.append((p, st, meta_path, meta_st))
+                sig_path = signature_path_for(p)
+                try:
+                    sig_st: os.stat_result | None = sig_path.stat()
+                except OSError:
+                    sig_st = None
+                raw_entries.append((p, st, meta_path, meta_st, sig_st))
     except OSError:
         return []
 
     raw_entries.sort(key=lambda item: item[1].st_mtime_ns, reverse=True)
     sig = (
         dir_mtime_ns,
+        key_sig,
         tuple(
             (
                 p.name,
@@ -818,8 +892,10 @@ def list_saved_models() -> list[dict[str, Any]]:
                 st.st_size,
                 meta_st.st_mtime_ns if meta_st else None,
                 meta_st.st_size if meta_st else None,
+                sig_st.st_mtime_ns if sig_st else None,
+                sig_st.st_size if sig_st else None,
             )
-            for p, st, _mp, meta_st in raw_entries
+            for p, st, _mp, meta_st, sig_st in raw_entries
         ),
     )
     with _saved_models_cache_lock:
@@ -828,8 +904,16 @@ def list_saved_models() -> list[dict[str, Any]]:
             return [dict(item) for item in cached[1]]
 
     models = []
-    for p, st, meta_path, meta_st in raw_entries:
+    for p, st, meta_path, meta_st, sig_st in raw_entries:
         meta = _read_model_meta_cached(meta_path, meta_st)
+        sig_status = _check_model_signature_status(p, sig_st)
+        warnings: list[str] = []
+        if sig_status == "missing_sig":
+            warnings.append("missing_sig")
+        elif sig_status == "invalid_sig":
+            warnings.append("invalid_sig")
+        if meta_st is None:
+            warnings.append("missing_meta")
         models.append(
             {
                 "name": p.stem,
@@ -846,6 +930,13 @@ def list_saved_models() -> list[dict[str, Any]]:
                 "mw_max": meta.get("mw_max"),
                 "atom_count_max": meta.get("atom_count_max"),
                 "generic_scaffold_count": meta.get("generic_scaffold_count"),
+                "job_id": meta.get("job_id"),
+                "library_stem": meta.get("library_stem"),
+                "source_dataset": meta.get("source_dataset"),
+                "signature_status": sig_status,
+                "has_sig": sig_st is not None,
+                "has_meta": meta_st is not None,
+                "bundle_warnings": warnings,
                 "created_at": meta.get(
                     "created_at",
                     time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
@@ -946,6 +1037,13 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
             summary[str(key)] = sim.round_or_none(value)
     elif kind == "predict":
         summary = {"预测分子": res.get("count"), "模型": res.get("model_name")}
+        if res.get("n_evaluated") is not None:
+            summary["n_evaluated"] = res.get("n_evaluated")
+        metrics = res.get("metrics")
+        if isinstance(metrics, dict):
+            for key in ("r2", "rmse", "mae", "accuracy", "f1_weighted"):
+                if key in metrics:
+                    summary[key] = sim.round_or_none(metrics.get(key))
     elif kind == "scaffold":
         summary = {
             "分子数": res.get("total") if res.get("total") is not None else res.get("total_molecules"),
@@ -988,6 +1086,31 @@ def record_history(
     """Persist one finished job. History is a convenience, so disk errors stay silent."""
     try:
         summary, outputs = summarize_result(kind, result)
+        with _jobs_lock:
+            job = _jobs.get(job_id)
+            log_snapshot = list(job.get("logs") or []) if job is not None else []
+        has_logs = False
+        log_lines = 0
+        if status in _TERMINAL_JOB_STATUSES and log_snapshot:
+            try:
+                bounded_logs, _truncated = job_history.bound_log_lines(
+                    log_snapshot,
+                    max_lines=MAX_HISTORY_LOG_LINES,
+                    max_bytes=MAX_HISTORY_LOG_BYTES,
+                )
+                if bounded_logs:
+                    job_history.save_log_sidecar(
+                        JOBS_DIR,
+                        job_id,
+                        bounded_logs,
+                        max_lines=MAX_HISTORY_LOG_LINES,
+                        max_bytes=MAX_HISTORY_LOG_BYTES,
+                    )
+                    has_logs = True
+                    log_lines = len(bounded_logs)
+            except Exception:  # pragma: no cover - log sidecar failure must not block history
+                has_logs = False
+                log_lines = 0
         job_history.save_record(
             JOBS_DIR,
             job_history.build_record(
@@ -1000,6 +1123,8 @@ def record_history(
                 outputs=outputs,
                 replay=replay,
                 error=error,
+                has_logs=has_logs,
+                log_lines=log_lines,
                 started_at=started_at,
             ),
         )
@@ -1445,6 +1570,7 @@ class TrainRequest(BaseModel):
     chunk_size: int = Field(default=200, ge=10, le=5000)
     n_jobs: int = Field(default=4, ge=1, le=16)
     library: str | None = None
+    source_dataset: str | None = Field(default=None, max_length=256)
 
     def validated_scoring(self) -> str | None:
         return validate_train_scoring(self.task_type, self.scoring)
@@ -1512,6 +1638,10 @@ class ClusterRequest(BaseModel):
 
 class OpenFolderRequest(BaseModel):
     folder: str = "outputs"
+
+
+class RenameAssetRequest(BaseModel):
+    new_name: str = Field(..., min_length=1, max_length=128)
 
 
 class EgmofConfigRequest(BaseModel):
@@ -1795,14 +1925,6 @@ def _finish_cancelled_job(
 ) -> None:
     record_args: dict[str, Any] | None = None
     with _jobs_lock:
-        job = _jobs.get(job_id)
-        if job is not None:
-            job["status"] = "cancelled"
-            job["error"] = reason
-            job["progress"] = {**job["progress"], "phase": "cancelled"}
-            _jobs.move_to_end(job_id)
-        _cancel_events.pop(job_id, None)
-        _job_tickets.pop(job_id, None)
         meta = _job_meta.get(job_id)
         if meta is not None and not meta["history_recorded"]:
             meta["history_recorded"] = True
@@ -1812,7 +1934,6 @@ def _finish_cancelled_job(
                 "params": meta["params"],
                 "replay": meta.get("replay"),
             }
-        _prune_finished_jobs_locked()
     if record_args is not None:
         record_history(
             job_id,
@@ -1824,6 +1945,16 @@ def _finish_cancelled_job(
             error=reason,
             started_at=started_at,
         )
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is not None:
+            job["status"] = "cancelled"
+            job["error"] = reason
+            job["progress"] = {**job["progress"], "phase": "cancelled"}
+            _jobs.move_to_end(job_id)
+        _cancel_events.pop(job_id, None)
+        _job_tickets.pop(job_id, None)
+        _prune_finished_jobs_locked()
 
 
 def _cleanup_job_handles(job_id: str) -> None:
@@ -2281,7 +2412,6 @@ def start_encode(req: EncodeRequest):
                         f"编码完成：成功 {len(valid_indices)}/{total}，耗时 {elapsed:.2f}s，峰值显存 {peak_vram:.1f} MiB",
                     )
 
-                _finish_job(job_id, "done", result=res)
                 record_history(
                     job_id,
                     "encode",
@@ -2292,6 +2422,7 @@ def start_encode(req: EncodeRequest):
                     replay={**replay, "source_csv": res.get("output_csv_name")},
                     started_at=started,
                 )
+                _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, npy_path, csv_path)
                 append_job_log(job_id, str(exc))
@@ -2299,7 +2430,6 @@ def start_encode(req: EncodeRequest):
             except Exception as exc:
                 _discard_job_outputs(job_id, npy_path, csv_path)
                 append_job_log(job_id, f"任务失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "encode",
@@ -2310,6 +2440,7 @@ def start_encode(req: EncodeRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -2349,6 +2480,7 @@ def start_train(req: TrainRequest):
     model_stem = safe_filename(req.model_name, f"zao_{req.task_type}")
     model_path = MODELS_DIR / f"{model_stem}.joblib"
     meta_path = MODELS_DIR / f"{model_stem}.meta.json"
+    source_dataset = (req.source_dataset or "").strip()[:256] or None
 
     params = {
         "模型": model_stem,
@@ -2359,6 +2491,8 @@ def start_train(req: TrainRequest):
     }
     if library_stem:
         params["表征库"] = library_stem
+    if source_dataset:
+        params["数据集"] = source_dataset
     replay = {
         "engine": req.engine,
         "smiles": req.smiles,
@@ -2376,6 +2510,7 @@ def start_train(req: TrainRequest):
         "chunk_size": req.chunk_size,
         "n_jobs": req.n_jobs,
         "library": library_stem,
+        **({"source_dataset": source_dataset} if source_dataset else {}),
     }
     job_id, cancel_event, ticket = _register_cancellable_job(
         "train",
@@ -2639,6 +2774,9 @@ def start_train(req: TrainRequest):
                     "cv_scores": res["cv_scores"],
                     "blocks": res["blocks"],
                     "metrics": res["metrics"],
+                    "job_id": job_id,
+                    "library_stem": library_stem,
+                    "source_dataset": source_dataset,
                     **domain_meta,
                     "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
@@ -2649,7 +2787,6 @@ def start_train(req: TrainRequest):
                 staged_meta.replace(meta_path)
                 _evict_verified_model_cache(model_path)
                 _set_job_progress(job_id, "done", 4, 4, 100.0)
-                _finish_job(job_id, "done", result=res)
                 record_history(
                     job_id,
                     "train",
@@ -2660,12 +2797,12 @@ def start_train(req: TrainRequest):
                     replay=replay,
                     started_at=started,
                 )
+                _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
                 append_job_log(job_id, str(exc))
                 _finish_cancelled_job(job_id, str(exc), started_at=started)
             except Exception as exc:
                 append_job_log(job_id, f"训练失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "train",
@@ -2676,6 +2813,7 @@ def start_train(req: TrainRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
             finally:
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -2869,7 +3007,6 @@ def start_predict(req: PredictRequest):
                     _set_job_progress(job_id, "done", total, total, 100.0)
                     append_job_log(job_id, f"预测完成：耗时 {elapsed:.2f}s，已导出 {out_csv.name}")
 
-                _finish_job(job_id, "done", result=res)
                 record_history(
                     job_id,
                     "predict",
@@ -2880,6 +3017,7 @@ def start_predict(req: PredictRequest):
                     replay={**replay, "source_csv": res.get("output_csv_name")},
                     started_at=started,
                 )
+                _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, out_csv)
                 append_job_log(job_id, str(exc))
@@ -2887,7 +3025,6 @@ def start_predict(req: PredictRequest):
             except Exception as exc:
                 _discard_job_outputs(job_id, out_csv)
                 append_job_log(job_id, f"预测失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "predict",
@@ -2898,6 +3035,7 @@ def start_predict(req: PredictRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -3246,6 +3384,32 @@ BEST_MATCH_MAX_LIBRARIES = 30
 BEST_MATCH_BUDGET_SEC = 1.5
 
 
+def _match_library_entry(
+    stem: str,
+    entry: dict[str, Any],
+    query_smiles: list[str],
+) -> dict[str, Any]:
+    """Match ``query_smiles`` against a cached library index entry, lazily caching its SMILES lookup."""
+    lookup = entry.get("smiles_lookup")
+    if lookup is None:
+        with _acquire_library_inflight_lock(("smiles_lookup", stem)):
+            lookup = entry.get("smiles_lookup")
+            if lookup is None:
+                valid_mask = entry.get("valid_mask")
+                if valid_mask is None:
+                    ok_set = set(entry["valid_idx"])
+                    valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
+                lookup = sim.build_library_smiles_lookup(entry["smiles"], valid_mask)
+                with _library_index_cache_lock:
+                    entry["smiles_lookup"] = lookup
+    return sim.match_library_smiles(
+        entry["smiles"],
+        entry.get("valid_mask"),
+        query_smiles,
+        lookup=lookup,
+    )
+
+
 @app.get("/api/libraries")
 def list_libraries():
     """Encoded libraries (``<stem>.npy`` + ``<stem>.csv`` pairs) available in outputs/."""
@@ -3293,11 +3457,7 @@ def best_match_library(req: LibraryMatchRequest):
             entry = get_library_index(stem)
         except (sim.LibraryError, OSError, ValueError):
             continue
-        valid_mask = entry.get("valid_mask")
-        if valid_mask is None:
-            ok_set = set(entry["valid_idx"])
-            valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
-        info = sim.match_library_smiles(entry["smiles"], valid_mask, req.smiles)
+        info = _match_library_entry(stem, entry, req.smiles)
         scanned += 1
         matched = int(info["matched"])
         if matched <= 0:
@@ -3353,11 +3513,7 @@ def match_library(stem: str, req: LibraryMatchRequest):
         entry = get_library_index(stem)
     except sim.LibraryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    valid_mask = entry.get("valid_mask")
-    if valid_mask is None:
-        ok_set = set(entry["valid_idx"])
-        valid_mask = [i in ok_set for i in range(len(entry["smiles"]))]
-    info = sim.match_library_smiles(entry["smiles"], valid_mask, req.smiles)
+    info = _match_library_entry(stem, entry, req.smiles)
     return {
         "library": stem,
         "matched": info["matched"],
@@ -3827,15 +3983,15 @@ def start_search(req: SearchRequest):
                     return
                 started = time.time()
                 res = run()
-            _finish_job(job_id, "done", result=res)
             record_history(job_id, "search", "done", params=params, result=res, replay=replay, started_at=started)
+            _finish_job(job_id, "done", result=res)
         except ProcessCancelled as exc:
             append_job_log(job_id, str(exc))
             _finish_cancelled_job(job_id, str(exc), started_at=started)
         except Exception as exc:
             append_job_log(job_id, f"检索失败：{exc}")
-            _finish_job(job_id, "error", error=str(exc))
             record_history(job_id, "search", "error", params=params, replay=replay, error=str(exc), started_at=started)
+            _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -4010,15 +4166,15 @@ def start_cluster(req: ClusterRequest):
             sil_text = "不适用" if silhouette is None else f"{silhouette:.3f}"
             _set_job_progress(job_id, "done", 4, 4, 100.0)
             append_job_log(job_id, f"聚类完成：{len(clusters)} 个非空簇，轮廓系数 {sil_text}")
-            _finish_job(job_id, "done", result=res)
             record_history(job_id, "cluster", "done", params=params, result=res, replay=replay, started_at=started)
+            _finish_job(job_id, "done", result=res)
         except ProcessCancelled as exc:
             append_job_log(job_id, str(exc))
             _finish_cancelled_job(job_id, str(exc), started_at=started)
         except Exception as exc:
             append_job_log(job_id, f"聚类失败：{exc}")
-            _finish_job(job_id, "error", error=str(exc))
             record_history(job_id, "cluster", "error", params=params, replay=replay, error=str(exc), started_at=started)
+            _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -4463,6 +4619,34 @@ def _reconstruct_legacy_result(record: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+@app.get("/api/history/{job_id}/logs")
+def get_history_logs(job_id: str):
+    if not job_history.JOB_ID_RE.fullmatch(job_id or ""):
+        raise HTTPException(status_code=400, detail=f"非法的任务 ID: {job_id!r}")
+    with _jobs_lock:
+        live_job = _jobs.get(job_id)
+        live_logs = list(live_job.get("logs") or []) if live_job is not None else None
+    if live_logs:
+        return {
+            "job_id": job_id,
+            "logs": live_logs,
+            "line_count": len(live_logs),
+            "source": "memory",
+        }
+    try:
+        disk_logs = job_history.load_log_sidecar(JOBS_DIR, job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if disk_logs:
+        return {
+            "job_id": job_id,
+            "logs": disk_logs,
+            "line_count": len(disk_logs),
+            "source": "sidecar",
+        }
+    raise HTTPException(status_code=404, detail="该历史记录没有保存的运行日志")
+
+
 @app.get("/api/history/{job_id}/result")
 def get_history_result(job_id: str):
     try:
@@ -4474,17 +4658,29 @@ def get_history_result(job_id: str):
     if record.get("status") != "done":
         raise HTTPException(status_code=400, detail="仅支持重新打开已成功完成的任务结果")
     missing_files = _check_history_outputs_exist(record.get("outputs") or [])
+    sidecar = job_history.load_result_sidecar(JOBS_DIR, job_id)
+    if sidecar is not None:
+        return {
+            "job_id": job_id,
+            "kind": record.get("kind"),
+            "result": sidecar,
+            "source": "sidecar",
+            "missing_files": missing_files,
+        }
     if missing_files:
         raise HTTPException(
             status_code=404,
             detail=f"结果产物文件已被删除或移动：{', '.join(missing_files)}",
         )
-    sidecar = job_history.load_result_sidecar(JOBS_DIR, job_id)
-    if sidecar is not None:
-        return {"job_id": job_id, "kind": record.get("kind"), "result": sidecar, "source": "sidecar"}
     reconstructed = _reconstruct_legacy_result(record)
     if reconstructed is not None:
-        return {"job_id": job_id, "kind": record.get("kind"), "result": reconstructed, "source": "artifact"}
+        return {
+            "job_id": job_id,
+            "kind": record.get("kind"),
+            "result": reconstructed,
+            "source": "artifact",
+            "missing_files": [],
+        }
     raise HTTPException(
         status_code=404,
         detail="该历史记录没有可恢复的结果快照或产物文件（可能是旧版本记录）",
@@ -4549,6 +4745,361 @@ def _require_host_control(request: Request | None) -> None:
         )
 
 
+def _validate_asset_stem(raw: str, *, kind: str, strip_suffixes: tuple[str, ...] = ()) -> str:
+    text = (raw or "").strip()
+    if not text or "/" in text or "\\" in text or ".." in text or "\x00" in text or text.startswith("."):
+        raise HTTPException(status_code=400, detail=f"非法的{kind}名称")
+    for suffix in strip_suffixes:
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+            break
+    cleaned = safe_filename(text, default="")
+    if not cleaned or cleaned.startswith(".") or ".." in cleaned:
+        raise HTTPException(status_code=400, detail=f"非法的{kind}名称")
+    return cleaned
+
+
+def _ensure_contained(path: Path, base_dir: Path, *, kind: str) -> Path:
+    resolved_base = base_dir.resolve()
+    resolved = path.resolve()
+    if not resolved.is_relative_to(resolved_base) or resolved == resolved_base:
+        raise HTTPException(status_code=400, detail=f"非法的{kind}路径")
+    return resolved
+
+
+def _is_model_busy(stem: str) -> bool:
+    with _jobs_lock:
+        for job_id, job in _jobs.items():
+            if job.get("status") in _TERMINAL_JOB_STATUSES:
+                continue
+            meta = _job_meta.get(job_id) or {}
+            params = meta.get("params") or {}
+            replay = meta.get("replay") or {}
+            candidates = {
+                params.get("模型"),
+                params.get("model_name"),
+                replay.get("model_name"),
+            }
+            if stem in candidates or f"{stem}.joblib" in candidates:
+                return True
+    return False
+
+
+def _is_library_busy(stem: str) -> bool:
+    with _jobs_lock:
+        for job_id, job in _jobs.items():
+            if job.get("status") in _TERMINAL_JOB_STATUSES:
+                continue
+            meta = _job_meta.get(job_id) or {}
+            params = meta.get("params") or {}
+            replay = meta.get("replay") or {}
+            candidates = {
+                params.get("表征库"),
+                params.get("library"),
+                params.get("output_prefix"),
+                replay.get("library"),
+            }
+            if stem in candidates:
+                return True
+    return False
+
+
+def _atomic_rename_paths(pairs: list[tuple[Path, Path]]) -> None:
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for src, dst in pairs:
+            src.rename(dst)
+            moved.append((src, dst))
+    except OSError as exc:
+        for orig_src, moved_dst in reversed(moved):
+            try:
+                moved_dst.rename(orig_src)
+            except OSError:
+                pass
+        raise HTTPException(status_code=500, detail=f"文件重命名失败，已回滚：{exc}") from exc
+
+
+def _atomic_delete_paths(paths: list[Path], parent_dir: Path) -> list[str]:
+    staging = parent_dir / f".deleting_{uuid.uuid4().hex[:10]}"
+    staging.mkdir(parents=True, exist_ok=True)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for src in paths:
+            staged = staging / src.name
+            src.rename(staged)
+            moved.append((src, staged))
+    except OSError as exc:
+        for orig_src, staged in reversed(moved):
+            try:
+                staged.rename(orig_src)
+            except OSError:
+                pass
+        shutil.rmtree(staging, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"文件删除失败，已回滚：{exc}") from exc
+
+    deleted_names: list[str] = []
+    for orig_src, staged in moved:
+        try:
+            staged.unlink()
+            deleted_names.append(orig_src.name)
+        except OSError:
+            deleted_names.append(orig_src.name)
+    shutil.rmtree(staging, ignore_errors=True)
+    return deleted_names
+
+
+def _clear_model_caches(*model_paths: Path) -> None:
+    for p in model_paths:
+        _evict_verified_model_cache(p)
+    with _saved_models_cache_lock:
+        _saved_models_cache.clear()
+        for p in model_paths:
+            _model_meta_cache.pop(p.with_suffix(".meta.json").resolve(), None)
+
+
+def _clear_library_caches(*stems: str) -> None:
+    sim.clear_library_description_cache()
+    with _library_cache_lock:
+        for s in stems:
+            _library_cache.pop(s, None)
+    with _library_index_cache_lock:
+        for s in stems:
+            _library_index_cache.pop(s, None)
+    with _recent_files_cache_lock:
+        _recent_files_cache.clear()
+
+
+@app.get("/api/models")
+def list_models_with_health():
+    """Return saved models with signature/provenance health and any orphaned sidecars."""
+    return {
+        "models": list_saved_models(),
+        "orphaned_files": list_orphaned_model_files(),
+        "models_dir": str(MODELS_DIR),
+    }
+
+
+@app.get("/api/outputs")
+def list_outputs_paginated(
+    q: str | None = None,
+    offset: int = 0,
+    limit: int = 25,
+    exclude_libraries: bool = False,
+):
+    """Return filterable, paginated files from ``outputs/`` without the 25-file cap."""
+    cap = max(1, min(int(limit), 200))
+    skip = max(int(offset), 0)
+    query = (q or "").strip().lower()
+    if not OUTPUTS_DIR.is_dir():
+        return {"files": [], "total": 0, "offset": skip, "limit": cap, "has_more": False}
+
+    library_files: set[str] = set()
+    if exclude_libraries:
+        for lib in sim.discover_libraries(OUTPUTS_DIR, limit=500):
+            if lib.get("npy_name"):
+                library_files.add(lib["npy_name"])
+            if lib.get("csv_name"):
+                library_files.add(lib["csv_name"])
+
+    entries: list[tuple[str, os.stat_result]] = []
+    try:
+        with os.scandir(OUTPUTS_DIR) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("._") or name.endswith(".meta.json") or name.endswith(".sig"):
+                    continue
+                if exclude_libraries and name in library_files:
+                    continue
+                if query and query not in name.lower():
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((name, st))
+    except OSError:
+        return {"files": [], "total": 0, "offset": skip, "limit": cap, "has_more": False}
+
+    entries.sort(key=lambda item: item[1].st_mtime_ns, reverse=True)
+    total = len(entries)
+    page_entries = entries[skip : skip + cap]
+    files = [
+        {
+            "name": name,
+            "size_kb": round(st.st_size / 1024, 1),
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+        }
+        for name, st in page_entries
+    ]
+    return {
+        "files": files,
+        "total": total,
+        "offset": skip,
+        "limit": cap,
+        "has_more": (skip + len(files)) < total,
+    }
+
+
+@app.patch("/api/models/{model_name}")
+def rename_model_bundle(model_name: str, req: RenameAssetRequest, request: Request = None):
+    """Atomically rename ``<model>.joblib``, ``.joblib.sig``, and ``.meta.json``."""
+    _require_host_control(request)
+    old_stem = _validate_asset_stem(model_name, kind="模型", strip_suffixes=(".joblib",))
+    new_stem = _validate_asset_stem(req.new_name, kind="模型", strip_suffixes=(".joblib",))
+    if old_stem == new_stem:
+        raise HTTPException(status_code=400, detail="新模型名与当前名称相同")
+
+    old_model = _ensure_contained(MODELS_DIR / f"{old_stem}.joblib", MODELS_DIR, kind="模型")
+    new_model = _ensure_contained(MODELS_DIR / f"{new_stem}.joblib", MODELS_DIR, kind="模型")
+    old_sig = _ensure_contained(signature_path_for(old_model), MODELS_DIR, kind="模型")
+    new_sig = _ensure_contained(signature_path_for(new_model), MODELS_DIR, kind="模型")
+    old_meta = _ensure_contained(old_model.with_suffix(".meta.json"), MODELS_DIR, kind="模型")
+    new_meta = _ensure_contained(new_model.with_suffix(".meta.json"), MODELS_DIR, kind="模型")
+
+    if not old_model.is_file():
+        raise HTTPException(status_code=404, detail=f"找不到模型文件 {old_model.name}")
+    if _is_model_busy(old_stem) or _is_model_busy(new_stem):
+        raise HTTPException(status_code=409, detail="该模型正在被排队或运行中的任务使用，请稍后再试")
+    if new_model.exists() or new_sig.exists() or new_meta.exists():
+        raise HTTPException(status_code=409, detail=f"目标模型名 {new_stem} 已存在")
+
+    pairs: list[tuple[Path, Path]] = [(old_model, new_model)]
+    if old_sig.is_file():
+        pairs.append((old_sig, new_sig))
+    if old_meta.is_file():
+        pairs.append((old_meta, new_meta))
+
+    _atomic_rename_paths(pairs)
+    _clear_model_caches(old_model, new_model)
+    history_updated = job_history.rename_output_references(
+        JOBS_DIR,
+        folder="models",
+        renames={old_model.name: new_model.name},
+    )
+    return {
+        "ok": True,
+        "old_name": old_stem,
+        "new_name": new_stem,
+        "filename": new_model.name,
+        "renamed_files": [dst.name for _, dst in pairs],
+        "history_updated": history_updated,
+    }
+
+
+@app.delete("/api/models/{model_name}")
+def delete_model_bundle(model_name: str, request: Request = None):
+    """Atomically delete ``<model>.joblib``, ``.joblib.sig``, and ``.meta.json``."""
+    _require_host_control(request)
+    stem = _validate_asset_stem(model_name, kind="模型", strip_suffixes=(".joblib.sig", ".meta.json", ".joblib"))
+    model_path = _ensure_contained(MODELS_DIR / f"{stem}.joblib", MODELS_DIR, kind="模型")
+    sig_path = _ensure_contained(signature_path_for(model_path), MODELS_DIR, kind="模型")
+    meta_path = _ensure_contained(model_path.with_suffix(".meta.json"), MODELS_DIR, kind="模型")
+
+    if _is_model_busy(stem):
+        raise HTTPException(status_code=409, detail="该模型正在被排队或运行中的任务使用，无法删除")
+
+    targets = [p for p in (model_path, sig_path, meta_path) if p.is_file()]
+    if not targets:
+        raise HTTPException(status_code=404, detail=f"找不到模型 {stem} 的任何文件")
+
+    deleted_files = _atomic_delete_paths(targets, MODELS_DIR)
+    _clear_model_caches(model_path)
+    return {
+        "ok": True,
+        "name": stem,
+        "deleted_files": deleted_files,
+    }
+
+
+def _resolve_library_bundle_files(stem: str) -> tuple[Path | None, Path | None, str | None]:
+    """Return ``(npy_path, csv_path, layout)`` for an existing library or orphaned library file."""
+    npy_path = _ensure_contained(OUTPUTS_DIR / f"{stem}.npy", OUTPUTS_DIR, kind="表征库")
+    if npy_path.is_file():
+        csv_path, layout = sim.find_index_csv(npy_path)
+        if csv_path is not None:
+            csv_path = _ensure_contained(csv_path, OUTPUTS_DIR, kind="表征库")
+        return npy_path, csv_path, layout
+
+    # Check for orphaned library CSVs without a matching .npy
+    for suffix, layout in ((".csv", "embedding_csv"), ("_index.csv", "index_csv")):
+        cand = _ensure_contained(OUTPUTS_DIR / f"{stem}{suffix}", OUTPUTS_DIR, kind="表征库")
+        if cand.is_file() and sim.describe_orphaned_library_csv(cand) is not None:
+            return None, cand, layout
+    return None, None, None
+
+
+@app.patch("/api/libraries/{stem}")
+def rename_library_bundle(stem: str, req: RenameAssetRequest, request: Request = None):
+    """Atomically rename ``<stem>.npy`` and its paired ``<stem>.csv`` or ``<stem>_index.csv``."""
+    _require_host_control(request)
+    old_stem = _validate_asset_stem(stem, kind="表征库", strip_suffixes=("_index.csv", ".npy", ".csv"))
+    new_stem = _validate_asset_stem(req.new_name, kind="表征库", strip_suffixes=("_index.csv", ".npy", ".csv"))
+    if old_stem == new_stem:
+        raise HTTPException(status_code=400, detail="新表征库名称与当前名称相同")
+
+    if _is_library_busy(old_stem) or _is_library_busy(new_stem):
+        raise HTTPException(status_code=409, detail="该表征库正在被排队或运行中的任务使用，请稍后再试")
+
+    npy_path, csv_path, layout = _resolve_library_bundle_files(old_stem)
+    if npy_path is None and csv_path is None:
+        raise HTTPException(status_code=404, detail=f"找不到表征库 {old_stem}")
+
+    new_npy = _ensure_contained(OUTPUTS_DIR / f"{new_stem}.npy", OUTPUTS_DIR, kind="表征库")
+    new_csv_emb = _ensure_contained(OUTPUTS_DIR / f"{new_stem}.csv", OUTPUTS_DIR, kind="表征库")
+    new_csv_idx = _ensure_contained(OUTPUTS_DIR / f"{new_stem}_index.csv", OUTPUTS_DIR, kind="表征库")
+    if new_npy.exists() or new_csv_emb.exists() or new_csv_idx.exists():
+        raise HTTPException(status_code=409, detail=f"目标表征库名 {new_stem} 已存在")
+
+    pairs: list[tuple[Path, Path]] = []
+    renames: dict[str, str] = {}
+    if npy_path is not None:
+        pairs.append((npy_path, new_npy))
+        renames[npy_path.name] = new_npy.name
+    if csv_path is not None:
+        dst_csv = new_csv_idx if layout == "index_csv" else new_csv_emb
+        pairs.append((csv_path, dst_csv))
+        renames[csv_path.name] = dst_csv.name
+
+    _atomic_rename_paths(pairs)
+    _clear_library_caches(old_stem, new_stem)
+    history_updated = job_history.rename_output_references(
+        JOBS_DIR,
+        folder="outputs",
+        renames=renames,
+    )
+    return {
+        "ok": True,
+        "old_stem": old_stem,
+        "new_stem": new_stem,
+        "renamed_files": [dst.name for _, dst in pairs],
+        "history_updated": history_updated,
+    }
+
+
+@app.delete("/api/libraries/{stem}")
+def delete_library_bundle(stem: str, request: Request = None):
+    """Atomically delete ``<stem>.npy`` and its paired ``<stem>.csv`` or ``<stem>_index.csv``."""
+    _require_host_control(request)
+    clean_stem = _validate_asset_stem(stem, kind="表征库", strip_suffixes=("_index.csv", ".npy", ".csv"))
+    if _is_library_busy(clean_stem):
+        raise HTTPException(status_code=409, detail="该表征库正在被排队或运行中的任务使用，无法删除")
+
+    npy_path, csv_path, _layout = _resolve_library_bundle_files(clean_stem)
+    targets = [p for p in (npy_path, csv_path) if p is not None and p.is_file()]
+    if not targets:
+        raise HTTPException(status_code=404, detail=f"找不到表征库 {clean_stem}")
+
+    deleted_files = _atomic_delete_paths(targets, OUTPUTS_DIR)
+    _clear_library_caches(clean_stem)
+    return {
+        "ok": True,
+        "stem": clean_stem,
+        "deleted_files": deleted_files,
+    }
+
+
 class QuantumRequest(BaseModel):
     name: str = Field(default="Molecule", min_length=1, max_length=128)
     smiles: str = Field(default="", max_length=2048)
@@ -4611,8 +5162,8 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                     _finish_cancelled_job(job_id, started_at=started)
                     return
                 error = str(exc) if isinstance(exc, quantum.QuantumError) else "Could not run the PySCF worker."
-                _finish_job(job_id, "error", error=error)
                 record_history(job_id, "quantum", "error", engine="PySCF", params=params, error=error, started_at=started)
+                _finish_job(job_id, "error", error=error)
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -4856,18 +5407,6 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     job_id,
                     f"完成：有效 MOF {len(mofs)} 个，提取独特有机配体 {extracted['summary']['unique_linkers']} 个（通过 ZAO 校验 {extracted['summary']['zao_eligible_count']} 个）",
                 )
-                _finish_job(
-                    job_id,
-                    "done",
-                    result={
-                        "ok": True,
-                        "metrics": metrics,
-                        "mofs_count": len(mofs),
-                        "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
-                        "output_linkers_csv_name": linkers_csv_name,
-                        **extracted,
-                    },
-                )
                 record_history(
                     job_id,
                     "egmof_generate",
@@ -4883,6 +5422,18 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     replay=replay,
                     started_at=started,
                 )
+                _finish_job(
+                    job_id,
+                    "done",
+                    result={
+                        "ok": True,
+                        "metrics": metrics,
+                        "mofs_count": len(mofs),
+                        "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
+                        "output_linkers_csv_name": linkers_csv_name,
+                        **extracted,
+                    },
+                )
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, mof_csv, linkers_csv)
                 append_job_log(job_id, str(exc))
@@ -4890,7 +5441,6 @@ def egmof_start_generate(req: EgmofGenerateRequest):
             except Exception as exc:
                 _discard_job_outputs(job_id, mof_csv, linkers_csv)
                 append_job_log(job_id, f"egmof-rs 任务失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "egmof_generate",
@@ -4901,6 +5451,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -4971,7 +5522,6 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     job_id,
                     f"CIF 组装完成：成功 {res['success_count']}/{res['requested_count']}，打包为 {res['zip_filename']}",
                 )
-                _finish_job(job_id, "done", result=res)
                 record_history(
                     job_id,
                     "egmof_cif",
@@ -4985,6 +5535,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     replay=replay,
                     started_at=started,
                 )
+                _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, zip_path)
                 append_job_log(job_id, str(exc))
@@ -4992,7 +5543,6 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
             except Exception as exc:
                 _discard_job_outputs(job_id, zip_path)
                 append_job_log(job_id, f"CIF 组装失败：{exc}")
-                _finish_job(job_id, "error", error=str(exc))
                 record_history(
                     job_id,
                     "egmof_cif",
@@ -5003,6 +5553,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     error=str(exc),
                     started_at=started,
                 )
+                _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}

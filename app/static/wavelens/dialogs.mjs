@@ -1,4 +1,4 @@
-import { $, t, node, button, add, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
+import { $, t, node, field, button, add, scrollBox, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
@@ -150,8 +150,6 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
         const body = modal(t("用量化结果作为回归目标", "Use calculated regression targets"));
         const property = node("select"),
             group = node("select");
-        property.setAttribute("aria-label", t("回归目标", "Target"));
-        group.setAttribute("aria-label", t("计算方法", "Method"));
         const options = [
             ["gap_eV", t("轨道能隙 / eV", "Orbital gap / eV")],
             ["HOMO_eV", "HOMO / eV"],
@@ -166,7 +164,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
             [...new Set(input.map(key))].map((s) => [s, s]),
             key(active()),
         );
-        const preview = node("div", null, "scroll"),
+        const preview = scrollBox(null, t("回归目标预览表", "Regression target preview table")),
             info = node("p");
         let molecules = [];
         const apply = button(
@@ -197,6 +195,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                 table(
                     [t("分子", "Molecule"), property.value],
                     molecules.map((x) => [x.name, fmt(x.target, 6)]),
+                    { caption: t("回归目标预览", "Regression target preview") },
                 ),
             );
             apply.disabled = molecules.length < 2;
@@ -211,8 +210,8 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
         }
         property.onchange = group.onchange = update;
         body.append(
-            group,
-            property,
+            field(t("计算方法", "Method"), group),
+            field(t("目标性质", "Target"), property),
             preview,
             info,
             node(

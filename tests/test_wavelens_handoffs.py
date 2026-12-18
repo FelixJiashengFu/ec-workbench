@@ -477,8 +477,10 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
 
-        # Single-molecule #plot-single-studio also works when studioParked is false
+        # Single-molecule #plot-single-studio also works when studioParked is false (select a batch molecule first since batch ingestion is silent)
         expect(wl.locator("#back-studio")).to_be_hidden()
+        wl.locator("#ledger tbody button").filter(has_text="Water").first.click()
+        expect(wl.locator("#system option:checked")).to_have_text("Water")
         expect(wl.locator("#plot-single-studio")).to_be_visible()
         wl.locator("#plot-single-studio").click()
         expect(p.locator("#studio-shell")).to_be_visible()

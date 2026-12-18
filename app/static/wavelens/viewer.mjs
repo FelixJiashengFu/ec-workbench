@@ -1,4 +1,19 @@
-import { $, t, node, add, button, choose, fmt, notice, download, preserveFocus } from "./ui.mjs";
+import {
+    $,
+    t,
+    node,
+    add,
+    button,
+    choose,
+    fmt,
+    notice,
+    download,
+    preserveFocus,
+    focusControl,
+    focusableIn,
+    setStageBackgroundInert,
+    syncExpandButton,
+} from "./ui.mjs";
 import { BOHR, symbols, xyz, norm, difference, cross, dot } from "./model.mjs";
 
 export const PLUS = "#29d6cb",
@@ -350,9 +365,48 @@ export function initViewer() {
         $("measure").setAttribute("aria-expanded", String(measuring));
         showPicks();
     };
-    $("expand").onclick = () => document.body.classList.toggle("expanded");
+    function setExpanded(next, { restoreFocus = false } = {}) {
+        const expanded = Boolean(next);
+        document.body.classList.toggle("expanded", expanded);
+        setStageBackgroundInert(expanded);
+        syncExpandButton(expanded);
+        if (expanded) {
+            if (!$("stage").contains(document.activeElement)) focusControl($("expand"));
+        } else if (restoreFocus) {
+            focusControl($("expand"));
+        }
+    }
+    syncExpandButton(document.body.classList.contains("expanded"));
+    $("expand").onclick = () => {
+        const next = !document.body.classList.contains("expanded");
+        setExpanded(next, { restoreFocus: !next });
+    };
     document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && !$("dialog").open) document.body.classList.remove("expanded");
+        if (!document.body.classList.contains("expanded") || $("dialog").open) return;
+        if (e.key === "Escape") {
+            e.preventDefault();
+            setExpanded(false, { restoreFocus: true });
+            return;
+        }
+        if (e.key === "Tab") {
+            const items = focusableIn($("stage"));
+            if (!items.length) return;
+            const active = document.activeElement;
+            if (!$("stage").contains(active)) {
+                e.preventDefault();
+                focusControl($("expand")) || focusControl(items[0]);
+            } else if (e.shiftKey && active === items[0]) {
+                e.preventDefault();
+                focusControl(items[items.length - 1]);
+            } else if (!e.shiftKey && active === items[items.length - 1]) {
+                e.preventDefault();
+                focusControl(items[0]);
+            }
+        }
+    });
+    document.addEventListener("focusin", (e) => {
+        if (!document.body.classList.contains("expanded") || $("dialog").open) return;
+        if (!$("stage").contains(e.target)) focusControl($("expand"));
     });
 }
 export async function savePicture(name) {

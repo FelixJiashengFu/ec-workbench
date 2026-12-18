@@ -123,3 +123,73 @@ export function describe(m) {
     }
     return info;
 }
+
+export function fieldKind(m, key) {
+    if (!m || key == null || key === "") return null;
+    if (m.grid) return "grid";
+    const s = String(key);
+    if (s === "rho" || s === "esp" || s === "spin") return s;
+    const idx = Number(s);
+    if (Number.isInteger(idx) && m.mos?.[idx]) return "mo";
+    return null;
+}
+
+export function fieldRole(m, key) {
+    if (!m || key == null || key === "") return null;
+    const s = String(key);
+    if (s === "rho" || s === "esp" || s === "spin") return { type: "scalar", key: s };
+    if (m.grid) {
+        const index = Number(s);
+        if (!Number.isInteger(index) || index < 0 || index >= m.grid.channels.length) return null;
+        return { type: "grid", index, name: m.grid.channels[index] || "" };
+    }
+    if (m.hasBasis) {
+        const idx = Number(s);
+        const mo = Number.isInteger(idx) ? m.mos?.[idx] : null;
+        if (!mo) return null;
+        const stripped = (mo.label || "").replace(/^[αβ] /, "");
+        const match = /^(HOMO|LUMO)(?:([−+-])(\d+))?$/.exec(stripped);
+        if (match) {
+            return {
+                type: "frontier",
+                family: match[1],
+                offset: match[3] ? Number(match[3]) : 0,
+                spin: mo.spin || "α",
+            };
+        }
+        return { type: "mo", number: mo.number, spin: mo.spin || "α" };
+    }
+    return null;
+}
+
+export function defaultFieldKey(m, idx = 0, spin = "α") {
+    if (!m) return null;
+    if (m.grid) return idx && m.grid.channels.length > 1 ? 1 : 0;
+    if (!m.hasBasis) return null;
+    const f = frontier(m.mos || [], spin);
+    return (idx ? f.l || f.h : f.h || f.l)?.index ?? 0;
+}
+
+export function resolveFieldKey(target, role, preferredSpin = null, fallbackIdx = 0) {
+    if (!target || !(target.grid || target.hasBasis)) return null;
+    const effectiveSpin = target.unrestricted ? preferredSpin || role?.spin || "α" : "α";
+    if (role?.type === "scalar" && target.hasBasis) {
+        if (role.key === "rho" && target.complete) return "rho";
+        if (role.key === "esp" && target.hasEsp) return "esp";
+        if (role.key === "spin" && target.unrestricted && target.complete) return "spin";
+    }
+    if (role?.type === "frontier" && target.hasBasis) {
+        const f = frontier(target.mos || [], effectiveSpin);
+        const list = role.family === "HOMO" ? f.occupied : f.virtual;
+        if (list[role.offset]) return String(list[role.offset].index);
+    }
+    if (role?.type === "grid" && target.grid) {
+        if (role.name) {
+            const byName = target.grid.channels.indexOf(role.name);
+            if (byName >= 0) return String(byName);
+        }
+        if (role.index >= 0 && role.index < target.grid.channels.length) return String(role.index);
+    }
+    const fallback = defaultFieldKey(target, fallbackIdx, effectiveSpin);
+    return fallback == null ? null : String(fallback);
+}

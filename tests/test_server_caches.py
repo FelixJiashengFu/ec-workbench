@@ -141,15 +141,24 @@ def _import_server_with_stubs() -> tuple[types.ModuleType, dict[str, object | No
             def post(self, path: str, **kw):
                 return self._route("POST", path)
 
+            def patch(self, path: str, **kw):
+                return self._route("PATCH", path)
+
             def delete(self, path: str, **kw):
                 return self._route("DELETE", path)
+
+        class _DummyHTTPException(Exception):
+            def __init__(self, status_code: int = 500, detail: str = ""):
+                super().__init__(detail)
+                self.status_code = status_code
+                self.detail = detail
 
         _ensure_mod(
             "fastapi",
             {
                 "FastAPI": _DummyFastAPI,
                 "File": lambda *a, **kw: None,
-                "HTTPException": Exception,
+                "HTTPException": _DummyHTTPException,
                 "Request": object,
                 "UploadFile": object,
             },
@@ -744,6 +753,133 @@ class ServerCacheTests(unittest.TestCase):
 
     def test_local_predict_chunk_size_constant_is_256(self):
         self.assertEqual(self.server.LOCAL_PREDICT_CHUNK_SIZE, 256)
+
+    def test_library_smiles_lookup_lazy_cache_reuse_invalidation_and_fallback(self):
+        out_dir = self.tmp_path / "outputs"
+        out_dir.mkdir()
+        base = 1_700_000_200.0
+        self._write_fake_index_library(
+            out_dir,
+            "match_lib",
+            [("Ethanol", "CCO", 1), ("Benzene", "c1ccccc1", 0), ("Propane", "CCC", 1)],
+            base,
+        )
+
+        srv = self.server
+        sim = srv.sim
+        sim._DESCRIBE_CACHE.clear()
+
+        with mock.patch.object(srv, "OUTPUTS_DIR", out_dir):
+            # 1. Browse-only get_library_index must NOT eagerly build smiles_lookup.
+            entry = srv.get_library_index("match_lib")
+            self.assertNotIn("smiles_lookup", entry)
+
+            with mock.patch.object(
+                sim,
+                "build_library_smiles_lookup",
+                wraps=sim.build_library_smiles_lookup,
+            ) as build_spy:
+                # 2. First match_library call builds lookup once and caches it on the entry.
+                req1 = srv.LibraryMatchRequest(smiles=["CCO", "c1ccccc1", "O=C=O"])
+                res1 = srv.match_library("match_lib", req1)
+                self.assertEqual(res1["matched"], 1)
+                self.assertEqual(res1["invalid_hits"], 1)
+                self.assertEqual(build_spy.call_count, 1)
+                self.assertIn("smiles_lookup", srv._library_index_cache["match_lib"])
+
+                # 3. Repeated match_library and best_match_library reuse the same cached lookup.
+                res2 = srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CCC", "CCO"]))
+                self.assertEqual(res2["matched"], 2)
+                best = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCC", "O=C=O"]))
+                self.assertEqual(best["library"], "match_lib")
+                self.assertEqual(best["matched"], 1)
+                self.assertEqual(build_spy.call_count, 1)
+
+                # 4. Replacing the CSV file invalidates the stamp and rebuilds smiles_lookup.
+                csv_path = out_dir / "match_lib_index.csv"
+                csv_path.write_text(
+                    "index,name,smiles,ok\n0,Methanol,CO,1\n1,Benzene,c1ccccc1,1\n2,Propane,CCC,1\n",
+                    encoding="utf-8",
+                )
+                os.utime(csv_path, (base + 5.0, base + 5.0))
+                res3 = srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CO", "CCO"]))
+                self.assertEqual(res3["matched"], 1)
+                self.assertEqual(build_spy.call_count, 2)
+
+                # 5. invalidate_system_caches clears _library_index_cache and forces a rebuild.
+                srv.invalidate_system_caches()
+                self.assertEqual(len(srv._library_index_cache), 0)
+                res4 = srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CO"]))
+                self.assertEqual(res4["matched"], 1)
+                self.assertEqual(build_spy.call_count, 3)
+
+                # 6. Entries without valid_mask fall back to valid_idx and cache smiles_lookup.
+                mock_entry = {
+                    "names": ["A", "B"],
+                    "smiles": ["C", "CC"],
+                    "valid_idx": [0],
+                    "dim": 4,
+                }
+                info_a = srv._match_library_entry("mock_lib", mock_entry, ["C", "CC"])
+                self.assertEqual(info_a["matched"], 1)
+                self.assertEqual(info_a["invalid_hits"], 1)
+                self.assertIn("smiles_lookup", mock_entry)
+                self.assertEqual(build_spy.call_count, 4)
+                info_b = srv._match_library_entry("mock_lib", mock_entry, ["C"])
+                self.assertEqual(info_b["matched"], 1)
+                self.assertEqual(build_spy.call_count, 4)
+
+    def test_single_flight_deduplicates_concurrent_smiles_lookup_builds(self):
+        out_dir = self.tmp_path / "outputs"
+        out_dir.mkdir()
+        self._write_fake_index_library(
+            out_dir,
+            "concurrent_match",
+            [("A", "CCO", 1), ("B", "CCN", 1)],
+            1_700_000_300.0,
+        )
+
+        srv = self.server
+        sim = srv.sim
+        orig_build = sim.build_library_smiles_lookup
+        build_calls = 0
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_build(lib_smiles, valid_mask):
+            nonlocal build_calls
+            build_calls += 1
+            entered.set()
+            release.wait(timeout=5.0)
+            return orig_build(lib_smiles, valid_mask)
+
+        results: list[dict] = []
+        errors: list[BaseException] = []
+        with mock.patch.object(srv, "OUTPUTS_DIR", out_dir):
+            # Pre-warm metadata so all threads contend specifically on smiles_lookup build.
+            srv.get_library_index("concurrent_match")
+            with mock.patch.object(sim, "build_library_smiles_lookup", side_effect=slow_build):
+                def worker():
+                    try:
+                        results.append(
+                            srv.match_library("concurrent_match", srv.LibraryMatchRequest(smiles=["CCO"]))
+                        )
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(5)]
+                for t in threads:
+                    t.start()
+                self.assertTrue(entered.wait(timeout=5.0))
+                release.set()
+                for t in threads:
+                    t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 5)
+        self.assertTrue(all(r["matched"] == 1 for r in results))
+        self.assertEqual(build_calls, 1)
+        self.assertEqual(len(srv._library_inflight_locks), 0)
 
 
 if __name__ == "__main__":

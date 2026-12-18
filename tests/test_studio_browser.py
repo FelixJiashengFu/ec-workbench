@@ -94,7 +94,9 @@ class StudioBrowserTests(unittest.TestCase):
         self.wasm_requests = 0
         self.ocl_requests = 0
         self.analyze_hook = None
+        self.analyze_route_hook = None
         self.draw_hook = None
+        self.lookup_hook = None
         self.neighbors_override = None
         self.libraries_override = None
         self.library_mol_hook = None
@@ -148,7 +150,10 @@ class StudioBrowserTests(unittest.TestCase):
         if path == "/api/inspect":
             return route.fulfill(json={"items": [], "inspected": 0, "total_received": 0})
         if path == "/api/studio/analyze":
-            self.batches.append(req.post_data_json)
+            payload = req.post_data_json
+            self.batches.append(payload)
+            if self.analyze_route_hook is not None:
+                return self.analyze_route_hook(route, payload)
             if self.analyze_hook is not None:
                 return route.fulfill(json=self.analyze_hook(self.batches[-1]))
             return route.fulfill(json=analysis_fixture(self.batches[-1]))
@@ -163,7 +168,10 @@ class StudioBrowserTests(unittest.TestCase):
             self.matches.append(payload)
             return route.fulfill(json=match_fixture(payload))
         if path == "/api/studio/lookup":
-            self.lookups.append((req.method, req.headers.get("x-zao-lookup"), req.post_data_json))
+            payload = req.post_data_json
+            self.lookups.append((req.method, req.headers.get("x-zao-lookup"), payload))
+            if self.lookup_hook is not None:
+                return self.lookup_hook(route, payload)
             return route.fulfill(json={"molecules": self.lookup_hits})
         if path == "/api/libraries":
             if self.libraries_override is not None:
@@ -230,6 +238,7 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#all").check()
         expect(self.studio.locator("#rows input:checked")).to_have_count(3)
         self.studio.locator("#target").select_option("encode")
+        self.studio.locator("#send-mode").select_option("append")
         self.studio.locator("#send").click()
         expect(self.page.locator("#studio-shell")).to_be_hidden()
         result = self.draft.input_value()
@@ -810,6 +819,8 @@ class StudioBrowserTests(unittest.TestCase):
                 "Copy WaveLens",
                 "Copy InChIKey",
                 "Copy InChI",
+                "Filter scaffold",
+                "Match SMARTS",
                 "Copy Murcko scaffold",
                 "Copy Source",
             ],
@@ -822,6 +833,8 @@ class StudioBrowserTests(unittest.TestCase):
                 "复制 WaveLens",
                 "复制 InChIKey",
                 "复制 InChI",
+                "筛选骨架",
+                "SMARTS 匹配",
                 "复制 Murcko 骨架",
                 "复制 数据来源",
             ],
@@ -830,7 +843,7 @@ class StudioBrowserTests(unittest.TestCase):
 
     def test_studio_aria_labels_and_frame_title_match_active_language(self):
         en_labels = {
-            "find": "Name / SMILES / InChIKey",
+            "find": "Name / SMILES / InChIKey / Scaffold",
             "all": "Select visible",
             "format": "Export format",
             "target": "Append to",
@@ -839,7 +852,7 @@ class StudioBrowserTests(unittest.TestCase):
             "library-molecules": "Reference molecule",
         }
         zh_labels = {
-            "find": "名称 / SMILES / InChIKey",
+            "find": "名称 / SMILES / InChIKey / 骨架",
             "all": "选择全部可见分子",
             "format": "导出格式",
             "target": "追加目标",
@@ -1302,4 +1315,447 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#keyword")).to_be_focused()
         active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
         self.assertNotEqual(active_tag, "BODY")
+
+
+    def test_dynamic_qm_columns_sort_and_clear_qm_reset(self):
+        # QM columns and Has QM preset are hidden until studio-properties writeback arrives.
+        expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol")).to_have_count(3)
+        expect(self.studio.locator("th.qcol").first).to_be_hidden()
+        expect(self.studio.locator("#preset-has-qm")).to_be_hidden()
+
+        # Deliver studio-properties writeback for 3 molecules via parent -> iframe postMessage.
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_gap: 5.42, qm_homo: -6.78, qm_lumo: -1.36, qm_source: "PBE0 / 6-31g*" },
+                    { smiles: "CCN", qm_gap: 4.10, qm_homo: -5.65, qm_lumo: -1.55, qm_source: "PBE0 / 6-31g*" },
+                    { smiles: "c1ccccc1", qm_gap: 6.25, qm_homo: -7.12, qm_lumo: -0.87, qm_source: "PBE0 / 6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol").first).to_be_visible()
+        expect(self.studio.locator("#preset-has-qm")).to_be_visible()
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(0)).to_have_text("6.25")
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(1)).to_have_text("-7.12")
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(2)).to_have_text("-0.87")
+
+        # Sort by qm_gap descending then ascending.
+        gap_btn = self.studio.locator('th.qcol button[data-sort="qm_gap"]')
+        gap_btn.click()
+        expect(gap_btn).to_have_attribute("aria-pressed", "true")
+        expect(self.rows.nth(0)).to_contain_text("Ring")
+        gap_btn.click()
+        expect(self.rows.nth(0)).to_contain_text("Near")
+
+        # Has QM preset filters out rows without QM data (Broken).
+        self.studio.locator("#preset-has-qm").click()
+        expect(self.studio.locator("#preset-has-qm")).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(4)
+
+        # Clicking #clear-qm hides QM columns, clears Has QM, and resets QM sort to index order.
+        self.studio.locator("#clear-qm").click()
+        expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol").first).to_be_hidden()
+        expect(gap_btn).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.nth(0)).to_contain_text("Seed")
+
+    def test_scaffold_search_pivots_presets_and_wavelens_eligibility_hints(self):
+        # Load a richer batch exercising scaffolds, drug-like filters, and all WaveLens client-side rules.
+        self.analyze_hook = lambda req: {
+            "rows": [
+                {
+                    "index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "valid": True,
+                    "canonical": "CC(=O)Oc1ccccc1C(=O)O", "formula": "C9H8O4", "inchi": "InChI=1",
+                    "inchikey": "KEY0", "charge": 0, "mw": 180.16, "exact_mass": 180.04, "logp": 1.19,
+                    "tpsa": 63.6, "hbd": 1, "hba": 3, "rotors": 2, "fsp3": 0.11, "heavy_atoms": 13,
+                    "scaffold": "c1ccccc1", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.55, "similarity": None, "bits": [1, 2], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 1, "name": "Ibuprofen", "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "valid": True,
+                    "canonical": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "formula": "C13H18O2", "inchi": "InChI=2",
+                    "inchikey": "KEY1", "charge": 0, "mw": 206.28, "exact_mass": 206.13, "logp": 3.97,
+                    "tpsa": 37.3, "hbd": 1, "hba": 1, "rotors": 4, "fsp3": 0.46, "heavy_atoms": 15,
+                    "scaffold": "c1ccccc1", "unspecified_stereo": 1, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.82, "similarity": None, "bits": [1, 3], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 2, "name": "Bromide", "smiles": "Brc1ccncc1", "valid": True,
+                    "canonical": "Brc1ccncc1", "formula": "C5H4BrN", "inchi": "InChI=3",
+                    "inchikey": "KEY2", "charge": 0, "mw": 157.99, "exact_mass": 156.95, "logp": 1.5,
+                    "tpsa": 12.9, "hbd": 0, "hba": 1, "rotors": 0, "fsp3": 0.0, "heavy_atoms": 7,
+                    "scaffold": "c1ccncc1", "unspecified_stereo": 0, "alerts": ["pains_a"], "lipinski_violations": 0,
+                    "qed": 0.62, "similarity": None, "bits": [4, 5], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 3, "name": "BigAlkane", "smiles": "C" * 16, "valid": True,
+                    "canonical": "C" * 16, "formula": "C16H34", "inchi": "InChI=4",
+                    "inchikey": "KEY3", "charge": 0, "mw": 226.44, "exact_mass": 226.26, "logp": 6.5,
+                    "tpsa": 0.0, "hbd": 0, "hba": 0, "rotors": 13, "fsp3": 1.0, "heavy_atoms": 16,
+                    "scaffold": "", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 1,
+                    "qed": 0.35, "similarity": None, "bits": [6, 7], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 4, "name": "SaltIon", "smiles": "[Na+].[Cl-]", "valid": True,
+                    "canonical": "[Cl-].[Na+]", "formula": "ClNa", "inchi": "InChI=5",
+                    "inchikey": "KEY4", "charge": 0, "mw": 58.44, "exact_mass": 57.95, "logp": -1.0,
+                    "tpsa": 0.0, "hbd": 0, "hba": 0, "rotors": 0, "fsp3": 0.0, "heavy_atoms": 2,
+                    "scaffold": "", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.30, "similarity": None, "bits": [8, 9], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+            ]
+        }
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Aspirin", smiles: "CC(=O)Oc1ccccc1C(=O)O" },
+                    { name: "Ibuprofen", smiles: "CC(C)Cc1ccc(C(C)C(=O)O)cc1" },
+                    { name: "Bromide", smiles: "Brc1ccncc1" },
+                    { name: "BigAlkane", smiles: "CCCCCCCCCCCCCCCC" },
+                    { name: "SaltIon", smiles: "[Na+].[Cl-]" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(5)
+
+        # Notes column surfaces QM? tag for ineligible rows (Ibuprofen stereo, Bromide Br, BigAlkane 50 atoms, SaltIon salt).
+        expect(self.rows.filter(has_text="Aspirin").locator("td").last).to_have_text("")
+        expect(self.rows.filter(has_text="Ibuprofen").locator("td").last).to_contain_text("QM?")
+        expect(self.rows.filter(has_text="Bromide").locator("td").last).to_contain_text("QM?")
+        expect(self.rows.filter(has_text="BigAlkane").locator("td").last).to_contain_text("QM?")
+        expect(self.rows.filter(has_text="SaltIon").locator("td").last).to_contain_text("QM?")
+
+        # Selecting ineligible rows shows warning in #quantum-hint and #quantum-batch tooltip without disabling it.
+        self.rows.filter(has_text="Aspirin").locator("input[type=checkbox]").check()
+        expect(self.studio.locator("#quantum-hint")).to_be_hidden()
+        self.rows.filter(has_text="Ibuprofen").locator("input[type=checkbox]").check()
+        expect(self.studio.locator("#quantum-hint")).to_be_visible()
+        expect(self.studio.locator("#quantum-hint")).to_contain_text("1 row may fail WaveLens preflight")
+        expect(self.studio.locator("#quantum-batch")).to_be_enabled()
+        expect(self.studio.locator("#quantum-batch")).to_have_attribute("title", re.compile(r"1 row may fail WaveLens preflight"))
+
+        # Search by Murcko scaffold in #find.
+        self.studio.locator("#find").fill("c1ccncc1")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("Bromide")
+        self.studio.locator("#find").clear()
+        expect(self.rows).to_have_count(5)
+
+        # Filter scaffold and Match SMARTS pivot buttons on the active molecule's Murcko scaffold row.
+        self.rows.filter(has_text="Aspirin").click()
+        filter_scaffold = self.studio.locator("#strings").get_by_role("button", name="Filter scaffold", exact=True)
+        match_smarts = self.studio.locator("#strings").get_by_role("button", name="Match SMARTS", exact=True)
+        filter_scaffold.click()
+        expect(self.rows).to_have_count(2)
+        expect(self.studio.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+
+        # Clicking #clear resets scaffold filter and presets.
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#caption")).not_to_contain_text("Scaffold ")
+
+        # Match SMARTS calls /api/studio/match with the active row's Murcko scaffold.
+        self.matches.clear()
+        match_smarts.click()
+        expect(self.studio.locator("#smarts")).to_have_value("c1ccccc1")
+        self.assertEqual(len(self.matches), 1)
+        self.assertEqual(self.matches[0]["smarts"], "c1ccccc1")
+        self.studio.locator("#clear").click()
+
+        # Drug-like preset sets Unique, 0 Ro5, No PAINS, QED >= 0.5 -> Aspirin + Ibuprofen.
+        self.studio.locator("#preset-druglike").click()
+        expect(self.studio.locator("#preset-druglike")).to_have_attribute("aria-pressed", "true")
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(self.studio.locator("#passes")).to_be_checked()
+        expect(self.studio.locator("#clean")).to_be_checked()
+        expect(self.studio.locator("#qed")).to_have_value("0.5")
+        expect(self.rows).to_have_count(2)
+
+        # Combining with WaveLens-ready narrows to Aspirin only.
+        self.studio.locator("#preset-wavelens").click()
+        expect(self.studio.locator("#preset-wavelens")).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("Aspirin")
+
+        # Reset clears all presets.
+        self.studio.locator("#clear").click()
+        expect(self.studio.locator("#preset-druglike")).to_have_attribute("aria-pressed", "false")
+        expect(self.studio.locator("#preset-wavelens")).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(5)
+
+    def test_qm_table_preserves_horizontal_scroll_and_sticky_header_at_800px(self):
+        self.page.set_viewport_size({"width": 800, "height": 900})
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_gap: 5.42, qm_homo: -6.78, qm_lumo: -1.36, qm_source: "PBE0 / 6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        metrics = self.studio.locator(".grid-scroll").evaluate("""el => {
+            const th = el.querySelector("th");
+            const style = getComputedStyle(th);
+            return {
+                overflowX: getComputedStyle(el).overflowX,
+                clientWidth: el.clientWidth,
+                scrollWidth: el.scrollWidth,
+                thPosition: style.position,
+                thTop: style.top,
+            };
+        }""")
+        self.assertEqual(metrics["overflowX"], "auto")
+        self.assertEqual(metrics["thPosition"], "sticky")
+        self.assertEqual(metrics["thTop"], "0px")
+        self.assertGreaterEqual(metrics["scrollWidth"], metrics["clientWidth"])
+
+
+    def test_dedup_replace_handoff_default_and_target_mode_switching(self):
+        # Originating panel (encode) defaults to Replace mode.
+        expect(self.studio.locator("#target")).to_have_value("encode")
+        expect(self.studio.locator("#send-mode")).to_have_value("replace")
+        expect(self.studio.locator("#send")).to_have_text("Replace panel")
+
+        # Switching to a different panel defaults to Append; switching back restores Replace.
+        self.studio.locator("#target").select_option("pred")
+        expect(self.studio.locator("#send-mode")).to_have_value("append")
+        expect(self.studio.locator("#send")).to_have_text("Append selected")
+        self.studio.locator("#target").select_option("encode")
+        expect(self.studio.locator("#send-mode")).to_have_value("replace")
+        expect(self.studio.locator("#send")).to_have_text("Replace panel")
+
+        # Deduplicate and replace originating Encode panel with zero _2 duplicates.
+        self.studio.locator("#unique").check()
+        self.studio.locator("#all").check()
+        expect(self.studio.locator("#rows input:checked")).to_have_count(3)
+        self.studio.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.assertEqual(
+            self.draft.input_value().splitlines(),
+            ["Seed,CCO", "Near,CCN", "Ring,c1ccccc1"],
+        )
+
+    def test_unsaved_changes_exit_guards_close_escape_and_beforeunload(self):
+        dialogs = []
+        decision = {"accept": False}
+
+        def on_dialog(dialog):
+            dialogs.append(dialog.message)
+            if decision["accept"]:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self.page.on("dialog", on_dialog)
+
+        # Make an unsaved change via inline rename.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("SeedRenamed")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#name")).to_have_text("SeedRenamed")
+
+        # Clicking #close prompts; dismissing keeps Studio open.
+        self.studio.locator("#close").click()
+        self.assertEqual(len(dialogs), 1)
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Pressing Escape while focus is inside Studio iframe prompts; dismissing keeps Studio open.
+        self.studio.locator("#draw").focus()
+        self.page.keyboard.press("Escape")
+        self.assertEqual(len(dialogs), 2)
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Dispatching cancel directly on #studio-shell also prompts and respects dismiss/accept.
+        cancelled = self.page.evaluate("""() => {
+            const dlg = document.getElementById("studio-shell");
+            const ev = new Event("cancel", { cancelable: true });
+            dlg.dispatchEvent(ev);
+            return ev.defaultPrevented;
+        }""")
+        self.assertTrue(cancelled)
+        self.assertEqual(len(dialogs), 3)
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Accepting confirmation closes Studio.
+        decision["accept"] = True
+        self.studio.locator("#close").click()
+        self.assertEqual(len(dialogs), 4)
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+
+        # Standalone Studio registers a beforeunload guard when dirty.
+        self.page.goto("http://workbench.test/static/studio.html?lang=en")
+        self.page.locator("#input").click()
+        self.page.locator("#lines").fill("Ethanol,CCO")
+        self.page.locator("#load-input").click()
+        expect(self.page.locator("#rows tr")).to_have_count(1)
+        prevented_dirty = self.page.evaluate("""() => {
+            const ev = new Event("beforeunload", { cancelable: true });
+            window.dispatchEvent(ev);
+            return ev.defaultPrevented;
+        }""")
+        self.assertTrue(prevented_dirty)
+
+        # Undoing back to clean clears the beforeunload guard.
+        self.page.locator("#undo").click()
+        prevented_clean = self.page.evaluate("""() => {
+            const ev = new Event("beforeunload", { cancelable: true });
+            window.dispatchEvent(ev);
+            return ev.defaultPrevented;
+        }""")
+        self.assertFalse(prevented_clean)
+
+    def test_filters_preserve_hidden_selections_and_scope_select_all(self):
+        # Pick Seed, then filter to Ring.
+        self.rows.filter(has_text="Seed").get_by_role("checkbox").check()
+        self.studio.locator("#find").fill("Ring")
+        expect(self.rows).to_have_count(1)
+        expect(self.studio.locator("#selected")).to_have_text("Selected 1 (0 / 1 visible)")
+
+        # Checking #all selects visible Ring without losing hidden Seed.
+        self.studio.locator("#all").check()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 2 (1 / 1 visible)")
+
+        # Clearing #find keeps both Seed and Ring checked.
+        self.studio.locator("#find").clear()
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
+
+        # Also check Repeat, hide it via #unique, and verify handoff includes all 3 picked rows.
+        self.rows.filter(has_text="Repeat").get_by_role("checkbox").check()
+        self.studio.locator("#unique").check()
+        expect(self.rows.filter(has_text="Repeat")).to_have_count(0)
+        expect(self.studio.locator("#selected")).to_have_text("Selected 3 (2 / 3 visible)")
+
+        # Unchecking #unique keeps Repeat checked.
+        self.studio.locator("#unique").uncheck()
+        expect(self.rows.filter(has_text="Repeat").get_by_role("checkbox")).to_be_checked()
+
+        # Filter to Ring only and send in Replace mode -> all 3 picked rows are handed off.
+        self.studio.locator("#find").fill("Ring")
+        expect(self.rows).to_have_count(1)
+        self.studio.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.assertEqual(
+            self.draft.input_value().splitlines(),
+            ["Seed,CCO", "Repeat,OCC", "Ring,c1ccccc1"],
+        )
+
+    def test_draw_with_custom_name_inline_rename_delete_invalid_and_undo(self):
+        expect(self.studio.locator("#undo")).to_be_disabled()
+
+        # 1. Draw a new sketch with a custom name in StudioViewer.draw.
+        self.studio.locator("#draw").click()
+        dialog = self.studio.locator("#sv-draw")
+        name_box = dialog.get_by_role("textbox", name="Molecule name", exact=True)
+        smiles_box = dialog.get_by_role("textbox", name="SMILES", exact=True)
+        expect(smiles_box).to_be_enabled(timeout=15000)
+        name_box.fill("CustomEthanol")
+        smiles_box.fill("CCO")
+        smiles_box.press("Enter")
+        apply_btn = dialog.get_by_role("button", name="Use structure")
+        expect(apply_btn).to_be_enabled()
+        apply_btn.click()
+        expect(self.rows).to_have_count(6)
+        expect(self.studio.locator("#name")).to_have_text("CustomEthanol")
+        expect(self.studio.locator("#undo")).to_be_enabled()
+
+        # 2. Inline rename in the detail pane.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("CuratedEthanol")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#name")).to_have_text("CuratedEthanol")
+        expect(self.rows.filter(has_text="CuratedEthanol")).to_have_count(1)
+
+        # 3. Delete the invalid row (Broken).
+        self.rows.filter(has_text="Broken").click()
+        expect(self.studio.locator("#name")).to_have_text("Broken")
+        expect(self.studio.locator("#delete-row")).to_be_enabled()
+        self.studio.locator("#delete-row").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="Broken")).to_have_count(0)
+
+        # 4. Undo restores Broken, then restores CustomEthanol, then restores original 5-row batch.
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(6)
+        expect(self.rows.filter(has_text="Broken")).to_have_count(1)
+
+        self.studio.locator("#undo").click()
+        expect(self.rows.filter(has_text="CustomEthanol")).to_have_count(1)
+        expect(self.rows.filter(has_text="CuratedEthanol")).to_have_count(0)
+
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="CustomEthanol")).to_have_count(0)
+        expect(self.studio.locator("#undo")).to_be_disabled()
+
+    def test_busy_state_disables_toolbar_detail_and_footer_buttons(self):
+        # Select a row so footer buttons (#send, #download, #none) are enabled before busy starts.
+        self.rows.filter(has_text="Seed").get_by_role("checkbox").check()
+        expect(self.studio.locator("#send")).to_be_enabled()
+
+        # 1. Hold /api/studio/analyze during paste import.
+        held_analyze = []
+
+        def hold_analyze(route, payload):
+            held_analyze.append((route, payload))
+
+        self.analyze_route_hook = hold_analyze
+        self.studio.locator("#input").click()
+        self.studio.locator("#lines").fill("Acetone,CC(=O)C")
+        self.studio.locator("#load-input").click()
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        for btn_id in ("draw", "input", "catalog", "library", "demo", "edit", "rename", "delete-row", "pick", "send", "download", "none", "load-input"):
+            expect(self.studio.locator(f"#{btn_id}")).to_be_disabled()
+
+        route, payload = held_analyze.pop()
+        self.analyze_route_hook = None
+        route.fulfill(json=analysis_fixture(payload))
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.rows).to_have_count(6)
+        for btn_id in ("draw", "input", "catalog", "library", "demo", "edit", "rename", "delete-row", "pick", "undo"):
+            expect(self.studio.locator(f"#{btn_id}")).to_be_enabled()
+
+        # 2. Hold /api/studio/lookup during database search.
+        held_lookup = []
+
+        def hold_lookup(route, payload):
+            held_lookup.append((route, payload))
+
+        self.lookup_hook = hold_lookup
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("CHEMBL25")
+        self.studio.locator("#lookup-form button").click()
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(self.studio.locator("#draw")).to_be_disabled()
+        expect(self.studio.locator("#lookup-form button")).to_be_disabled()
+        expect(self.studio.locator("#dismiss")).to_be_enabled()
+
+        l_route, _ = held_lookup.pop()
+        self.lookup_hook = None
+        l_route.fulfill(json={"molecules": self.lookup_hits})
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#lookup-form button")).to_be_enabled()
+        expect(self.studio.locator("#draw")).to_be_enabled()
+        self.studio.locator("#dismiss").click()
+        # Accept discard confirmation? Wait: undo stack / dirty is true from Acetone import; test ends cleanly.
 

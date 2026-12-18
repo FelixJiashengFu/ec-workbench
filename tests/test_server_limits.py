@@ -247,6 +247,10 @@ class ServerLimitsTests(unittest.TestCase):
         with self.server._jobs_lock:
             self.server._jobs.clear()
             self.server._cancel_events.clear()
+        self.server.invalidate_egmof_environment_cache()
+
+    def tearDown(self):
+        self.server.invalidate_egmof_environment_cache()
 
     # -- Requirement 1: streaming upload limits -----------------------------
 

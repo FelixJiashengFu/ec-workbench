@@ -2,6 +2,7 @@ import {
     $,
     node,
     add,
+    field,
     button,
     t,
     api,
@@ -12,6 +13,10 @@ import {
     emit,
     download,
     disableWithFallback,
+    hideWithFallback,
+    focusControl,
+    announceStatus,
+    announceAlert,
     setBusy,
     isBusy,
 } from "./ui.mjs";
@@ -21,9 +26,8 @@ import { title } from "./inspect.mjs";
 import { batches } from "./batch.mjs";
 import { evaluateCapability, peekQuantumStatus, fetchQuantumStatus } from "./capability.mjs";
 
-function controlled(tag, label, options, initial) {
+function control(tag, options, initial) {
     const el = node(tag);
-    el.setAttribute("aria-label", label);
     if (options) choose(el, options, initial);
     else el.value = initial;
     return el;
@@ -74,11 +78,12 @@ export function deck(atoms, charge, multiplicity, method, basis, program) {
     );
 }
 
-export function calculation({ active, load, entries, onResult, onBatchResults, clearInactive }) {
+export function calculation({ active, load, entries, onResult, onBatchResults, clearInactive, activate }) {
     let jobID = null,
         timer = null,
         failures = 0,
-        solver = null;
+        solver = null,
+        lastJobAnnouncement = "";
     const seen = new Map();
     const stateText = $("job").querySelector("span"),
         progress = $("job").querySelector("progress");
@@ -86,16 +91,29 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         jobID = job;
         setBusy($("cancel-job"), false);
         disableWithFallback($("cancel-job"), !job, $("compute"));
-        $("job").hidden = !job;
+        hideWithFallback($("job"), !job, $("compute"));
+        if (!job) {
+            stateText.textContent = t("计算进度", "Calculation progress");
+            lastJobAnnouncement = "";
+        }
         if (job !== "browser") emit({ kind: "wl-queue" });
     };
-    async function restore(result, job) {
+    async function restore(result, job, { select = true } = {}) {
         if (job && seen.has(job) && document.querySelector('#system option[value="' + seen.get(job) + '"]')) {
-            $("system").value = seen.get(job);
-            $("system").dispatchEvent(new Event("change"));
-            return active();
+            const existingId = seen.get(job);
+            if (select) {
+                $("system").value = existingId;
+                $("system").dispatchEvent(new Event("change"));
+                return active();
+            }
+            return entries().find((x) => x.id === existingId) || active();
         }
-        const m = await load(new Blob([JSON.stringify(result)], { type: "application/json" }), "WaveLens.json");
+        const m = await load(
+            new Blob([JSON.stringify(result)], { type: "application/json" }),
+            "WaveLens.json",
+            null,
+            select,
+        );
         if (job) seen.set(job, m.id);
         return m;
     }
@@ -107,6 +125,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         busy: () => Boolean(jobID),
         clearInactive,
         onBatchResults,
+        activate,
     });
     async function watch(id) {
         if (jobID === id) return;
@@ -127,15 +146,21 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 const status = await api("jobs/" + encodeURIComponent(id));
                 if (id !== jobID) return;
                 failures = 0;
-                stateText.textContent = "PySCF · " + id + "   /   " + (status.progress?.phase || status.status);
+                const nextText = "PySCF · " + id + "   /   " + (status.progress?.phase || status.status);
+                stateText.textContent = nextText;
                 progress.value = status.progress?.percent || 0;
                 if (["done", "cancelled", "error"].includes(status.status)) {
                     setJob(null);
                     if (status.status === "done") {
                         const m = await restore(status.result, id);
                         onResult?.(m);
+                        announceStatus(t("PySCF 计算已完成。", "PySCF calculation complete."));
                     } else notice(status.error || t("计算已取消", "Calculation cancelled"));
                     return;
+                }
+                if (nextText !== lastJobAnnouncement) {
+                    lastJobAnnouncement = nextText;
+                    announceStatus(nextText);
                 }
             } catch (e) {
                 if (!jobID || ++failures >= 4) {
@@ -156,6 +181,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         setJob("browser");
         progress.value = 0;
         stateText.textContent = "RHF / STO-3G";
+        lastJobAnnouncement = stateText.textContent;
+        announceStatus(stateText.textContent);
         function finish() {
             w.terminate();
             solver = null;
@@ -164,8 +191,13 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         w.onmessage = async ({ data }) => {
             if (w !== solver) return;
             if (data.percent != null) {
-                stateText.textContent = "RHF / STO-3G · " + (data.percent < 85 ? t("电子积分", "Integrals") : "SCF");
+                const nextText = "RHF / STO-3G · " + (data.percent < 85 ? t("电子积分", "Integrals") : "SCF");
+                stateText.textContent = nextText;
                 progress.value = data.percent;
+                if (nextText !== lastJobAnnouncement) {
+                    lastJobAnnouncement = nextText;
+                    announceStatus(nextText);
+                }
                 return;
             }
             finish();
@@ -173,6 +205,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             try {
                 const m = await restore(data.result);
                 onResult?.(m);
+                announceStatus(t("浏览器 RHF 计算已完成。", "Browser RHF calculation complete."));
             } catch (e) {
                 notice(e.message);
             }
@@ -206,49 +239,46 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         if (source?.batch) return batch.review(source.batch);
         const m = active();
         const body = modal(t("分子单点计算", "Molecular single point"));
-        const name = controlled("input", t("名称", "Name"), null, source?.name || title(m) || "Molecule");
+        const name = control("input", null, source?.name || title(m) || "Molecule");
         name.type = "text";
         name.maxLength = 128;
-        const xyzField = controlled(
+        const xyzField = control(
             "textarea",
-            "XYZ / Å",
             null,
             source ? "" : m?.atoms.length ? xyz(m.atoms, title(m)) : "",
         );
         xyzField.rows = 5;
         xyzField.spellcheck = false;
-        const choice = (label, arr, v) =>
-            controlled(
+        const choice = (arr, v) =>
+            control(
                 "select",
-                label,
                 arr.map((x) => [x, x]),
                 v,
             );
-        const method = choice(t("方法", "Method"), ["HF", "PBE0", "B3LYP"], local ? "PBE0" : "HF");
-        const basis = choice(t("基组", "Basis"), ["sto-3g", "6-31g*", "def2-svp"], local ? "6-31g*" : "sto-3g");
+        const method = choice(["HF", "PBE0", "B3LYP"], local ? "PBE0" : "HF");
+        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], local ? "6-31g*" : "sto-3g");
         const charge = choice(
-            t("电荷", "Charge"),
             [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5],
             source ? 0 : (m?.meta.charge ?? 0),
         );
         const mult = choice(
-            t("多重度", "Multiplicity"),
             [1, 2, 3, 4, 5, 6, 7],
             source ? 1 : (m?.meta.multiplicity ?? 1),
         );
-        const smiles = controlled("input", "SMILES", null, source?.smiles ?? m?.meta.smiles ?? "");
+        const smiles = control("input", null, source?.smiles ?? m?.meta.smiles ?? "");
         smiles.type = "text";
         smiles.placeholder = "SMILES";
         smiles.maxLength = 2048;
         let associated = source ? "" : m?.meta.smiles || "",
             geometry = source ? "" : m?.meta.geometry || "Cartesian · Å";
         let curConformers = null;
-        const conformer = controlled("select", t("构象", "Conformer"), [], 0);
+        const conformer = control("select", [], 0);
+        const conformerField = field(t("构象", "Conformer"), conformer);
         const details = node("p"),
             status = node("p"),
             error = node("div", null, "error");
         error.setAttribute("role", "alert");
-        conformer.hidden = true;
+        conformerField.hidden = true;
         const run = button("", submit, "primary");
         const modes = [
             ["browser", t("浏览器 · RHF / STO-3G", "Browser · RHF / STO-3G")],
@@ -258,14 +288,14 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         const cachedStatus = local ? peekQuantumStatus() : null;
         let pyscfState = !local ? "unavailable" : cachedStatus ? (cachedStatus.configured ? "ready" : "unavailable") : "checking";
         const initialEngine = local && pyscfState !== "unavailable" ? "local" : "browser";
-        const engine = controlled("select", t("计算引擎", "Engine"), modes, initialEngine);
+        const engine = control("select", modes, initialEngine);
         let lastLocalMethod = method.value,
             lastLocalBasis = basis.value;
         const state = node("p");
         const advisor = node("div", null, "advisor");
         advisor.id = "calc-advisor";
-        advisor.setAttribute("role", "status");
         advisor.hidden = true;
+        let lastAdvisorAnnouncement = "";
         const esp = node("input");
         esp.type = "checkbox";
         const espChoice = add(
@@ -275,7 +305,14 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 t("计算静电势 · 40³ 网格，需额外时间", "Compute electrostatic potential · 40³ grid, extra time"),
             ),
         );
+        function hideAdvisor() {
+            hideWithFallback(advisor, true, [engine, basis, run]);
+            lastAdvisorAnnouncement = "";
+        }
         function renderAdvisor(cap, parseError = null) {
+            if (advisor.contains(document.activeElement)) {
+                focusControl(engine) || focusControl(basis);
+            }
             advisor.replaceChildren();
             advisor.className = "advisor";
             if (parseError) {
@@ -283,13 +320,17 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                     advisor.className = "advisor error";
                     advisor.hidden = false;
                     advisor.append(node("p", parseError));
+                    if (parseError !== lastAdvisorAnnouncement) {
+                        lastAdvisorAnnouncement = parseError;
+                        announceAlert(parseError);
+                    }
                 } else {
-                    advisor.hidden = true;
+                    hideAdvisor();
                 }
                 return;
             }
             if (!cap) {
-                advisor.hidden = true;
+                hideAdvisor();
                 return;
             }
             const lines = [];
@@ -312,6 +353,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t(`改用 ${target}`, `Use ${target}`), () => {
                         basis.value = lastLocalBasis = target;
+                        focusControl(basis) || focusControl(engine);
                         preview();
                     }),
                 );
@@ -325,6 +367,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t("切换到本机 PySCF", "Switch to Desktop PySCF"), () => {
                         engine.value = "local";
+                        focusControl(engine);
                         configure();
                     }),
                 );
@@ -338,6 +381,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t("切换到浏览器 RHF", "Switch to Browser RHF"), () => {
                         engine.value = "browser";
+                        focusControl(engine);
                         configure();
                     }),
                 );
@@ -350,12 +394,17 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 );
             }
             if (!lines.length) {
-                advisor.hidden = true;
+                hideAdvisor();
                 return;
             }
             advisor.hidden = false;
             for (const line of lines) advisor.append(node("p", line));
             if (actions.childElementCount) advisor.append(actions);
+            const msg = lines.join(" ");
+            if (msg !== lastAdvisorAnnouncement) {
+                lastAdvisorAnnouncement = msg;
+                announceStatus(msg);
+            }
         }
         function configure() {
             const native = engine.value === "local",
@@ -469,7 +518,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         }
         function populate(data, n = 0) {
             curConformers = data;
-            conformer.hidden = false;
+            conformerField.hidden = false;
             choose(
                 conformer,
                 data.conformers.map((c, i) => [
@@ -506,7 +555,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         xyzField.oninput = () => {
             associated = "";
             geometry = "Edited XYZ · Å";
-            conformer.hidden = true;
+            conformerField.hidden = true;
             details.textContent = t(
                 "已修改坐标，取消与原 SMILES 的关联。",
                 "Coordinates edited. Original SMILES unlinked.",
@@ -516,7 +565,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         smiles.oninput = () => {
             associated = "";
             geometry = "Cartesian · Å";
-            conformer.hidden = true;
+            conformerField.hidden = true;
             xyzField.value = "";
             name.value = "Molecule";
             preview();
@@ -591,14 +640,21 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         }
         const opts = add(
             node("div", null, "inline"),
-            ...[method, basis, charge, mult].map((el) => add(node("label", el.getAttribute("aria-label")), el)),
+            field(t("方法", "Method"), method),
+            field(t("基组", "Basis"), basis),
+            field(t("电荷", "Charge"), charge),
+            field(t("多重度", "Multiplicity"), mult),
         );
-        body.append(engine, name);
+        body.append(field(t("计算引擎", "Engine"), engine), field(t("名称", "Name"), name));
         if (local)
-            body.append(add(node("div", null, "fields"), add(node("label", "SMILES"), smiles), embed), conformer);
+            body.append(add(node("div", null, "fields"), field("SMILES", smiles), embed), conformerField);
         body.append(
             details,
-            add(node("div", null, "titlebar"), node("h3", "XYZ · Å"), state),
+            add(
+                node("div", null, "titlebar"),
+                field("XYZ · Å", xyzField, { cls: "field-heading", wrap: false }),
+                state,
+            ),
             xyzField,
             opts,
             espChoice,

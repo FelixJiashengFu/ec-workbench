@@ -3176,8 +3176,9 @@ math {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 14px;
   margin-bottom: 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--accent-border);
@@ -3187,16 +3188,26 @@ math {
   border-color: color-mix(in srgb, var(--warn) 45%, transparent);
   background: var(--warn-soft);
 }
+.workflow-chain-banner.is-checkpoint {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+}
+.workflow-chain-banner.is-completed {
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  background: var(--success-soft);
+}
 .workflow-chain-main {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   flex-wrap: wrap;
   min-width: 0;
+  flex: 1 1 280px;
 }
 .workflow-chain-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
 }
@@ -3204,6 +3215,55 @@ math {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-primary);
+}
+.workflow-chain-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  margin: 0 2px;
+}
+.workflow-chain-toggle input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.workflow-chain-steps {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.workflow-chain-step-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.workflow-chain-step-link:hover {
+  border-color: var(--accent);
+  background: var(--bg-subtle);
+}
+.workflow-chain-step-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.workflow-chain-step-sep {
+  font-size: 12px;
+  color: var(--text-muted);
+  user-select: none;
 }
 .pred-holdout-badge {
   display: flex;
@@ -3256,6 +3316,66 @@ math {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.search-batch-group.is-collapsed .search-batch-header {
+  margin-bottom: 0;
+}
+.search-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.search-batch-sel-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.search-triage-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+.search-triage-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.search-triage-grow {
+  flex: 1 1 200px;
+}
+.search-triage-grow .input-text {
+  width: 100%;
+  min-width: 140px;
+}
+.search-triage-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.search-triage-score-input {
+  width: 78px;
+}
+.hit-union-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  margin-top: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+}
 
 .shutdown-screen {
   display: grid;
@@ -3294,6 +3414,128 @@ math {
   align-items: baseline;
   gap: 8px;
   line-height: 1.45;
+}
+
+/* System & Files health views, provenance, and asset dialogs */
+.sys-submeta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+.sys-prov-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+}
+.sys-prov-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  text-align: left;
+}
+.sys-prov-link:hover {
+  opacity: 0.85;
+}
+.sys-health-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sys-orphan-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  font-size: 12.5px;
+}
+.sys-orphan-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.sys-outputs-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sys-outputs-search {
+  width: 220px;
+  max-width: 100%;
+  padding: 5px 10px;
+  font-size: 13px;
+}
+.history-missing-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.asset-action-dialog {
+  width: min(460px, calc(100vw - 32px));
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--bg-page);
+  color: var(--text-primary);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.25);
+}
+.asset-action-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+}
+.asset-action-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+}
+.asset-action-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.asset-action-header h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.asset-action-input-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.asset-action-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
 }
 .scaffold-warning-item .badge {
   flex: 0 0 auto;

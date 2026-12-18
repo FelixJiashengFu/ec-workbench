@@ -138,6 +138,9 @@ def _stub_missing_server_deps() -> tuple[dict[str, object | None], bool]:
             def post(self, path: str, **k):
                 return self._route("POST", path)
 
+            def patch(self, path: str, **k):
+                return self._route("PATCH", path)
+
             def delete(self, path: str, **k):
                 return self._route("DELETE", path)
 
@@ -210,6 +213,12 @@ class SystemTelemetryTests(unittest.TestCase):
                     sys.modules.pop(name, None)
                 else:
                     sys.modules[name] = orig
+
+    def setUp(self) -> None:
+        self.server.invalidate_egmof_environment_cache()
+
+    def tearDown(self) -> None:
+        self.server.invalidate_egmof_environment_cache()
 
     def test_telemetry_returns_live_fields_without_heavy_probes(self):
         gpu_payload = {
