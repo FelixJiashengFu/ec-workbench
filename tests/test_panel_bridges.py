@@ -121,8 +121,9 @@ class PanelBridgeStaticTests(unittest.TestCase):
             self.assertIn(f'id="{el_id}"', self.index, f"missing #{el_id} in index.html")
 
     def test_server_scaffold_model_and_csv_sanitization(self):
-        self.assertIn("targets: list[str | float | int | None] | None", self.server)
-        self.assertIn("target_col: str | None", self.server)
+        schemas_src = (Path(__file__).resolve().parents[1] / "app" / "schemas.py").read_text(encoding="utf-8")
+        self.assertIn("targets: list[str | float | int | None] | None", schemas_src)
+        self.assertIn("target_col: str | None", schemas_src)
         self.assertIn("csv_header = sanitize_csv_row(fields)", self.server)
 
 

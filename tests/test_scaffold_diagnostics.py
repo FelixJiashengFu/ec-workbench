@@ -153,8 +153,9 @@ class ScaffoldSplitDiagnosticsTests(unittest.TestCase):
 
     def test_server_contract_wires_diagnostics_and_seed(self):
         server_src = (ROOT / "app" / "server.py").read_text(encoding="utf-8")
-        self.assertIn("seed: int | None = Field(default=None", server_src)
-        self.assertIn("stratify_targets: bool = False", server_src)
+        schemas_src = (ROOT / "app" / "schemas.py").read_text(encoding="utf-8")
+        self.assertIn("seed: int | None = Field(default=None", schemas_src)
+        self.assertIn("stratify_targets: bool = False", schemas_src)
         self.assertIn("compute_scaffold_split_diagnostics(assignments, req.targets", server_src)
         self.assertIn('res["split_stats"] = diagnostics["split_stats"]', server_src)
         self.assertIn('res["warnings"] = diagnostics["warnings"]', server_src)

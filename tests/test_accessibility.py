@@ -33,23 +33,10 @@ ARCH_2D_HTML = ROOT / "docs" / "architecture" / "zao_architecture_2d.html"
 
 
 def _load_annotate_svg_label():
-    """Load annotate_svg_label from app/server.py without importing torch/rdkit."""
-    source = SERVER_PY.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(SERVER_PY))
-    wanted_names = {"_SVG_OPEN_RE", "_SVG_LEADING_TITLE_RE", "annotate_svg_label"}
-    selected = []
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in wanted_names:
-            selected.append(node)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id in wanted_names:
-                    selected.append(node)
-                    break
-    mod = ast.Module(body=selected, type_ignores=[])
-    ns: dict[str, object] = {"re": re, "html": html}
-    exec(compile(mod, str(SERVER_PY), "exec"), ns)
-    return ns["annotate_svg_label"]
+    """Load annotate_svg_label directly from pure-stdlib app/system_probes.py."""
+    from app.system_probes import annotate_svg_label
+
+    return annotate_svg_label
 
 
 def _node_eval(js_expr: str):

@@ -31,6 +31,10 @@ import zao as zao_pkg
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+try:
+    from starlette.middleware.gzip import GZipMiddleware
+except ImportError:  # pragma: no cover - bare-Python test stubs without starlette
+    GZipMiddleware = None
 from pydantic import BaseModel, Field
 from rdkit import Chem
 from rdkit.Chem import AllChem, Descriptors, rdMolDescriptors
@@ -105,6 +109,58 @@ from .model_io import (
     verify_model_signature,
 )
 from .precomputed_zao import PrecomputedZAOTransformer, replace_transformer_instances
+from .asset_ops import (
+    AssetOpError,
+    atomic_delete_paths as _asset_atomic_delete_paths,
+    atomic_rename_paths as _asset_atomic_rename_paths,
+    ensure_contained as _asset_ensure_contained,
+    list_orphaned_model_files as _list_orphaned_model_files,
+    validate_asset_stem as _asset_validate_asset_stem,
+)
+from .presets import ENCODE_PRESETS, SCAFFOLD_PRESET, TRAIN_DEMO_ESOL
+from .schemas import (
+    ClusterRequest,
+    CompoundLookup,
+    EgmofBuildCifRequest,
+    EgmofConfigRequest,
+    EgmofExtractRequest,
+    EgmofGenerateRequest,
+    EncodeRequest,
+    InspectRequest,
+    LibraryMatchRequest,
+    MAX_BATCH_SEARCH_QUERIES,
+    MAX_EGMOF_CIF_MOFS,
+    MAX_EGMOF_MOFS,
+    MAX_EGMOF_NAME_LEN,
+    MAX_EGMOF_SVG_RENDER,
+    MAX_SMILES_PER_REQUEST,
+    OpenFolderRequest,
+    PredictRequest,
+    PreflightRequest,
+    QuantumRequest,
+    RenameAssetRequest,
+    ScaffoldRequest,
+    SearchRequest,
+    TrainRequest,
+    VALID_SCAFFOLD_TYPES,
+    VALID_SCORING_BY_TASK_TYPE,
+    validate_train_scoring,
+)
+from .system_probes import (
+    IS_LINUX,
+    IS_MACOS,
+    IS_WINDOWS,
+    TTLCache as _TTLCache,
+    _SVG_LEADING_TITLE_RE,
+    _SVG_OPEN_RE,
+    annotate_svg_label,
+    env_positive_int as _env_positive_int,
+    get_ram_info_linux as _get_ram_info_linux,
+    get_ram_info_macos as _get_ram_info_macos,
+    get_ram_info_windows as _get_ram_info_windows,
+    safe_filename,
+    to_wsl_path,
+)
 
 WORKSPACE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -116,32 +172,20 @@ LOGS_DIR = WORKSPACE_DIR / "logs"
 for _d in (OUTPUTS_DIR, MODELS_DIR, JOBS_DIR, LOGS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-IS_WINDOWS = platform.system() == "Windows"
-IS_MACOS = platform.system() == "Darwin"
-IS_LINUX = platform.system() == "Linux"
-
 app = FastAPI(title="ZAO 分子工作台", version=workbench_version)
+if GZipMiddleware is not None:
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 # Loopback-only API: refuse DNS-rebinding hosts and cross-site writes (see app/local_guard.py).
+# Registered after GZipMiddleware so LocalOnlyGuard executes outermost (LIFO).
 app.add_middleware(LocalOnlyGuard)
 app.include_router(decimer_router)
 app.include_router(studio_router)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-def _env_positive_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        val = int(raw)
-        return val if val >= 1 else default
-    except ValueError:
-        return default
 
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 MAX_UPLOAD_BYTES = _env_positive_int("ZAO_MAX_UPLOAD_BYTES", 50 * 1024 * 1024)  # 50 MiB
-MAX_SMILES_PER_REQUEST = _env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
-MAX_BATCH_SEARCH_QUERIES = _env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
 MAX_BATCH_SEARCH_SVG_RENDER = _env_positive_int("ZAO_MAX_BATCH_SEARCH_SVG_RENDER", 36)
 MAX_QUEUE_SIZE = _env_positive_int("ZAO_MAX_QUEUE_SIZE", 32)
 MAX_RETAINED_JOBS = _env_positive_int("ZAO_MAX_RETAINED_JOBS", 50)
@@ -185,74 +229,7 @@ _wsl_status_cache: dict[str, Any] | None = None
 # Built-in presets & demo datasets
 # ---------------------------------------------------------------------------
 
-ENCODE_PRESETS = {
-    "classic_drugs": {
-        "label": "经典小分子药物 (8 个)",
-        "items": [
-            {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"},
-            {"name": "Ibuprofen", "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1"},
-            {"name": "Paracetamol", "smiles": "CC(=O)Nc1ccc(O)cc1"},
-            {"name": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"},
-            {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1"},
-            {"name": "Celecoxib", "smiles": "Cc1ccc(-c2cc(C(F)(F)F)nn2-c2ccc(S(N)(=O)=O)cc2)cc1"},
-            {"name": "Sildenafil", "smiles": "CCCc1nn(C)c2c(=O)[nH]c(-c3cc(S(=O)(=O)N4CCN(C)CC4)ccc3OCC)nc12"},
-            {"name": "Imatinib", "smiles": "Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1Nc1nccc(-c2cccnc2)n1"},
-        ],
-    },
-    "kinase_inhibitors": {
-        "label": "激酶抑制剂 (6 个)",
-        "items": [
-            {"name": "Gefitinib", "smiles": "COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1"},
-            {"name": "Erlotinib", "smiles": "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC"},
-            {"name": "Lapatinib", "smiles": "CS(=O)(=O)CCNCc1ccc(-c2ccc3ncnc(Nc4ccc(OCc5cccc(F)c5)c(Cl)c4)c3c2)o1"},
-            {"name": "Imatinib", "smiles": "Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1Nc1nccc(-c2cccnc2)n1"},
-            {"name": "Dasatinib", "smiles": "Cc1nc(Nc2ncc(C(=O)Nc3c(C)cccc3Cl)s2)cc(N2CCN(CCO)CC2)n1"},
-            {"name": "Sorafenib", "smiles": "CNC(=O)c1cc(Oc2ccc(NC(=O)Nc3ccc(Cl)c(C(F)(F)F)c3)cc2)ccn1"},
-        ],
-    },
-}
-
-TRAIN_DEMO_ESOL = [
-    {"name": "Paracetamol", "smiles": "CC(=O)Nc1ccc(O)cc1", "logS": -1.04},
-    {"name": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "logS": -0.96},
-    {"name": "Theophylline", "smiles": "Cn1c(=O)c2[nH]cnc2n(C)c1=O", "logS": -1.39},
-    {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "logS": -1.66},
-    {"name": "Salicylic acid", "smiles": "O=C(O)c1ccccc1O", "logS": -1.80},
-    {"name": "Phenobarbital", "smiles": "CCC1(c2ccccc2)C(=O)NC(=O)NC1=O", "logS": -2.32},
-    {"name": "Carbamazepine", "smiles": "NC(=O)N1c2ccccc2C=Cc2ccccc21", "logS": -3.14},
-    {"name": "Phenytoin", "smiles": "O=C1NC(=O)C(c2ccccc2)(c2ccccc2)N1", "logS": -3.99},
-    {"name": "Ibuprofen", "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "logS": -3.59},
-    {"name": "Naproxen", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "logS": -4.16},
-    {"name": "Indomethacin", "smiles": "COc1ccc2c(c1)c(CC(=O)O)c(C)n2C(=O)c1ccc(Cl)cc1", "logS": -5.06},
-    {"name": "Diclofenac", "smiles": "O=C(O)Cc1ccccc1Nc1c(Cl)cccc1Cl", "logS": -5.09},
-    {"name": "Celecoxib", "smiles": "Cc1ccc(-c2cc(C(F)(F)F)nn2-c2ccc(S(N)(=O)=O)cc2)cc1", "logS": -4.92},
-    {"name": "Furosemide", "smiles": "NS(=O)(=O)c1cc(C(=O)O)c(NCc2ccco2)cc1Cl", "logS": -3.72},
-    {"name": "Sulfamethoxazole", "smiles": "Cc1cc(NS(=O)(=O)c2ccc(N)cc2)no1", "logS": -2.62},
-    {"name": "Trimethoprim", "smiles": "COc1cc(Cc2cnc(N)nc2N)cc(OC)c1OC", "logS": -2.86},
-    {"name": "Ciprofloxacin", "smiles": "O=C(O)c1cn(C2CC2)c2cc(N3CCNCC3)c(F)cc2c1=O", "logS": -3.60},
-    {"name": "Metoprolol", "smiles": "COCCc1ccc(OCC(O)CNC(C)C)cc1", "logS": -1.20},
-    {"name": "Propranolol", "smiles": "CC(C)NCC(O)COc1cccc2ccccc12", "logS": -3.63},
-    {"name": "Atenolol", "smiles": "CC(C)NCC(O)COc1ccc(CC(N)=O)cc1", "logS": -1.30},
-    {"name": "Diazepam", "smiles": "CN1C(=O)CN=C(c2ccccc2)c2cc(Cl)ccc21", "logS": -3.75},
-    {"name": "Lorazepam", "smiles": "O=C1NC(O)N=C(c2ccccc2Cl)c2cc(Cl)ccc21", "logS": -3.60},
-    {"name": "Warfarin", "smiles": "CC(=O)CC(c1ccccc1)c1c(O)c2ccccc2oc1=O", "logS": -4.26},
-    {"name": "Ketoconazole", "smiles": "CC(=O)N1CCN(c2ccc(OCC3COC(Cn4ccnc4)(c4ccc(Cl)cc4Cl)O3)cc2)CC1", "logS": -4.80},
-]
-
-SCAFFOLD_PRESET = [
-    {"name": "Aspirin (苯环)", "smiles": "CC(=O)Oc1ccccc1C(=O)O"},
-    {"name": "Isoniazid (吡啶)", "smiles": "NNC(=O)c1ccncc1"},
-    {"name": "Nicotinamide (吡啶)", "smiles": "NC(=O)c1cccnc1"},
-    {"name": "Cyclohexyl-acid (环己烷)", "smiles": "O=C(O)CC1CCCCC1"},
-    {"name": "Piperidine-amide (哌啶)", "smiles": "CC(=O)N1CCCCC1"},
-    {"name": "Indole-3-acetic (吲哚)", "smiles": "O=C(O)Cc1c[nH]c2ccccc12"},
-    {"name": "Benzimidazole-deriv (苯并咪唑)", "smiles": "Cc1nc2ccccc2[nH]1"},
-    {"name": "Ibuprofen (对位烷基苯)", "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1"},
-    {"name": "Naproxen (萘环)", "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1"},
-    {"name": "Propranolol (萘氧链)", "smiles": "CC(C)NCC(O)COc1cccc2ccccc12"},
-    {"name": "Valproic acid (无环)", "smiles": "CCCC(CCC)C(=O)O"},
-    {"name": "Gabapentin-open (无环对照)", "smiles": "CC(C)CC(=O)NCC(=O)O"},
-]
+# ENCODE_PRESETS, TRAIN_DEMO_ESOL, and SCAFFOLD_PRESET are defined in app/presets.py and re-exported above.
 
 
 # ---------------------------------------------------------------------------
@@ -260,90 +237,7 @@ SCAFFOLD_PRESET = [
 # ---------------------------------------------------------------------------
 
 
-def to_wsl_path(win_path: Path) -> str:
-    resolved = win_path.resolve()
-    drive = resolved.drive.rstrip(":").lower()
-    rest = resolved.as_posix().split(":", 1)[1]
-    return f"/mnt/{drive}{rest}"
-
-
-def safe_filename(name: str, default: str = "zao_output") -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.\-\u4e00-\u9fff]+", "_", name.strip()).strip("_.")
-    return cleaned or default
-
-
-def _get_ram_info_windows() -> dict[str, float]:
-    class MEMORYSTATUSEX(ctypes.Structure):
-        _fields_ = [
-            ("dwLength", ctypes.c_ulong),
-            ("dwMemoryLoad", ctypes.c_ulong),
-            ("ullTotalPhys", ctypes.c_ulonglong),
-            ("ullAvailPhys", ctypes.c_ulonglong),
-            ("ullTotalPageFile", ctypes.c_ulonglong),
-            ("ullAvailPageFile", ctypes.c_ulonglong),
-            ("ullTotalVirtual", ctypes.c_ulonglong),
-            ("ullAvailVirtual", ctypes.c_ulonglong),
-            ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
-        ]
-
-    stat = MEMORYSTATUSEX()
-    stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
-    return {
-        "total_gb": round(stat.ullTotalPhys / (1024 ** 3), 2),
-        "avail_gb": round(stat.ullAvailPhys / (1024 ** 3), 2),
-        "used_percent": float(stat.dwMemoryLoad),
-    }
-
-
-def _get_ram_info_macos() -> dict[str, float]:
-    page_size = os.sysconf("SC_PAGE_SIZE")
-    total_bytes = os.sysconf("SC_PHYS_PAGES") * page_size
-    free_pages = 0
-    try:
-        out = subprocess.check_output(["vm_stat"], text=True, timeout=3)
-        stats = {}
-        for line in out.splitlines():
-            if ":" not in line:
-                continue
-            key, _, val = line.partition(":")
-            stats[key.strip()] = val.strip().rstrip(".")
-        free_pages = int(stats.get("Pages free", "0") or 0) + int(stats.get("Pages inactive", "0") or 0)
-    except Exception:
-        pass
-    avail_bytes = free_pages * page_size
-    total_gb = total_bytes / (1024 ** 3)
-    avail_gb = avail_bytes / (1024 ** 3)
-    used_percent = 100.0 * (1 - avail_gb / total_gb) if total_gb else 0.0
-    return {
-        "total_gb": round(total_gb, 2),
-        "avail_gb": round(avail_gb, 2),
-        "used_percent": round(used_percent, 1),
-    }
-
-
-def _get_ram_info_linux() -> dict[str, float]:
-    info = {}
-    try:
-        with open("/proc/meminfo", encoding="utf-8") as f:
-            for line in f:
-                key, _, val = line.partition(":")
-                info[key.strip()] = int(val.strip().split()[0])  # kB
-    except Exception:
-        pass
-    total_kb = info.get("MemTotal", 0)
-    avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
-    total_gb = total_kb / (1024 ** 2)
-    avail_gb = avail_kb / (1024 ** 2)
-    used_percent = 100.0 * (1 - avail_gb / total_gb) if total_gb else 0.0
-    return {
-        "total_gb": round(total_gb, 2),
-        "avail_gb": round(avail_gb, 2),
-        "used_percent": round(used_percent, 1),
-    }
-
-
-def get_ram_info() -> dict[str, float]:
+def _probe_ram_info() -> dict[str, float]:
     try:
         if IS_WINDOWS:
             return _get_ram_info_windows()
@@ -354,39 +248,12 @@ def get_ram_info() -> dict[str, float]:
         return {"total_gb": 0.0, "avail_gb": 0.0, "used_percent": 0.0}
 
 
-class _TTLCache:
-    """Thread-safe in-memory TTL cache for expensive system probes."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._entries: dict[Any, tuple[float, Any]] = {}
-
-    def get_or_set(self, key: Any, ttl_sec: float, loader, *, force: bool = False):
-        now = time.monotonic()
-        if not force:
-            with self._lock:
-                entry = self._entries.get(key)
-                if entry is not None and (now - entry[0]) < ttl_sec:
-                    return entry[1]
-        value = loader()
-        with self._lock:
-            self._entries[key] = (time.monotonic(), value)
-        return value
-
-    def invalidate(self, key: Any = None) -> None:
-        with self._lock:
-            if key is None:
-                self._entries.clear()
-            else:
-                self._entries.pop(key, None)
-
-    def invalidate_prefix(self, prefix: str) -> None:
-        with self._lock:
-            to_drop = [k for k in self._entries if isinstance(k, tuple) and k and k[0] == prefix]
-            for k in to_drop:
-                self._entries.pop(k, None)
+def get_ram_info(force: bool = False) -> dict[str, float]:
+    res = _system_probe_cache.get_or_set(("ram_info",), RAM_INFO_TTL_SEC, _probe_ram_info, force=force)
+    return dict(res)
 
 
+RAM_INFO_TTL_SEC = 2.0
 GPU_INFO_TTL_SEC = 5.0
 HF_WEIGHTS_TTL_SEC = 60.0
 EGMOF_ENV_TTL_SEC = 30.0
@@ -405,6 +272,7 @@ def invalidate_egmof_environment_cache() -> None:
 
 def invalidate_system_caches() -> None:
     _system_probe_cache.invalidate(("gpu_info",))
+    _system_probe_cache.invalidate(("ram_info",))
     _system_probe_cache.invalidate_prefix("hf_weights")
     with _recent_files_cache_lock:
         _recent_files_cache.clear()
@@ -621,23 +489,7 @@ def get_windows_transformer(num_conformers: int, batch_size: int, chunk_size: in
     return _win_transformer
 
 
-_SVG_OPEN_RE = re.compile(r"<svg\b[^>]*>", re.IGNORECASE)
-_SVG_LEADING_TITLE_RE = re.compile(r"\s*<title>.*?</title>", re.IGNORECASE | re.DOTALL)
-
-
-def annotate_svg_label(svg_text: str, label: str | None = None) -> str:
-    """Inject accessible role, aria-label, and <title> onto the root <svg> element."""
-    if not svg_text or not label or not label.strip():
-        return svg_text
-    escaped = html.escape(label.strip(), quote=True)
-    match = _SVG_OPEN_RE.search(svg_text)
-    if not match:
-        return svg_text
-    open_tag = match.group(0)
-    open_tag = re.sub(r'\s+(?:role|aria-label)\s*=\s*"[^"]*"', "", open_tag, flags=re.IGNORECASE)
-    open_tag = open_tag[:-1] + f' role="img" aria-label="{escaped}">'
-    rest = _SVG_LEADING_TITLE_RE.sub("", svg_text[match.end():], count=1)
-    return f"{svg_text[:match.start()]}{open_tag}<title>{escaped}</title>{rest}"
+# annotate_svg_label is defined in app/system_probes.py and re-exported above.
 
 
 def mol_to_svg(mol: Chem.Mol, width: int = 190, height: int = 125, label: str | None = None) -> str:
@@ -799,45 +651,7 @@ def _check_model_signature_status(model_path: Path, sig_st: os.stat_result | Non
 
 def list_orphaned_model_files() -> list[dict[str, Any]]:
     """Return ``.joblib.sig`` and ``.meta.json`` files in ``models/`` without a matching ``.joblib``."""
-    if not MODELS_DIR.is_dir():
-        return []
-    joblib_stems: set[str] = set()
-    candidates: list[tuple[str, str, str, os.stat_result]] = []
-    try:
-        with os.scandir(MODELS_DIR) as it:
-            for entry in it:
-                name = entry.name
-                if name.startswith("._"):
-                    continue
-                try:
-                    if not entry.is_file():
-                        continue
-                    st = entry.stat()
-                except OSError:
-                    continue
-                if name.endswith(".joblib"):
-                    joblib_stems.add(name[: -len(".joblib")])
-                elif name.endswith(".joblib.sig"):
-                    candidates.append((name, name[: -len(".joblib.sig")], "orphaned_sig", st))
-                elif name.endswith(".meta.json"):
-                    candidates.append((name, name[: -len(".meta.json")], "orphaned_meta", st))
-    except OSError:
-        return []
-
-    orphans = [
-        {
-            "name": name,
-            "stem": stem,
-            "kind": kind,
-            "size_kb": round(st.st_size / 1024, 1),
-            "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
-            "mtime_epoch": st.st_mtime,
-        }
-        for name, stem, kind, st in candidates
-        if stem and stem not in joblib_stems
-    ]
-    orphans.sort(key=lambda item: item["mtime_epoch"], reverse=True)
-    return orphans
+    return _list_orphaned_model_files(MODELS_DIR)
 
 
 def list_saved_models() -> list[dict[str, Any]]:
@@ -1453,237 +1267,7 @@ def run_wsl_job(
 # ---------------------------------------------------------------------------
 
 
-class InspectRequest(BaseModel):
-    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
-    names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
-
-
-class PreflightRequest(BaseModel):
-    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
-    y: list[Any] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
-    names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
-    model_name: str | None = None
-    mode: Literal["zao", "rdkit_only"] = "zao"
-    max_rows: int = Field(default=500, ge=20, le=2000)
-    include_groups: bool = False
-    include_indices: bool = False
-    scaffolds: list[Literal["generic", "murcko"]] | None = None
-    full_audit: bool = False
-
-
-class EncodeRequest(BaseModel):
-    engine: str = "windows"
-    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
-    names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
-    num_conformers: int = Field(default=10, ge=1, le=50)
-    batch_size: int = Field(default=16, ge=1, le=128)
-    chunk_size: int = Field(default=200, ge=10, le=5000)
-    n_jobs: int = Field(default=4, ge=1, le=16)
-    save_prefix: str = "zao_embeddings"
-
-
-VALID_SCORING_BY_TASK_TYPE: dict[str, frozenset[str]] = {
-    "regression": frozenset(
-        {
-            "r2",
-            "neg_root_mean_squared_error",
-            "neg_mean_squared_error",
-            "neg_mean_absolute_error",
-            "neg_mean_absolute_percentage_error",
-            "neg_median_absolute_error",
-            "explained_variance",
-            "max_error",
-            "neg_mean_squared_log_error",
-            "neg_root_mean_squared_log_error",
-        }
-    ),
-    "classification": frozenset(
-        {
-            "roc_auc",
-            "roc_auc_ovr",
-            "roc_auc_ovo",
-            "roc_auc_ovr_weighted",
-            "roc_auc_ovo_weighted",
-            "average_precision",
-            "f1",
-            "f1_macro",
-            "f1_micro",
-            "f1_weighted",
-            "f1_samples",
-            "accuracy",
-            "balanced_accuracy",
-            "precision",
-            "precision_macro",
-            "precision_micro",
-            "precision_weighted",
-            "recall",
-            "recall_macro",
-            "recall_micro",
-            "recall_weighted",
-            "neg_log_loss",
-            "neg_brier_score",
-            "matthews_corrcoef",
-            "jaccard",
-            "jaccard_macro",
-            "jaccard_weighted",
-        }
-    ),
-}
-
-
-def validate_train_scoring(task_type: str, scoring: str | None) -> str | None:
-    """Validate and normalize a training scoring metric against task_type.
-
-    Returns None for default/auto scoring, or the normalized metric name.
-    Raises HTTPException(400) if task_type or scoring is incompatible.
-    """
-    allowed = VALID_SCORING_BY_TASK_TYPE.get(task_type)
-    if allowed is None:
-        raise HTTPException(status_code=400, detail="task_type 必须为 regression 或 classification")
-    if scoring is None:
-        return None
-    normalized = scoring.strip()
-    if not normalized or normalized == "auto":
-        return None
-    if normalized not in allowed:
-        raise HTTPException(
-            status_code=400,
-            detail=f"评估指标 scoring='{normalized}' 与任务类型 task_type='{task_type}' 不兼容，请选择兼容指标或使用 auto",
-        )
-    return normalized
-
-
-class TrainRequest(BaseModel):
-    engine: str = "windows"
-    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
-    y: list[Any] = Field(max_length=MAX_SMILES_PER_REQUEST)
-    task_type: str = "regression"
-    model_name: str = "zao_model"
-    n_trials: int = Field(default=10, ge=5, le=200)
-    cv: int = Field(default=5, ge=2, le=10)
-    scoring: str | None = None
-    search_blocks: bool = True
-    use_zao: bool = True
-    use_mordred: bool = False
-    num_conformers: int = Field(default=10, ge=1, le=50)
-    batch_size: int = Field(default=16, ge=1, le=128)
-    chunk_size: int = Field(default=200, ge=10, le=5000)
-    n_jobs: int = Field(default=4, ge=1, le=16)
-    library: str | None = None
-    source_dataset: str | None = Field(default=None, max_length=256)
-
-    def validated_scoring(self) -> str | None:
-        return validate_train_scoring(self.task_type, self.scoring)
-
-
-class PredictRequest(BaseModel):
-    model_name: str
-    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
-    names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
-    targets: list[str | float | int | None] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
-    target_col: str | None = Field(default=None, max_length=128)
-    library: str | None = None
-
-
-class LibraryMatchRequest(BaseModel):
-    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
-
-
-VALID_SCAFFOLD_TYPES = ("generic", "murcko")
-
-
-class ScaffoldRequest(BaseModel):
-    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
-    names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
-    targets: list[str | float | int | None] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
-    target_col: str | None = Field(default=None, max_length=128)
-    scaffold_type: Literal["generic", "murcko"] = "generic"
-    split_mode: str = "kfold"
-    n_splits: int = Field(default=5, ge=2, le=20)
-    test_size: float = Field(default=0.2, gt=0.05, lt=0.95)
-    seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    stratify_targets: bool = False
-
-
-class SearchRequest(BaseModel):
-    """Nearest-neighbour retrieval against one encoded library."""
-
-    library: str
-    query_smiles: str | None = None
-    query_smiles_list: list[str] | None = Field(default=None, max_length=MAX_BATCH_SEARCH_QUERIES)
-    query_names: list[str] | None = Field(default=None, max_length=MAX_BATCH_SEARCH_QUERIES)
-    query_index: int | None = None
-    top_k: int = Field(default=20, ge=1, le=200)
-    min_score: float = Field(default=-1.0, ge=-1.0, le=1.0)
-    exclude_self: bool = True
-    render_svg: bool = True
-    num_conformers: int = Field(default=10, ge=1, le=50)
-    batch_size: int = Field(default=16, ge=1, le=128)
-    n_jobs: int = Field(default=4, ge=1, le=16)
-    save_csv: bool = True
-
-
-class ClusterRequest(BaseModel):
-    """k-means over one encoded library, plus a MaxMin diverse subset."""
-
-    library: str
-    k: int = Field(default=6, ge=2, le=50)
-    seed: int = Field(default=0, ge=0, le=10_000)
-    n_init: int = Field(default=4, ge=1, le=20)
-    pick_count: int = Field(default=12, ge=1, le=500)
-    max_molecules: int = Field(default=4000, ge=10, le=50_000)
-    render_svg: bool = True
-    save_csv: bool = True
-
-
-class OpenFolderRequest(BaseModel):
-    folder: str = "outputs"
-
-
-class RenameAssetRequest(BaseModel):
-    new_name: str = Field(..., min_length=1, max_length=128)
-
-
-class EgmofConfigRequest(BaseModel):
-    egmof_rs_bin: str = ""
-    models_dir: str = ""
-    egmof_repo_dir: str = ""
-    egmof_python_bin: str = ""
-
-
-MAX_EGMOF_MOFS = 5000
-MAX_EGMOF_CIF_MOFS = 500
-MAX_EGMOF_NAME_LEN = 4096
-MAX_EGMOF_SVG_RENDER = DEFAULT_MAX_SVG_RENDER
-
-
-class EgmofGenerateRequest(BaseModel):
-    target: float = 25.0
-    num_samples: int = Field(default=64, ge=1, le=2048)
-    sampler: str = "ddim"
-    steps: int = Field(default=50, ge=1, le=1000)
-    topk: int = Field(default=5, ge=1, le=20)
-    temperature: float = Field(default=1.0, gt=0.0, le=5.0)
-    max_len: int = Field(default=64, ge=8, le=256)
-    wmse_target: float = Field(default=0.5, gt=0.0, le=50.0)
-    device: str = "auto"
-    seed: int = 42
-    capping_mode: str = "auto"
-    deduplicate: bool = True
-    timeout_sec: int = Field(default=DEFAULT_SUBPROCESS_TIMEOUT_SEC, ge=30, le=86400)
-
-
-class EgmofExtractRequest(BaseModel):
-    mofs: list[Any] = Field(max_length=MAX_EGMOF_MOFS)
-    capping_mode: str = "auto"
-    deduplicate: bool = True
-    save_csv: bool = True
-
-
-class EgmofBuildCifRequest(BaseModel):
-    mof_names: list[str] = Field(max_length=MAX_EGMOF_CIF_MOFS)
-    opt_engine: str = "mmff"
-    timeout_sec: int = Field(default=DEFAULT_SUBPROCESS_TIMEOUT_SEC, ge=30, le=86400)
+# Request schemas and validation constants are defined in app/schemas.py and re-exported above.
 
 
 def _output_stamp(job_id: str | None = None) -> str:
@@ -2071,9 +1655,27 @@ def _trim_egmof_payload(
 # ---------------------------------------------------------------------------
 
 
+_index_html_cache_lock = threading.Lock()
+_index_html_cache: tuple[Path, int, int, str] | None = None
+
+
 @app.get("/", response_class=HTMLResponse)
 def read_index():
-    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    global _index_html_cache
+    index_path = (STATIC_DIR / "index.html").resolve()
+    st = index_path.stat()
+    with _index_html_cache_lock:
+        if (
+            _index_html_cache is not None
+            and _index_html_cache[0] == index_path
+            and _index_html_cache[1] == st.st_mtime_ns
+            and _index_html_cache[2] == st.st_size
+        ):
+            return _index_html_cache[3]
+    text = index_path.read_text(encoding="utf-8")
+    with _index_html_cache_lock:
+        _index_html_cache = (index_path, st.st_mtime_ns, st.st_size, text)
+    return text
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -3592,10 +3194,6 @@ def library_molecules(
     }
 
 
-class CompoundLookup(BaseModel):
-    source: Literal["pubchem", "chembl"]
-    query: str = Field(min_length=1, max_length=100)
-
 
 @app.post("/api/studio/lookup")
 def lookup_compound(req: CompoundLookup, request: Request):
@@ -4746,25 +4344,17 @@ def _require_host_control(request: Request | None) -> None:
 
 
 def _validate_asset_stem(raw: str, *, kind: str, strip_suffixes: tuple[str, ...] = ()) -> str:
-    text = (raw or "").strip()
-    if not text or "/" in text or "\\" in text or ".." in text or "\x00" in text or text.startswith("."):
-        raise HTTPException(status_code=400, detail=f"非法的{kind}名称")
-    for suffix in strip_suffixes:
-        if text.endswith(suffix):
-            text = text[: -len(suffix)]
-            break
-    cleaned = safe_filename(text, default="")
-    if not cleaned or cleaned.startswith(".") or ".." in cleaned:
-        raise HTTPException(status_code=400, detail=f"非法的{kind}名称")
-    return cleaned
+    try:
+        return _asset_validate_asset_stem(raw, kind=kind, strip_suffixes=strip_suffixes)
+    except AssetOpError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
 def _ensure_contained(path: Path, base_dir: Path, *, kind: str) -> Path:
-    resolved_base = base_dir.resolve()
-    resolved = path.resolve()
-    if not resolved.is_relative_to(resolved_base) or resolved == resolved_base:
-        raise HTTPException(status_code=400, detail=f"非法的{kind}路径")
-    return resolved
+    try:
+        return _asset_ensure_contained(path, base_dir, kind=kind)
+    except AssetOpError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
 def _is_model_busy(stem: str) -> bool:
@@ -4805,47 +4395,17 @@ def _is_library_busy(stem: str) -> bool:
 
 
 def _atomic_rename_paths(pairs: list[tuple[Path, Path]]) -> None:
-    moved: list[tuple[Path, Path]] = []
     try:
-        for src, dst in pairs:
-            src.rename(dst)
-            moved.append((src, dst))
-    except OSError as exc:
-        for orig_src, moved_dst in reversed(moved):
-            try:
-                moved_dst.rename(orig_src)
-            except OSError:
-                pass
-        raise HTTPException(status_code=500, detail=f"文件重命名失败，已回滚：{exc}") from exc
+        _asset_atomic_rename_paths(pairs)
+    except AssetOpError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
 def _atomic_delete_paths(paths: list[Path], parent_dir: Path) -> list[str]:
-    staging = parent_dir / f".deleting_{uuid.uuid4().hex[:10]}"
-    staging.mkdir(parents=True, exist_ok=True)
-    moved: list[tuple[Path, Path]] = []
     try:
-        for src in paths:
-            staged = staging / src.name
-            src.rename(staged)
-            moved.append((src, staged))
-    except OSError as exc:
-        for orig_src, staged in reversed(moved):
-            try:
-                staged.rename(orig_src)
-            except OSError:
-                pass
-        shutil.rmtree(staging, ignore_errors=True)
-        raise HTTPException(status_code=500, detail=f"文件删除失败，已回滚：{exc}") from exc
-
-    deleted_names: list[str] = []
-    for orig_src, staged in moved:
-        try:
-            staged.unlink()
-            deleted_names.append(orig_src.name)
-        except OSError:
-            deleted_names.append(orig_src.name)
-    shutil.rmtree(staging, ignore_errors=True)
-    return deleted_names
+        return _asset_atomic_delete_paths(paths, parent_dir)
+    except AssetOpError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
 def _clear_model_caches(*model_paths: Path) -> None:
@@ -5099,17 +4659,6 @@ def delete_library_bundle(stem: str, request: Request = None):
         "deleted_files": deleted_files,
     }
 
-
-class QuantumRequest(BaseModel):
-    name: str = Field(default="Molecule", min_length=1, max_length=128)
-    smiles: str = Field(default="", max_length=2048)
-    atoms: list[tuple[str, float, float, float]] = Field(min_length=1, max_length=quantum.MAX_ATOMS)
-    geometry: str = Field(default="Cartesian · Å", max_length=200)
-    charge: int = Field(default=0, ge=-5, le=5, strict=True)
-    multiplicity: int = Field(default=1, ge=1, le=7, strict=True)
-    method: Literal["HF", "PBE0", "B3LYP"] = "HF"
-    basis: Literal["sto-3g", "6-31g*", "def2-svp"] = "6-31g*"
-    esp: bool = Field(default=False, strict=True)
 
 
 @app.get("/api/quantum/status")
