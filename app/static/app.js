@@ -14913,49 +14913,123 @@
   }
 
   const SEARCH_DEFAULT_PAGE_SIZE = 24;
+  const SEARCH_FILTER_DEBOUNCE_MS = 150;
+  let searchBatchIndexCache = null;
+  let searchTriageViewCache = null;
+  let searchTriageFilterTimer = null;
+  let searchTriageCollapsedVersion = 0;
 
-  function getIndexedBatchQueries(res = state.lastSearchResult) {
-    if (!res || !res.batch || !Array.isArray(res.queries)) return [];
-    if (res === state.lastSearchResult && res.svg_by_index && state.searchHitEntries.length) {
-      // Reuse the hit index so hits pick up structures shipped once in svg_by_index.
-      let entryPos = 0;
-      return res.queries.map((q, qPos) => {
-        const indexedHits = (q.hits || []).map(() => {
-          const entry = state.searchHitEntries[entryPos++];
-          return { ...entry.hit, flatIdx: entry.selIdx };
-        });
-        return {
-          ...q,
-          query_index: q.query_index ?? qPos,
-          query_name: q.query_name ?? q.query_label ?? "",
-          query_smiles: q.query_smiles ?? "",
-          indexedHits,
-        };
-      });
+  function clearSearchTriageFilterTimer() {
+    if (searchTriageFilterTimer) {
+      clearTimeout(searchTriageFilterTimer);
+      searchTriageFilterTimer = null;
     }
+  }
+
+  function invalidateSearchTriageCaches() {
+    searchBatchIndexCache = null;
+    searchTriageViewCache = null;
+  }
+
+  function getBatchSearchIndex(res = state.lastSearchResult) {
+    if (!res || !res.batch || !Array.isArray(res.queries)) {
+      return {
+        res,
+        hitEntriesRef: null,
+        hitEntriesLen: 0,
+        indexedQueries: [],
+        byQueryIdx: new Map(),
+        allIndexedHits: [],
+        allMembersByKey: new Map(),
+      };
+    }
+    const isCurrentRes = res === state.lastSearchResult;
+    const hitEntriesRef = isCurrentRes ? state.searchHitEntries : null;
+    const hitEntriesLen = hitEntriesRef ? hitEntriesRef.length : 0;
+    if (
+      searchBatchIndexCache &&
+      searchBatchIndexCache.res === res &&
+      searchBatchIndexCache.hitEntriesRef === hitEntriesRef &&
+      searchBatchIndexCache.hitEntriesLen === hitEntriesLen
+    ) {
+      return searchBatchIndexCache;
+    }
+
+    const useResolvedEntries = Boolean(isCurrentRes && res.svg_by_index && hitEntriesLen);
+    const indexedQueries = [];
+    const byQueryIdx = new Map();
+    const allIndexedHits = [];
+    const allMembersByKey = new Map();
+    let entryPos = 0;
     let flatCursor = 0;
-    return res.queries.map((q, qPos) => {
+
+    for (let qPos = 0; qPos < res.queries.length; qPos++) {
+      const q = res.queries[qPos];
       const qIndex = q.query_index ?? qPos;
       const qName = q.query_name ?? q.query_label ?? "";
       const qSmiles = q.query_smiles ?? "";
-      const indexedHits = (q.hits || []).map((h) => {
-        const flatIdx = flatCursor++;
-        return {
-          ...h,
-          flatIdx,
-          query_index: qIndex,
-          query_name: qName,
-          query_smiles: qSmiles,
-        };
-      });
-      return {
+      const rawHits = q.hits || [];
+      const indexedHits = new Array(rawHits.length);
+      const selectableIndices = [];
+
+      for (let hPos = 0; hPos < rawHits.length; hPos++) {
+        let hit;
+        if (useResolvedEntries) {
+          const entry = state.searchHitEntries[entryPos++];
+          hit = { ...entry.hit, flatIdx: entry.selIdx };
+        } else {
+          const h = rawHits[hPos];
+          const flatIdx = flatCursor++;
+          hit = {
+            ...h,
+            flatIdx,
+            query_index: qIndex,
+            query_name: qName,
+            query_smiles: qSmiles,
+          };
+        }
+        indexedHits[hPos] = hit;
+        allIndexedHits.push(hit);
+        if (hit.smiles) selectableIndices.push(hit.flatIdx);
+
+        const key = getSearchHitDedupeKey(hit);
+        if (key) {
+          let memberEntry = allMembersByKey.get(key);
+          if (!memberEntry) {
+            memberEntry = { memberIndices: [], allQueries: new Set() };
+            allMembersByKey.set(key, memberEntry);
+          }
+          if (hit.smiles) memberEntry.memberIndices.push(hit.flatIdx);
+          memberEntry.allQueries.add(hit.query_index);
+        }
+      }
+
+      const indexedQuery = {
         ...q,
         query_index: qIndex,
         query_name: qName,
         query_smiles: qSmiles,
         indexedHits,
+        selectableIndices,
       };
-    });
+      indexedQueries.push(indexedQuery);
+      byQueryIdx.set(String(qIndex), indexedQuery);
+    }
+
+    searchBatchIndexCache = {
+      res,
+      hitEntriesRef,
+      hitEntriesLen,
+      indexedQueries,
+      byQueryIdx,
+      allIndexedHits,
+      allMembersByKey,
+    };
+    return searchBatchIndexCache;
+  }
+
+  function getIndexedBatchQueries(res = state.lastSearchResult) {
+    return getBatchSearchIndex(res).indexedQueries;
   }
 
   function matchesSearchHitFilters(hit, { minScore, queryText }) {
@@ -14970,42 +15044,54 @@
     return true;
   }
 
-  function buildUnionSearchHits(filteredHits, allIndexedHits) {
-    const allMembersByKey = new Map();
-    for (const hit of allIndexedHits) {
-      const key = getSearchHitDedupeKey(hit);
-      if (!key) continue;
-      let entry = allMembersByKey.get(key);
-      if (!entry) {
-        entry = { memberIndices: [], allQueries: new Set() };
-        allMembersByKey.set(key, entry);
+  function buildUnionSearchHits(filteredHits, allIndexedHits, cachedMembersByKey = null) {
+    let allMembersByKey = cachedMembersByKey;
+    if (!allMembersByKey) {
+      allMembersByKey = new Map();
+      for (const hit of allIndexedHits) {
+        const key = getSearchHitDedupeKey(hit);
+        if (!key) continue;
+        let entry = allMembersByKey.get(key);
+        if (!entry) {
+          entry = { memberIndices: [], allQueries: new Set() };
+          allMembersByKey.set(key, entry);
+        }
+        if (hit.smiles) entry.memberIndices.push(hit.flatIdx);
+        entry.allQueries.add(hit.query_index);
       }
-      if (hit.smiles) entry.memberIndices.push(hit.flatIdx);
-      entry.allQueries.add(hit.query_index);
     }
 
-    const filteredQueriesByKey = new Map();
-    for (const hit of filteredHits) {
-      const key = getSearchHitDedupeKey(hit);
-      if (!key) continue;
-      let qSet = filteredQueriesByKey.get(key);
-      if (!qSet) {
-        qSet = new Set();
-        filteredQueriesByKey.set(key, qSet);
+    const useAllQueriesCount = filteredHits === allIndexedHits;
+    let filteredQueriesByKey = null;
+    if (!useAllQueriesCount) {
+      filteredQueriesByKey = new Map();
+      for (const hit of filteredHits) {
+        const key = getSearchHitDedupeKey(hit);
+        if (!key) continue;
+        let qSet = filteredQueriesByKey.get(key);
+        if (!qSet) {
+          qSet = new Set();
+          filteredQueriesByKey.set(key, qSet);
+        }
+        qSet.add(hit.query_index);
       }
-      qSet.add(hit.query_index);
     }
 
     const { unique } = dedupeSearchHits(filteredHits);
     const enriched = unique.map((hit, orderIdx) => {
       const key = getSearchHitDedupeKey(hit);
       const memberEntry = key ? allMembersByKey.get(key) : null;
-      const filteredQueries = key ? filteredQueriesByKey.get(key) : null;
+      const filteredQueries = useAllQueriesCount
+        ? memberEntry?.allQueries || null
+        : key
+          ? filteredQueriesByKey.get(key)
+          : null;
       return {
         ...hit,
         _orderIdx: orderIdx,
         matchCount: filteredQueries ? filteredQueries.size : 1,
         memberIndices: memberEntry ? memberEntry.memberIndices : [hit.flatIdx],
+        rank: 0,
       };
     });
 
@@ -15019,10 +15105,10 @@
       return a._orderIdx - b._orderIdx;
     });
 
-    return enriched.map((hit, idx) => ({
-      ...hit,
-      rank: idx + 1,
-    }));
+    for (let i = 0; i < enriched.length; i++) {
+      enriched[i].rank = i + 1;
+    }
+    return enriched;
   }
 
   function syncSearchTriageControls() {
@@ -15054,6 +15140,9 @@
   }
 
   function resetSearchTriage() {
+    clearSearchTriageFilterTimer();
+    searchTriageViewCache = null;
+    searchTriageCollapsedVersion += 1;
     const pageSizeVal = Number($("search-page-size")?.value || SEARCH_DEFAULT_PAGE_SIZE);
     state.searchTriage = {
       viewMode: "grouped",
@@ -15088,20 +15177,25 @@
   function updateBatchQuerySelectionCounters() {
     const res = state.lastSearchResult;
     if (!res || !res.batch || !Array.isArray(res.queries)) return;
-    const indexedQueries = getIndexedBatchQueries(res);
-    const byQueryIdx = new Map(indexedQueries.map((q) => [String(q.query_index), q]));
-    $("search-hit-grid")
-      .querySelectorAll(".search-batch-group[data-query-idx]")
-      .forEach((groupEl) => {
-        const q = byQueryIdx.get(groupEl.dataset.queryIdx);
-        if (!q) return;
-        const selectableHits = q.indexedHits.filter((h) => h.smiles);
-        const selCount = selectableHits.filter((h) => state.searchSelected.has(h.flatIdx)).length;
-        const metaEl = groupEl.querySelector(".search-batch-sel-meta");
-        if (metaEl && selectableHits.length > 0) {
-          metaEl.textContent = t("search.group_sel_meta", { sel: selCount, total: selectableHits.length });
-        }
-      });
+    if (state.searchTriage.viewMode === "union") return;
+    const groupEls = $("search-hit-grid")?.querySelectorAll(".search-batch-group[data-query-idx]");
+    if (!groupEls || !groupEls.length) return;
+    const { byQueryIdx } = getBatchSearchIndex(res);
+    groupEls.forEach((groupEl) => {
+      const q = byQueryIdx.get(groupEl.dataset.queryIdx);
+      if (!q) return;
+      const selectableIndices = q.selectableIndices;
+      const total = selectableIndices.length;
+      if (total <= 0) return;
+      let selCount = 0;
+      for (let i = 0; i < total; i++) {
+        if (state.searchSelected.has(selectableIndices[i])) selCount += 1;
+      }
+      const metaEl = groupEl.querySelector(".search-batch-sel-meta");
+      if (metaEl) {
+        metaEl.textContent = t("search.group_sel_meta", { sel: selCount, total });
+      }
+    });
   }
 
   function renderSearchResultsView() {
@@ -15143,20 +15237,42 @@
     }
 
     syncSearchTriageControls();
-    const indexedQueries = getIndexedBatchQueries(res);
-    const allIndexedHits = indexedQueries.flatMap((q) => q.indexedHits);
+    const batchIndex = getBatchSearchIndex(res);
+    const { indexedQueries, allIndexedHits, allMembersByKey, hitEntriesRef } = batchIndex;
+    const minScoreKey = triage.minScore !== null && Number.isFinite(triage.minScore) ? triage.minScore : null;
+    const queryTextKey = String(triage.queryText || "").trim().toLowerCase();
     const filterOpts = {
-      minScore: triage.minScore,
-      queryText: String(triage.queryText || "").trim().toLowerCase(),
+      minScore: minScoreKey,
+      queryText: queryTextKey,
     };
-    const hasHitFilter = Boolean(
-      (filterOpts.minScore !== null && Number.isFinite(filterOpts.minScore)) || filterOpts.queryText
-    );
+    const hasHitFilter = Boolean(minScoreKey !== null || queryTextKey);
 
     if (triage.viewMode === "union") {
       gridEl.classList.remove("is-batch");
-      const filteredHits = allIndexedHits.filter((h) => matchesSearchHitFilters(h, filterOpts));
-      const unionHits = buildUnionSearchHits(filteredHits, allIndexedHits);
+      let unionHits;
+      if (
+        searchTriageViewCache &&
+        searchTriageViewCache.res === res &&
+        searchTriageViewCache.hitEntriesRef === hitEntriesRef &&
+        searchTriageViewCache.viewMode === "union" &&
+        searchTriageViewCache.minScore === minScoreKey &&
+        searchTriageViewCache.queryText === queryTextKey
+      ) {
+        unionHits = searchTriageViewCache.unionHits;
+      } else {
+        const filteredHits = hasHitFilter
+          ? allIndexedHits.filter((h) => matchesSearchHitFilters(h, filterOpts))
+          : allIndexedHits;
+        unionHits = buildUnionSearchHits(filteredHits, allIndexedHits, allMembersByKey);
+        searchTriageViewCache = {
+          res,
+          hitEntriesRef,
+          viewMode: "union",
+          minScore: minScoreKey,
+          queryText: queryTextKey,
+          unionHits,
+        };
+      }
       const total = unionHits.length;
       const totalPages = Math.max(1, Math.ceil(total / pageSize));
       triage.page = Math.max(1, Math.min(triage.page, totalPages));
@@ -15186,33 +15302,70 @@
 
     gridEl.classList.add("is-batch");
     const statusFilter = triage.statusFilter || "all";
-    const visibleQueries = [];
-    for (const q of indexedQueries) {
-      const rawHits = q.indexedHits;
-      const filteredHits = rawHits.filter((h) => matchesSearchHitFilters(h, filterOpts));
-      if (statusFilter === "matched") {
-        if (!q.ok || rawHits.length === 0) continue;
-        if (hasHitFilter && filteredHits.length === 0) continue;
-      } else if (statusFilter === "empty") {
-        if (!q.ok || rawHits.length > 0) continue;
-      } else if (statusFilter === "failed") {
-        if (q.ok) continue;
-      } else if (hasHitFilter && filteredHits.length === 0) {
-        continue;
+    let visibleQueries;
+    let pageItems;
+    if (
+      searchTriageViewCache &&
+      searchTriageViewCache.res === res &&
+      searchTriageViewCache.hitEntriesRef === hitEntriesRef &&
+      searchTriageViewCache.viewMode === "grouped" &&
+      searchTriageViewCache.statusFilter === statusFilter &&
+      searchTriageViewCache.minScore === minScoreKey &&
+      searchTriageViewCache.queryText === queryTextKey
+    ) {
+      visibleQueries = searchTriageViewCache.visibleQueries;
+      if (
+        searchTriageViewCache.pageItems &&
+        searchTriageViewCache.collapsedVersion === searchTriageCollapsedVersion
+      ) {
+        pageItems = searchTriageViewCache.pageItems;
       }
-      visibleQueries.push({ ...q, filteredHits });
+    } else {
+      visibleQueries = [];
+      for (const q of indexedQueries) {
+        const rawHits = q.indexedHits;
+        const filteredHits = hasHitFilter
+          ? rawHits.filter((h) => matchesSearchHitFilters(h, filterOpts))
+          : rawHits;
+        if (statusFilter === "matched") {
+          if (!q.ok || rawHits.length === 0) continue;
+          if (hasHitFilter && filteredHits.length === 0) continue;
+        } else if (statusFilter === "empty") {
+          if (!q.ok || rawHits.length > 0) continue;
+        } else if (statusFilter === "failed") {
+          if (q.ok) continue;
+        } else if (hasHitFilter && filteredHits.length === 0) {
+          continue;
+        }
+        visibleQueries.push({ ...q, filteredHits });
+      }
+      searchTriageViewCache = {
+        res,
+        hitEntriesRef,
+        viewMode: "grouped",
+        statusFilter,
+        minScore: minScoreKey,
+        queryText: queryTextKey,
+        visibleQueries,
+        pageItems: null,
+        collapsedVersion: -1,
+      };
     }
 
-    const pageItems = [];
-    for (const q of visibleQueries) {
-      const isCollapsed = triage.collapsedQueries.has(q.query_index);
-      if (isCollapsed || q.filteredHits.length === 0) {
-        pageItems.push({ type: "group-only", q, isCollapsed });
-      } else {
-        q.filteredHits.forEach((h, posInQuery) => {
-          pageItems.push({ type: "hit", q, h, posInQuery, isCollapsed: false });
-        });
+    if (!pageItems) {
+      pageItems = [];
+      for (const q of visibleQueries) {
+        const isCollapsed = triage.collapsedQueries.has(q.query_index);
+        if (isCollapsed || q.filteredHits.length === 0) {
+          pageItems.push({ type: "group-only", q, isCollapsed });
+        } else {
+          for (let posInQuery = 0; posInQuery < q.filteredHits.length; posInQuery++) {
+            pageItems.push({ type: "hit", q, h: q.filteredHits[posInQuery], posInQuery, isCollapsed: false });
+          }
+        }
       }
+      searchTriageViewCache.pageItems = pageItems;
+      searchTriageViewCache.collapsedVersion = searchTriageCollapsedVersion;
     }
 
     const total = pageItems.length;
@@ -15241,8 +15394,11 @@
 
     gridEl.innerHTML = groupsOnPage
       .map(({ q, isCollapsed, hits: pageHits, firstPos }) => {
-        const selectableHits = q.indexedHits.filter((h) => h.smiles);
-        const selCount = selectableHits.filter((h) => state.searchSelected.has(h.flatIdx)).length;
+        const selectableIndices = q.selectableIndices || [];
+        let selCount = 0;
+        for (let i = 0; i < selectableIndices.length; i++) {
+          if (state.searchSelected.has(selectableIndices[i])) selCount += 1;
+        }
         const plate =
           !isCollapsed && q.query_svg
             ? `<div class="paper-plate">${renderMoleculeSvg(q.query_svg, t("a11y.mol_structure", { name: q.query_label || q.query_name }), "")}</div>`
@@ -15263,9 +15419,9 @@
               }</span>`
             : `<span class="muted-text">${escapeHtml(t("search.batch_query_empty"))}</span>`;
         const perQuerySelHtml =
-          selectableHits.length > 0
+          selectableIndices.length > 0
             ? `<span class="search-batch-sel-meta">${escapeHtml(
-                t("search.group_sel_meta", { sel: selCount, total: selectableHits.length })
+                t("search.group_sel_meta", { sel: selCount, total: selectableIndices.length })
               )}</span>
               <span class="bridge-sel-actions">
                 <button type="button" class="bridge-link-btn" data-query-action="select-all" data-query-idx="${escapeHtml(q.query_index)}">${escapeHtml(t("handoff.select_all"))}</button>
@@ -15315,11 +15471,13 @@
   }
 
   function renderSearchResults(res, { preserveSelection = false, resetPage = !preserveSelection, persist = true } = {}) {
+    clearSearchTriageFilterTimer();
     const isSameResult = state.lastSearchResult === res;
     state.lastSearchResult = res;
     if (persist) saveSnapshot("searchResult", res);
     const isBatch = Boolean(res.batch && Array.isArray(res.queries));
     if (!preserveSelection || !isSameResult) {
+      invalidateSearchTriageCaches();
       const indexed = buildSearchHitIndex(res);
       state.searchHitEntries = indexed.entries;
       state.searchBatchEmptyOrErrorQueries = indexed.emptyOrErrorQueries;
@@ -15400,11 +15558,13 @@
     if (toggleBtn) {
       const qIdx = Number(toggleBtn.dataset.queryToggle);
       if (Number.isFinite(qIdx)) {
+        clearSearchTriageFilterTimer();
         if (state.searchTriage.collapsedQueries.has(qIdx)) {
           state.searchTriage.collapsedQueries.delete(qIdx);
         } else {
           state.searchTriage.collapsedQueries.add(qIdx);
         }
+        searchTriageCollapsedVersion += 1;
         renderSearchResultsView();
       }
       return;
@@ -15412,16 +15572,19 @@
     const actionBtn = e.target.closest("[data-query-action]");
     if (actionBtn) {
       const action = actionBtn.dataset.queryAction;
-      const qIdx = Number(actionBtn.dataset.queryIdx);
-      const indexedQueries = getIndexedBatchQueries();
-      const q = indexedQueries.find((item) => item.query_index === qIdx);
+      const { byQueryIdx } = getBatchSearchIndex();
+      const q = byQueryIdx.get(String(actionBtn.dataset.queryIdx));
       if (!q) return;
-      const selectableIndices = q.indexedHits.filter((h) => h.smiles).map((h) => h.flatIdx);
+      const selectableIndices = q.selectableIndices;
       const indexSet = new Set(selectableIndices);
       if (action === "select-all") {
-        selectableIndices.forEach((idx) => setSearchHitSelected(idx, true));
+        for (let i = 0; i < selectableIndices.length; i++) {
+          setSearchHitSelected(selectableIndices[i], true);
+        }
       } else if (action === "clear") {
-        selectableIndices.forEach((idx) => setSearchHitSelected(idx, false));
+        for (let i = 0; i < selectableIndices.length; i++) {
+          setSearchHitSelected(selectableIndices[i], false);
+        }
       }
       $("search-hit-grid")
         .querySelectorAll(".search-hit-check")
@@ -15434,8 +15597,29 @@
     }
   });
 
+  function parseSearchTriageMinScore(value) {
+    const raw = String(value ?? "").trim();
+    const num = raw === "" ? null : Number(raw);
+    return num !== null && Number.isFinite(num) ? num : null;
+  }
+
+  function scheduleSearchTriageFilterRender() {
+    clearSearchTriageFilterTimer();
+    if (!state.lastSearchResult) return;
+    if (state.searchHitEntries.length <= SEARCH_DEFAULT_PAGE_SIZE) {
+      renderSearchResultsView();
+      return;
+    }
+    searchTriageFilterTimer = setTimeout(() => {
+      searchTriageFilterTimer = null;
+      if (!state.lastSearchResult) return;
+      renderSearchResultsView();
+    }, SEARCH_FILTER_DEBOUNCE_MS);
+  }
+
   $("search-view-grouped")?.addEventListener("click", () => {
     if (state.searchTriage.viewMode === "grouped") return;
+    clearSearchTriageFilterTimer();
     state.searchTriage.viewMode = "grouped";
     state.searchTriage.page = 1;
     renderSearchResultsView();
@@ -15443,34 +15627,49 @@
 
   $("search-view-union")?.addEventListener("click", () => {
     if (state.searchTriage.viewMode === "union") return;
+    clearSearchTriageFilterTimer();
     state.searchTriage.viewMode = "union";
     state.searchTriage.page = 1;
     renderSearchResultsView();
   });
 
   $("search-filter-status")?.addEventListener("change", (e) => {
+    clearSearchTriageFilterTimer();
     state.searchTriage.statusFilter = e.target.value || "all";
     state.searchTriage.page = 1;
     renderSearchResultsView();
   });
 
   $("search-triage-min-score")?.addEventListener("input", (e) => {
-    const raw = String(e.target.value ?? "").trim();
-    const num = raw === "" ? null : Number(raw);
-    state.searchTriage.minScore = num !== null && Number.isFinite(num) ? num : null;
+    state.searchTriage.minScore = parseSearchTriageMinScore(e.target.value);
     state.searchTriage.page = 1;
+    scheduleSearchTriageFilterRender();
+  });
+
+  $("search-triage-min-score")?.addEventListener("change", (e) => {
+    state.searchTriage.minScore = parseSearchTriageMinScore(e.target.value);
+    state.searchTriage.page = 1;
+    clearSearchTriageFilterTimer();
     renderSearchResultsView();
   });
 
   $("search-triage-query")?.addEventListener("input", (e) => {
     state.searchTriage.queryText = e.target.value || "";
     state.searchTriage.page = 1;
+    scheduleSearchTriageFilterRender();
+  });
+
+  $("search-triage-query")?.addEventListener("change", (e) => {
+    state.searchTriage.queryText = e.target.value || "";
+    state.searchTriage.page = 1;
+    clearSearchTriageFilterTimer();
     renderSearchResultsView();
   });
 
   $("search-page-size")?.addEventListener("change", (e) => {
     const nextSize = Number(e.target.value);
     if (Number.isFinite(nextSize) && nextSize > 0) {
+      clearSearchTriageFilterTimer();
       state.searchTriage.pageSize = nextSize;
       state.searchTriage.page = 1;
       renderSearchResultsView();
@@ -15478,6 +15677,7 @@
   });
 
   $("btn-search-page-prev")?.addEventListener("click", () => {
+    clearSearchTriageFilterTimer();
     if (state.searchTriage.page > 1) {
       state.searchTriage.page -= 1;
       renderSearchResultsView();
@@ -15485,6 +15685,7 @@
   });
 
   $("btn-search-page-next")?.addEventListener("click", () => {
+    clearSearchTriageFilterTimer();
     state.searchTriage.page += 1;
     renderSearchResultsView();
   });
