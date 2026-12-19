@@ -11419,7 +11419,17 @@
       scaffoldVisibleCache = null;
     }
     if (persist) saveSnapshot("scaffoldResult", res);
-    const rows = res.rows || [];
+    const rows = Array.isArray(res.rows) ? res.rows : [];
+    const topScaffolds = Array.isArray(res.top_scaffolds) ? res.top_scaffolds : [];
+    const totalMolecules = res.total_molecules ?? res.total ?? rows.length;
+    const uniqueScaffolds =
+      res.unique_scaffolds ??
+      res.n_scaffolds ??
+      new Set(rows.map((r) => r.scaffold).filter(Boolean)).size;
+    const maxClusterCount = res.max_cluster_count ?? (topScaffolds[0]?.count ?? 0);
+    const maxClusterPct =
+      res.max_cluster_pct ??
+      (totalMolecules ? Number(((100 * maxClusterCount) / totalMolecules).toFixed(1)) : 0);
     if (!preserveSelection) {
       state.scaffoldSelected = new Set(rows.map((r) => r.index));
     }
@@ -11427,10 +11437,19 @@
       scaffoldPager.reset();
     }
     $("scaffold-results").classList.remove("hidden");
-    $("scaf-stat-total").textContent = String(res.total_molecules);
-    $("scaf-stat-unique").textContent = String(res.unique_scaffolds);
-    $("scaf-stat-max").textContent = t("scaffold.max_val", { cnt: res.max_cluster_count, pct: res.max_cluster_pct });
-    $("dl-scaf-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
+    $("scaf-stat-total").textContent = String(totalMolecules);
+    $("scaf-stat-unique").textContent = String(uniqueScaffolds);
+    $("scaf-stat-max").textContent = t("scaffold.max_val", { cnt: maxClusterCount, pct: maxClusterPct });
+    const dlScafCsv = $("dl-scaf-csv");
+    if (dlScafCsv) {
+      if (res.output_csv_name) {
+        dlScafCsv.href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
+        dlScafCsv.classList.remove("hidden");
+      } else {
+        dlScafCsv.removeAttribute("href");
+        dlScafCsv.classList.add("hidden");
+      }
+    }
 
     const diag = renderScaffoldDiagnostics(res);
     const statBySplit = new Map();
@@ -11462,7 +11481,7 @@
       splitSel.value = prevVal && splitCounts.has(prevVal) ? prevVal : "";
     }
 
-    $("scaffold-svg-grid").innerHTML = res.top_scaffolds
+    $("scaffold-svg-grid").innerHTML = topScaffolds
       .map(
         (s) => `
         <div class="mol-card">
@@ -17876,6 +17895,19 @@
       showToast(t("history.toast_reopen_failed", { msg: t("common.job_failed") }), "error");
       return;
     }
+    if (kind === "egmof_generate") {
+      const hasMofs = Array.isArray(res.mofs) && res.mofs.length > 0;
+      const hasLinkers = Array.isArray(res.linkers) && res.linkers.length > 0;
+      if (!hasMofs && !hasLinkers) {
+        showToast(t("history.toast_reopen_failed", { msg: t("history.reopen_incomplete") }), "error");
+        return;
+      }
+    } else if (kind === "egmof_cif") {
+      if (!res.zip_filename) {
+        showToast(t("history.toast_reopen_failed", { msg: t("history.reopen_incomplete") }), "error");
+        return;
+      }
+    }
     const missingFiles = Array.isArray(payload.missing_files) ? payload.missing_files.filter(Boolean) : [];
     const tabBtnId = jobKindToTabBtnId(kind);
     activateTab(tabBtnId, { focusTarget: "panel" });
@@ -17991,6 +18023,13 @@
     "r2",
     "accuracy",
     "f1_weighted",
+    "f1_macro",
+    "roc_auc",
+    "roc_auc_ovr",
+    "roc_auc_ovo",
+    "roc_auc_ovr_weighted",
+    "roc_auc_ovo_weighted",
+    "average_precision",
     "最高相似度",
     "轮廓系数",
   ]);
@@ -18775,8 +18814,14 @@
             try {
               const delId = b.dataset.del;
               await apiJson(`/api/history/${encodeURIComponent(delId)}`, { method: "DELETE" });
-              state.historySelected.delete(delId);
+              const wasSelected = state.historySelected.delete(delId);
               updateHistoryCompareBar();
+              if (wasSelected) {
+                const drawer = $("history-compare-drawer");
+                if (drawer && (drawer.open || drawer.hasAttribute("open"))) {
+                  renderHistoryCompareDrawer();
+                }
+              }
               const rendered = await loadHistory();
               if (rendered && $("panel-history")?.classList.contains("active")) {
                 ZaoFocus.restoreFocusAfterRemoval(
@@ -18854,6 +18899,23 @@
       }
     }
     if (outcome.stale) return false;
+    const data = outcome.result || {};
+    const total = Number.isFinite(data.total)
+      ? data.total
+      : Array.isArray(data.records)
+        ? data.records.length
+        : 0;
+    const offset = Number.isFinite(data.offset) ? data.offset : state.historyOffset;
+    const limit = Number.isFinite(data.limit) && data.limit > 0 ? data.limit : state.historyLimit;
+    if (total > 0 && offset >= total) {
+      const clampedOffset = Math.max(0, Math.floor((total - 1) / limit) * limit);
+      if (clampedOffset !== state.historyOffset) {
+        state.historyOffset = clampedOffset;
+        return loadHistory();
+      }
+    } else if (total === 0 && state.historyOffset > 0) {
+      state.historyOffset = 0;
+    }
     renderHistoryData(outcome.result);
     return true;
   }
@@ -18916,6 +18978,10 @@
       async () => {
         try {
           const r = await apiJson("/api/history/clear", { method: "POST" });
+          state.historySelected.clear();
+          state.historyOffset = 0;
+          updateHistoryCompareBar();
+          closeHistoryCompareDrawer();
           showToast(t("history.toast_cleared", { n: r.removed }), "success");
           await loadHistory();
         } catch (err) {

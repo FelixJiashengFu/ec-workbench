@@ -825,15 +825,22 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
     """Headline numbers and produced files for one finished job, by kind."""
     res = result or {}
     outputs: list[dict[str, str]] = []
+    seen_outputs: set[tuple[str, str]] = set()
     for folder, key in (
         ("outputs", "output_npy_name"),
         ("outputs", "output_csv_name"),
         ("outputs", "output_cif_name"),
+        ("outputs", "mof_csv_name"),
+        ("outputs", "output_linkers_csv_name"),
+        ("outputs", "zip_filename"),
         ("models", "model_filename"),
     ):
         name = res.get(key)
         if name:
-            outputs.append({"folder": folder, "name": str(name)})
+            entry = (folder, str(name))
+            if entry not in seen_outputs:
+                seen_outputs.add(entry)
+                outputs.append({"folder": folder, "name": str(name)})
 
     if kind == "encode":
         summary = {
@@ -878,6 +885,38 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
             "簇数": res.get("k"),
             "轮廓系数": sim.round_or_none(res.get("silhouette")),
             "挑选": res.get("n_picked"),
+        }
+    elif kind == "egmof_generate":
+        ext_summary = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+        mof_count = res.get("mofs_count")
+        if mof_count is None:
+            mof_count = ext_summary.get("total_mofs")
+        if mof_count is None:
+            mof_count = res.get("MOF 数")
+        if mof_count is None and isinstance(res.get("mofs"), list):
+            mof_count = len(res["mofs"])
+        unique_linkers = ext_summary.get("unique_linkers")
+        if unique_linkers is None:
+            unique_linkers = res.get("独特配体")
+        if unique_linkers is None and isinstance(res.get("linkers"), list):
+            unique_linkers = len(res["linkers"])
+        zao_eligible = ext_summary.get("zao_eligible_count")
+        if zao_eligible is None:
+            zao_eligible = res.get("通过 ZAO 校验")
+        summary = {
+            "MOF 数": mof_count,
+            "独特配体": unique_linkers,
+            "通过 ZAO 校验": zao_eligible,
+        }
+    elif kind == "egmof_cif":
+        success_count = res.get("success_count")
+        requested_count = res.get("requested_count")
+        if success_count is not None and requested_count is not None:
+            success_text = f"{success_count} / {requested_count}"
+        else:
+            success_text = res.get("成功")
+        summary = {
+            "成功": success_text,
         }
     else:
         summary = {k: v for k, v in res.items() if isinstance(v, (int, float, str)) and k != "ok"}
@@ -2934,6 +2973,7 @@ def split_scaffolds(req: ScaffoldRequest):
                 "Selected the lowest-penalty feasible scaffold partition; "
                 "full balance is impossible without breaking scaffold isolation."
             )
+    res["split_mode"] = req.split_mode
     res["stratified"] = stratified
     res["strategy"] = strategy
     res["warnings_cleared"] = warnings_cleared
@@ -2952,14 +2992,7 @@ def split_scaffolds(req: ScaffoldRequest):
             **({"随机种子": split_seed} if req.split_mode != "kfold" or req.stratify_targets else {}),
             **({"目标分层": True} if req.stratify_targets else {}),
         },
-        result={
-            "total": len(req.smiles),
-            "n_scaffolds": n_unique,
-            "mode": req.split_mode,
-            "stratified": stratified,
-            "strategy": strategy,
-            "output_csv_name": out_csv.name,
-        },
+        result=res,
         replay={
             "smiles": req.smiles,
             "names": names,
@@ -4245,6 +4278,20 @@ def get_history_logs(job_id: str):
     raise HTTPException(status_code=404, detail="该历史记录没有保存的运行日志")
 
 
+def _is_result_sidecar_complete(kind: str | None, sidecar: dict[str, Any]) -> bool:
+    """Return False for older truncated sidecars that lack fields required to render the panel."""
+    if not isinstance(sidecar, dict):
+        return False
+    if kind == "scaffold":
+        return isinstance(sidecar.get("rows"), list) and isinstance(sidecar.get("top_scaffolds"), list)
+    if kind == "egmof_generate":
+        return isinstance(sidecar.get("mofs"), list) and isinstance(sidecar.get("linkers"), list)
+    if kind == "egmof_cif":
+        zip_name = sidecar.get("zip_filename")
+        return isinstance(zip_name, str) and bool(zip_name.strip())
+    return True
+
+
 @app.get("/api/history/{job_id}/result")
 def get_history_result(job_id: str):
     try:
@@ -4257,7 +4304,7 @@ def get_history_result(job_id: str):
         raise HTTPException(status_code=400, detail="仅支持重新打开已成功完成的任务结果")
     missing_files = _check_history_outputs_exist(record.get("outputs") or [])
     sidecar = job_history.load_result_sidecar(JOBS_DIR, job_id)
-    if sidecar is not None:
+    if sidecar is not None and _is_result_sidecar_complete(record.get("kind"), sidecar):
         return {
             "job_id": job_id,
             "kind": record.get("kind"),
@@ -4956,32 +5003,28 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     job_id,
                     f"完成：有效 MOF {len(mofs)} 个，提取独特有机配体 {extracted['summary']['unique_linkers']} 个（通过 ZAO 校验 {extracted['summary']['zao_eligible_count']} 个）",
                 )
+                full_result = {
+                    "ok": True,
+                    "metrics": metrics,
+                    "mofs_count": len(mofs),
+                    "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
+                    "output_linkers_csv_name": linkers_csv_name,
+                    **extracted,
+                }
                 record_history(
                     job_id,
                     "egmof_generate",
                     "done",
                     engine=req.device,
                     params=params,
-                    result={
-                        "MOF 数": len(mofs),
-                        "独特配体": extracted["summary"]["unique_linkers"],
-                        "通过 ZAO 校验": extracted["summary"]["zao_eligible_count"],
-                        "output_csv_name": linkers_csv_name,
-                    },
+                    result=full_result,
                     replay=replay,
                     started_at=started,
                 )
                 _finish_job(
                     job_id,
                     "done",
-                    result={
-                        "ok": True,
-                        "metrics": metrics,
-                        "mofs_count": len(mofs),
-                        "mof_csv_name": mof_csv.name if mof_csv.is_file() else None,
-                        "output_linkers_csv_name": linkers_csv_name,
-                        **extracted,
-                    },
+                    result=full_result,
                 )
             except ProcessCancelled as exc:
                 _discard_job_outputs(job_id, mof_csv, linkers_csv)
@@ -5077,10 +5120,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     "done",
                     engine=req.opt_engine,
                     params=params,
-                    result={
-                        "成功": f"{res['success_count']} / {res['requested_count']}",
-                        "output_csv_name": res.get("zip_filename"),
-                    },
+                    result=res,
                     replay=replay,
                     started_at=started,
                 )

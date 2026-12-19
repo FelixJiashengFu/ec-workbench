@@ -641,6 +641,169 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
         self.assertFalse(rec_fail["has_logs"])
         self.assertEqual(rec_fail["log_lines"], 0)
 
+    def test_summarize_result_full_payloads_scaffold_egmof_generate_and_cif(self):
+        scaf_summary, scaf_outputs = self.server.summarize_result(
+            "scaffold",
+            {
+                "total_molecules": 12,
+                "unique_scaffolds": 4,
+                "split_mode": "train_test",
+                "max_cluster_count": 5,
+                "max_cluster_pct": 41.7,
+                "output_csv_name": "scaffold_split_1.csv",
+                "top_scaffolds": [{"label": "c1ccccc1", "count": 5, "svg": "<svg/>"}],
+                "rows": [{"index": 0, "name": "M1", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "split": "train"}],
+            },
+        )
+        self.assertEqual(scaf_summary, {"分子数": 12, "骨架数": 4, "划分": "train_test"})
+        self.assertEqual(scaf_outputs, [{"folder": "outputs", "name": "scaffold_split_1.csv"}])
+
+        gen_summary, gen_outputs = self.server.summarize_result(
+            "egmof_generate",
+            {
+                "ok": True,
+                "metrics": {"wall_sec": 3.2},
+                "mofs_count": 6,
+                "mof_csv_name": "egmof_mofs_1.csv",
+                "output_linkers_csv_name": "egmof_linkers_1.csv",
+                "mofs": [{"index": 0, "mof_name": "MOF-1"}],
+                "linkers": [{"index": 0, "linker_id": "L1"}],
+                "summary": {"total_mofs": 6, "unique_linkers": 3, "zao_eligible_count": 2},
+            },
+        )
+        self.assertEqual(gen_summary, {"MOF 数": 6, "独特配体": 3, "通过 ZAO 校验": 2})
+        self.assertEqual(
+            gen_outputs,
+            [
+                {"folder": "outputs", "name": "egmof_mofs_1.csv"},
+                {"folder": "outputs", "name": "egmof_linkers_1.csv"},
+            ],
+        )
+
+        cif_summary, cif_outputs = self.server.summarize_result(
+            "egmof_cif",
+            {
+                "ok": True,
+                "zip_filename": "egmof_cifs_1.zip",
+                "success_count": 2,
+                "requested_count": 3,
+            },
+        )
+        self.assertEqual(cif_summary, {"成功": "2 / 3"})
+        self.assertEqual(cif_outputs, [{"folder": "outputs", "name": "egmof_cifs_1.zip"}])
+
+    def test_get_history_result_completeness_check_and_legacy_fallback(self):
+        from fastapi import HTTPException
+
+        # 1. Truncated legacy scaffold sidecar -> falls back to CSV artifact reconstruction
+        scaf_csv = self.server.OUTPUTS_DIR / "scaf_legacy.csv"
+        with scaf_csv.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "smiles", "scaffold", "split"])
+            w.writerow(["Benzene", "c1ccccc1", "c1ccccc1", "train"])
+            w.writerow(["Toluene", "Cc1ccccc1", "c1ccccc1", "test"])
+        self.server.record_history(
+            "scaf_trunc",
+            "scaffold",
+            "done",
+            result={
+                "total": 2,
+                "n_scaffolds": 1,
+                "mode": "train_test",
+                "output_csv_name": "scaf_legacy.csv",
+            },
+        )
+        scaf_reopened = self.server.get_history_result("scaf_trunc")
+        self.assertEqual(scaf_reopened["source"], "artifact")
+        self.assertEqual(scaf_reopened["result"]["total_molecules"], 2)
+        self.assertEqual(scaf_reopened["result"]["unique_scaffolds"], 1)
+        self.assertEqual(len(scaf_reopened["result"]["rows"]), 2)
+        self.assertEqual(scaf_reopened["result"]["top_scaffolds"], [])
+
+        # 2. Full scaffold sidecar -> served directly from sidecar
+        self.server.record_history(
+            "scaf_full",
+            "scaffold",
+            "done",
+            result={
+                "total_molecules": 2,
+                "unique_scaffolds": 1,
+                "max_cluster_count": 2,
+                "max_cluster_pct": 100.0,
+                "split_mode": "train_test",
+                "output_csv_name": "scaf_legacy.csv",
+                "top_scaffolds": [{"label": "c1ccccc1", "count": 2, "svg": "<svg></svg>"}],
+                "rows": [
+                    {"index": 0, "name": "Benzene", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "split": "train"},
+                    {"index": 1, "name": "Toluene", "smiles": "Cc1ccccc1", "scaffold": "c1ccccc1", "split": "test"},
+                ],
+            },
+        )
+        scaf_full_resp = self.server.get_history_result("scaf_full")
+        self.assertEqual(scaf_full_resp["source"], "sidecar")
+        self.assertEqual(len(scaf_full_resp["result"]["top_scaffolds"]), 1)
+
+        # 3. Truncated legacy egmof_cif sidecar (output_csv_name instead of zip_filename) -> falls back to artifact
+        cif_zip = self.server.OUTPUTS_DIR / "egmof_cifs_old.zip"
+        cif_zip.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        self.server.record_history(
+            "cif_trunc",
+            "egmof_cif",
+            "done",
+            result={"成功": "2 / 2", "output_csv_name": "egmof_cifs_old.zip"},
+        )
+        cif_reopened = self.server.get_history_result("cif_trunc")
+        self.assertEqual(cif_reopened["source"], "artifact")
+        self.assertEqual(cif_reopened["result"]["zip_filename"], "egmof_cifs_old.zip")
+
+        # 4. Full egmof_cif sidecar -> served directly from sidecar
+        self.server.record_history(
+            "cif_full",
+            "egmof_cif",
+            "done",
+            result={"ok": True, "zip_filename": "egmof_cifs_old.zip", "success_count": 2, "requested_count": 2},
+        )
+        cif_full_resp = self.server.get_history_result("cif_full")
+        self.assertEqual(cif_full_resp["source"], "sidecar")
+        self.assertEqual(cif_full_resp["result"]["zip_filename"], "egmof_cifs_old.zip")
+
+        # 5. Truncated egmof_generate sidecar without mofs/linkers -> rejected with 404
+        (self.server.OUTPUTS_DIR / "egmof_linkers_old.csv").write_text("linker_id\nL1\n", encoding="utf-8")
+        self.server.record_history(
+            "gen_trunc",
+            "egmof_generate",
+            "done",
+            result={
+                "MOF 数": 2,
+                "独特配体": 1,
+                "通过 ZAO 校验": 1,
+                "output_csv_name": "egmof_linkers_old.csv",
+            },
+        )
+        with self.assertRaises(HTTPException) as ctx_gen:
+            self.server.get_history_result("gen_trunc")
+        self.assertEqual(ctx_gen.exception.status_code, 404)
+
+        # 6. Full egmof_generate sidecar -> served directly from sidecar
+        self.server.record_history(
+            "gen_full",
+            "egmof_generate",
+            "done",
+            result={
+                "ok": True,
+                "metrics": {"wall_sec": 1.2},
+                "mofs_count": 1,
+                "mof_csv_name": None,
+                "output_linkers_csv_name": "egmof_linkers_old.csv",
+                "mofs": [{"index": 0, "mof_name": "MOF-A"}],
+                "linkers": [{"index": 0, "linker_id": "L1"}],
+                "summary": {"total_mofs": 1, "unique_linkers": 1, "zao_eligible_count": 1},
+            },
+        )
+        gen_full_resp = self.server.get_history_result("gen_full")
+        self.assertEqual(gen_full_resp["source"], "sidecar")
+        self.assertEqual(len(gen_full_resp["result"]["linkers"]), 1)
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class HistoryFeaturesBrowserTests(unittest.TestCase):
@@ -862,6 +1025,14 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                     }
                 ),
             )
+        if path == "/api/history/clear" and route.request.method == "POST":
+            removed = len(self.records)
+            self.records.clear()
+            return route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"ok": True, "removed": removed}),
+            )
         if path.startswith("/api/history/") and path.endswith("/logs"):
             jid = path.removeprefix("/api/history/").removesuffix("/logs")
             self.log_requests.append(jid)
@@ -873,6 +1044,12 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
             return route.fulfill(status=status_code, content_type="application/json", body=json.dumps(payload))
         if path.startswith("/api/history/"):
             jid = path.removeprefix("/api/history/")
+            if route.request.method == "DELETE":
+                before = len(self.records)
+                self.records = [r for r in self.records if r["job_id"] != jid]
+                if len(self.records) == before:
+                    return route.fulfill(status=404, content_type="application/json", body=json.dumps({"detail": "Not found"}))
+                return route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
             if jid == "train_000" and qs.get("restore_inputs") == ["true"]:
                 rec = dict(self.records[0])
                 rec["replay"] = {
@@ -2003,6 +2180,322 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator("#tr-scoring").input_value(), "f1_macro")
         self.assertEqual(self.page.locator("#tr-trials").input_value(), "25")
         self.assertEqual(self.page.locator("#tr-cv").input_value(), "3")
+
+    def test_reopen_scaffold_egmof_generate_and_incomplete_guards(self):
+        self.records = [
+            {
+                "job_id": "scaf_full_ui",
+                "kind": "scaffold",
+                "kind_label": "骨架划分",
+                "status": "done",
+                "engine": "local",
+                "params": {"分子数": 2, "划分方式": "train_test"},
+                "summary": {"分子数": 2, "骨架数": 1, "划分": "train_test"},
+                "outputs": [{"folder": "outputs", "name": "scaf_full_ui.csv"}],
+                "replay": {},
+                "finished_text": "2026-12-12 16:10:00",
+                "duration_sec": 1.2,
+            },
+            {
+                "job_id": "scaf_legacy_ui",
+                "kind": "scaffold",
+                "kind_label": "骨架划分",
+                "status": "done",
+                "engine": "local",
+                "params": {"分子数": 1},
+                "summary": {"分子数": 1, "骨架数": 1},
+                "outputs": [{"folder": "outputs", "name": "scaf_legacy_ui.csv"}],
+                "replay": {},
+                "finished_text": "2026-12-12 16:09:00",
+                "duration_sec": 1.0,
+            },
+            {
+                "job_id": "egmof_gen_full_ui",
+                "kind": "egmof_generate",
+                "kind_label": "EGMOF 生成",
+                "status": "done",
+                "engine": "cpu",
+                "params": {"样本数": 2},
+                "summary": {"MOF 数": 1, "独特配体": 1, "通过 ZAO 校验": 1},
+                "outputs": [
+                    {"folder": "outputs", "name": "egmof_mofs_ui.csv"},
+                    {"folder": "outputs", "name": "egmof_linkers_ui.csv"},
+                ],
+                "replay": {},
+                "finished_text": "2026-12-12 16:08:00",
+                "duration_sec": 4.5,
+            },
+            {
+                "job_id": "egmof_gen_empty_ui",
+                "kind": "egmof_generate",
+                "kind_label": "EGMOF 生成",
+                "status": "done",
+                "engine": "cpu",
+                "params": {"样本数": 2},
+                "summary": {"MOF 数": 1},
+                "outputs": [],
+                "replay": {},
+                "finished_text": "2026-12-12 16:07:00",
+                "duration_sec": 2.0,
+            },
+            {
+                "job_id": "egmof_cif_missing_zip",
+                "kind": "egmof_cif",
+                "kind_label": "MOF CIF 组装",
+                "status": "done",
+                "engine": "mmff",
+                "params": {"MOF 数": 1},
+                "summary": {"成功": "1 / 1"},
+                "outputs": [],
+                "replay": {},
+                "finished_text": "2026-12-12 16:06:00",
+                "duration_sec": 3.0,
+            },
+        ]
+        self.result_responses["scaf_full_ui"] = (
+            200,
+            {
+                "job_id": "scaf_full_ui",
+                "kind": "scaffold",
+                "source": "sidecar",
+                "result": {
+                    "total_molecules": 2,
+                    "unique_scaffolds": 1,
+                    "max_cluster_count": 2,
+                    "max_cluster_pct": 100.0,
+                    "output_csv_name": "scaf_full_ui.csv",
+                    "top_scaffolds": [
+                        {
+                            "label": "c1ccccc1",
+                            "count": 2,
+                            "svg": "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><circle cx='40' cy='30' r='16'/></svg>",
+                        }
+                    ],
+                    "rows": [
+                        {"index": 0, "name": "Benzene", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "split": "train"},
+                        {"index": 1, "name": "Toluene", "smiles": "Cc1ccccc1", "scaffold": "c1ccccc1", "split": "test"},
+                    ],
+                },
+            },
+        )
+        self.result_responses["scaf_legacy_ui"] = (
+            200,
+            {
+                "job_id": "scaf_legacy_ui",
+                "kind": "scaffold",
+                "source": "sidecar",
+                "result": {
+                    "total": 1,
+                    "n_scaffolds": 1,
+                    "output_csv_name": "scaf_legacy_ui.csv",
+                    "rows": [{"index": 0, "name": "Ethanol", "smiles": "CCO", "scaffold": "(Acyclic)", "split": "train"}],
+                },
+            },
+        )
+        self.result_responses["egmof_gen_full_ui"] = (
+            200,
+            {
+                "job_id": "egmof_gen_full_ui",
+                "kind": "egmof_generate",
+                "source": "sidecar",
+                "result": {
+                    "ok": True,
+                    "metrics": {"wall_sec": 4.5},
+                    "mofs_count": 1,
+                    "mof_csv_name": "egmof_mofs_ui.csv",
+                    "output_linkers_csv_name": "egmof_linkers_ui.csv",
+                    "raw_mofs": [{"filename": "pcu+N1+L1", "wmse": 0.12, "pred_value": 25.0}],
+                    "mofs": [
+                        {
+                            "index": 0,
+                            "filename": "pcu+N1+L1",
+                            "topology": "pcu",
+                            "metal_nodes": ["N1"],
+                            "organic_linkers": ["L1"],
+                            "wmse": 0.12,
+                            "pred_value": 25.0,
+                        }
+                    ],
+                    "linkers": [
+                        {
+                            "index": 0,
+                            "linker_id": "L1",
+                            "mof_count": 1,
+                            "capped_smiles": "c1ccccc1",
+                            "source": "known",
+                            "best_wmse": 0.12,
+                            "svg": "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'><circle cx='40' cy='30' r='14'/></svg>",
+                            "inspection": {"eligible": True, "atoms": 6, "mw": 78.11},
+                        }
+                    ],
+                    "summary": {
+                        "total_mofs": 1,
+                        "unique_linkers": 1,
+                        "known_linkers": 1,
+                        "novel_linkers": 0,
+                        "zao_eligible_count": 1,
+                    },
+                },
+            },
+        )
+        self.result_responses["egmof_gen_empty_ui"] = (
+            200,
+            {
+                "job_id": "egmof_gen_empty_ui",
+                "kind": "egmof_generate",
+                "source": "sidecar",
+                "result": {"MOF 数": 1, "独特配体": 1},
+            },
+        )
+        self.result_responses["egmof_cif_missing_zip"] = (
+            200,
+            {
+                "job_id": "egmof_cif_missing_zip",
+                "kind": "egmof_cif",
+                "source": "sidecar",
+                "result": {"成功": "1 / 1", "output_csv_name": "old.zip"},
+            },
+        )
+
+        # 1. Full scaffold reopen renders stats, SVG cards, and rows without TypeError
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="scaf_full_ui"] summary')
+        self.page.click('[data-view-result="scaf_full_ui"]')
+        expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        expect(self.page.locator("#scaf-stat-total")).to_have_text("2")
+        expect(self.page.locator("#scaf-stat-unique")).to_have_text("1")
+        expect(self.page.locator("#scaffold-svg-grid .mol-card")).to_have_count(1)
+        expect(self.page.locator("#scaffold-result-tbody tr")).to_have_count(2)
+
+        # 2. Legacy scaffold result without top_scaffolds renders without crashing
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="scaf_legacy_ui"] summary')
+        self.page.click('[data-view-result="scaf_legacy_ui"]')
+        expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
+        expect(self.page.locator("#scaf-stat-total")).to_have_text("1")
+        expect(self.page.locator("#scaf-stat-unique")).to_have_text("1")
+        expect(self.page.locator("#scaffold-result-tbody tr")).to_have_count(1)
+
+        # 3. Full egmof_generate reopen populates MOF + linker panels and download links
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="egmof_gen_full_ui"] summary')
+        self.page.click('[data-view-result="egmof_gen_full_ui"]')
+        expect(self.page.locator("#panel-egmof")).to_have_class("tab-panel active")
+        expect(self.page.locator("#egmof-mof-results")).to_be_visible()
+        expect(self.page.locator("#egmof-linker-results")).to_be_visible()
+        expect(self.page.locator("#dl-egmof-mof-csv")).to_have_attribute(
+            "href", "/api/download/outputs/egmof_mofs_ui.csv"
+        )
+        expect(self.page.locator("#dl-egmof-linkers-csv")).to_have_attribute(
+            "href", "/api/download/outputs/egmof_linkers_ui.csv"
+        )
+
+        # 4. Incomplete egmof_generate shows error toast instead of success toast
+        self.page.click("#tab-btn-history")
+        self.page.click('.history-item[data-id="egmof_gen_empty_ui"] summary')
+        self.page.click('[data-view-result="egmof_gen_empty_ui"]')
+        expect(self.page.locator("#global-toast")).to_contain_text("Could not reopen results")
+        expect(self.page.locator("#global-toast")).to_have_class("toast error")
+
+        # 5. Incomplete egmof_cif (missing zip_filename) shows error toast instead of success toast
+        self.page.click('.history-item[data-id="egmof_cif_missing_zip"] summary')
+        self.page.click('[data-view-result="egmof_cif_missing_zip"]')
+        expect(self.page.locator("#global-toast")).to_contain_text("Could not reopen results")
+        expect(self.page.locator("#global-toast")).to_have_class("toast error")
+
+    def test_classification_compare_polarity_clear_history_and_delete_pagination_clamp(self):
+        # Build 51 records so page 2 has exactly 1 record (train_050)
+        self.records = []
+        for i in range(51):
+            summary = {"任务类型": "classification", "样本数": 200}
+            if i == 0:
+                summary.update({"roc_auc": 0.82, "average_precision": 0.78, "f1_macro": 0.75})
+            elif i == 1:
+                summary.update({"roc_auc": 0.91, "average_precision": 0.71, "f1_macro": 0.84})
+            else:
+                summary.update({"roc_auc": 0.80, "f1_macro": 0.72})
+            self.records.append(
+                {
+                    "job_id": f"clf_{i:03d}",
+                    "kind": "train",
+                    "kind_label": "模型训练",
+                    "status": "done",
+                    "engine": "windows",
+                    "params": {"模型": f"clf_model_{i}"},
+                    "summary": summary,
+                    "outputs": [],
+                    "replay": {},
+                    "finished_text": f"2026-12-12 12:{i:02d}:00",
+                    "duration_sec": 10.0 + i,
+                }
+            )
+
+        self.page.click("#tab-btn-history")
+        expect(self.page.locator("#history-page-info")).to_contain_text("1-50 of 51")
+
+        # 1. Compare two classification runs -> roc_auc, average_precision, f1_macro use better/worse
+        self.page.check('.history-select-cb[data-select-id="clf_000"]')
+        self.page.check('.history-select-cb[data-select-id="clf_001"]')
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+
+        def row_delta(metric_name: str):
+            return self.page.locator(
+                f"#history-compare-body tr:has(th:text-is('{metric_name}')) td:nth-child(3) .compare-delta"
+            )
+
+        expect(row_delta("roc_auc")).to_have_class("compare-delta better")
+        expect(row_delta("average_precision")).to_have_class("compare-delta worse")
+        expect(row_delta("f1_macro")).to_have_class("compare-delta better")
+
+        # 2. Deleting a selected run while drawer is open closes drawer when < 2 remain
+        self.page.evaluate(
+            """() => {
+                document.querySelector('[data-del="clf_001"]')?.click();
+            }"""
+        )
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+        expect(self.page.locator("#history-compare-count")).to_contain_text("1")
+
+        # Add one more record back so we have 51 again, then test deleting the lone item on page 2
+        self.records.append(
+            {
+                "job_id": "clf_last_p2",
+                "kind": "train",
+                "kind_label": "模型训练",
+                "status": "done",
+                "engine": "windows",
+                "params": {"模型": "clf_last_p2"},
+                "summary": {"任务类型": "classification", "roc_auc": 0.77},
+                "outputs": [],
+                "replay": {},
+                "finished_text": "2026-12-12 11:00:00",
+                "duration_sec": 9.0,
+            }
+        )
+        self.page.click("#btn-refresh-history")
+        expect(self.page.locator("#history-page-info")).to_contain_text("1-50 of 51")
+        self.page.click("#btn-history-next")
+        expect(self.page.locator("#history-page-info")).to_contain_text("51-51 of 51")
+        expect(self.page.locator('#history-list .history-item[data-id="clf_last_p2"]')).to_be_visible()
+
+        # Delete the only item on page 2 -> automatically clamps to page 1 (1-50 of 50)
+        self.page.click('.history-item[data-id="clf_last_p2"] summary')
+        self.page.click('[data-del="clf_last_p2"]')
+        expect(self.page.locator("#history-page-info")).to_contain_text("1-50 of 50")
+        expect(self.page.locator('#history-list .history-item[data-id="clf_000"]')).to_be_visible()
+
+        # 3. Clear History clears selections, hides compare bar, closes drawer, resets offset to 0
+        self.page.check('.history-select-cb[data-select-id="clf_002"]')
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+        self.page.on("dialog", lambda d: d.accept())
+        self.page.evaluate("() => document.getElementById('btn-clear-history')?.click()")
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+        expect(self.page.locator("#history-list .empty-state")).to_be_visible()
+        self.assertEqual(self.page.evaluate("document.querySelectorAll('.history-select-cb:checked').length"), 0)
 
 
 if __name__ == "__main__":
