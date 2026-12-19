@@ -1357,13 +1357,50 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#preset-has-qm")).to_have_attribute("aria-pressed", "true")
         expect(self.rows).to_have_count(4)
 
-        # Clicking #clear-qm hides QM columns, clears Has QM, and resets QM sort to index order.
+        # Clicking #clear-qm shows confirmation; Cancel leaves QM columns and axes untouched.
+        dialogs = []
+        decision = {"accept": False}
+
+        def on_dialog(dialog):
+            dialogs.append(dialog.message)
+            if decision["accept"]:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self.page.on("dialog", on_dialog)
+        expect(self.studio.locator("#axis-y")).to_have_value("qm_gap")
         self.studio.locator("#clear-qm").click()
+        self.assertEqual(len(dialogs), 1)
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol").first).to_be_visible()
+        expect(self.studio.locator("#axis-y")).to_have_value("qm_gap")
+
+        # Confirming #clear-qm hides QM columns, clears Has QM, and resets QM sort to index order.
+        decision["accept"] = True
+        self.studio.locator("#clear-qm").click()
+        self.assertEqual(len(dialogs), 2)
         expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
         expect(self.studio.locator("th.qcol").first).to_be_hidden()
         expect(gap_btn).to_have_attribute("aria-pressed", "false")
         expect(self.rows).to_have_count(5)
         expect(self.rows.nth(0)).to_contain_text("Seed")
+        expect(self.studio.locator("#undo")).to_be_enabled()
+
+        # Undoing restores all QM columns, values, Has QM preset, sort order, and #axis-y.
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol").first).to_be_visible()
+        expect(self.studio.locator("#axis-y")).to_have_value("qm_gap")
+        expect(self.studio.locator("#preset-has-qm")).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(4)
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(0)).to_have_text("6.25")
+        expect(self.studio.locator("#redo")).to_be_enabled()
+
+        # Redoing clears QM columns again.
+        self.studio.locator("#redo").click()
+        expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.rows).to_have_count(5)
 
     def test_scaffold_search_pivots_presets_and_wavelens_eligibility_hints(self):
         # Load a richer batch exercising scaffolds, drug-like filters, and all WaveLens client-side rules.
@@ -1758,4 +1795,321 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#draw")).to_be_enabled()
         self.studio.locator("#dismiss").click()
         # Accept discard confirmation? Wait: undo stack / dirty is true from Acetone import; test ends cleanly.
+
+    def test_edit_draw_and_import_preserve_filters_sort_and_picked_with_hidden_reset_note(self):
+        # Activate Unique filter, sort by MW descending, and pick Ring + Near.
+        self.studio.locator("#unique").check()
+        mw_sort = self.studio.locator('th button[data-sort="mw"]')
+        mw_sort.click()
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        self.rows.filter(has_text="Ring").get_by_role("checkbox").check()
+        self.rows.filter(has_text="Near").get_by_role("checkbox").check()
+        expect(self.studio.locator("#selected")).to_contain_text("Selected 2")
+
+        # 1. Edit active molecule (Ring) via sketch(true) -> filters, sort, and picked stay intact.
+        self.rows.filter(has_text="Ring").click()
+        self.studio.locator("#edit").click()
+        dialog = self.studio.locator("#sv-draw")
+        smiles_box = dialog.get_by_role("textbox", name="SMILES", exact=True)
+        expect(smiles_box).to_be_enabled(timeout=15000)
+        smiles_box.fill("c1ccncc1")
+        smiles_box.press("Enter")
+        apply_btn = dialog.get_by_role("button", name="Use structure")
+        expect(apply_btn).to_be_enabled()
+        apply_btn.click()
+        expect(dialog).to_have_count(0)
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Near").get_by_role("checkbox")).to_be_checked()
+
+        # 2. Import via #load-input while #find filter is active -> filters & picked stay intact,
+        # and hidden imported molecule shows status note with quick Reset filters button.
+        self.studio.locator("#find").fill("Ring")
+        expect(self.rows).to_have_count(1)
+        self.studio.locator("#input").click()
+        self.studio.locator("#lines").fill("Acetone,CC(=O)C")
+        self.studio.locator("#load-input").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(self.studio.locator("#find")).to_have_value("Ring")
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.studio.locator("#selected")).to_contain_text("Selected 2")
+        expect(self.studio.locator("#status")).to_contain_text("hidden by current filters")
+        reset_btn = self.studio.locator("#status button.status-action")
+        expect(reset_btn).to_be_visible()
+
+        # 3. Draw a new molecule via sketch(false) -> preserves filters, sort, and picked.
+        self.studio.locator("#draw").click()
+        dialog = self.studio.locator("#sv-draw")
+        name_box = dialog.get_by_role("textbox", name="Molecule name", exact=True)
+        smiles_box = dialog.get_by_role("textbox", name="SMILES", exact=True)
+        expect(smiles_box).to_be_enabled(timeout=15000)
+        name_box.fill("Methanol")
+        smiles_box.fill("CO")
+        smiles_box.press("Enter")
+        apply_btn = dialog.get_by_role("button", name="Use structure")
+        expect(apply_btn).to_be_enabled()
+        apply_btn.click()
+        expect(dialog).to_have_count(0)
+        expect(self.studio.locator("#find")).to_have_value("Ring")
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        expect(self.studio.locator("#selected")).to_contain_text("Selected 2")
+
+        # Clicking the inline Reset filters button clears filters and reveals all 7 rows.
+        self.studio.locator("#status button.status-action").click()
+        expect(self.studio.locator("#find")).to_have_value("")
+        expect(self.rows).to_have_count(7)
+        expect(self.rows.filter(has_text="Acetone")).to_have_count(1)
+        expect(self.rows.filter(has_text="Methanol")).to_have_count(1)
+
+    def test_batch_cleanup_remove_invalid_duplicates_and_selected_with_undo_redo(self):
+        remove_invalid = self.studio.locator("#remove-invalid")
+        remove_dups = self.studio.locator("#remove-duplicates")
+        delete_selected = self.studio.locator("#delete-selected")
+
+        expect(remove_invalid).to_be_enabled()
+        expect(remove_dups).to_be_enabled()
+        expect(delete_selected).to_be_disabled()
+        expect(self.studio.locator("#caption")).to_contain_text("Invalid 1")
+        expect(self.studio.locator("#caption")).to_contain_text("Duplicates 1")
+
+        # 1. Remove invalid via keyboard Enter -> disables #remove-invalid without dropping focus to BODY.
+        remove_invalid.focus()
+        remove_invalid.press("Enter")
+        expect(self.rows).to_have_count(4)
+        expect(self.rows.filter(has_text="Broken")).to_have_count(0)
+        expect(remove_invalid).to_be_disabled()
+        expect(self.studio.locator("#caption")).to_contain_text("Invalid 0")
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 2. Remove duplicates in one click.
+        remove_dups.click()
+        expect(self.rows).to_have_count(3)
+        expect(self.rows.filter(has_text="Repeat")).to_have_count(0)
+        expect(remove_dups).to_be_disabled()
+        expect(self.studio.locator("#caption")).to_contain_text("Duplicates 0")
+
+        # 3. Select Seed and Ring, then Delete selected -> leaves only Near, remaps ref and active.
+        self.rows.filter(has_text="Seed").get_by_role("checkbox").check()
+        self.rows.filter(has_text="Ring").get_by_role("checkbox").check()
+        expect(delete_selected).to_be_enabled()
+        delete_selected.click()
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("◆ Near")
+        expect(delete_selected).to_be_disabled()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 0 / 1")
+
+        # 4. Undo 3 times restores exact prior states step-by-step.
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(3)
+        expect(self.studio.locator("#selected")).to_have_text("Selected 2 / 3")
+        expect(self.studio.locator("#redo")).to_be_enabled()
+
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(4)
+        expect(self.rows.filter(has_text="Repeat")).to_have_count(1)
+
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="Broken")).to_have_count(1)
+        expect(self.studio.locator("#undo")).to_be_disabled()
+
+        # 5. Redo 3 times re-applies all three batch cleanups.
+        self.studio.locator("#redo").click()
+        expect(self.rows).to_have_count(4)
+        self.studio.locator("#redo").click()
+        expect(self.rows).to_have_count(3)
+        self.studio.locator("#redo").click()
+        expect(self.rows).to_have_count(1)
+        expect(self.studio.locator("#redo")).to_be_disabled()
+
+        # 6. Undo once, then make a new mutation (inline rename) -> clears redoStack.
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#redo")).to_be_enabled()
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("SeedV2")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#redo")).to_be_disabled()
+
+    def test_undo_redo_shortcuts_restore_filter_preset_scaffold_sort_and_ignore_inputs(self):
+        # Enrich rows with scaffolds so we can test scaffold filter snapshot restoration too.
+        self.analyze_hook = lambda req: {
+            "rows": [
+                {
+                    **row,
+                    "scaffold": "c1ccccc1" if row["name"] in ("Seed", "Ring") else "",
+                }
+                for row in analysis_fixture(req)["rows"]
+            ]
+        }
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Seed", smiles: "CCO" },
+                    { name: "Repeat", smiles: "OCC" },
+                    { name: "Near", smiles: "CCN" },
+                    { name: "Ring", smiles: "c1ccccc1" },
+                    { name: "Broken", smiles: "BAD" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(5)
+
+        # Configure filters, preset, scaffold filter, and sort order.
+        self.studio.locator("#unique").check()
+        self.studio.locator("#preset-wavelens").click()
+        self.studio.locator("#strings").get_by_role("button", name="Filter scaffold", exact=True).click()
+        mw_sort = self.studio.locator('th button[data-sort="mw"]')
+        mw_sort.click()
+        expect(self.rows).to_have_count(2)
+        expect(self.studio.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+
+        # Rename active row (Seed) (pushes snapshot with all filters, preset, scaffold, sort).
+        expect(self.studio.locator("#name")).to_have_text("Seed")
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("SeedRenamed")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#name")).to_have_text("SeedRenamed")
+
+        # Change filters and sort after the mutation.
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#unique")).not_to_be_checked()
+        expect(self.studio.locator("#preset-wavelens")).to_have_attribute("aria-pressed", "false")
+
+        # Pressing Ctrl+Z inside #find input must NOT trigger Studio undo.
+        find_input = self.studio.locator("#find")
+        find_input.focus()
+        self.page.keyboard.press("Control+z")
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#undo")).to_be_enabled()
+
+        # Pressing Ctrl+Z while a <dialog> is open must NOT trigger Studio undo.
+        self.studio.locator("#input").click()
+        expect(self.studio.locator("#source")).to_be_visible()
+        self.studio.locator("#dismiss").focus()
+        self.page.keyboard.press("Control+z")
+        expect(self.studio.locator("#undo")).to_be_enabled()
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+
+        # Focus a non-input control and press Ctrl+Z -> restores name AND filter/preset/scaffold/sort!
+        self.studio.locator("#draw").focus()
+        self.page.keyboard.press("Control+z")
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(self.studio.locator("#preset-wavelens")).to_have_attribute("aria-pressed", "true")
+        expect(self.studio.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(2)
+        expect(self.studio.locator("#name")).to_have_text("Seed")
+
+        # Press Ctrl+Shift+Z -> redoes rename and restores cleared filters from before undo.
+        self.page.keyboard.press("Control+Shift+Z")
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#unique")).not_to_be_checked()
+        expect(self.rows.filter(has_text="SeedRenamed")).to_have_count(1)
+
+        # Undo again, then test Ctrl+Y for redo.
+        self.page.keyboard.press("Control+z")
+        expect(self.rows).to_have_count(2)
+        self.page.keyboard.press("Control+y")
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="SeedRenamed")).to_have_count(1)
+
+    def test_wavelens_quantum_hint_deselect_ineligible_and_trim_to_12(self):
+        # Load 15 valid molecules: 13 eligible + 2 ineligible (unspecified stereo & unsupported Br).
+        def fifteen_rows(req):
+            rows = []
+            for i, item in enumerate(req["molecules"]):
+                is_stereo = i == 1
+                is_br = i == 2
+                rows.append({
+                    **item,
+                    "index": i,
+                    "valid": True,
+                    "canonical": item["smiles"],
+                    "formula": "C5H4BrN" if is_br else "C2H6O",
+                    "inchi": "",
+                    "inchikey": f"K{i}",
+                    "charge": 0,
+                    "mw": 46 + i,
+                    "exact_mass": 46 + i,
+                    "logp": 0.5 + i * 0.1,
+                    "tpsa": 20,
+                    "hbd": 1,
+                    "hba": 1,
+                    "rotors": 0,
+                    "fsp3": 1,
+                    "heavy_atoms": 3,
+                    "scaffold": "",
+                    "unspecified_stereo": 1 if is_stereo else 0,
+                    "alerts": [],
+                    "lipinski_violations": 0,
+                    "qed": 0.6,
+                    "similarity": None,
+                    "bits": [i + 1],
+                    "duplicate_of": None,
+                    "match": None,
+                    "matched_atoms": [],
+                    "svg": "",
+                })
+            return {"rows": rows}
+
+        self.analyze_hook = fifteen_rows
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            const molecules = Array.from({ length: 15 }, (_, i) => ({
+                name: i === 1 ? "ChiralBad" : i === 2 ? "BromoBad" : `Clean_${i + 1}`,
+                smiles: i === 2 ? "Brc1ccncc1" : "C".repeat(i + 1) + "O",
+            }));
+            frame.contentWindow.postMessage({ kind: "studio-batch", molecules }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(15)
+
+        # 1. Select 1 eligible + 2 ineligible -> Deselect ineligible removes only the 2 failing rows.
+        self.rows.filter(has_text="Clean_1").first.get_by_role("checkbox").check()
+        self.rows.filter(has_text="ChiralBad").get_by_role("checkbox").check()
+        self.rows.filter(has_text="BromoBad").get_by_role("checkbox").check()
+        hint = self.studio.locator("#quantum-hint")
+        expect(hint).to_be_visible()
+        deselect_btn = self.studio.locator("#deselect-ineligible")
+        expect(deselect_btn).to_be_visible()
+        expect(self.studio.locator("#trim-wavelens")).to_have_count(0)
+
+        deselect_btn.focus()
+        deselect_btn.press("Enter")
+        expect(hint).to_be_hidden()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 1 / 15")
+        expect(self.rows.filter(has_text="Clean_1").first.get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="ChiralBad").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.rows.filter(has_text="BromoBad").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.studio.locator("#quantum-batch")).to_be_enabled()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 2. Select all 15 rows -> #quantum-batch disabled, both Deselect ineligible & Trim to 12 shown.
+        self.studio.locator("#all").check()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 15 / 15")
+        expect(self.studio.locator("#quantum-batch")).to_be_disabled()
+        expect(hint).to_be_visible()
+        expect(self.studio.locator("#deselect-ineligible")).to_be_visible()
+        trim_btn = self.studio.locator("#trim-wavelens")
+        expect(trim_btn).to_be_visible()
+
+        # Clicking Trim to 12 trims selection to 12 eligible rows and enables #quantum-batch.
+        trim_btn.focus()
+        trim_btn.press("Enter")
+        expect(self.studio.locator("#selected")).to_have_text("Selected 12 / 15")
+        expect(hint).to_be_hidden()
+        expect(self.studio.locator("#quantum-batch")).to_be_enabled()
+        expect(self.rows.filter(has_text="ChiralBad").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.rows.filter(has_text="BromoBad").get_by_role("checkbox")).not_to_be_checked()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
 

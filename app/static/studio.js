@@ -13,6 +13,7 @@
   };
   const UNDO_LIMIT = 20;
   const undoStack = [];
+  const redoStack = [];
   function sanitizeName(value) {
     return String(value || "").replace(/[\r\n\t]/g, " ").trim().slice(0, 128);
   }
@@ -34,6 +35,21 @@
       active: state.active,
       ref: state.ref,
       smarts: state.smarts,
+      scaffold: state.scaffold,
+      wavelensReady: state.wavelensReady,
+      hasQmOnly: state.hasQmOnly,
+      sort: state.sort,
+      direction: state.direction,
+      axisX: $("axis-x")?.value || "mw",
+      axisY: $("axis-y")?.value || "logp",
+      filters: {
+        find: $("find")?.value || "",
+        qed: $("qed")?.value ?? "0",
+        unique: Boolean($("unique")?.checked),
+        passes: Boolean($("passes")?.checked),
+        clean: Boolean($("clean")?.checked),
+        matches: Boolean($("matches")?.checked),
+      },
       library: state.library,
       libraryLimit: state.libraryLimit,
       demo: state.demo,
@@ -41,22 +57,32 @@
       dirty: state.dirty,
     };
   }
-  function updateUndoButton() {
+  function updateHistoryButtons() {
     const undoBtn = $("undo");
-    if (!undoBtn) return;
-    setDisabled(undoBtn, state.busy || !undoStack.length, {
-      fallbacks: [$("draw"), $("input")],
-      container: undoBtn.closest(".tools"),
-    });
+    const redoBtn = $("redo");
+    if (undoBtn) {
+      setDisabled(undoBtn, state.busy || !undoStack.length, {
+        fallbacks: [redoBtn, $("draw"), $("input")].filter(Boolean),
+        container: undoBtn.closest(".tools"),
+      });
+    }
+    if (redoBtn) {
+      setDisabled(redoBtn, state.busy || !redoStack.length, {
+        fallbacks: [undoBtn, $("draw"), $("input")].filter(Boolean),
+        container: redoBtn.closest(".tools"),
+      });
+    }
   }
   function pushUndo() {
     undoStack.push(captureSnapshot());
     if (undoStack.length > UNDO_LIMIT) undoStack.shift();
-    updateUndoButton();
+    redoStack.length = 0;
+    updateHistoryButtons();
   }
   function clearUndo() {
     undoStack.length = 0;
-    updateUndoButton();
+    redoStack.length = 0;
+    updateHistoryButtons();
   }
   function syncSendMode({ resetMode = false } = {}) {
     const modeEl = $("send-mode");
@@ -86,7 +112,7 @@
       });
     }
     updateLibraryCompareButton();
-    updateUndoButton();
+    updateHistoryButtons();
     renderDetail();
     updateSelection(false);
     renderContext();
@@ -148,7 +174,12 @@
       }
     }
     const clearBtn = $("clear-qm");
-    if (clearBtn) clearBtn.hidden = !available;
+    if (clearBtn) {
+      if (!available && document.activeElement === clearBtn) {
+        ($("axis-y") || $("axis-x") || $("draw"))?.focus?.();
+      }
+      clearBtn.hidden = !available;
+    }
     const noticeEl = $("qm-notice");
     if (noticeEl) {
       const sources = [...new Set(
@@ -205,6 +236,19 @@
     const slot = $("source").open ? $("source-status") : $("status");
     slot.textContent = text;
     slot.classList.toggle("error",error);
+  }
+  function notifyFilteredOut(hiddenCount, totalCount = hiddenCount, edited = false) {
+    if (!hiddenCount || $("source").open) return;
+    const slot = $("status");
+    slot.classList.remove("error");
+    const msg = edited
+      ? t("已保留当前筛选，编辑后的结构当前未命中筛选条件。", "Active filters kept; the edited structure is hidden by current filters.")
+      : totalCount === 1
+        ? t("已保留当前筛选，新加入的结构当前未命中筛选条件。", "Active filters kept; the added structure is hidden by current filters.")
+        : t(`已保留当前筛选，新加入的 ${hiddenCount} 条结构当前未命中筛选条件。`, `Active filters kept; ${hiddenCount} added ${hiddenCount === 1 ? "row is" : "rows are"} hidden by current filters.`);
+    const resetBtn = action(t("重置筛选", "Reset filters"), () => $("clear")?.click());
+    resetBtn.className = "status-action";
+    slot.replaceChildren(node("span", msg), resetBtn);
   }
   function renderContext() {
     const host = $("context");
@@ -423,7 +467,7 @@
   }
   async function add(items, warningOrOptions = "") {
     const opts = typeof warningOrOptions === "string" ? { warning: warningOrOptions } : (warningOrOptions || {});
-    const { warning = "", keepOpen = false, preserveFilters = false, preservePicked = false } = opts;
+    const { warning = "", keepOpen = false, preserveFilters = true, preservePicked = true } = opts;
     sourceTask?.signal.throwIfAborted();
     if (!items.length) throw new Error(t("未读到分子。","No molecules found."));
     if (state.library && !confirm(t("添加新结构会退出近邻对照，是否继续？","Leave neighbor comparison and start a new batch?"))) {
@@ -462,6 +506,14 @@
     setDirty(true);
     status(warning || (wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled.")),!wasm || !!warning);
     render();
+    if (preserveFilters && !keepOpen && !warning && wasm) {
+      const visibleSet = new Set(state.visible.map(r => r.index));
+      let hiddenCount = 0;
+      for (let i = active; i < state.rows.length; i++) {
+        if (!visibleSet.has(i)) hiddenCount += 1;
+      }
+      if (hiddenCount > 0) notifyFilteredOut(hiddenCount, addedRows.length, false);
+    }
     return true;
   }
   function tags(r) {
@@ -526,13 +578,41 @@
       }
     }
   }
+  function updateBatchCleanupButtons() {
+    const invalidBtn = $("remove-invalid");
+    const dupBtn = $("remove-duplicates");
+    const delSelBtn = $("delete-selected");
+    const invalidCount = state.rows.filter(r => !r.valid).length;
+    const dupCount = state.rows.filter(r => r.duplicate_of != null).length;
+    const pickedCount = state.picked.size;
+    const container = invalidBtn?.closest(".explore") || $("studio");
+    if (invalidBtn) {
+      setDisabled(invalidBtn, state.busy || invalidCount === 0, {
+        fallbacks: [dupBtn, delSelBtn, $("clear"), $("find"), $("undo"), $("draw")].filter(Boolean),
+        container,
+      });
+    }
+    if (dupBtn) {
+      setDisabled(dupBtn, state.busy || dupCount === 0, {
+        fallbacks: [invalidBtn, delSelBtn, $("clear"), $("find"), $("undo"), $("draw")].filter(Boolean),
+        container,
+      });
+    }
+    if (delSelBtn) {
+      setDisabled(delSelBtn, state.busy || pickedCount === 0, {
+        fallbacks: [invalidBtn, dupBtn, $("clear"), $("find"), $("undo"), $("draw")].filter(Boolean),
+        container,
+      });
+    }
+  }
   function updateSelection(syncPlot = true) {
     const pickedRows = selected();
     const totalPicked = pickedRows.length;
     const visibleValid = state.visible.filter(r => r.valid);
     const visibleTotal = visibleValid.length;
     const visiblePicked = visibleValid.filter(r => state.picked.has(r.index)).length;
-    const ineligible = pickedRows.filter(r => wavelensIssues(r).length > 0).length;
+    const ineligibleRows = pickedRows.filter(r => wavelensIssues(r).length > 0);
+    const ineligible = ineligibleRows.length;
     $("all").disabled = state.busy || !visibleTotal;
     $("all").checked = visibleTotal > 0 && visibleTotal === visiblePicked;
     $("all").indeterminate = visiblePicked > 0 && visiblePicked < visibleTotal;
@@ -546,9 +626,6 @@
     setDisabled($("send"), state.busy || !totalPicked, footerOpts);
     setDisabled($("none"), state.busy || !totalPicked, footerOpts);
     setDisabled($("quantum-batch"), state.busy || !totalPicked || totalPicked > 12, footerOpts);
-    const hintText = ineligible > 0
-      ? t(`⚠ ${ineligible} 条可能未通过 WaveLens 预检`, `⚠ ${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight`)
-      : "";
     $("quantum-batch").title = ineligible > 0
       ? t(
           `勾选 1–12 个分子 · PySCF（${ineligible} 条可能未通过 WaveLens 预检）`,
@@ -557,9 +634,75 @@
       : t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
     const hintEl = $("quantum-hint");
     if (hintEl) {
-      hintEl.hidden = !(totalPicked > 0 && ineligible > 0);
-      hintEl.textContent = hintText;
+      const showHint = totalPicked > 0 && (ineligible > 0 || totalPicked > 12);
+      const focusedHintId = hintEl.contains(document.activeElement) ? document.activeElement.id : "";
+      hintEl.hidden = !showHint;
+      if (showHint) {
+        const hintText = ineligible > 0 && totalPicked > 12
+          ? t(
+              `⚠ 已选 ${totalPicked} 条（上限 12），其中 ${ineligible} 条可能未通过 WaveLens 预检`,
+              `⚠ ${totalPicked} selected (limit 12); ${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight`
+            )
+          : ineligible > 0
+            ? t(`⚠ ${ineligible} 条可能未通过 WaveLens 预检`, `⚠ ${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight`)
+            : t(`⚠ 批量量化上限 12 条（当前已选 ${totalPicked} 条）`, `⚠ Batch limit is 12 (${totalPicked} selected)`);
+        const children = [node("span", hintText)];
+        if (ineligible > 0) {
+          const deselectBtn = action(t("取消勾选不合规项", "Deselect ineligible"), () => {
+            if (state.busy) return;
+            const hadFocus = document.activeElement === deselectBtn;
+            for (const r of ineligibleRows) state.picked.delete(r.index);
+            updateSelection();
+            if (hadFocus && !document.contains(deselectBtn)) {
+              const target = !$("quantum-batch").disabled ? $("quantum-batch") : (!$("none").disabled ? $("none") : $("pick"));
+              target?.focus?.();
+            }
+            status(t(
+              `已取消勾选 ${ineligible} 条 WaveLens 不合规分子。`,
+              `Deselected ${ineligible} WaveLens-ineligible ${ineligible === 1 ? "row" : "rows"}.`
+            ));
+          });
+          deselectBtn.id = "deselect-ineligible";
+          deselectBtn.className = "quantum-hint-btn";
+          deselectBtn.disabled = state.busy;
+          children.push(deselectBtn);
+        }
+        if (totalPicked > 12) {
+          const trimBtn = action(t("裁剪至 12 条", "Trim to 12"), () => {
+            if (state.busy) return;
+            const hadFocus = document.activeElement === trimBtn;
+            const eligible = pickedRows.filter(r => wavelensIssues(r).length === 0);
+            const kept = (eligible.length ? eligible : pickedRows).slice(0, 12);
+            state.picked = new Set(kept.map(r => r.index));
+            updateSelection();
+            if (hadFocus && !document.contains(trimBtn)) {
+              const target = !$("quantum-batch").disabled ? $("quantum-batch") : (!$("none").disabled ? $("none") : $("pick"));
+              target?.focus?.();
+            }
+            status(t(
+              `已裁剪至 ${kept.length} 条可送 WaveLens 的分子。`,
+              `Trimmed selection to ${kept.length} eligible ${kept.length === 1 ? "row" : "rows"}.`
+            ));
+          });
+          trimBtn.id = "trim-wavelens";
+          trimBtn.className = "quantum-hint-btn";
+          trimBtn.disabled = state.busy;
+          children.push(trimBtn);
+        }
+        hintEl.replaceChildren(...children);
+        if (focusedHintId) {
+          const restored = $(focusedHintId);
+          if (restored && !restored.disabled) restored.focus();
+          else (!$("quantum-batch").disabled ? $("quantum-batch") : (!$("none").disabled ? $("none") : $("pick")))?.focus?.();
+        }
+      } else {
+        if (focusedHintId) {
+          (!$("quantum-batch").disabled ? $("quantum-batch") : (!$("none").disabled ? $("none") : $("pick")))?.focus?.();
+        }
+        hintEl.replaceChildren();
+      }
     }
+    updateBatchCleanupButtons();
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
     if (syncPlot) syncPlotState();
   }
@@ -1426,14 +1569,14 @@
       syncQuantumAxes();
       reindexAndDedupe(state.rows);
       state.active = current.index;
-      state.picked.clear();
-      resetFilters();
       $("matches").disabled = !state.smarts;
-      $("matches").checked = !!state.smarts;
       reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
       setDirty(true);
       status(wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled."),!wasm);
       render();
+      if (wasm && !state.visible.some(r => r.index === current.index)) {
+        notifyFilteredOut(1, 1, true);
+      }
     })});
   }
   function openRenameForm() {
@@ -1483,20 +1626,27 @@
     if ($("rename") && !$("rename").disabled) $("rename").focus();
     status(t("已重命名。", "Renamed."));
   });
-  $("delete-row")?.addEventListener("click", () => {
-    if (state.busy) return;
-    const r = state.rows[state.active];
-    if (!r) return;
+  function deleteRows(indices, statusMessage) {
+    if (state.busy) return false;
+    const toDelete = new Set([...indices].filter(i => Number.isInteger(i) && i >= 0 && i < state.rows.length));
+    if (!toDelete.size) return false;
     if (state.library && !confirm(t("删除后将退出近邻对照并保留其余结构，是否继续？",
         "Deleting exits the ZAO comparison and keeps the remaining structures. Continue?"))) {
       status();
-      return;
+      return false;
     }
     pushUndo();
-    const idx = r.index;
-    const deletedName = r.name;
-    state.items.splice(idx, 1);
-    state.rows.splice(idx, 1);
+    const indexMap = new Map();
+    const nextItems = [];
+    const nextRows = [];
+    for (let i = 0; i < state.rows.length; i++) {
+      if (toDelete.has(i)) continue;
+      indexMap.set(i, nextRows.length);
+      nextItems.push(state.items[i]);
+      nextRows.push(state.rows[i]);
+    }
+    state.items = nextItems;
+    state.rows = nextRows;
     if (state.library) {
       state.library = "";
       $("studio").classList.remove("comparing");
@@ -1508,47 +1658,119 @@
     }
     const nextPicked = new Set();
     for (const i of state.picked) {
-      if (i < idx) nextPicked.add(i);
-      else if (i > idx) nextPicked.add(i - 1);
+      if (indexMap.has(i)) nextPicked.add(indexMap.get(i));
     }
     state.picked = nextPicked;
-    if (state.ref === idx) state.ref = null;
-    else if (state.ref != null && state.ref > idx) state.ref -= 1;
+    state.ref = state.ref != null && indexMap.has(state.ref) ? indexMap.get(state.ref) : null;
+    if (indexMap.has(state.active)) {
+      state.active = indexMap.get(state.active);
+    } else if (state.rows.length) {
+      let deletedBeforeActive = 0;
+      for (const idx of toDelete) {
+        if (idx < state.active) deletedBeforeActive += 1;
+      }
+      state.active = Math.max(0, Math.min(state.active - deletedBeforeActive, state.rows.length - 1));
+    } else {
+      state.active = -1;
+    }
     reindexAndDedupe(state.rows);
     syncQuantumAxes();
     reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(row => row.valid)?.index ?? null);
-    state.active = state.rows.length ? Math.min(idx, state.rows.length - 1) : -1;
     setDirty(true);
     renderContext();
     render();
-    status(t("已删除 ", "Deleted ") + deletedName);
+    status(statusMessage);
+    return true;
+  }
+  $("delete-row")?.addEventListener("click", () => {
+    const r = state.rows[state.active];
+    if (!r) return;
+    deleteRows([r.index], t("已删除 ", "Deleted ") + r.name);
   });
-  function applyUndo() {
-    if (state.busy || !undoStack.length) return;
-    const snap = undoStack.pop();
+  $("remove-invalid")?.addEventListener("click", () => {
+    const indices = state.rows.filter(r => !r.valid).map(r => r.index);
+    if (!indices.length) return;
+    deleteRows(
+      indices,
+      t(`已移除 ${indices.length} 条无效结构。`, `Removed ${indices.length} invalid ${indices.length === 1 ? "row" : "rows"}.`)
+    );
+  });
+  $("remove-duplicates")?.addEventListener("click", () => {
+    const indices = state.rows.filter(r => r.duplicate_of != null).map(r => r.index);
+    if (!indices.length) return;
+    deleteRows(
+      indices,
+      t(`已移除 ${indices.length} 条重复结构。`, `Removed ${indices.length} duplicate ${indices.length === 1 ? "row" : "rows"}.`)
+    );
+  });
+  $("delete-selected")?.addEventListener("click", () => {
+    const indices = [...state.picked].filter(i => i >= 0 && i < state.rows.length);
+    if (!indices.length) return;
+    deleteRows(
+      indices,
+      t(`已删除 ${indices.length} 条已选结构。`, `Deleted ${indices.length} selected ${indices.length === 1 ? "row" : "rows"}.`)
+    );
+  });
+  function applySnapshot(snap) {
+    cancelFilterRender();
     state.items = snap.items;
     state.rows = snap.rows;
     state.picked = new Set(snap.picked);
     state.active = snap.active;
     state.ref = snap.ref;
     state.smarts = snap.smarts;
+    state.scaffold = snap.scaffold || "";
+    state.wavelensReady = Boolean(snap.wavelensReady);
+    state.hasQmOnly = Boolean(snap.hasQmOnly);
+    state.sort = snap.sort || "index";
+    state.direction = snap.direction ?? 1;
     state.library = snap.library;
     state.libraryLimit = snap.libraryLimit;
     state.demo = snap.demo;
     state.subset = snap.subset;
+    const f = snap.filters || {};
+    if ($("find")) $("find").value = f.find ?? "";
+    if ($("qed")) $("qed").value = f.qed ?? 0;
+    if ($("unique")) $("unique").checked = Boolean(f.unique);
+    if ($("passes")) $("passes").checked = Boolean(f.passes);
+    if ($("clean")) $("clean").checked = Boolean(f.clean);
     $("smarts").value = state.smarts;
     $("matches").disabled = !state.smarts;
-    $("matches").checked = !!state.smarts;
+    $("matches").checked = state.smarts ? (f.matches !== undefined ? Boolean(f.matches) : true) : false;
     $("studio").classList.toggle("comparing", !!state.library);
     syncQuantumAxes();
+    for (const [id, savedVal, fallback] of [
+      ["axis-x", snap.axisX, state.library ? "similarity" : "mw"],
+      ["axis-y", snap.axisY, state.library ? "cosine" : "logp"],
+    ]) {
+      const el = $(id);
+      if (!el) continue;
+      const opts = Object.entries(axes).filter(([k]) => (k !== "cosine" || state.library) && (k !== "similarity" || wasm || state.library));
+      el.replaceChildren(...opts.map(([k, label]) => new Option(label, k)));
+      el.value = opts.some(([k]) => k === savedVal) ? savedVal : fallback;
+    }
     reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(row => row.valid)?.index ?? null);
     setDirty(snap.dirty);
     renderContext();
     render();
-    updateUndoButton();
+    updateHistoryButtons();
+  }
+  function applyUndo() {
+    if (state.busy || !undoStack.length) return;
+    redoStack.push(captureSnapshot());
+    if (redoStack.length > UNDO_LIMIT) redoStack.shift();
+    applySnapshot(undoStack.pop());
     status(t("已撤销上一步更改。", "Undid last change."));
   }
+  function applyRedo() {
+    if (state.busy || !redoStack.length) return;
+    undoStack.push(captureSnapshot());
+    if (undoStack.length > UNDO_LIMIT) undoStack.shift();
+    applySnapshot(redoStack.pop());
+    status(t("已重做上一步更改。", "Redid last change."));
+  }
   $("undo")?.addEventListener("click", applyUndo);
+  $("redo")?.addEventListener("click", applyRedo);
   function toWaveLens(row, data = {}) {
     if (!row?.valid || state.busy) return;
     const message = {...data,kind:"studio-quantum",name:row.name,smiles:row.canonical || row.smiles};
@@ -1604,10 +1826,15 @@
     applyQuantumRows(event.data.rows, { allowIndexFallback: false });
   });
   $("clear-qm")?.addEventListener("click", () => {
+    if (state.busy) return;
+    if (!state.rows.some(r => Number.isFinite(r.qm_gap))) return;
+    if (!confirm(t("清除所有分子的量化计算列？清除后可通过撤销恢复。", "Clear QM columns from all molecules? You can undo this action."))) return;
+    pushUndo();
     for (const r of state.rows) {
       for (const key of quantumFields) delete r[key];
     }
     syncQuantumAxes();
+    setDirty(true);
     status(t("已清除量化列。", "Cleared QM columns."));
     render();
   });
@@ -1795,6 +2022,21 @@
     else location.assign("/");
   }
   $("close").onclick = closeStudio;
+  window.addEventListener("keydown", e => {
+    if (e.defaultPrevented || state.busy) return;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    if (document.querySelector("dialog[open]")) return;
+    const target = e.target;
+    if (target && (target.isContentEditable || target.closest?.("input, textarea, select, [contenteditable]"))) return;
+    const key = e.key.toLowerCase();
+    if (key === "z" && !e.shiftKey) {
+      e.preventDefault();
+      applyUndo();
+    } else if ((key === "z" && e.shiftKey) || (key === "y" && e.ctrlKey && !e.metaKey && !e.shiftKey)) {
+      e.preventDefault();
+      applyRedo();
+    }
+  });
   if (embedded) {
     window.addEventListener("keydown", e => {
       if (e.key !== "Escape") return;
