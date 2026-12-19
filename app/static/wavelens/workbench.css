@@ -1348,14 +1348,6 @@ td button.row-remove:hover:not(:disabled) {
   .brand .tag {
     display: none;
   }
-  .top #help {
-    position: absolute;
-    top: 14px;
-    right: 100px;
-  }
-  .embedded .top #help {
-    right: 10px;
-  }
   .top .actions button {
     padding-inline: 5px;
   }

@@ -179,9 +179,41 @@ class WaveLensBrowserTests(BrowserCase):
 
     def test_no_horizontal_page_overflow_and_recoverable_errors(self):
         p = self.page
+
+        def assert_no_320_header_overlap(locale: str):
+            p.set_viewport_size({"width": 320, "height": 568})
+            self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), 320)
+            rects = p.evaluate(
+                """() => {
+                    const pick = (sel) => {
+                        const r = document.querySelector(sel).getBoundingClientRect();
+                        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                    };
+                    return {
+                        brand: pick(".top .brand"),
+                        help: pick("#help"),
+                        theme: pick("#theme"),
+                        lang: pick("#lang"),
+                    };
+                }"""
+            )
+            brand = rects["brand"]
+            for name in ("help", "theme", "lang"):
+                btn = rects[name]
+                overlap_x = min(brand["right"], btn["right"]) - max(brand["left"], btn["left"])
+                overlap_y = min(brand["bottom"], btn["bottom"]) - max(brand["top"], btn["top"])
+                self.assertFalse(
+                    overlap_x > 0 and overlap_y > 0,
+                    f"{locale}: #{name} {btn} overlaps .brand {brand}",
+                )
+            self.assertGreaterEqual(rects["help"]["width"], 34, rects["help"])
+            self.assertGreaterEqual(rects["help"]["height"], 34, rects["help"])
+
         for width in (320, 390, 768, 1024, 1440):
             p.set_viewport_size({"width": width, "height": 810})
             self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
+        assert_no_320_header_overlap("en")
+        p.set_viewport_size({"width": 1440, "height": 810})
         p.locator("#files").set_input_files({"name": "bad.cube", "mimeType": "text/plain", "buffer": b"truncated"})
         expect(p.locator("#notice")).to_contain_text("bad.cube")
         expect(p.locator("#system option:checked")).to_have_text("1,3-Butadiene")
@@ -189,6 +221,8 @@ class WaveLensBrowserTests(BrowserCase):
         p.locator("#lang").click()
         expect(p.locator("#formula")).to_be_visible()
         expect(p.locator("#system option:checked")).to_have_text("1,3-丁二烯")
+        assert_no_320_header_overlap("zh-CN")
+        p.set_viewport_size({"width": 1440, "height": 810})
         # The initial preview is temporary. Explicit choices survive a new visit.
         self.assertIsNone(p.evaluate("localStorage.getItem('zao-theme')"))
         expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
