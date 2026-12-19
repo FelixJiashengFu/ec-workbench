@@ -2618,6 +2618,58 @@ math {
   color: var(--accent);
 }
 
+.decimer-preview {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.decimer-preview-thumb {
+  display: block;
+  max-width: 100%;
+  max-height: 150px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--structure-paper);
+}
+
+.decimer-file-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.decimer-file-badge-type {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.decimer-file-badge-meta {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 #decimer-file {
   width: 100%;
   padding: 8px 10px;
@@ -2655,6 +2707,12 @@ math {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+#decimer-page-filter {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .decimer-btn-high {
@@ -2697,8 +2755,46 @@ math {
 .decimer-row figure { margin: 0; text-align: center; }
 .decimer-row figcaption { color: var(--text-muted); margin-top: 4px; }
 .decimer-row figcaption, .decimer-check, .decimer-flags { font-size: var(--text-sm); }
-.decimer-fields label { display: inline-flex; margin-right: 10px; }
-.decimer-fields .input-text { margin: 8px 0 4px; font-family: var(--font-mono); }
+.decimer-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.decimer-fields label { display: inline-flex; margin-right: 0; }
+.decimer-flags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.decimer-flags:empty { display: none; }
+.decimer-dup-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--warn-soft);
+  border: 1px solid var(--border-strong);
+  color: var(--warn);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.decimer-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.decimer-name-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.decimer-edit-2d {
+  flex-shrink: 0;
+}
+.decimer-fields .decimer-smiles-input { margin: 6px 0 4px; font-family: var(--font-mono); }
 .decimer-fields label:has(:checked) { color: var(--accent); }
 
 .decimer-image {

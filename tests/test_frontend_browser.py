@@ -306,8 +306,7 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(last_input).to_have_attribute("aria-invalid", "true")
         expect(last_input).to_have_attribute("aria-describedby", last_check_id)
         choose = rows.first.get_by_role("checkbox")
-        expect(choose).not_to_be_checked()
-        choose.check()
+        expect(choose).to_be_checked()
         editor = rows.first.locator('input[type="text"]')
         first_check_id = rows.first.locator(".decimer-check").get_attribute("id")
         self.assertTrue(first_check_id)
@@ -505,7 +504,8 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(self.page.locator("#decimer-start")).to_be_disabled()
         self.assertEqual(self.uploads, [])
 
-        # Check consent, then paste a PNG screenshot: consent must clear for the new file.
+        # Check consent, then paste a PNG screenshot: consent persists for the same endpoint
+        # in the current session, while upload still waits for an explicit Start click.
         self.page.locator("#decimer-consent").check()
         expect(self.page.locator("#decimer-start")).to_be_enabled()
         self.page.evaluate("""() => {
@@ -516,12 +516,11 @@ class FrontendBrowserTests(unittest.TestCase):
             document.dispatchEvent(ev);
         }""")
         expect(self.page.locator("#decimer-picked")).to_contain_text("8 B")
-        expect(self.page.locator("#decimer-consent")).not_to_be_checked()
-        expect(self.page.locator("#decimer-start")).to_be_disabled()
+        expect(self.page.locator("#decimer-consent")).to_be_checked()
+        expect(self.page.locator("#decimer-start")).to_be_enabled()
         self.assertEqual(self.uploads, [])
 
-        # Confirm consent and upload the pasted PNG bytes.
-        self.page.locator("#decimer-consent").check()
+        # Upload the pasted PNG bytes only when clicking Send & Recognize.
         self.page.locator("#decimer-start").click()
         expect(self.page.locator("#decimer-results .decimer-row")).to_have_count(2)
         self.assertEqual(len(self.uploads), 1)
@@ -623,12 +622,262 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-scaffold").click()
         rows = self._start_decimer("scaffold")
         expect(rows).to_have_count(2)
-        expect(self.page.locator("#decimer-studio")).to_be_disabled()
-        self.page.locator("#decimer-select-high").click()
         expect(self.page.locator("#decimer-studio")).to_be_enabled()
+        rows.first.locator(".decimer-name-input").fill("StudioBenzoic")
         self.page.locator("#decimer-studio").click()
         expect(self.page.locator("#decimer-dialog")).to_be_hidden()
-        expect(self.page.locator("#scaffold-smiles-input")).to_have_value("DECIMER_p1_1,OC(=O)c1ccccc1")
+        expect(self.page.locator("#scaffold-smiles-input")).to_have_value("StudioBenzoic,OC(=O)c1ccccc1")
+
+    def test_decimer_preview_thumbnail_pdf_badge_and_object_url_revocation(self):
+        self._mock_decimer()
+        self.page.evaluate("""() => {
+            window.__createdUrls = [];
+            window.__revokedUrls = [];
+            const origCreate = URL.createObjectURL.bind(URL);
+            const origRevoke = URL.revokeObjectURL.bind(URL);
+            URL.createObjectURL = (blob) => {
+                const url = origCreate(blob);
+                window.__createdUrls.push(url);
+                return url;
+            };
+            URL.revokeObjectURL = (url) => {
+                window.__revokedUrls.push(url);
+                return origRevoke(url);
+            };
+        }""")
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+
+        png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        self.page.evaluate("""(b64) => {
+            const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const dt = new DataTransfer();
+            dt.items.add(new File([bytes], "mol1.png", { type: "image/png" }));
+            document.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+        }""", png_b64)
+        thumb = self.page.locator("#decimer-preview img.decimer-preview-thumb")
+        expect(thumb).to_be_visible()
+        self.assertGreater(thumb.evaluate("el => el.naturalWidth"), 0)
+        thumb_box = thumb.bounding_box()
+        privacy_box = self.page.locator('#decimer-upload [data-i18n="decimer.privacy"]').bounding_box()
+        self.assertIsNotNone(thumb_box)
+        self.assertIsNotNone(privacy_box)
+        self.assertLess(thumb_box["y"], privacy_box["y"])
+        self.assertEqual(self.page.evaluate("window.__createdUrls.length"), 1)
+        self.assertEqual(self.page.evaluate("window.__revokedUrls.length"), 0)
+
+        # Replacing with a PDF revokes the image object URL and renders a compact PDF badge.
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "patent.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(thumb).to_have_count(0)
+        badge = self.page.locator("#decimer-preview .decimer-file-badge")
+        expect(badge).to_be_visible()
+        expect(badge).to_contain_text("PDF")
+        expect(badge).to_contain_text("patent.pdf")
+        self.assertEqual(
+            self.page.evaluate("window.__revokedUrls"),
+            self.page.evaluate("window.__createdUrls"),
+        )
+
+        # Dropping another PNG and closing the dialog revokes the new object URL.
+        self.page.evaluate("""(b64) => {
+            const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const dt = new DataTransfer();
+            dt.items.add(new File([bytes], "mol2.png", { type: "image/png" }));
+            document.getElementById("decimer-dropzone").dispatchEvent(
+                new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt })
+            );
+        }""", png_b64)
+        expect(thumb).to_be_visible()
+        self.assertEqual(self.page.evaluate("window.__createdUrls.length"), 2)
+        self.page.locator("#decimer-close").click()
+        expect(self.page.locator("#decimer-dialog")).to_be_hidden()
+        self.assertEqual(
+            self.page.evaluate("window.__revokedUrls"),
+            self.page.evaluate("window.__createdUrls"),
+        )
+
+    def test_decimer_sticky_consent_resets_on_uncheck_and_endpoint_change(self):
+        self._mock_decimer()
+        current_endpoint = [self.endpoint]
+        self.page.route("**/api/decimer/status", lambda route: route.fulfill(json={
+            "available": True, "endpoint": current_endpoint[0], "reason": None,
+            "max_bytes": 100 * 1024**2, "build_command": "",
+        }))
+
+        # First file: consent starts unchecked, checking persists in sessionStorage for endpoint A.
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "a.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        consent = self.page.locator("#decimer-consent")
+        start = self.page.locator("#decimer-start")
+        expect(consent).not_to_be_checked()
+        expect(start).to_be_disabled()
+        consent.check()
+        expect(start).to_be_enabled()
+        self.assertEqual(self.uploads, [])
+
+        # Closing and reopening for the same endpoint keeps consent checked on the next file.
+        self.page.locator("#decimer-close").click()
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "b.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(consent).to_be_checked()
+        expect(start).to_be_enabled()
+        self.assertEqual(self.uploads, [])
+
+        # Unchecking clears persisted consent.
+        consent.uncheck()
+        expect(start).to_be_disabled()
+        self.page.locator("#decimer-close").click()
+        self.page.locator("#btn-decimer-encode").click()
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "c.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(consent).not_to_be_checked()
+        consent.check()
+        self.page.locator("#decimer-close").click()
+
+        # Changing config.endpoint clears stored consent.
+        current_endpoint[0] = "http://127.0.0.1:9999"
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text("http://127.0.0.1:9999")
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "d.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(consent).not_to_be_checked()
+        expect(start).to_be_disabled()
+
+    def test_decimer_multipage_duplicates_page_filter_and_inline_naming(self):
+        self._mock_decimer()
+        canon_map = {"CCO": "CCO", "OCC": "CCO", "CC(=O)O": "CC(=O)O", "c1ccccc1": "c1ccccc1", "CCC": "CCC"}
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {
+                    "smiles": smi,
+                    "canonical_smiles": canon_map.get(smi, smi),
+                    "eligible": True,
+                    "reason": "OK",
+                    "svg": "",
+                }
+                for smi in payload["smiles"]
+            ],
+        })
+        self.decimer_event = {
+            "type": "done", "pages": 2, "pages_processed": 2, "truncated": False, "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {"index": 0, "page": 1, "smiles": "CCO", "confidence": 0.96,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 1, "page": 1, "smiles": "CC(=O)O", "confidence": 0.65,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 0, "page": 2, "smiles": "OCC", "confidence": 0.94,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 1, "page": 2, "smiles": "c1ccccc1", "confidence": 0.92,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+            ],
+        }
+        draft = self.page.locator("#encode-smiles-input")
+        draft.fill("Ethanol,CO")
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(4)
+
+        # Clean high-confidence non-duplicate rows (0 and 3) are auto-checked; flagged (1) and duplicate (2) are unchecked.
+        expect(rows.nth(0).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(2).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(3).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(2).locator(".decimer-dup-badge")).to_contain_text("Page 1 · Structure 1")
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(2)")
+
+        # Page filter composes with Flagged only and updates counts & empty state.
+        page_filter = self.page.locator("#decimer-page-filter")
+        flagged_btn = self.page.locator("#decimer-filter-flagged")
+        filter_empty = self.page.locator("#decimer-filter-empty")
+        expect(page_filter).to_be_visible()
+        page_filter.select_option("2")
+        expect(rows.nth(0)).to_be_hidden()
+        expect(rows.nth(1)).to_be_hidden()
+        expect(rows.nth(2)).to_be_visible()
+        expect(rows.nth(3)).to_be_visible()
+        expect(flagged_btn).to_contain_text("(0)")
+        flagged_btn.click()
+        expect(rows.nth(2)).to_be_hidden()
+        expect(rows.nth(3)).to_be_hidden()
+        expect(filter_empty).to_be_visible()
+        expect(filter_empty).to_contain_text("No flagged structures on page 2.")
+        page_filter.select_option("1")
+        expect(filter_empty).to_be_hidden()
+        expect(rows.nth(0)).to_be_hidden()
+        expect(rows.nth(1)).to_be_visible()
+        flagged_btn.click()
+        page_filter.select_option("all")
+
+        # Editing the duplicate row's SMILES recomputes duplicate badges and auto-checks the edited row.
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            rows.nth(2).locator(".decimer-smiles-input").fill("CCC")
+        expect(rows.nth(2).locator(".decimer-dup-badge")).to_have_count(0)
+        expect(rows.nth(2).get_by_role("checkbox")).to_be_checked()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(3)")
+
+        # Inline names forward to appendReviewed (with collision suffixing and blank fallback to default ID).
+        rows.nth(0).locator(".decimer-name-input").fill("Ethanol")
+        rows.nth(3).locator(".decimer-name-input").fill("   ")
+        self.page.locator("#decimer-apply").click()
+        expect(draft).to_have_value("Ethanol,CO\nEthanol_2,CCO\nDECIMER_p2_1,CCC\nDECIMER_p2_2,c1ccccc1")
+
+    def test_decimer_edit_in_2d_opens_openchemlib_syncs_row_and_restores_focus(self):
+        self._mock_decimer()
+        # Allow local static vendor bundle for offline OpenChemLib 2D editor.
+        static_dir = Path(__file__).resolve().parents[1] / "app" / "static"
+        self.context.route(
+            "**/static/vendor/openchemlib-9.26.0.js",
+            lambda route: route.fulfill(path=static_dir / "vendor" / "openchemlib-9.26.0.js"),
+        )
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(2)
+        edit_btn = rows.first.locator(".decimer-edit-2d")
+        edit_btn.focus()
+        edit_btn.click()
+
+        sv_dialog = self.page.locator("#sv-draw")
+        expect(sv_dialog).to_be_visible()
+        smiles_input = sv_dialog.get_by_role("textbox", name="SMILES")
+        name_input = sv_dialog.get_by_role("textbox", name="Molecule name")
+        expect(smiles_input).to_be_enabled(timeout=15000)
+        expect(smiles_input).to_have_value("OC(=O)c1ccccc1")
+        expect(name_input).to_have_value("DECIMER_p1_1")
+
+        name_input.fill("RepairedAcid")
+        smiles_input.fill("CCN")
+        smiles_input.press("Enter")
+        apply_btn = sv_dialog.get_by_role("button", name="Use structure")
+        expect(apply_btn).to_be_enabled()
+        with self.page.expect_response(
+            lambda r: r.url.endswith("/api/inspect") and "CCN" in r.request.post_data_json["smiles"]
+        ):
+            apply_btn.click()
+
+        expect(sv_dialog).to_have_count(0)
+        expect(self.page.locator("#decimer-dialog")).to_be_visible()
+        expect(edit_btn).to_be_focused()
+        expect(rows.first.locator(".decimer-name-input")).to_have_value("RepairedAcid")
+        expect(rows.first.locator(".decimer-smiles-input")).to_have_value("CCN")
+        expect(rows.first.get_by_role("checkbox")).to_be_checked()
+
+        # Re-open and press Escape: only #sv-draw closes and focus returns to the triggering Edit in 2D button.
+        edit_btn.click()
+        expect(sv_dialog).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(sv_dialog).to_have_count(0)
+        expect(self.page.locator("#decimer-dialog")).to_be_visible()
+        expect(edit_btn).to_be_focused()
 
     def test_library_switch_blocks_a_stale_query_and_replay_loads_exact_page(self):
         self.page.locator("#tab-btn-search").click()
