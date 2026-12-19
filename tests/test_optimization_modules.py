@@ -122,10 +122,20 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         _stub("starlette.middleware", __path__=[])
         _stub("starlette.middleware.gzip", GZipMiddleware=_FakeGZipMiddleware)
 
+    before_modules = set(sys.modules.keys())
     saved: dict[str, types.ModuleType | None] = {}
+    saved_parent_attrs: dict[tuple[str, str], tuple[bool, object]] = {}
     targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
     for name in targets:
         saved[name] = sys.modules.get(name)
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent = sys.modules.get(parent_name)
+            if parent is not None and (parent_name, attr) not in saved_parent_attrs:
+                if attr in parent.__dict__:
+                    saved_parent_attrs[(parent_name, attr)] = (True, parent.__dict__[attr])
+                else:
+                    saved_parent_attrs[(parent_name, attr)] = (False, None)
         sys.modules.pop(name, None)
 
     for name, mod in installed.items():
@@ -135,11 +145,28 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         server = importlib.import_module("app.server")
         return server, _FakeGZipMiddleware
     finally:
+        # Remove any app.* submodules newly imported while stubs were active.
+        for name in list(sys.modules.keys()):
+            if name not in before_modules and name not in saved and name.startswith("app."):
+                sys.modules.pop(name, None)
+                parent_name, attr = name.rsplit(".", 1)
+                parent = sys.modules.get(parent_name)
+                if parent is not None:
+                    parent.__dict__.pop(attr, None)
+
         for name, orig in saved.items():
             if orig is None:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+
+        for (parent_name, attr), (existed, orig_val) in saved_parent_attrs.items():
+            parent = sys.modules.get(parent_name)
+            if parent is not None:
+                if existed:
+                    setattr(parent, attr, orig_val)
+                else:
+                    parent.__dict__.pop(attr, None)
 
 
 class TestPresetsModule(unittest.TestCase):
