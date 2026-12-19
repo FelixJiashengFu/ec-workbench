@@ -180,6 +180,39 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 2000);
   }
 
+  const CONFORMER_CACHE_LIMIT = 16;
+  const DEFAULT_CONFORMER_COUNT = 4;
+  const conformerCache = new Map();
+
+  function conformerCacheKey(canonical, smiles, count) {
+    const id = (typeof canonical === "string" && canonical.trim()) ||
+      (typeof smiles === "string" && smiles.trim()) || "";
+    return id + "\0" + count;
+  }
+
+  function getCachedConformers(key) {
+    if (!conformerCache.has(key)) return null;
+    const value = conformerCache.get(key);
+    conformerCache.delete(key);
+    conformerCache.set(key, value);
+    return value;
+  }
+
+  function setCachedConformers(key, value) {
+    if (conformerCache.has(key)) conformerCache.delete(key);
+    conformerCache.set(key, value);
+    while (conformerCache.size > CONFORMER_CACHE_LIMIT) {
+      const oldest = conformerCache.keys().next().value;
+      conformerCache.delete(oldest);
+    }
+  }
+
+  function conformerLabel(c, i, total) {
+    return t("构象 ", "Conformer ") + (i + 1) + " / " + total +
+      " · ΔE " + c.relative_energy.toFixed(2) + " kcal/mol" +
+      (c.converged ? "" : t(" · 未收敛", " · Unconverged"));
+  }
+
   function select(parent, label, options) {
     const list = node(parent, "select", "input-select input-sm");
     list.setAttribute("aria-label", label);
@@ -214,9 +247,16 @@
       }
       viewer.render();
     }
+    function clear() {
+      a.value = "";
+      b.value = "";
+      measure();
+    }
+    button(box, t("清除", "Clear"), clear);
     a.onchange = b.onchange = measure;
     return {
       measure,
+      clear,
       pick(atom) {
         if (a.value && b.value) a.value = b.value = "";
         (a.value ? b : a).value = String(atom.index);
@@ -225,14 +265,36 @@
     };
   }
 
-  function render3D(viewer, body, controls, data, energy) {
+  function render3D(viewer, body, controls, initialData, energy, { count, onCountChange }) {
+    let data = initialData;
+    const list = select(controls, t("构象", "Conformer"), []);
+    const countSelect = select(controls, t("构象数量", "Conformer count"), [
+      ["1", t("1 个构象", "1 conformer")],
+      ["4", t("4 个构象", "4 conformers")],
+      ["8", t("8 个构象", "8 conformers")],
+    ]);
+    countSelect.value = String(count);
+    countSelect.onchange = () => {
+      if (onCountChange) onCountChange(Number(countSelect.value));
+    };
     const style = select(controls, t("显示样式", "Style"), [
       ["ball", t("球棍", "Ball and stick")], ["stick", t("棍状", "Sticks")],
       ["space", t("空间填充", "Space filling")],
     ]);
-    const initial = viewer.getView();
-    button(controls, t("重置视角", "Reset view"), () => viewer.setView(initial).zoomTo().render());
+    let initialView = null;
+    button(controls, t("重置视角", "Reset view"), () => {
+      if (initialView) viewer.setView(initialView.slice());
+      else viewer.zoomTo();
+      viewer.render();
+    });
     let distances;
+    function populateList() {
+      list.replaceChildren();
+      data.conformers.forEach((c, i) => {
+        list.add(new Option(conformerLabel(c, i, data.conformers.length), String(i)));
+      });
+      list.value = "0";
+    }
     function updateStyle() {
       const spec = {
         ball: { stick: { radius: 0.13 }, sphere: { scale: 0.27 } },
@@ -243,12 +305,10 @@
       viewer.render();
     }
     style.onchange = updateStyle;
-    const list = select(controls, t("构象", "Conformer"), data.conformers.map((c, i) => [
-      i, t("构象 ", "Conformer ") + (i + 1) + " / " + data.conformers.length,
-    ]));
-    controls.prepend(list);
     function show() {
       const c = data.conformers[Number(list.value)];
+      if (!c) return;
+      const savedView = initialView ? viewer.getView().slice() : null;
       energy.textContent = data.method + "   E " + c.energy.toFixed(2) + "   ΔE " +
         c.relative_energy.toFixed(2) + " kcal/mol" + (c.converged ? "" : t(" · 未收敛", " · Unconverged"));
       // Clear overlays while the previous model still exists. GLViewer.clear()
@@ -258,101 +318,233 @@
       distances ||= distanceControls(body, viewer);
       viewer.setClickable({}, true, distances.pick);
       updateStyle();
-      viewer.zoomTo();
+      if (savedView) {
+        viewer.setView(savedView);
+      } else {
+        viewer.zoomTo();
+        initialView = viewer.getView().slice();
+      }
       distances.measure();
     }
     list.onchange = show;
+    populateList();
     show();
-    return () => Number(list.value);
+    return {
+      selected: () => Number(list.value),
+      update(nextData, nextCount) {
+        data = nextData;
+        if (nextCount != null) countSelect.value = String(nextCount);
+        populateList();
+        show();
+      },
+      setCountValue(nextCount) {
+        countSelect.value = String(nextCount);
+      },
+      step(delta) {
+        const total = data.conformers.length;
+        if (total <= 1) return;
+        const current = Number(list.value);
+        const next = Math.max(0, Math.min(total - 1, current + delta));
+        if (next === current) return;
+        list.value = String(next);
+        show();
+      },
+    };
   }
 
-  async function open3D({ name, smiles, onQuantum }) {
+  async function open3D({ name, smiles, canonical, onQuantum }) {
     const { dialog, body, status, footer, signal } = modal(
       "sv-conformers", "3Dmol.js · ETKDGv3", name || t("三维构象", "3D conformers"),
     );
-    status.textContent = t("正在本机生成并优化构象…", "Generating and optimizing conformers locally…");
-    let data, lib;
-    try {
-      const conformers = (async () => {
-        const response = await fetch("/api/studio/conformers", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ smiles, count: 8 }), signal,
-        });
-        const payload = await response.json();
-        if (!response.ok || !payload.conformers?.length) {
-          const message = typeof payload.detail === "string" ? payload.detail :
-            t("该结构无法生成三维构象。", "Could not generate conformers for this structure.");
-          throw Object.assign(new Error(message), { userMessage: message });
-        }
-        return payload;
-      })();
-      const bundle = import("/static/vendor/3dmol-3.0.0.js").catch(() => null);
-      [data, lib] = await Promise.all([conformers, bundle]);
-    } catch (error) {
-      if (!dialog.open) return;
-      status.textContent = typeof error?.userMessage === "string" ? error.userMessage :
-        t("本机计算服务暂不可用。", "Local calculation service unavailable.");
-      return;
+    const bundlePromise = import("/static/vendor/3dmol-3.0.0.js").catch(() => null);
+    let currentData = null;
+    let currentCount = DEFAULT_CONFORMER_COUNT;
+    let viewerApi = null;
+    let mounted = false;
+    let activeController = null;
+    let requestSeq = 0;
+
+    function abortActiveRequest() {
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
     }
-    if (!dialog.open) return;
-    status.textContent = data.unspecified_stereo
-      ? t("存在未指定的立体化学。三维坐标仅代表一种可能的构型。", "Unspecified stereochemistry. Coordinates represent one possible configuration.")
-      : "";
-    const controls = node(body, "div", "sv-controls");
-    const stage = node(body, "div", "sv-stage");
-    const energy = node(footer, "output", "sv-energy");
-    button(footer, t("导出全部构象 SDF", "Export all as SDF"), () => downloadSdf(name, data), true);
-    try {
-      if (!lib) throw new Error();
-      const background = () => getComputedStyle(stage).getPropertyValue("--viewer-bg").trim();
-      const viewer = lib.createViewer(stage, { backgroundColor: background() });
-      for (const canvas of stage.querySelectorAll("canvas")) {
-        canvas.setAttribute("aria-hidden", "true");
-        canvas.setAttribute("tabindex", "-1");
-        if (canvas.getAttribute("id") === "undefined") canvas.removeAttribute("id");
+    signal.addEventListener("abort", abortActiveRequest, { once: true });
+
+    function setStatusMessage(text) {
+      status.replaceChildren();
+      status.textContent = text;
+    }
+
+    function setLoadedStatus(data) {
+      setStatusMessage(data.unspecified_stereo
+        ? t("存在未指定的立体化学。三维坐标仅代表一种可能的构型。", "Unspecified stereochemistry. Coordinates represent one possible configuration.")
+        : "");
+    }
+
+    function showErrorStatus(error, failedCount) {
+      status.replaceChildren();
+      const message = typeof error?.userMessage === "string"
+        ? error.userMessage
+        : t("本机计算服务暂不可用。", "Local calculation service unavailable.");
+      const retryable = error?.retryable === true;
+      if (!retryable) {
+        status.textContent = message;
+        return;
       }
-      window.addEventListener("zao-theme-change", () => {
-        viewer.setBackgroundColor(background());
-        viewer.render();
-      }, { signal });
-      const observer = new ResizeObserver(() => { if (dialog.open) viewer.resize(); });
-      observer.observe(stage);
-      signal.addEventListener("abort", () => {
-        observer.disconnect();
-        viewer.destroy();
-      }, { once: true });
-      const selected = render3D(viewer, body, controls, data, energy);
-      if (onQuantum) {
-        button(footer, t("用此构象计算波函数", "Use this conformer in WaveLens"), () => {
-          onQuantum({...data,selected:selected()});
-        });
-      }
-      stage.tabIndex = 0;
-      stage.setAttribute("role", "application");
-      stage.setAttribute("aria-roledescription", t("三维分子模型查看器", "3D molecular viewer"));
-      const hint = node(body, "div", "sv-note", t(
-        "拖动或用方向键旋转，滚轮或 + / − 缩放。点击两个原子测距。相对能量仅在本组内比较。",
-        "Drag or use arrow keys to rotate. Scroll or press + / − to zoom. Select two atoms to measure. Compare ΔE within this set only.",
-      ));
-      hint.id = "sv-hint";
-      stage.setAttribute("aria-describedby", hint.id);
-      stage.setAttribute("aria-label", t("三维分子模型", "3D molecular model"));
-      stage.addEventListener("keydown", (event) => {
-        const rotation = { ArrowLeft: [-10, "y"], ArrowRight: [10, "y"], ArrowUp: [-10, "x"], ArrowDown: [10, "x"] };
-        if (rotation[event.key]) viewer.rotate(...rotation[event.key]);
-        else if (event.key === "+" || event.key === "=") viewer.zoom(1.15);
-        else if (event.key === "-") viewer.zoom(1 / 1.15);
-        else return;
-        event.preventDefault();
+      node(status, "span", "", message);
+      const actions = node(status, "span", "sv-status-actions");
+      button(actions, t("重试", "Retry"), () => {
+        void loadCount(failedCount);
       });
-    } catch {
-      stage.remove();
-      controls.remove();
-      status.textContent = t(
-        "当前浏览器无法显示 WebGL 三维图。可下载 SDF 查看坐标和能量。",
-        "WebGL preview unavailable. Download the SDF for coordinates and energies.",
-      );
+      if (failedCount > 1) {
+        button(actions, t("尝试 1 个构象", "Try 1 conformer"), () => {
+          void loadCount(1);
+        });
+      }
     }
+
+    async function fetchConformers(count, reqSignal) {
+      const key = conformerCacheKey(canonical, smiles, count);
+      const cached = getCachedConformers(key);
+      if (cached) return cached;
+      let response;
+      try {
+        response = await fetch("/api/studio/conformers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles, count }),
+          signal: reqSignal,
+        });
+      } catch (err) {
+        if (err?.name === "AbortError" || reqSignal.aborted) throw err;
+        throw Object.assign(new Error("Network error"), {
+          userMessage: t("本机计算服务暂不可用。", "Local calculation service unavailable."),
+          retryable: true,
+        });
+      }
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.conformers?.length) {
+        const message = typeof payload.detail === "string" ? payload.detail :
+          t("该结构无法生成三维构象。", "Could not generate conformers for this structure.");
+        const retryable = response.status === 429 || response.status === 408;
+        throw Object.assign(new Error(message), {
+          userMessage: message,
+          httpStatus: response.status,
+          retryable,
+        });
+      }
+      setCachedConformers(key, payload);
+      return payload;
+    }
+
+    function mountViewer(data, lib, count) {
+      mounted = true;
+      currentData = data;
+      currentCount = count;
+      setLoadedStatus(data);
+      const controls = node(body, "div", "sv-controls");
+      const stage = node(body, "div", "sv-stage");
+      const energy = node(footer, "output", "sv-energy");
+      button(footer, t("导出全部构象 SDF", "Export all as SDF"), () => downloadSdf(name, currentData), true);
+      try {
+        if (!lib) throw new Error();
+        const background = () => getComputedStyle(stage).getPropertyValue("--viewer-bg").trim();
+        const viewer = lib.createViewer(stage, { backgroundColor: background() });
+        for (const canvas of stage.querySelectorAll("canvas")) {
+          canvas.setAttribute("aria-hidden", "true");
+          canvas.setAttribute("tabindex", "-1");
+          if (canvas.getAttribute("id") === "undefined") canvas.removeAttribute("id");
+        }
+        window.addEventListener("zao-theme-change", () => {
+          viewer.setBackgroundColor(background());
+          viewer.render();
+        }, { signal });
+        const observer = new ResizeObserver(() => { if (dialog.open) viewer.resize(); });
+        observer.observe(stage);
+        signal.addEventListener("abort", () => {
+          observer.disconnect();
+          viewer.destroy();
+        }, { once: true });
+        viewerApi = render3D(viewer, body, controls, data, energy, {
+          count,
+          onCountChange: (nextCount) => {
+            void loadCount(nextCount);
+          },
+        });
+        if (onQuantum) {
+          button(footer, t("用此构象计算波函数", "Use this conformer in WaveLens"), () => {
+            onQuantum({ ...currentData, selected: viewerApi.selected() });
+          });
+        }
+        stage.tabIndex = 0;
+        stage.setAttribute("role", "application");
+        stage.setAttribute("aria-roledescription", t("三维分子模型查看器", "3D molecular viewer"));
+        const hint = node(body, "div", "sv-note", t(
+          "拖动或用方向键旋转，滚轮或 + / − 缩放，[ / ] 切换构象。点击两个原子测距。相对能量仅在本组内比较。",
+          "Drag or use arrow keys to rotate. Scroll or press + / − to zoom, [ / ] to switch conformers. Select two atoms to measure. Compare ΔE within this set only.",
+        ));
+        hint.id = "sv-hint";
+        stage.setAttribute("aria-describedby", hint.id);
+        stage.setAttribute("aria-label", t("三维分子模型", "3D molecular model"));
+        stage.addEventListener("keydown", (event) => {
+          const rotation = { ArrowLeft: [-10, "y"], ArrowRight: [10, "y"], ArrowUp: [-10, "x"], ArrowDown: [10, "x"] };
+          if (rotation[event.key]) viewer.rotate(...rotation[event.key]);
+          else if (event.key === "+" || event.key === "=") viewer.zoom(1.15);
+          else if (event.key === "-") viewer.zoom(1 / 1.15);
+          else if (event.key === "[") viewerApi.step(-1);
+          else if (event.key === "]") viewerApi.step(1);
+          else return;
+          event.preventDefault();
+        });
+      } catch {
+        stage.remove();
+        controls.remove();
+        setStatusMessage(t(
+          "当前浏览器无法显示 WebGL 三维图。可下载 SDF 查看坐标和能量。",
+          "WebGL preview unavailable. Download the SDF for coordinates and energies.",
+        ));
+      }
+    }
+
+    async function loadCount(count) {
+      const seq = ++requestSeq;
+      abortActiveRequest();
+      const reqController = new AbortController();
+      activeController = reqController;
+      if (viewerApi) viewerApi.setCountValue(count);
+      const cacheHit = conformerCache.has(conformerCacheKey(canonical, smiles, count));
+      if (!cacheHit) {
+        setStatusMessage(t("正在本机生成并优化构象…", "Generating and optimizing conformers locally…"));
+      }
+      try {
+        const conformers = fetchConformers(count, reqController.signal);
+        let data, lib;
+        if (!mounted) {
+          [data, lib] = await Promise.all([conformers, bundlePromise]);
+        } else {
+          data = await conformers;
+        }
+        if (seq !== requestSeq || !dialog.open) return;
+        if (activeController === reqController) activeController = null;
+        if (!mounted) {
+          mountViewer(data, lib, count);
+        } else {
+          currentData = data;
+          currentCount = count;
+          setLoadedStatus(data);
+          viewerApi.update(data, count);
+        }
+      } catch (error) {
+        if (seq !== requestSeq || !dialog.open || reqController.signal.aborted) return;
+        if (activeController === reqController) activeController = null;
+        if (viewerApi) viewerApi.setCountValue(currentCount);
+        showErrorStatus(error, count);
+      }
+    }
+
+    await loadCount(DEFAULT_CONFORMER_COUNT);
   }
 
   window.StudioViewer = { draw, open3D };
