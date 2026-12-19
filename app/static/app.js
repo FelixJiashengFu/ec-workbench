@@ -1929,7 +1929,30 @@
     lang: new Set(),
     theme: new Set(),
     snapshot: new Set(Object.keys(PANEL_SNAPSHOT_KEYS)),
+    preflight: new Set(),
   };
+
+  function flushPanelPreflight(panelId) {
+    if (!panelId || !dirtyTabs.preflight.has(panelId)) return;
+    dirtyTabs.preflight.delete(panelId);
+    if (panelId === "panel-encode") {
+      if ($("encode-smiles-input")?.value.trim()) {
+        runInspect();
+      }
+    } else if (panelId === "panel-train") {
+      if ($("pred-smiles-input")?.value.trim()) {
+        schedulePredictPreflight(0);
+      }
+    } else if (panelId === "panel-scaffold") {
+      if ($("scaffold-smiles-input")?.value.trim()) {
+        scheduleScaffoldPreflight(0);
+      }
+    } else if (panelId === "panel-search") {
+      if (state.searchMode === "new" && parseSmilesLines($("search-query-smiles")?.value || "").smiles.length > 1) {
+        scheduleSearchPreflight(0);
+      }
+    }
+  }
 
   function getPendingSnapshotKeys(panelId) {
     const pending = pendingSnapshotKeysByPanel.get(panelId);
@@ -3456,6 +3479,9 @@
     if (snapshotHydrationReady && dirtyTabs.snapshot.has(panelId)) {
       void hydratePanelSnapshots(panelId);
     }
+    if (dirtyTabs.preflight.has(panelId)) {
+      flushPanelPreflight(panelId);
+    }
 
     state.activeTab = tabBtnId;
     clearTabUnread(tabBtnId);
@@ -4612,6 +4638,7 @@
   }
 
   function schedulePredictPreflight(delay = 450) {
+    dirtyTabs.preflight.delete("panel-train");
     clearTimeout(state.predictPreflightTimer);
     state.predictPreflightTimer = setTimeout(() => {
       runPredictPreflight();
@@ -4904,6 +4931,7 @@
   }
 
   function scheduleScaffoldPreflight(delay = 450) {
+    dirtyTabs.preflight.delete("panel-scaffold");
     clearTimeout(state.scaffoldPreflightTimer);
     state.scaffoldPreflightTimer = setTimeout(() => {
       runScaffoldPreflight();
@@ -4935,6 +4963,7 @@
   const MAX_BATCH_SEARCH_QUERIES = 50;
 
   function clearSearchBatchPreflight({ render = true } = {}) {
+    dirtyTabs.preflight.delete("panel-search");
     clearTimeout(state.searchBatchPreflightTimer);
     state.searchBatchPreflightSeq += 1;
     state.searchBatchPreflight = null;
@@ -4998,6 +5027,7 @@
   }
 
   function scheduleSearchPreflight(delay = 450) {
+    dirtyTabs.preflight.delete("panel-search");
     clearTimeout(state.searchBatchPreflightTimer);
     const { smiles } = parseSmilesLines($("search-query-smiles")?.value || "");
     if (state.searchMode !== "new" || smiles.length <= 1) {
@@ -5984,9 +6014,25 @@
     return "";
   }
 
+  function reconcilePredictPreflightForModelChange(prevModel, nextModel) {
+    if (nextModel === prevModel) return;
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    if (!smiles.length) return;
+    if (activePanelId() === "panel-train") {
+      const sig = JSON.stringify({ modelName: nextModel || null, smiles });
+      if (state.predictPreflightSig !== sig) {
+        dirtyTabs.preflight.delete("panel-train");
+        schedulePredictPreflight(0);
+      }
+    } else {
+      dirtyTabs.preflight.add("panel-train");
+    }
+  }
+
   function renderModelsDropdown(models, preferredName = null, force = false) {
     state.savedModels = Array.isArray(models) ? models : [];
     const sel = $("pred-model-select");
+    const prev = sel.value;
     state.modelsByName = Object.fromEntries((models || []).map((m) => [m.name, m]));
     const sig = JSON.stringify({
       lang: currentLang(),
@@ -6008,14 +6054,15 @@
         sel.value = preferredName;
       }
       renderPredictModelSummary();
+      reconcilePredictPreflightForModelChange(prev, sel.value);
       return;
     }
 
-    const prev = sel.value;
     if (!state.savedModels.length) {
       sel.innerHTML = `<option value="">${escapeHtml(t("predict.no_models"))}</option>`;
       state.domSigs.modelsDropdown = sig;
       renderPredictModelSummary();
+      reconcilePredictPreflightForModelChange(prev, sel.value);
       return;
     }
     sel.innerHTML = state.savedModels
@@ -6038,6 +6085,7 @@
     state.domSigs.modelsDropdown = sig;
     state.savedPredModel = null;
     renderPredictModelSummary();
+    reconcilePredictPreflightForModelChange(prev, sel.value);
   }
 
 
@@ -6124,6 +6172,10 @@
     }
     inspectRunner.abort();
     trainPreflightRunner.abort();
+    dirtyTabs.preflight.clear();
+    clearTimeout(state.inspectTimer);
+    clearTimeout(state.predictPreflightTimer);
+    clearTimeout(state.scaffoldPreflightTimer);
     cancelTrainAutoMatch();
     cancelPredictAutoMatch();
     predictHandoffSeq += 1;
@@ -6768,6 +6820,7 @@
   }
 
   async function runInspect() {
+    dirtyTabs.preflight.delete("panel-encode");
     const { smiles, names } = parseSmilesLines($("encode-smiles-input").value);
     if (!smiles.length) {
       inspectRunner.abort();
@@ -6802,6 +6855,7 @@
   }
 
   $("encode-smiles-input").addEventListener("input", () => {
+    dirtyTabs.preflight.delete("panel-encode");
     clearCleanUndo("encode");
     clearTimeout(state.inspectTimer);
     state.inspectTimer = setTimeout(runInspect, 450);
@@ -10018,6 +10072,7 @@
   $("btn-cancel-predict").addEventListener("click", () => cancelJob(activeJobIds.predict, $("btn-cancel-predict")));
 
   $("pred-model-select").addEventListener("change", () => {
+    dirtyTabs.preflight.delete("panel-train");
     renderPredictModelSummary();
     if (parseSmilesLines($("pred-smiles-input").value).smiles.length > 0) {
       schedulePredictPreflight(0);
@@ -10025,6 +10080,7 @@
   });
 
   $("pred-smiles-input").addEventListener("input", () => {
+    dirtyTabs.preflight.delete("panel-train");
     schedulePredictPreflight(450);
   });
 
@@ -10722,6 +10778,7 @@
   });
 
   $("scaffold-smiles-input").addEventListener("input", () => {
+    dirtyTabs.preflight.delete("panel-scaffold");
     clearCleanUndo("scaffold");
     scheduleScaffoldPreflight(450);
   });
@@ -13657,6 +13714,7 @@
         showToast(t("chain.slot_busy", { slot: chainStepLabel("encode") }), "error");
         return false;
       }
+      dirtyTabs.preflight.delete("panel-encode");
       clearCleanUndo("encode");
       $("encode-smiles-input").value = lines;
       encodeImporter.reset();
@@ -14641,6 +14699,7 @@
     loadLibraryMolecules();
   });
   $("search-query-smiles").addEventListener("input", () => {
+    dirtyTabs.preflight.delete("panel-search");
     clearCleanUndo("search");
     if (state.searchQueryValidation) {
       state.searchQueryValidation = null;
@@ -20338,54 +20397,76 @@
     }
     updateScaffoldParamLabel();
     updateSearchMinScoreVal();
+    const bootPanelId = activePanelId();
     if ($("encode-smiles-input")?.value.trim()) {
-      runInspect();
+      if (bootPanelId === "panel-encode") {
+        dirtyTabs.preflight.delete("panel-encode");
+        runInspect();
+      } else {
+        dirtyTabs.preflight.add("panel-encode");
+      }
     }
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    const bootTasks = [
-      apiJson("/api/presets")
-        .then((presets) => {
-          state.presets = presets;
-        })
-        .catch(() => {
-          // ignore
-        }),
-      refreshSystem(false),
-    ];
+
+    // Background boot probes run asynchronously without blocking active-panel hydration.
+    apiJson("/api/presets")
+      .then((presets) => {
+        state.presets = presets;
+      })
+      .catch(() => {
+        // ignore
+      });
+    void refreshSystem(false);
     if (state.activeTab === "tab-btn-egmof" && !state.egmofStatus && !tabLoaderInFlight.egmofStatus && !egmofStatusRunner.isPending()) {
       tabLoaderInFlight.egmofStatus = true;
-      bootTasks.push(
-        Promise.resolve(refreshEgmofStatus({ silent: true })).finally(() => {
-          tabLoaderInFlight.egmofStatus = false;
-        })
-      );
+      Promise.resolve(refreshEgmofStatus({ silent: true })).finally(() => {
+        tabLoaderInFlight.egmofStatus = false;
+      });
     }
-    if (!document.hidden && !state.isShutdown) {
-      startPolling();
-      bootTasks.push(refreshQueue());
-    }
+
     const initialPanelId = activePanelId();
     const initialSnapshotKeys = getPendingSnapshotKeys(initialPanelId);
     const initialSnapshotRead = initialSnapshotKeys.length
       ? loadSnapshotsByKeys(initialSnapshotKeys).catch(() => null)
       : null;
+    const workflowChainTask = hydrateWorkflowChain();
+    let queueTask = Promise.resolve();
+    if (!document.hidden && !state.isShutdown) {
+      startPolling();
+      queueTask = refreshQueue();
+    }
 
-    await Promise.allSettled(bootTasks);
-    await hydrateWorkflowChain();
+    await Promise.allSettled([workflowChainTask, queueTask]);
     await reattachActiveJobs(state.lastQueue);
     await hydrateSnapshots({
       prefetchedPanelId: initialPanelId,
       prefetchedPromise: initialSnapshotRead,
     });
+    const currentPanelId = activePanelId();
     if ($("pred-smiles-input")?.value.trim() && !state.predictPreflightLoading && !state.predictPreflight) {
-      schedulePredictPreflight(0);
+      if (currentPanelId === "panel-train") {
+        dirtyTabs.preflight.delete("panel-train");
+        schedulePredictPreflight(0);
+      } else {
+        dirtyTabs.preflight.add("panel-train");
+      }
     }
     if ($("scaffold-smiles-input")?.value.trim()) {
-      scheduleScaffoldPreflight(0);
+      if (currentPanelId === "panel-scaffold") {
+        dirtyTabs.preflight.delete("panel-scaffold");
+        scheduleScaffoldPreflight(0);
+      } else {
+        dirtyTabs.preflight.add("panel-scaffold");
+      }
     }
     if (state.searchMode === "new" && parseSmilesLines($("search-query-smiles")?.value || "").smiles.length > 1) {
       updateSearchQueryCount();
-      scheduleSearchPreflight(0);
+      if (currentPanelId === "panel-search") {
+        dirtyTabs.preflight.delete("panel-search");
+        scheduleSearchPreflight(0);
+      } else {
+        dirtyTabs.preflight.add("panel-search");
+      }
     }
     if (state.savedTrainLibrary || state.savedPredictLibrary) {
       ensureLibrariesLoaded({ loadMolecules: false });
