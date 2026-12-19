@@ -3322,30 +3322,68 @@ def start_search(req: SearchRequest):
         _set_job_progress(job_id, "encoding_query", 0, total_q, 15.0)
 
         inspected: list[dict[str, Any]] = []
-        eligible_indices: list[int] = []
-        eligible_smiles: list[str] = []
+        eligible_count = 0
+        unique_smiles: list[str] = []
+        unique_pos_by_smiles: dict[str, int] = {}
+        unique_pos_by_qidx: dict[int, int] = {}
         for q_idx, (q_smi, q_name) in enumerate(batch_pairs):
             check = inspect_single_molecule(q_smi, q_name, render_svg=req.render_svg)
             inspected.append(check)
             if check["eligible"]:
-                eligible_indices.append(q_idx)
-                eligible_smiles.append(q_smi)
+                eligible_count += 1
+                u_pos = unique_pos_by_smiles.get(q_smi)
+                if u_pos is None:
+                    u_pos = len(unique_smiles)
+                    unique_pos_by_smiles[q_smi] = u_pos
+                    unique_smiles.append(q_smi)
+                unique_pos_by_qidx[q_idx] = u_pos
 
-        if not eligible_smiles:
+        if not unique_smiles:
             raise RuntimeError("批量查询中没有可编码的有效分子")
 
         _check_cancelled(cancel_event)
-        append_job_log(
-            job_id,
-            f"单批编码 {len(eligible_smiles)}/{total_q} 个查询分子（{req.num_conformers} 构象）…",
-        )
+        if len(unique_smiles) < eligible_count:
+            append_job_log(
+                job_id,
+                f"单批编码 {len(unique_smiles)}/{total_q} 个唯一查询分子（去重前 {eligible_count} 个有效，{req.num_conformers} 构象）…",
+            )
+        else:
+            append_job_log(
+                job_id,
+                f"单批编码 {len(unique_smiles)}/{total_q} 个查询分子（{req.num_conformers} 构象）…",
+            )
         tf = get_windows_transformer(req.num_conformers, req.batch_size, 200, req.n_jobs)
-        vecs = tf.transform(eligible_smiles)
+        vecs = tf.transform(unique_smiles)
 
         _check_cancelled(cancel_event)
-        _set_job_progress(job_id, "scoring", 0, total_q, 65.0)
+        valid_unique_positions: list[int] = []
+        valid_unique_vecs: list[Any] = []
+        for u_pos in range(len(unique_smiles)):
+            vec = vecs[u_pos]
+            if not np.isnan(vec).any():
+                valid_unique_positions.append(u_pos)
+                valid_unique_vecs.append(vec)
 
-        vec_by_qidx = {q_idx: vecs[pos] for pos, q_idx in enumerate(eligible_indices)}
+        if not valid_unique_positions:
+            raise RuntimeError("所有查询分子编码均失败（返回 NaN）")
+
+        n_lib_rows = int(unit.shape[0])
+        _set_job_progress(job_id, "scoring", 0, n_lib_rows, 65.0)
+
+        def _on_scoring_chunk(done_rows: int, total_rows: int) -> None:
+            _check_cancelled(cancel_event)
+            frac = (done_rows / total_rows) if total_rows > 0 else 1.0
+            _set_job_progress(job_id, "scoring", done_rows, total_rows, 65.0 + 30.0 * frac)
+
+        query_mat = np.asarray(valid_unique_vecs, dtype=np.float32)
+        top_indices, top_scores = sim.batch_top_k_cosine(
+            query_mat,
+            unit,
+            req.top_k,
+            on_chunk=_on_scoring_chunk,
+        )
+        valid_row_by_upos = {u_pos: row_i for row_i, u_pos in enumerate(valid_unique_positions)}
+
         queries_out: list[dict[str, Any]] = []
         csv_rows: list[list[Any]] = []
         total_hits = 0
@@ -3356,7 +3394,7 @@ def start_search(req: SearchRequest):
             _check_cancelled(cancel_event)
             check = inspected[q_idx]
             label = q_name or check.get("canonical_smiles") or q_smi
-            if q_idx not in vec_by_qidx:
+            if q_idx not in unique_pos_by_qidx:
                 queries_out.append(
                     {
                         "query_index": q_idx,
@@ -3373,8 +3411,9 @@ def start_search(req: SearchRequest):
                 )
                 continue
 
-            vec = vec_by_qidx[q_idx]
-            if np.isnan(vec).any():
+            u_pos = unique_pos_by_qidx[q_idx]
+            res_row = valid_row_by_upos.get(u_pos)
+            if res_row is None:
                 queries_out.append(
                     {
                         "query_index": q_idx,
@@ -3392,14 +3431,14 @@ def start_search(req: SearchRequest):
                 continue
 
             valid_encoded += 1
-            scores = sim.cosine_scores(vec, unit)
-            rows = sim.top_k_indices(scores, req.top_k, set())
+            rows = top_indices[res_row]
+            scores = top_scores[res_row]
             q_hits = []
-            for row_idx in rows:
-                score = float(scores[row_idx])
+            for row_idx, raw_score in zip(rows, scores, strict=True):
+                score = float(raw_score)
                 if score < req.min_score:
                     break
-                hit = library_hit(entry, row_idx, score, len(q_hits) + 1, False)
+                hit = library_hit(entry, int(row_idx), score, len(q_hits) + 1, False)
                 q_hits.append(hit)
                 csv_rows.append(
                     [
@@ -3431,7 +3470,6 @@ def start_search(req: SearchRequest):
                     "hits": q_hits,
                 }
             )
-            _set_job_progress(job_id, "scoring", q_idx + 1, total_q, 65.0 + 30.0 * (q_idx + 1) / total_q)
 
         if valid_encoded == 0:
             raise RuntimeError("所有查询分子编码均失败（返回 NaN）")

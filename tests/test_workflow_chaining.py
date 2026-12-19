@@ -596,6 +596,185 @@ class HoldoutAndBatchSearchApiTests(unittest.TestCase):
         self.assertGreater(len(res["hits"]), 0)
         self.assertIn("<svg", res["hits"][0]["svg"])
 
+    def test_batch_search_deduplicates_queries_and_preserves_metadata_errors_and_min_score(self):
+        import numpy as np
+
+        mol_a_name, mol_a_smi = self.LIBRARY[0]
+        mol_b_name, mol_b_smi = self.LIBRARY[1]
+        mol_c_name, mol_c_smi = self.LIBRARY[2]
+        # Batch with: valid A, invalid SMILES, duplicate A with different name,
+        # valid B (will return NaN vector), duplicate B, valid C.
+        smiles_list = [mol_a_smi, "NOT_A_SMILES", mol_a_smi, mol_b_smi, mol_b_smi, mol_c_smi]
+        names_list = ["Alpha_1", "Broken", "Alpha_2", "Beta_NaN_1", "Beta_NaN_2", "Gamma"]
+
+        transform_calls: list[list[str]] = []
+        orig_transform = self.fake_encoder.transform
+
+        def custom_transform(batch):
+            batch_list = list(batch)
+            transform_calls.append(batch_list)
+            vecs = orig_transform(batch_list).astype(np.float32, copy=True)
+            for idx, smi in enumerate(batch_list):
+                if smi == mol_b_smi:
+                    vecs[idx, :] = np.nan
+            return vecs
+
+        scored_query_counts: list[int] = []
+        orig_batch_top_k = self.server.sim.batch_top_k_cosine
+
+        def spy_batch_top_k(queries, unit_mat, k, *args, **kwargs):
+            scored_query_counts.append(int(np.asarray(queries).shape[0]))
+            return orig_batch_top_k(queries, unit_mat, k, *args, **kwargs)
+
+        with (
+            mock.patch.object(self.fake_encoder, "transform", side_effect=custom_transform),
+            mock.patch.object(self.server.sim, "batch_top_k_cosine", side_effect=spy_batch_top_k),
+        ):
+            resp = self.client.post(
+                "/api/search",
+                json={
+                    "library": self.stem,
+                    "query_smiles_list": smiles_list,
+                    "query_names": names_list,
+                    "top_k": 5,
+                    "min_score": 0.99,
+                    "render_svg": True,
+                    "save_csv": True,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job = self.wait(resp.json()["job_id"])
+
+        self.assertEqual(job["status"], "done", job)
+        # Only 3 unique eligible SMILES encoded (A, B, C), and only 2 non-NaN scored (A, C).
+        self.assertEqual(transform_calls, [[mol_a_smi, mol_b_smi, mol_c_smi]])
+        self.assertEqual(scored_query_counts, [2])
+
+        res = job["result"]
+        self.assertEqual(res["query_count"], 6)
+        qs = res["queries"]
+        self.assertEqual(len(qs), 6)
+
+        # Query 0 and Query 2 share SMILES A -> identical hits, distinct metadata & SVGs
+        self.assertTrue(qs[0]["ok"])
+        self.assertTrue(qs[2]["ok"])
+        self.assertEqual(qs[0]["query_index"], 0)
+        self.assertEqual(qs[0]["query_name"], "Alpha_1")
+        self.assertEqual(qs[0]["query_label"], "Alpha_1")
+        self.assertEqual(qs[2]["query_index"], 2)
+        self.assertEqual(qs[2]["query_name"], "Alpha_2")
+        self.assertEqual(qs[2]["query_label"], "Alpha_2")
+        self.assertEqual(qs[0]["hits"], qs[2]["hits"])
+        self.assertIsNotNone(qs[0]["query_svg"])
+        self.assertIsNotNone(qs[2]["query_svg"])
+        self.assertGreater(len(qs[0]["hits"]), 0)
+        for h in qs[0]["hits"]:
+            self.assertGreaterEqual(h["score"], 0.99)
+
+        # Query 1 is invalid SMILES
+        self.assertFalse(qs[1]["ok"])
+        self.assertEqual(qs[1]["query_index"], 1)
+        self.assertEqual(qs[1]["query_name"], "Broken")
+        self.assertEqual(qs[1]["hits"], [])
+        self.assertTrue(qs[1]["error"])
+
+        # Query 3 and Query 4 are both NaN-encoded duplicates of B
+        for idx, nm in ((3, "Beta_NaN_1"), (4, "Beta_NaN_2")):
+            self.assertFalse(qs[idx]["ok"])
+            self.assertEqual(qs[idx]["query_index"], idx)
+            self.assertEqual(qs[idx]["query_name"], nm)
+            self.assertIn("NaN", qs[idx]["error"])
+            self.assertEqual(qs[idx]["hits"], [])
+
+        # Query 5 is valid C
+        self.assertTrue(qs[5]["ok"])
+        self.assertEqual(qs[5]["query_index"], 5)
+        self.assertEqual(qs[5]["query_name"], "Gamma")
+        for h in qs[5]["hits"]:
+            self.assertGreaterEqual(h["score"], 0.99)
+
+        # CSV export includes separate rows for both duplicates with their own 1-based query_index & query_name
+        csv_text = self.client.get(f"/api/download/outputs/{res['output_csv_name']}").text
+        csv_rows = list(csv.reader(io.StringIO(csv_text)))
+        self.assertEqual(
+            csv_rows[0],
+            ["query_index", "query_name", "query_smiles", "rank", "name", "smiles", "cosine_similarity", "library_index"],
+        )
+        data_rows = csv_rows[1:]
+        self.assertEqual(len(data_rows), res["returned"])
+        seen_qpairs = {(int(r[0]), r[1], r[2]) for r in data_rows}
+        self.assertIn((1, "Alpha_1", mol_a_smi), seen_qpairs)
+        self.assertIn((3, "Alpha_2", mol_a_smi), seen_qpairs)
+        self.assertIn((6, "Gamma", mol_c_smi), seen_qpairs)
+
+    def test_batch_search_all_nan_raises_expected_error(self):
+        import numpy as np
+
+        smiles_list = [self.LIBRARY[0][1], self.LIBRARY[0][1]]
+        orig_transform = self.fake_encoder.transform
+
+        def nan_transform(batch):
+            return np.full_like(orig_transform(batch), np.nan, dtype=np.float32)
+
+        with mock.patch.object(self.fake_encoder, "transform", side_effect=nan_transform):
+            resp = self.client.post(
+                "/api/search",
+                json={
+                    "library": self.stem,
+                    "query_smiles_list": smiles_list,
+                    "top_k": 3,
+                    "render_svg": False,
+                    "save_csv": False,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job = self.wait(resp.json()["job_id"])
+
+        self.assertEqual(job["status"], "error", job)
+        self.assertIn("所有查询分子编码均失败（返回 NaN）", job.get("error") or "")
+
+    def test_batch_search_mid_scan_cancellation_aborts_between_chunks(self):
+        import threading
+
+        chunk_started = threading.Event()
+        allow_continue = threading.Event()
+        chunks_completed: list[int] = []
+        orig_batch_top_k = self.server.sim.batch_top_k_cosine
+
+        def chunked_wrapper(queries, unit_mat, k, chunk_rows=16_384, on_chunk=None):
+            def wrapped_on_chunk(done_rows: int, total_rows: int) -> None:
+                chunks_completed.append(done_rows)
+                if len(chunks_completed) == 1:
+                    chunk_started.set()
+                    allow_continue.wait(5.0)
+                if on_chunk is not None:
+                    on_chunk(done_rows, total_rows)
+
+            return orig_batch_top_k(queries, unit_mat, k, chunk_rows=2, on_chunk=wrapped_on_chunk)
+
+        with mock.patch.object(self.server.sim, "batch_top_k_cosine", side_effect=chunked_wrapper):
+            resp = self.client.post(
+                "/api/search",
+                json={
+                    "library": self.stem,
+                    "query_smiles_list": [self.LIBRARY[0][1], self.LIBRARY[1][1]],
+                    "top_k": 3,
+                    "render_svg": False,
+                    "save_csv": False,
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            job_id = resp.json()["job_id"]
+            self.assertTrue(chunk_started.wait(10.0), "batch_top_k_cosine did not reach first chunk")
+            cancel_resp = self.client.post(f"/api/jobs/{job_id}/cancel")
+            self.assertEqual(cancel_resp.status_code, 200, cancel_resp.text)
+            allow_continue.set()
+            job = self.wait(job_id, timeout=15.0)
+
+        self.assertEqual(job["status"], "cancelled", job)
+        # Aborted right after the first chunk (2 rows) instead of scanning all library rows.
+        self.assertEqual(chunks_completed, [2])
+
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
 class WorkflowChainingBrowserTests(unittest.TestCase):
