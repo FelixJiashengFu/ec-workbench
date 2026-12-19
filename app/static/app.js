@@ -76,6 +76,10 @@
     lastQueue: null,
     lastQueueNowKey: "idle",
     lastHistory: null,
+    paletteHistory: null,
+    paletteHistoryLoaded: false,
+    paletteHistoryLoadedAt: 0,
+    paletteHistoryStale: false,
     hardwareProfile: null,
     hasSavedSession: false,
     hwDefaultsAutoApplied: false,
@@ -1884,6 +1888,7 @@
   const librariesRunner = createLatestRunner("libraries");
   const libraryMoleculesRunner = createLatestRunner("library-molecules");
   const historyRunner = createLatestRunner("history");
+  const paletteHistoryRunner = createLatestRunner("palette-history");
   const queueRunner = createLatestRunner("queue");
   const queueLogRunner = createLatestRunner("queue-log");
   const trainPreflightRunner = createLatestRunner("train-preflight");
@@ -6594,7 +6599,7 @@
       setPanelCancelButton(opts.cancelBtn, jobId, job.status);
 
       if (job.status === "done") {
-        state.librariesStale = true;
+        markPaletteCachesStale();
         handle.stop();
         if (slot) clearActiveJob(slot);
         notifyTabCompletion("done");
@@ -6606,6 +6611,7 @@
         return true;
       }
       if (job.status === "error") {
+        markPaletteHistoryStale();
         handle.stop();
         if (slot) clearActiveJob(slot);
         notifyTabCompletion("error");
@@ -6615,6 +6621,7 @@
         return true;
       }
       if (job.status === "cancelled") {
+        markPaletteHistoryStale();
         handle.stop();
         if (slot) clearActiveJob(slot);
         refreshSystem();
@@ -14380,13 +14387,13 @@
     renderReuseLibraryDropdowns();
   }
 
-  async function loadLibraries(selectedStem, { loadMolecules = activePanelId() === "panel-search" } = {}) {
+  async function loadLibraries(selectedStem, { loadMolecules = activePanelId() === "panel-search", silent = false } = {}) {
     let outcome;
     try {
       outcome = await librariesRunner.run(({ signal }) => apiJson("/api/libraries", { signal }));
     } catch (err) {
       if (isAbortError(err)) return;
-      showToast(t("search.err_read_libs", { msg: err.message }), "error");
+      if (!silent) showToast(t("search.err_read_libs", { msg: err.message }), "error");
       return;
     }
     if (outcome.stale) return;
@@ -14403,7 +14410,7 @@
 
   let librariesLoadPromise = null;
 
-  async function ensureLibrariesLoaded({ loadMolecules = true } = {}) {
+  async function ensureLibrariesLoaded({ loadMolecules = true, silent = false } = {}) {
     if (librariesLoadPromise) {
       await librariesLoadPromise;
       if (loadMolecules && !state.molPending && !state.lastLibraryMolecules && $("search-library").value) {
@@ -14419,7 +14426,7 @@
       tabLoaderInFlight.libraries = true;
       librariesLoadPromise = (async () => {
         try {
-          await loadLibraries(undefined, { loadMolecules });
+          await loadLibraries(undefined, { loadMolecules, silent });
         } finally {
           tabLoaderInFlight.libraries = false;
           librariesLoadPromise = null;
@@ -17770,7 +17777,7 @@
 
     // A job just left the queue → the history probably has a new row and outputs may have changed.
     if (state.lastQueueTotal !== undefined && active < state.lastQueueTotal) {
-      state.librariesStale = true;
+      markPaletteCachesStale();
       if ($("panel-history").classList.contains("active")) {
         loadHistory();
       }
@@ -18775,6 +18782,7 @@
             try {
               const delId = b.dataset.del;
               await apiJson(`/api/history/${encodeURIComponent(delId)}`, { method: "DELETE" });
+              markPaletteCachesStale();
               state.historySelected.delete(delId);
               updateHistoryCompareBar();
               const rendered = await loadHistory();
@@ -18827,35 +18835,124 @@
     }
   }
 
+  const PALETTE_HISTORY_LIMIT = 50;
+  let paletteHistoryLoadPromise = null;
+  let paletteHistoryInvalidationSeq = 0;
+
+  function markPaletteHistoryStale() {
+    paletteHistoryInvalidationSeq += 1;
+    state.paletteHistoryStale = true;
+  }
+
+  function markPaletteCachesStale() {
+    state.librariesStale = true;
+    markPaletteHistoryStale();
+  }
+
+  function setPaletteHistoryCache(data, { keepStale = false } = {}) {
+    state.paletteHistory = data && typeof data === "object" ? data : { records: [] };
+    state.paletteHistoryLoaded = true;
+    state.paletteHistoryLoadedAt = Date.now();
+    state.paletteHistoryStale = Boolean(keepStale);
+  }
+
+  async function loadPaletteHistory() {
+    const invalidationSeqAtStart = paletteHistoryInvalidationSeq;
+    const params = new URLSearchParams({
+      limit: String(PALETTE_HISTORY_LIMIT),
+      offset: "0",
+      include_replay: "false",
+    });
+    let outcome;
+    try {
+      outcome = await paletteHistoryRunner.run(({ signal }) =>
+        apiJson(`/api/history?${params}`, { signal })
+      );
+    } catch (err) {
+      if (isAbortError(err)) return false;
+      return false;
+    }
+    if (outcome.stale) return false;
+    setPaletteHistoryCache(outcome.result, {
+      keepStale: paletteHistoryInvalidationSeq !== invalidationSeqAtStart,
+    });
+    return true;
+  }
+
+  async function ensurePaletteHistoryLoaded() {
+    if (paletteHistoryLoadPromise) {
+      const ok = await paletteHistoryLoadPromise;
+      if (ok || (state.paletteHistoryLoaded && !state.paletteHistoryStale)) {
+        return ok;
+      }
+    }
+    const needsHistory = !state.paletteHistoryLoaded || state.paletteHistoryStale;
+    if (!needsHistory) return false;
+    paletteHistoryLoadPromise = (async () => {
+      try {
+        return await loadPaletteHistory();
+      } finally {
+        paletteHistoryLoadPromise = null;
+      }
+    })();
+    return await paletteHistoryLoadPromise;
+  }
+
   async function loadHistory() {
     const query = ($("history-search")?.value || "").trim();
     state.historyQuery = query;
+    const statusFilter = $("history-status").value;
+    const isUnfilteredFirstPage =
+      !state.historyKind &&
+      !statusFilter &&
+      !query &&
+      state.historyOffset === 0;
+    const invalidationSeqAtStart = paletteHistoryInvalidationSeq;
     const params = new URLSearchParams({
       limit: String(state.historyLimit),
       offset: String(state.historyOffset),
       include_replay: "false",
     });
     if (state.historyKind) params.set("kind", state.historyKind);
-    if ($("history-status").value) params.set("status", $("history-status").value);
+    if (statusFilter) params.set("status", statusFilter);
     if (query) params.set("q", query);
     setHistoryLoading(true);
+    let resolveSharedPaletteHistory = null;
+    let ownsPalettePromise = false;
+    if (isUnfilteredFirstPage && !paletteHistoryLoadPromise) {
+      ownsPalettePromise = true;
+      paletteHistoryLoadPromise = new Promise((resolve) => {
+        resolveSharedPaletteHistory = resolve;
+      });
+    }
     let outcome;
+    let hydratedPalette = false;
     try {
       outcome = await historyRunner.run(({ signal }) =>
         apiJson(`/api/history?${params}`, { signal })
       );
+      if (outcome.stale) return false;
+      if (isUnfilteredFirstPage) {
+        setPaletteHistoryCache(outcome.result, {
+          keepStale: paletteHistoryInvalidationSeq !== invalidationSeqAtStart,
+        });
+        hydratedPalette = true;
+      }
+      renderHistoryData(outcome.result);
+      return true;
     } catch (err) {
       if (isAbortError(err)) return false;
       $("history-list").innerHTML = `<div class="empty-state">${escapeHtml(err.message)}</div>`;
       return false;
     } finally {
+      if (ownsPalettePromise) {
+        paletteHistoryLoadPromise = null;
+        if (resolveSharedPaletteHistory) resolveSharedPaletteHistory(hydratedPalette);
+      }
       if (!historyRunner.isPending()) {
         setHistoryLoading(false);
       }
     }
-    if (outcome.stale) return false;
-    renderHistoryData(outcome.result);
-    return true;
   }
 
   let historySearchTimer = null;
@@ -18916,6 +19013,7 @@
       async () => {
         try {
           const r = await apiJson("/api/history/clear", { method: "POST" });
+          markPaletteCachesStale();
           showToast(t("history.toast_cleared", { n: r.removed }), "success");
           await loadHistory();
         } catch (err) {
@@ -19186,6 +19284,7 @@
     activePanelId: null,
     primaryRunButton: null,
     restoreOnClose: true,
+    refreshToken: 0,
   };
 
   function isCommandButtonAvailable(btn) {
@@ -19648,8 +19747,8 @@
       }
     }
 
-    // 4. Recent replayable runs from state.lastHistory.records
-    const historyRecords = (state.lastHistory?.records || []).filter((rec) => recordHasReplay(rec));
+    // 4. Recent replayable runs from dedicated unfiltered state.paletteHistory.records
+    const historyRecords = (state.paletteHistory?.records || []).filter((rec) => recordHasReplay(rec));
     const historyGroup = t("cmd.group_history");
     historyRecords.forEach((rec, idx) => {
       const kind = kindLabel(rec.kind || rec.kind_label);
@@ -19681,8 +19780,46 @@
     return tabItems.concat(quickActions, workflowActions, dynamicItems);
   }
 
-  function renderCommandPaletteList() {
+  function updateCommandPaletteActiveItem(nextIndex) {
     if (!commandPalette.list || !commandPalette.input) return;
+    const total = commandPalette.items.length;
+    if (!total) {
+      commandPalette.activeIndex = 0;
+      commandPalette.input.removeAttribute("aria-activedescendant");
+      return;
+    }
+    const prevIndex = commandPalette.activeIndex;
+    const clampedIndex = ((nextIndex % total) + total) % total;
+    commandPalette.activeIndex = clampedIndex;
+
+    if (prevIndex !== clampedIndex) {
+      const prevNode = commandPalette.list.querySelector(`[data-cmd-idx="${prevIndex}"]`);
+      if (prevNode) {
+        prevNode.classList.remove("is-active");
+        prevNode.setAttribute("aria-selected", "false");
+      }
+    }
+
+    const nextNode = commandPalette.list.querySelector(`[data-cmd-idx="${clampedIndex}"]`);
+    if (nextNode) {
+      nextNode.classList.add("is-active");
+      nextNode.setAttribute("aria-selected", "true");
+      if (typeof nextNode.scrollIntoView === "function") {
+        nextNode.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    const activeItem = commandPalette.items[clampedIndex];
+    if (activeItem) {
+      commandPalette.input.setAttribute("aria-activedescendant", activeItem.id);
+    } else {
+      commandPalette.input.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  function renderCommandPaletteList({ preserveSelection = false } = {}) {
+    if (!commandPalette.list || !commandPalette.input) return;
+    const prevActiveItem = preserveSelection ? commandPalette.items[commandPalette.activeIndex] || null : null;
     const query = commandPalette.input.value.trim().toLowerCase();
     const allItems = buildCommandPaletteItems();
     const matched = query
@@ -19696,7 +19833,18 @@
       return next <= CMD_ASSET_GROUP_LIMIT;
     });
     commandPalette.items = filtered;
-    if (commandPalette.activeIndex >= filtered.length) {
+
+    if (prevActiveItem && filtered.length) {
+      const exactIdx = filtered.findIndex(
+        (item) => item.id === prevActiveItem.id && item.label === prevActiveItem.label
+      );
+      const idIdx = exactIdx >= 0 ? exactIdx : filtered.findIndex((item) => item.id === prevActiveItem.id);
+      if (idIdx >= 0) {
+        commandPalette.activeIndex = idIdx;
+      } else if (commandPalette.activeIndex < 0 || commandPalette.activeIndex >= filtered.length) {
+        commandPalette.activeIndex = 0;
+      }
+    } else if (commandPalette.activeIndex < 0 || commandPalette.activeIndex >= filtered.length) {
       commandPalette.activeIndex = 0;
     }
 
@@ -19734,6 +19882,35 @@
     }
   }
 
+  function refreshCommandPaletteAssets() {
+    const needsLibraries = !state.librariesLoaded || state.librariesStale;
+    const needsHistory = !state.paletteHistoryLoaded || state.paletteHistoryStale;
+    if (!needsLibraries && !needsHistory) return;
+
+    const token = ++commandPalette.refreshToken;
+    const prevLibLoadedAt = state.librariesLoadedAt;
+    const prevHistLoadedAt = state.paletteHistoryLoadedAt;
+    const rerenderIfCurrent = () => {
+      if (token !== commandPalette.refreshToken || !commandPalette.dialog?.open) return;
+      renderCommandPaletteList({ preserveSelection: true });
+    };
+
+    if (needsLibraries) {
+      ensureLibrariesLoaded({ loadMolecules: false, silent: true }).then(() => {
+        if (state.librariesLoadedAt !== prevLibLoadedAt) {
+          rerenderIfCurrent();
+        }
+      });
+    }
+    if (needsHistory) {
+      ensurePaletteHistoryLoaded().then(() => {
+        if (state.paletteHistoryLoadedAt !== prevHistLoadedAt) {
+          rerenderIfCurrent();
+        }
+      });
+    }
+  }
+
   function openCommandPalette() {
     const dlg = commandPalette.dialog;
     if (!dlg || dlg.open) return;
@@ -19743,6 +19920,7 @@
     commandPalette.primaryRunButton = getActivePrimaryRunButton(prevFocus);
     commandPalette.restoreOnClose = true;
     commandPalette.activeIndex = 0;
+    commandPalette.refreshToken += 1;
     if (commandPalette.input) commandPalette.input.value = "";
     renderCommandPaletteList();
     if (typeof dlg.showModal === "function") {
@@ -19751,11 +19929,13 @@
       dlg.setAttribute("open", "");
     }
     commandPalette.input?.focus();
+    refreshCommandPaletteAssets();
   }
 
   function closeCommandPalette(restoreFocus = true) {
     const dlg = commandPalette.dialog;
     if (!dlg || !dlg.open) return;
+    commandPalette.refreshToken += 1;
     commandPalette.restoreOnClose = restoreFocus;
     if (typeof dlg.close === "function") {
       dlg.close();
@@ -19780,6 +19960,7 @@
   }
 
   commandPalette.dialog?.addEventListener("close", () => {
+    commandPalette.refreshToken += 1;
     const prev = commandPalette.prevFocus;
     const shouldRestore = commandPalette.restoreOnClose;
     commandPalette.prevFocus = null;
@@ -19813,16 +19994,14 @@
     if (e.key === "ArrowDown") {
       e.preventDefault();
       if (commandPalette.items.length) {
-        commandPalette.activeIndex = (commandPalette.activeIndex + 1) % commandPalette.items.length;
-        renderCommandPaletteList();
+        updateCommandPaletteActiveItem(commandPalette.activeIndex + 1);
       }
       return;
     }
     if (e.key === "ArrowUp") {
       e.preventDefault();
       if (commandPalette.items.length) {
-        commandPalette.activeIndex = (commandPalette.activeIndex - 1 + commandPalette.items.length) % commandPalette.items.length;
-        renderCommandPaletteList();
+        updateCommandPaletteActiveItem(commandPalette.activeIndex - 1);
       }
       return;
     }
