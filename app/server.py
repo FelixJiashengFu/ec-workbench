@@ -1746,10 +1746,53 @@ def inspect_molecules(req: InspectRequest):
     }
 
 
-@app.post("/api/preflight")
-def preflight_audit(req: PreflightRequest):
-    if not req.smiles:
-        raise HTTPException(status_code=400, detail="请至少提供一个 SMILES")
+DISCONNECT_POLL_INTERVAL_SEC = 0.03
+
+
+async def _run_with_disconnect_cancel(
+    request: Request | None,
+    fn: Callable[[threading.Event], Any],
+    *,
+    poll_interval: float = DISCONNECT_POLL_INTERVAL_SEC,
+) -> Any:
+    """Run blocking ``fn(cancel_event)`` in a worker thread while watching ``request.is_disconnected()``."""
+    cancel_event = threading.Event()
+    if request is None:
+        return await asyncio.to_thread(fn, cancel_event)
+
+    try:
+        if await request.is_disconnected():
+            cancel_event.set()
+    except Exception:
+        pass
+
+    async def _watch_disconnect() -> None:
+        while not cancel_event.is_set():
+            try:
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    return
+            except Exception:
+                return
+            await asyncio.sleep(poll_interval)
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
+        return await asyncio.to_thread(fn, cancel_event)
+    except asyncio.CancelledError:
+        cancel_event.set()
+        raise
+    finally:
+        cancel_event.set()
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher
+
+
+def _preflight_audit_sync(
+    req: PreflightRequest,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     need_groups = bool(req.include_groups or req.model_name)
     result = audit_dataset(
         req.smiles,
@@ -1761,7 +1804,10 @@ def preflight_audit(req: PreflightRequest):
         include_groups=need_groups,
         include_indices=req.include_indices,
         scaffolds=("generic", "murcko") if req.scaffolds is None else req.scaffolds,
+        cancel_event=cancel_event,
     )
+    if cancel_event is not None and cancel_event.is_set():
+        return result
     if req.y is not None:
         result["target_profile"] = infer_target_profile(req.y)
     if req.model_name:
@@ -1790,6 +1836,16 @@ def preflight_audit(req: PreflightRequest):
         for key in ("dedup_parents", "gen_groups", "mur_groups"):
             result.pop(key, None)
     return result
+
+
+@app.post("/api/preflight")
+async def preflight_audit(req: PreflightRequest, request: Request = None):
+    if not req.smiles:
+        raise HTTPException(status_code=400, detail="请至少提供一个 SMILES")
+    return await _run_with_disconnect_cancel(
+        request,
+        lambda cancel_event: _preflight_audit_sync(req, cancel_event),
+    )
 
 
 def _parse_csv_payload(raw_bytes: bytes, filename: str) -> dict[str, Any]:
@@ -2990,11 +3046,33 @@ def _match_library_entry(
     stem: str,
     entry: dict[str, Any],
     query_smiles: list[str],
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Match ``query_smiles`` against a cached library index entry, lazily caching its SMILES lookup."""
+    if cancel_event is not None and cancel_event.is_set():
+        total = len(query_smiles)
+        return {
+            "matched": 0,
+            "total": total,
+            "unmatched": total,
+            "invalid_hits": 0,
+            "matched_indices": {},
+            "unmatched_smiles": [],
+        }
     lookup = entry.get("smiles_lookup")
     if lookup is None:
         with _acquire_library_inflight_lock(("smiles_lookup", stem)):
+            if cancel_event is not None and cancel_event.is_set():
+                total = len(query_smiles)
+                return {
+                    "matched": 0,
+                    "total": total,
+                    "unmatched": total,
+                    "invalid_hits": 0,
+                    "matched_indices": {},
+                    "unmatched_smiles": [],
+                }
             lookup = entry.get("smiles_lookup")
             if lookup is None:
                 valid_mask = entry.get("valid_mask")
@@ -3009,6 +3087,7 @@ def _match_library_entry(
         entry.get("valid_mask"),
         query_smiles,
         lookup=lookup,
+        cancel_event=cancel_event,
     )
 
 
@@ -3023,22 +3102,23 @@ def list_libraries():
     }
 
 
-@app.post("/api/libraries/best-match")
-def best_match_library(req: LibraryMatchRequest):
-    """Scan usable saved libraries using cached SMILES indexes to find the highest-coverage match."""
+def _best_match_library_sync(
+    req: LibraryMatchRequest,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     total = len(req.smiles)
-    if total == 0:
+    if cancel_event is not None and cancel_event.is_set():
         return {
             "best": None,
             "library": None,
             "matched": 0,
-            "total": 0,
-            "unmatched": 0,
+            "total": total,
+            "unmatched": total,
             "invalid_hits": 0,
             "coverage": 0.0,
             "dim": None,
             "scanned": 0,
-            "truncated": False,
+            "truncated": True,
         }
 
     discovered = sim.discover_libraries(OUTPUTS_DIR, limit=max(60, BEST_MATCH_MAX_LIBRARIES * 2))
@@ -3051,6 +3131,9 @@ def best_match_library(req: LibraryMatchRequest):
     scanned = 0
 
     for lib in candidates:
+        if cancel_event is not None and cancel_event.is_set():
+            truncated = True
+            break
         if scanned > 0 and time.monotonic() >= deadline:
             truncated = True
             break
@@ -3059,7 +3142,13 @@ def best_match_library(req: LibraryMatchRequest):
             entry = get_library_index(stem)
         except (sim.LibraryError, OSError, ValueError):
             continue
-        info = _match_library_entry(stem, entry, req.smiles)
+        if cancel_event is not None and cancel_event.is_set():
+            truncated = True
+            break
+        info = _match_library_entry(stem, entry, req.smiles, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            truncated = True
+            break
         scanned += 1
         matched = int(info["matched"])
         if matched <= 0:
@@ -3108,14 +3197,59 @@ def best_match_library(req: LibraryMatchRequest):
     }
 
 
-@app.post("/api/libraries/{stem}/match")
-def match_library(stem: str, req: LibraryMatchRequest):
-    """Count how many input SMILES match valid rows in a saved embedding library."""
+@app.post("/api/libraries/best-match")
+async def best_match_library(req: LibraryMatchRequest, request: Request = None):
+    """Scan usable saved libraries using cached SMILES indexes to find the highest-coverage match."""
+    total = len(req.smiles)
+    if total == 0:
+        return {
+            "best": None,
+            "library": None,
+            "matched": 0,
+            "total": 0,
+            "unmatched": 0,
+            "invalid_hits": 0,
+            "coverage": 0.0,
+            "dim": None,
+            "scanned": 0,
+            "truncated": False,
+        }
+    return await _run_with_disconnect_cancel(
+        request,
+        lambda cancel_event: _best_match_library_sync(req, cancel_event),
+    )
+
+
+def _match_library_sync(
+    stem: str,
+    req: LibraryMatchRequest,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    if cancel_event is not None and cancel_event.is_set():
+        total = len(req.smiles)
+        return {
+            "library": stem,
+            "matched": 0,
+            "total": total,
+            "unmatched": total,
+            "invalid_hits": 0,
+            "dim": 2048,
+        }
     try:
         entry = get_library_index(stem)
     except sim.LibraryError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    info = _match_library_entry(stem, entry, req.smiles)
+    if cancel_event is not None and cancel_event.is_set():
+        total = len(req.smiles)
+        return {
+            "library": stem,
+            "matched": 0,
+            "total": total,
+            "unmatched": total,
+            "invalid_hits": 0,
+            "dim": entry.get("dim") or 2048,
+        }
+    info = _match_library_entry(stem, entry, req.smiles, cancel_event=cancel_event)
     return {
         "library": stem,
         "matched": info["matched"],
@@ -3124,6 +3258,15 @@ def match_library(stem: str, req: LibraryMatchRequest):
         "invalid_hits": info["invalid_hits"],
         "dim": entry.get("dim") or 2048,
     }
+
+
+@app.post("/api/libraries/{stem}/match")
+async def match_library(stem: str, req: LibraryMatchRequest, request: Request = None):
+    """Count how many input SMILES match valid rows in a saved embedding library."""
+    return await _run_with_disconnect_cancel(
+        request,
+        lambda cancel_event: _match_library_sync(stem, req, cancel_event),
+    )
 
 
 @app.get("/api/libraries/{stem}/molecules")

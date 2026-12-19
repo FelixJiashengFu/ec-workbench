@@ -56,11 +56,26 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
             '"library-molecules"',
             '"history"',
             '"train-preflight"',
+            '"predict-preflight"',
+            '"scaffold-preflight"',
+            '"search-preflight"',
+            '"train-auto-match"',
+            '"predict-auto-match"',
+            '"train-library-match"',
+            '"predict-library-match"',
         ):
             self.assertIn(f"createLatestRunner({scope})", self.app_js)
 
     def test_job_polling_visibility_and_log_reflow_guards(self):
-        self.assertNotIn("trainPreflightSeq", self.app_js)
+        for legacy_seq in (
+            "trainPreflightSeq",
+            "predictPreflightSeq",
+            "scaffoldPreflightSeq",
+            "searchBatchPreflightSeq",
+            "trainLibMatchSeq",
+            "predLibMatchSeq",
+        ):
+            self.assertNotIn(legacy_seq, self.app_js)
         self.assertIn("poller.pause()", self.app_js)
         self.assertIn("poller.resume()", self.app_js)
         self.assertIn("let lastLogText = null;", self.app_js)

@@ -1088,6 +1088,7 @@ def audit_dataset(
     scaffolds: Sequence[str] = ("generic", "murcko"),
     inspect_fn: Callable[[str], tuple[bool, str, str | None]] | None = None,
     scaffold_fn: Callable[[Sequence[str], str], Sequence[Any]] | None = None,
+    cancel_event: Any | None = None,
 ) -> dict[str, Any]:
     """Run ZAO domain eligibility, salt-collision, target-conflict, and scaffold audit.
 
@@ -1149,6 +1150,9 @@ def audit_dataset(
 
     evaluated = 0
     for idx in indices:
+        if cancel_event is not None and cancel_event.is_set():
+            sampled = True
+            break
         if max_seconds is not None and evaluated > 0 and (time.monotonic() - started) >= max_seconds:
             sampled = True
             break
@@ -1238,18 +1242,20 @@ def audit_dataset(
     rec_cv = 0
 
     requested_scaffolds = set(scaffolds)
-    if dedup_parents:
-        if "generic" in requested_scaffolds:
+    if dedup_parents and (cancel_event is None or not cancel_event.is_set()):
+        if "generic" in requested_scaffolds and (cancel_event is None or not cancel_event.is_set()):
             gen_groups = list(scaf_runner(dedup_parents, "generic"))
             gen_counts = Counter(gen_groups)
             gen_unique = len(gen_counts)
             max_cluster_cnt = max(gen_counts.values()) if gen_counts else 0
             max_cluster_pct = round(100.0 * max_cluster_cnt / len(dedup_parents), 1)
             rec_cv = min(5, gen_unique)
-        if "murcko" in requested_scaffolds:
+        if "murcko" in requested_scaffolds and (cancel_event is None or not cancel_event.is_set()):
             mur_groups = list(scaf_runner(dedup_parents, "murcko"))
             mur_counts = Counter(mur_groups)
             mur_unique = len(mur_counts)
+    elif dedup_parents and cancel_event is not None and cancel_event.is_set():
+        sampled = True
 
     result: dict[str, Any] = {
         "total_rows": total,

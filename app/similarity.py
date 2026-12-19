@@ -461,8 +461,20 @@ def match_library_smiles(
     query_smiles: list[str],
     *,
     lookup: tuple[dict[str, int], set[str]] | None = None,
+    cancel_event: Any | None = None,
 ) -> dict[str, Any]:
     """Match ``query_smiles`` against a library's index and validity mask without loading vectors."""
+    total = len(query_smiles)
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "matched": 0,
+            "total": total,
+            "unmatched": total,
+            "invalid_hits": 0,
+            "matched_indices": {},
+            "unmatched_smiles": [],
+        }
+
     if lookup is None:
         valid_lookup, all_seen = build_library_smiles_lookup(lib_smiles, valid_mask)
     else:
@@ -474,7 +486,9 @@ def match_library_smiles(
     matched_count = 0
     invalid_hits = 0
 
-    for raw_q in query_smiles:
+    for idx, raw_q in enumerate(query_smiles):
+        if cancel_event is not None and (idx & 31) == 0 and cancel_event.is_set():
+            break
         q = raw_q.strip() if isinstance(raw_q, str) else ""
         row_idx = valid_lookup.get(q) if q else None
         if row_idx is not None:
@@ -490,7 +504,6 @@ def match_library_smiles(
                 unmatched_seen.add(key)
                 unmatched_smiles.append(raw_q)
 
-    total = len(query_smiles)
     return {
         "matched": matched_count,
         "total": total,

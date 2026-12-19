@@ -119,6 +119,50 @@ class DiscoveryTests(unittest.TestCase):
             (["ethanol, pure", 'ethyl "amine"', "", "苯"], ["CCO", "CCN", "CCC", "c1ccccc1"]),
         )
 
+    def test_match_library_smiles_honors_cancel_event_before_lookup_and_mid_loop(self):
+        import threading
+        from unittest import mock
+
+        lib_smiles = ["CCO", "CCC", "CCN"]
+        valid_mask = [True, True, False]
+        queries = ["CCO"] * 200
+
+        # Pre-set cancel_event must exit before building lookup.
+        pre_cancel = threading.Event()
+        pre_cancel.set()
+        with mock.patch.object(sim, "build_library_smiles_lookup", side_effect=AssertionError("must not build lookup")):
+            res = sim.match_library_smiles(lib_smiles, valid_mask, queries, cancel_event=pre_cancel)
+        self.assertEqual(res["matched"], 0)
+        self.assertEqual(res["total"], 200)
+        self.assertEqual(res["unmatched"], 200)
+
+        # Flipping cancel_event mid-loop stops early without processing all queries.
+        mid_cancel = threading.Event()
+
+        class _TriggerAfterOneLookup(dict):
+            def __init__(self, base):
+                super().__init__(base)
+                self.lookups = 0
+
+            def get(self, key, default=None):
+                self.lookups += 1
+                if self.lookups == 10:
+                    mid_cancel.set()
+                return super().get(key, default)
+
+        valid_lookup, all_seen = sim.build_library_smiles_lookup(lib_smiles, valid_mask)
+        tracked_lookup = _TriggerAfterOneLookup(valid_lookup)
+        res_mid = sim.match_library_smiles(
+            lib_smiles,
+            valid_mask,
+            queries,
+            lookup=(tracked_lookup, all_seen),
+            cancel_event=mid_cancel,
+        )
+        self.assertLess(tracked_lookup.lookups, len(queries))
+        self.assertEqual(res_mid["matched"], tracked_lookup.lookups)
+        self.assertEqual(res_mid["total"], len(queries))
+
     def test_read_index_2050_columns_parity_with_csv_reader(self):
         wide = self.out / "wide.csv"
         vec = [f"{i * 0.001:.9g}" for i in range(2048)]

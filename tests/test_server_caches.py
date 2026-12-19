@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -781,16 +782,16 @@ class ServerCacheTests(unittest.TestCase):
             ) as build_spy:
                 # 2. First match_library call builds lookup once and caches it on the entry.
                 req1 = srv.LibraryMatchRequest(smiles=["CCO", "c1ccccc1", "O=C=O"])
-                res1 = srv.match_library("match_lib", req1)
+                res1 = asyncio.run(srv.match_library("match_lib", req1))
                 self.assertEqual(res1["matched"], 1)
                 self.assertEqual(res1["invalid_hits"], 1)
                 self.assertEqual(build_spy.call_count, 1)
                 self.assertIn("smiles_lookup", srv._library_index_cache["match_lib"])
 
                 # 3. Repeated match_library and best_match_library reuse the same cached lookup.
-                res2 = srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CCC", "CCO"]))
+                res2 = asyncio.run(srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CCC", "CCO"])))
                 self.assertEqual(res2["matched"], 2)
-                best = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCC", "O=C=O"]))
+                best = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCC", "O=C=O"])))
                 self.assertEqual(best["library"], "match_lib")
                 self.assertEqual(best["matched"], 1)
                 self.assertEqual(build_spy.call_count, 1)
@@ -802,14 +803,14 @@ class ServerCacheTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 os.utime(csv_path, (base + 5.0, base + 5.0))
-                res3 = srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CO", "CCO"]))
+                res3 = asyncio.run(srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CO", "CCO"])))
                 self.assertEqual(res3["matched"], 1)
                 self.assertEqual(build_spy.call_count, 2)
 
                 # 5. invalidate_system_caches clears _library_index_cache and forces a rebuild.
                 srv.invalidate_system_caches()
                 self.assertEqual(len(srv._library_index_cache), 0)
-                res4 = srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CO"]))
+                res4 = asyncio.run(srv.match_library("match_lib", srv.LibraryMatchRequest(smiles=["CO"])))
                 self.assertEqual(res4["matched"], 1)
                 self.assertEqual(build_spy.call_count, 3)
 
@@ -862,7 +863,7 @@ class ServerCacheTests(unittest.TestCase):
                 def worker():
                     try:
                         results.append(
-                            srv.match_library("concurrent_match", srv.LibraryMatchRequest(smiles=["CCO"]))
+                            asyncio.run(srv.match_library("concurrent_match", srv.LibraryMatchRequest(smiles=["CCO"])))
                         )
                     except BaseException as exc:
                         errors.append(exc)

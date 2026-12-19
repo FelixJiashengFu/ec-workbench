@@ -88,20 +88,17 @@
     predictPreflight: null,
     predictPreflightLoading: false,
     predictPreflightError: null,
-    predictPreflightSeq: 0,
     predictPreflightSig: null,
     predictPreflightTimer: null,
     scaffoldPreflight: null,
     scaffoldPreflightLoading: false,
     scaffoldPreflightError: null,
-    scaffoldPreflightSeq: 0,
     scaffoldPreflightTimer: null,
     searchRec: null,
     searchQueryValidation: null,
     searchBatchPreflight: null,
     searchBatchPreflightLoading: false,
     searchBatchPreflightError: null,
-    searchBatchPreflightSeq: 0,
     searchBatchPreflightSig: null,
     searchBatchPreflightTimer: null,
     searchBatchCount: 0,
@@ -1887,8 +1884,13 @@
   const queueRunner = createLatestRunner("queue");
   const queueLogRunner = createLatestRunner("queue-log");
   const trainPreflightRunner = createLatestRunner("train-preflight");
+  const predictPreflightRunner = createLatestRunner("predict-preflight");
+  const scaffoldPreflightRunner = createLatestRunner("scaffold-preflight");
+  const searchPreflightRunner = createLatestRunner("search-preflight");
   const trainAutoMatchRunner = createLatestRunner("train-auto-match");
   const predictAutoMatchRunner = createLatestRunner("predict-auto-match");
+  const trainLibraryMatchRunner = createLatestRunner("train-library-match");
+  const predictLibraryMatchRunner = createLatestRunner("predict-library-match");
 
   // ---------------------------------------------------------------------------
   // Navigation, Engine Switcher & Workbench Persistence
@@ -4558,9 +4560,8 @@
       return predictPreflightInFlight;
     }
 
-    const seq = ++state.predictPreflightSeq;
-
     if (!smiles.length) {
+      predictPreflightRunner.abort();
       predictPreflightInFlight = null;
       predictPreflightInFlightSig = null;
       state.predictPreflight = null;
@@ -4577,30 +4578,38 @@
     renderPredictRecommendations();
 
     const promise = (async () => {
+      let isCurrentRef = () => false;
       try {
-        const res = await apiJson("/api/preflight", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            smiles,
-            names,
-            model_name: modelName || null,
-          }),
+        const outcome = await predictPreflightRunner.run(({ signal, isCurrent }) => {
+          isCurrentRef = isCurrent;
+          return apiJson("/api/preflight", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              smiles,
+              names,
+              model_name: modelName || null,
+            }),
+            signal,
+          });
         });
-        if (seq !== state.predictPreflightSeq) return null;
+        if (outcome.stale || outcome.aborted) return null;
+        const res = outcome.result;
         state.predictPreflight = res;
         state.predictPreflightSig = sig;
         return res;
       } catch (err) {
-        if (seq !== state.predictPreflightSeq) return null;
+        if (isAbortError(err) || !isCurrentRef()) return null;
         state.predictPreflight = null;
         state.predictPreflightSig = null;
         state.predictPreflightError = err?.message || t("common.job_failed");
         return null;
       } finally {
-        if (seq === state.predictPreflightSeq) {
+        if (predictPreflightInFlight === promise) {
           predictPreflightInFlight = null;
           predictPreflightInFlightSig = null;
+        }
+        if (isCurrentRef()) {
           state.predictPreflightLoading = false;
           renderPredictRecommendations();
         }
@@ -4652,7 +4661,9 @@
     if (snap.preflight) {
       clearTimeout(state.predictPreflightTimer);
       state.predictPreflightTimer = null;
-      state.predictPreflightSeq += 1;
+      predictPreflightRunner.abort();
+      predictPreflightInFlight = null;
+      predictPreflightInFlightSig = null;
       state.predictPreflightLoading = false;
       state.predictPreflightError = null;
       state.predictPreflight = snap.preflight;
@@ -4871,8 +4882,8 @@
   async function runScaffoldPreflight() {
     const rawText = $("scaffold-smiles-input")?.value || "";
     const { smiles, names } = parseSmilesLines(rawText);
-    const seq = ++state.scaffoldPreflightSeq;
     if (!smiles.length) {
+      scaffoldPreflightRunner.abort();
       state.scaffoldPreflight = null;
       state.scaffoldPreflightLoading = false;
       state.scaffoldPreflightError = null;
@@ -4883,20 +4894,25 @@
     state.scaffoldPreflightError = null;
     state.dismissedRecs.scaffold = false;
     renderScaffoldRecommendations();
+    let isCurrentRef = () => false;
     try {
-      const res = await apiJson("/api/preflight", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles, names }),
+      const outcome = await scaffoldPreflightRunner.run(({ signal, isCurrent }) => {
+        isCurrentRef = isCurrent;
+        return apiJson("/api/preflight", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles, names }),
+          signal,
+        });
       });
-      if (seq !== state.scaffoldPreflightSeq) return;
-      state.scaffoldPreflight = res;
+      if (outcome.stale || outcome.aborted) return;
+      state.scaffoldPreflight = outcome.result;
     } catch (err) {
-      if (seq !== state.scaffoldPreflightSeq) return;
+      if (isAbortError(err) || !isCurrentRef()) return;
       state.scaffoldPreflight = null;
       state.scaffoldPreflightError = err?.message || t("common.job_failed");
     } finally {
-      if (seq === state.scaffoldPreflightSeq) {
+      if (isCurrentRef()) {
         state.scaffoldPreflightLoading = false;
         renderScaffoldRecommendations();
       }
@@ -4936,7 +4952,7 @@
 
   function clearSearchBatchPreflight({ render = true } = {}) {
     clearTimeout(state.searchBatchPreflightTimer);
-    state.searchBatchPreflightSeq += 1;
+    searchPreflightRunner.abort();
     state.searchBatchPreflight = null;
     state.searchBatchPreflightLoading = false;
     state.searchBatchPreflightError = null;
@@ -4948,8 +4964,8 @@
   async function runSearchPreflight({ rawText } = {}) {
     const text = typeof rawText === "string" ? rawText : ($("search-query-smiles")?.value || "");
     const { smiles, names } = parseSmilesLines(text);
-    const seq = ++state.searchBatchPreflightSeq;
     if (state.searchMode !== "new" || smiles.length <= 1) {
+      searchPreflightRunner.abort();
       state.searchBatchPreflight = null;
       state.searchBatchPreflightLoading = false;
       state.searchBatchPreflightError = null;
@@ -4961,6 +4977,7 @@
     state.searchBatchCount = smiles.length;
     const sig = JSON.stringify(smiles);
     if (smiles.length > 5000) {
+      searchPreflightRunner.abort();
       state.searchBatchPreflight = null;
       state.searchBatchPreflightLoading = false;
       state.searchBatchPreflightError = null;
@@ -4973,24 +4990,30 @@
     state.searchBatchPreflightError = null;
     state.dismissedRecs.search = false;
     renderSearchRecommendations();
+    let isCurrentRef = () => false;
     try {
-      const res = await apiJson("/api/preflight", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles, names, scaffolds: [] }),
+      const outcome = await searchPreflightRunner.run(({ signal, isCurrent }) => {
+        isCurrentRef = isCurrent;
+        return apiJson("/api/preflight", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles, names, scaffolds: [] }),
+          signal,
+        });
       });
-      if (seq !== state.searchBatchPreflightSeq) return null;
+      if (outcome.stale || outcome.aborted) return null;
+      const res = outcome.result;
       state.searchBatchPreflight = res;
       state.searchBatchPreflightSig = sig;
       return res;
     } catch (err) {
-      if (seq !== state.searchBatchPreflightSeq) return null;
+      if (isAbortError(err) || !isCurrentRef()) return null;
       state.searchBatchPreflight = null;
       state.searchBatchPreflightSig = null;
       state.searchBatchPreflightError = err?.message || t("common.job_failed");
       return null;
     } finally {
-      if (seq === state.searchBatchPreflightSeq) {
+      if (isCurrentRef()) {
         state.searchBatchPreflightLoading = false;
         renderSearchRecommendations();
       }
@@ -6189,11 +6212,13 @@
     state.predictPreflightLoading = false;
     state.predictPreflightError = null;
     state.predictPreflightSig = null;
-    state.predictPreflightSeq += 1;
+    predictPreflightRunner.abort();
+    predictPreflightInFlight = null;
+    predictPreflightInFlightSig = null;
     state.scaffoldPreflight = null;
     state.scaffoldPreflightLoading = false;
     state.scaffoldPreflightError = null;
-    state.scaffoldPreflightSeq += 1;
+    scaffoldPreflightRunner.abort();
     state.searchQueryValidation = null;
     clearSearchBatchPreflight({ render: false });
     searchImporter.reset();
@@ -7852,8 +7877,6 @@
     }
   }
 
-  let trainLibMatchSeq = 0;
-  let predLibMatchSeq = 0;
   let trainAutoMatchPromise = null;
   let predAutoMatchPromise = null;
   let predictHandoffSeq = 0;
@@ -8231,10 +8254,13 @@
     const sel = $("tr-library-select");
     const statusEl = $("tr-library-match-status");
     const useZao = $("tr-use-zao")?.checked ?? true;
-    if (!sel || !statusEl) return;
+    if (!sel || !statusEl) {
+      trainLibraryMatchRunner.abort();
+      return;
+    }
     sel.disabled = !useZao;
-    const seq = ++trainLibMatchSeq;
     if (!useZao) {
+      trainLibraryMatchRunner.abort();
       cancelTrainAutoMatch();
       if (state.trainLibrarySuggestion) {
         state.trainLibrarySuggestion = null;
@@ -8249,6 +8275,7 @@
     const stem = sel.value;
     const smiles = state.trainDataset?.smiles || [];
     if (!stem || !smiles.length) {
+      trainLibraryMatchRunner.abort();
       applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
         key: "train.reuse_library_hint",
         cls: null,
@@ -8273,13 +8300,19 @@
       key: "train.reuse_library_checking",
       cls: "is-checking",
     });
+    let isCurrentRef = () => false;
     try {
-      const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles }),
+      const outcome = await trainLibraryMatchRunner.run(({ signal, isCurrent }) => {
+        isCurrentRef = isCurrent;
+        return apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles }),
+          signal,
+        });
       });
-      if (seq !== trainLibMatchSeq || sel.value !== stem) return;
+      if (outcome.stale || outcome.aborted || sel.value !== stem || !($("tr-use-zao")?.checked ?? true)) return;
+      const res = outcome.result;
       if (res.matched === res.total && res.total > 0) {
         applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
           key: "train.reuse_library_all",
@@ -8300,7 +8333,7 @@
         });
       }
     } catch (err) {
-      if (seq !== trainLibMatchSeq || sel.value !== stem) return;
+      if (isAbortError(err) || !isCurrentRef() || sel.value !== stem || !($("tr-use-zao")?.checked ?? true)) return;
       applyLibraryMatchStatus(statusEl, "trainLibraryMatchState", {
         key: "train.reuse_library_error",
         rawMsg: err?.message || "",
@@ -8312,11 +8345,14 @@
   async function updatePredictLibraryMatch() {
     const sel = $("pred-library-select");
     const statusEl = $("pred-library-match-status");
-    if (!sel || !statusEl) return;
-    const seq = ++predLibMatchSeq;
+    if (!sel || !statusEl) {
+      predictLibraryMatchRunner.abort();
+      return;
+    }
     const stem = sel.value;
     const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
     if (!stem || !smiles.length) {
+      predictLibraryMatchRunner.abort();
       applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
         key: "predict.reuse_library_hint",
         cls: null,
@@ -8341,13 +8377,19 @@
       key: "predict.reuse_library_checking",
       cls: "is-checking",
     });
+    let isCurrentRef = () => false;
     try {
-      const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ smiles }),
+      const outcome = await predictLibraryMatchRunner.run(({ signal, isCurrent }) => {
+        isCurrentRef = isCurrent;
+        return apiJson(`/api/libraries/${encodeURIComponent(stem)}/match`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles }),
+          signal,
+        });
       });
-      if (seq !== predLibMatchSeq || sel.value !== stem) return;
+      if (outcome.stale || outcome.aborted || sel.value !== stem) return;
+      const res = outcome.result;
       if (res.matched === res.total && res.total > 0) {
         applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
           key: "predict.reuse_library_all",
@@ -8368,7 +8410,7 @@
         });
       }
     } catch (err) {
-      if (seq !== predLibMatchSeq || sel.value !== stem) return;
+      if (isAbortError(err) || !isCurrentRef() || sel.value !== stem) return;
       applyLibraryMatchStatus(statusEl, "predictLibraryMatchState", {
         key: "predict.reuse_library_error",
         rawMsg: err?.message || "",
