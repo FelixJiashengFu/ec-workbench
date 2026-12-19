@@ -1016,6 +1016,23 @@ def _get_eligibility_deps():
     return Chem, AllChem, Descriptors, standardize_smiles
 
 
+@lru_cache(maxsize=1)
+def _get_rdkit_applicability_deps():
+    from rdkit import Chem
+    from rdkit.Chem import Descriptors
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+
+    return Chem, Descriptors, MurckoScaffold
+
+
+@lru_cache(maxsize=1)
+def _get_rdkit_standardize_deps():
+    from rdkit import rdBase
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+
+    return rdBase, rdMolStandardize, rdMolStandardize.Uncharger()
+
+
 def inspect_smiles_rdkit_only(smi: str) -> tuple[bool, str, str | None]:
     """Return ``(valid, reason_code, canonical_smiles)`` using only RDKit SMILES parsing."""
     if not smi:
@@ -1065,6 +1082,9 @@ def _default_scaffold_groups(smiles: Sequence[str], scaffold: str) -> list[Any]:
     from zao import scaffold_groups
 
     return list(scaffold_groups(list(smiles), scaffold=scaffold))
+
+
+_DEFAULT_SCAFFOLD_GROUPS_ORIG = _default_scaffold_groups
 
 
 def _select_sample_indices(total: int, max_rows: int | None) -> list[int]:
@@ -1373,12 +1393,14 @@ def has_applicability_domain_meta(model_meta: dict[str, Any] | None) -> bool:
     return False
 
 
+_ORGANIC_ATOMIC_NUMS = frozenset({1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 35, 53})
+
+
 def _default_mol_wt(smi: str) -> float | None:
     if not smi:
         return None
     try:
-        from rdkit import Chem
-        from rdkit.Chem import Descriptors
+        Chem, Descriptors, _ = _get_rdkit_applicability_deps()
 
         mol = Chem.MolFromSmiles(smi)
         if mol is None:
@@ -1386,6 +1408,104 @@ def _default_mol_wt(smi: str) -> float | None:
         return float(Descriptors.MolWt(mol))
     except Exception:
         return None
+
+
+_DEFAULT_MOL_WT_ORIG = _default_mol_wt
+
+
+def _generic_scaffold_from_mol(smi: str, mol: Any, Chem: Any, MurckoScaffold: Any) -> str:
+    """Extract a canonical generic Murcko scaffold matching ``zao.scaffold_groups(..., scaffold='generic')``."""
+    needs_std = (
+        "." in smi
+        or "+" in smi
+        or "-" in smi
+        or any(atom.GetAtomicNum() not in _ORGANIC_ATOMIC_NUMS for atom in mol.GetAtoms())
+    )
+    if needs_std:
+        rdBase, rdMolStandardize, uncharger = _get_rdkit_standardize_deps()
+        with rdBase.BlockLogs():
+            work_mol = rdMolStandardize.FragmentParent(mol)
+            work_mol = uncharger.uncharge(work_mol)
+            for atom in work_mol.GetAtoms():
+                atom.SetIsotope(0)
+                atom.SetAtomMapNum(0)
+            Chem.SanitizeMol(work_mol)
+            Chem.RemoveStereochemistry(work_mol)
+            core = MurckoScaffold.GetScaffoldForMol(work_mol)
+            core = MurckoScaffold.GetScaffoldForMol(MurckoScaffold.MakeScaffoldGeneric(core))
+            return str(Chem.MolToSmiles(core)).strip()
+
+    for atom in mol.GetAtoms():
+        if atom.GetIsotope():
+            atom.SetIsotope(0)
+        if atom.GetAtomMapNum():
+            atom.SetAtomMapNum(0)
+    Chem.RemoveStereochemistry(mol)
+    core = MurckoScaffold.GetScaffoldForMol(mol)
+    core = MurckoScaffold.GetScaffoldForMol(MurckoScaffold.MakeScaffoldGeneric(core))
+    return str(Chem.MolToSmiles(core)).strip()
+
+
+def _compute_applicability_features(
+    unique_smiles: Sequence[str],
+    *,
+    need_mw: bool,
+    need_scaffold: bool,
+) -> tuple[dict[str, float | None], dict[str, str]]:
+    """Compute molecular weight and/or generic Murcko scaffold in one RDKit parse per unique SMILES."""
+    mw_by_smiles: dict[str, float | None] = {}
+    scaf_by_smiles: dict[str, str] = {}
+    if not unique_smiles or (not need_mw and not need_scaffold):
+        return mw_by_smiles, scaf_by_smiles
+
+    try:
+        Chem, Descriptors, MurckoScaffold = _get_rdkit_applicability_deps()
+    except Exception:
+        if need_scaffold:
+            try:
+                raw_groups = list(_default_scaffold_groups(unique_smiles, "generic"))
+                for pos, smi in enumerate(unique_smiles):
+                    if pos < len(raw_groups) and raw_groups[pos] is not None:
+                        scaf_by_smiles[smi] = str(raw_groups[pos]).strip()
+            except Exception:
+                pass
+        return mw_by_smiles, scaf_by_smiles
+
+    scaffold_fallback_smiles: list[str] = []
+    for smi in unique_smiles:
+        try:
+            mol = Chem.MolFromSmiles(smi)
+        except Exception:
+            mol = None
+        if mol is None:
+            if need_mw:
+                mw_by_smiles[smi] = None
+            if need_scaffold:
+                scaf_by_smiles[smi] = ""
+            continue
+
+        if need_mw:
+            try:
+                mw_by_smiles[smi] = _parse_finite_float(float(Descriptors.MolWt(mol)))
+            except Exception:
+                mw_by_smiles[smi] = None
+
+        if need_scaffold:
+            try:
+                scaf_by_smiles[smi] = _generic_scaffold_from_mol(smi, mol, Chem, MurckoScaffold)
+            except Exception:
+                scaffold_fallback_smiles.append(smi)
+
+    if scaffold_fallback_smiles:
+        try:
+            raw_groups = list(_default_scaffold_groups(scaffold_fallback_smiles, "generic"))
+            for pos, smi in enumerate(scaffold_fallback_smiles):
+                if pos < len(raw_groups) and raw_groups[pos] is not None:
+                    scaf_by_smiles[smi] = str(raw_groups[pos]).strip()
+        except Exception:
+            pass
+
+    return mw_by_smiles, scaf_by_smiles
 
 
 def evaluate_predict_applicability(
@@ -1419,42 +1539,56 @@ def evaluate_predict_applicability(
         return [{"applicability": "unknown", "novel_scaffold": False} for _ in range(n)]
 
     cleaned = [(s or "").strip() if isinstance(s, str) else "" for s in smiles]
+    unique_smiles = list(dict.fromkeys(smi for smi in cleaned if smi))
 
-    mws: list[float | None] = [None] * n
-    if mw_min is not None or mw_max is not None:
-        mw_calc = mw_fn or _default_mol_wt
-        for idx, smi in enumerate(cleaned):
-            if not smi:
-                continue
-            try:
-                val = mw_calc(smi)
-                mws[idx] = _parse_finite_float(val)
-            except Exception:
-                mws[idx] = None
+    need_mw = mw_min is not None or mw_max is not None
+    need_scaffold = bool(train_scaffold_set)
 
-    query_scaffolds: list[str] = [""] * n
-    if train_scaffold_set:
-        scaf_runner = scaffold_fn or _default_scaffold_groups
-        non_empty_indices = [idx for idx, smi in enumerate(cleaned) if smi]
-        if non_empty_indices:
-            non_empty_smiles = [cleaned[idx] for idx in non_empty_indices]
+    use_single_pass = (
+        mw_fn is None
+        and scaffold_fn is None
+        and _default_mol_wt is _DEFAULT_MOL_WT_ORIG
+        and _default_scaffold_groups is _DEFAULT_SCAFFOLD_GROUPS_ORIG
+    )
+
+    mw_by_smiles: dict[str, float | None] = {}
+    scaf_by_smiles: dict[str, str] = {}
+
+    if use_single_pass:
+        mw_by_smiles, scaf_by_smiles = _compute_applicability_features(
+            unique_smiles,
+            need_mw=need_mw,
+            need_scaffold=need_scaffold,
+        )
+    else:
+        if need_mw:
+            mw_calc = mw_fn or _default_mol_wt
+            for smi in unique_smiles:
+                try:
+                    mw_by_smiles[smi] = _parse_finite_float(mw_calc(smi))
+                except Exception:
+                    mw_by_smiles[smi] = None
+
+        if need_scaffold and unique_smiles:
+            scaf_runner = scaffold_fn or _default_scaffold_groups
             try:
-                raw_groups = list(scaf_runner(non_empty_smiles, "generic"))
-                for pos, idx in enumerate(non_empty_indices):
+                raw_groups = list(scaf_runner(unique_smiles, "generic"))
+                for pos, smi in enumerate(unique_smiles):
                     if pos < len(raw_groups) and raw_groups[pos] is not None:
-                        query_scaffolds[idx] = str(raw_groups[pos]).strip()
+                        scaf_by_smiles[smi] = str(raw_groups[pos]).strip()
             except Exception:
                 pass
 
     results: list[dict[str, Any]] = []
     for idx in range(n):
-        scaf = query_scaffolds[idx]
-        mw = mws[idx]
+        smi = cleaned[idx]
+        scaf = scaf_by_smiles.get(smi, "") if smi else ""
+        mw = mw_by_smiles.get(smi) if smi else None
 
         checked_scaffold = bool(train_scaffold_set and scaf)
         is_novel_scaffold = bool(checked_scaffold and scaf not in train_scaffold_set)
 
-        checked_mw = bool((mw_min is not None or mw_max is not None) and mw is not None)
+        checked_mw = bool(need_mw and mw is not None)
         is_mw_out = bool(
             checked_mw
             and (
