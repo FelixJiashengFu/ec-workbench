@@ -1878,6 +1878,8 @@
   }
 
   const systemRunner = createLatestRunner("system");
+  const systemModelsRunner = createLatestRunner("system-models");
+  const systemOutputsRunner = createLatestRunner("system-outputs");
   const inspectRunner = createLatestRunner("inspect");
   const egmofStatusRunner = createLatestRunner("egmof-status");
   const extractLinkersRunner = createLatestRunner("extract-linkers");
@@ -5476,19 +5478,26 @@
   }
 
   async function loadSystemModelsHealth() {
+    let outcome;
     try {
-      const res = await apiJson("/api/models");
-      state.systemOrphanedModels = Array.isArray(res.orphaned_files) ? res.orphaned_files : [];
-      if (state.lastSystem && Array.isArray(res.models)) {
-        state.lastSystem = { ...state.lastSystem, models: res.models };
-        renderModelsDropdown(res.models);
-      }
-      renderSystemOrphanModelsBanner();
-      if (state.lastSystem && $("panel-system")?.classList.contains("active")) {
-        renderSystemTab(state.lastSystem, true);
-      }
+      outcome = await systemModelsRunner.run(({ signal }) =>
+        apiJson("/api/models", { signal })
+      );
     } catch (_err) {
       // Keep cached /api/system models if /api/models is not available
+      return;
+    }
+    if (!outcome || outcome.stale) return;
+    const res = outcome.result;
+    if (!res) return;
+    state.systemOrphanedModels = Array.isArray(res.orphaned_files) ? res.orphaned_files : [];
+    if (state.lastSystem && Array.isArray(res.models)) {
+      state.lastSystem = { ...state.lastSystem, models: res.models };
+      renderModelsDropdown(res.models);
+    }
+    renderSystemOrphanModelsBanner();
+    if (state.lastSystem && $("panel-system")?.classList.contains("active")) {
+      renderSystemTab(state.lastSystem, true);
     }
   }
 
@@ -5501,14 +5510,20 @@
     });
     const q = (state.systemOutputsQuery || "").trim();
     if (q) params.set("q", q);
+    let outcome;
     try {
-      const res = await apiJson(`/api/outputs?${params.toString()}`);
-      if (res && Array.isArray(res.files)) {
-        state.systemOutputsPage = res;
-        renderSystemOutputsTable(true);
-      }
+      outcome = await systemOutputsRunner.run(({ signal }) =>
+        apiJson(`/api/outputs?${params.toString()}`, { signal })
+      );
     } catch (_err) {
       // Fallback to /api/system outputs list when /api/outputs is unavailable
+      return;
+    }
+    if (!outcome || outcome.stale) return;
+    const res = outcome.result;
+    if (res && Array.isArray(res.files)) {
+      state.systemOutputsPage = res;
+      renderSystemOutputsTable(true);
     }
   }
 
@@ -5806,21 +5821,27 @@
     await loadSystemOutputs();
   }
 
-  $("sys-models-orphans")?.addEventListener("click", async (e) => {
+  $("sys-models-orphans")?.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-clean-orphan]");
     if (!btn) return;
     const stem = btn.dataset.cleanOrphan;
     const fileName = btn.dataset.orphanFile || stem;
     if (!stem) return;
-    try {
-      await apiJson(`/api/models/${encodeURIComponent(stem)}`, { method: "DELETE" });
-      const msg = t("system.toast_orphan_deleted", { name: fileName });
-      showToast(msg);
-      ZAO_ANNOUNCE.status(msg);
-      await loadSystemModelsHealth();
-    } catch (err) {
-      showToast(err?.message || t("common.job_failed"), "error");
-    }
+    runPendingAction(
+      btn,
+      async () => {
+        try {
+          await apiJson(`/api/models/${encodeURIComponent(stem)}`, { method: "DELETE" });
+          const msg = t("system.toast_orphan_deleted", { name: fileName });
+          showToast(msg);
+          ZAO_ANNOUNCE.status(msg);
+          await loadSystemModelsHealth();
+        } catch (err) {
+          showToast(err?.message || t("common.job_failed"), "error");
+        }
+      },
+      { busyKey: "pending.deleting", idleKey: "system.clean_orphan_btn" }
+    );
   });
 
   $("sys-models-tbody")?.addEventListener("click", (e) => {
@@ -5828,10 +5849,17 @@
     if (jumpBtn) {
       const jobId = jumpBtn.dataset.jumpJobId;
       if (jobId) {
-        const searchInput = $("history-search-input");
+        clearTimeout(historySearchTimer);
+        historySearchTimer = null;
+        const searchInput = $("history-search");
         if (searchInput) searchInput.value = jobId;
-        activateTab("tab-btn-history", { focusTarget: "panel" });
-        loadHistory({ resetOffset: true });
+        state.historyOffset = 0;
+        state.historyKind = "";
+        const statusEl = $("history-status");
+        if (statusEl) statusEl.value = "";
+        activateTab("tab-btn-history", { focusTarget: "panel", skipLazyLoad: true });
+        refreshQueue();
+        loadHistory();
       }
       return;
     }
@@ -5947,9 +5975,13 @@
     }
   });
 
-  $("btn-refresh-sys-libraries")?.addEventListener("click", () => {
-    loadLibraries(undefined, { loadMolecules: false });
-  });
+  $("btn-refresh-sys-libraries")?.addEventListener("click", () =>
+    runPendingAction(
+      $("btn-refresh-sys-libraries"),
+      () => loadLibraries(undefined, { loadMolecules: false }),
+      { busyKey: "pending.refreshing" }
+    )
+  );
 
   $("sys-outputs-search")?.addEventListener("input", (e) => {
     state.systemOutputsQuery = e.target.value || "";

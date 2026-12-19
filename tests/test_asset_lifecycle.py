@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -701,6 +702,186 @@ class AssetLifecycleBrowserTests(unittest.TestCase):
         _pw_expect(page.locator("#panel-train .history-missing-banner")).to_be_visible()
         _pw_expect(page.locator("#panel-train .history-missing-banner")).to_contain_text("solubility_rf.joblib")
 
+        self.assertEqual(errors, [])
+
+    def test_provenance_jump_and_system_async_guards(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+
+        static_dir = Path(__file__).resolve().parents[1] / "app" / "static"
+        context = self.browser.new_context(viewport={"width": 1440, "height": 960})
+        self.addCleanup(context.close)
+        context.add_init_script("localStorage.setItem('zao-lang', 'en')")
+        page = context.new_page()
+        page.set_default_timeout(5000)
+
+        errors: list[str] = []
+        history_requests: list[str] = []
+        orphan_delete_requests: list[str] = []
+        library_requests: list[str] = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        models_state = [
+            {
+                "name": "solubility_rf",
+                "file": "solubility_rf.joblib",
+                "size_kb": 124.5,
+                "task": "regression",
+                "model_type": "rf",
+                "target": "logS",
+                "n_samples": 1200,
+                "created_at": "2026-04-12 09:30",
+                "signature_status": "valid",
+                "has_sig": True,
+                "has_meta": True,
+                "bundle_warnings": [],
+                "job_id": "train_001",
+                "library_stem": "esol_2026",
+                "source_dataset": "esol_clean.csv",
+            },
+        ]
+        orphan_model_files = [
+            {"name": "stale_model.joblib.sig", "stem": "stale_model", "kind": "orphaned_sig", "size_kb": 0.2},
+        ]
+        libraries_state = [
+            {
+                "stem": "esol_2026",
+                "npy_name": "esol_2026.npy",
+                "csv_name": "esol_2026_index.csv",
+                "n_molecules": 1200,
+                "dim": 256,
+                "size_kb": 1280.0,
+                "mtime": "2026-04-12 09:20",
+                "usable": True,
+                "health": "healthy",
+            },
+        ]
+        history_records = [
+            {
+                "job_id": "train_001",
+                "kind": "train",
+                "status": "done",
+                "created_at": "2026-04-12 09:25",
+                "duration_sec": 12.4,
+                "summary": {"model_name": "solubility_rf", "r2": 0.89},
+                "outputs": [{"folder": "models", "name": "solubility_rf.joblib"}],
+                "has_result": True,
+            },
+            {
+                "job_id": "encode_002",
+                "kind": "encode",
+                "status": "error",
+                "created_at": "2026-04-12 09:10",
+                "duration_sec": 3.1,
+                "summary": {"n_molecules": 50},
+                "outputs": [],
+                "has_result": False,
+            },
+        ]
+
+        def route(r):
+            url = urlsplit(r.request.url)
+            path = url.path
+            method = r.request.method
+            if path == "/":
+                return r.fulfill(path=static_dir / "index.html")
+            if path.startswith("/static/"):
+                return r.fulfill(path=static_dir / path.removeprefix("/static/"))
+            if path == "/api/system":
+                return r.fulfill(json={
+                    "workbench_version": "0.6.0",
+                    "windows": {"zao": "0.1.0", "python": "3.11"},
+                    "ram": {"avail_gb": 8, "total_gb": 16},
+                    "models": models_state,
+                    "recent_files": [],
+                })
+            if path == "/api/system/telemetry":
+                return r.fulfill(json={"windows": {"zao": "0.1.0"}, "ram": {"avail_gb": 8, "total_gb": 16}})
+            if path == "/api/models" and method == "GET":
+                return r.fulfill(json={"models": models_state, "orphaned_files": orphan_model_files})
+            if path.startswith("/api/models/") and method == "DELETE":
+                stem = path.removeprefix("/api/models/")
+                orphan_delete_requests.append(stem)
+                orphan_model_files[:] = [o for o in orphan_model_files if o["stem"] != stem]
+                return r.fulfill(json={"ok": True, "deleted_files": [f"{stem}.joblib.sig"]})
+            if path.startswith("/api/libraries") and method == "GET":
+                library_requests.append(path + (("?" + url.query) if url.query else ""))
+                return r.fulfill(json={"libraries": libraries_state})
+            if path == "/api/outputs" and method == "GET":
+                return r.fulfill(json={"files": [], "total": 0, "offset": 0, "limit": 25, "has_more": False})
+            if path == "/api/presets":
+                return r.fulfill(json={})
+            if path == "/api/egmof/status":
+                return r.fulfill(json={})
+            if path == "/api/queue":
+                return r.fulfill(json={"running": None, "queued": [], "background": [], "total": 0, "active_total": 0})
+            if path == "/api/history":
+                qs = parse_qs(url.query)
+                history_requests.append(url.query)
+                q = (qs.get("q", [""])[0] or "").lower()
+                kind = qs.get("kind", [""])[0]
+                status = qs.get("status", [""])[0]
+                filtered = [
+                    rec for rec in history_records
+                    if (not q or q in rec["job_id"].lower())
+                    and (not kind or rec["kind"] == kind)
+                    and (not status or rec["status"] == status)
+                ]
+                return r.fulfill(json={
+                    "stats": {
+                        "total": len(history_records),
+                        "by_status": {"done": 1, "error": 1},
+                        "by_kind": {"train": 1, "encode": 1},
+                        "total_runtime_sec": 15.5,
+                    },
+                    "records": filtered,
+                    "total": len(filtered),
+                    "offset": int(qs.get("offset", ["0"])[0]),
+                    "limit": int(qs.get("limit", ["20"])[0]),
+                })
+            return r.fulfill(status=404, json={"detail": f"Unhandled {method} {path}"})
+
+        page.route("http://workbench.test/**", route)
+        page.goto("http://workbench.test/")
+        _pw_expect(page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # 1. Visit History and set active kind/status filters first
+        page.click("#tab-btn-history")
+        _pw_expect(page.locator('.history-item[data-id="train_001"]')).to_be_visible()
+        _pw_expect(page.locator('.history-item[data-id="encode_002"]')).to_be_visible()
+        page.select_option("#history-status", "error")
+        _pw_expect(page.locator('.history-item[data-id="encode_002"]')).to_be_visible()
+        _pw_expect(page.locator('.history-item[data-id="train_001"]')).to_have_count(0)
+        page.click('#history-kind-chips button[data-kind="encode"]')
+        _pw_expect(page.locator('#history-kind-chips button[data-kind="encode"]')).to_have_attribute("aria-pressed", "true")
+
+        # 2. Switch to System tab, test orphan delete and library refresh controls
+        page.click("#tab-btn-system")
+        _pw_expect(page.locator("#sys-models-orphans")).to_be_visible()
+        page.click('#sys-models-orphans button[data-clean-orphan="stale_model"]')
+        _pw_expect(page.locator("#sys-models-orphans")).to_be_hidden()
+        self.assertEqual(orphan_delete_requests, ["stale_model"])
+
+        libs_before = len(library_requests)
+        page.click("#btn-refresh-sys-libraries")
+        page.wait_for_function("() => !document.getElementById('btn-refresh-sys-libraries').classList.contains('is-busy')")
+        self.assertEqual(len(library_requests), libs_before + 1)
+
+        # 3. Click provenance job link and verify single filtered /api/history fetch
+        history_requests.clear()
+        page.click('#sys-models-tbody button[data-jump-job-id="train_001"]')
+        _pw_expect(page.locator("#panel-history")).to_have_class(re.compile(r"\bactive\b"))
+        _pw_expect(page.locator("#history-search")).to_have_value("train_001")
+        _pw_expect(page.locator("#history-status")).to_have_value("")
+        _pw_expect(page.locator('.history-item[data-id="train_001"]')).to_be_visible()
+        _pw_expect(page.locator('.history-item[data-id="encode_002"]')).to_have_count(0)
+        _pw_expect(page.locator('#history-kind-chips button[data-kind=""]')).to_have_attribute("aria-pressed", "true")
+
+        self.assertEqual(len(history_requests), 1, f"Expected a single history fetch on provenance jump, got: {history_requests}")
+        qs = parse_qs(history_requests[0])
+        self.assertEqual(qs.get("q"), ["train_001"])
+        self.assertEqual(qs.get("offset"), ["0"])
+        self.assertNotIn("kind", qs)
+        self.assertNotIn("status", qs)
         self.assertEqual(errors, [])
 
 
