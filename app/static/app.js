@@ -5723,24 +5723,68 @@
 
   let activeAssetDialogConfig = null;
 
-  function closeAssetActionDialog() {
+  function clearAssetActionError() {
+    const input = $("asset-action-input");
+    const errEl = $("asset-action-error");
+    if (input) clearFieldError(input);
+    if (errEl) {
+      errEl.classList.add("hidden");
+      errEl.textContent = "";
+    }
+  }
+
+  function closeAssetActionDialog({ preferredEl = null, afterDelete = false } = {}) {
+    const cfg = activeAssetDialogConfig;
+    activeAssetDialogConfig = null;
+    clearAssetActionError();
     const dlg = $("asset-action-dialog");
     if (dlg?.open) dlg.close();
-    activeAssetDialogConfig = null;
+    if (!cfg) return;
+    const fallbackEl = cfg.fallbackEl || $("btn-refresh-system") || $("panel-system");
+    if (afterDelete && cfg.containerEl) {
+      if (cfg.focusIntent) cfg.focusIntent.consumed = true;
+      ZaoFocus.restoreFocusAfterRemoval(cfg.containerEl, cfg.rowIndex, fallbackEl, {
+        itemSelector: "tr:has(button)",
+        controlSelectors: cfg.deleteControlSelectors || ["button"],
+      });
+      return;
+    }
+    if (cfg.focusIntent) {
+      ZaoFocus.restoreFocusFromIntent(cfg.focusIntent, {
+        preferredEl: preferredEl || cfg.triggerEl,
+        container: cfg.containerEl,
+        fallbackEl,
+        force: true,
+      });
+    } else if (preferredEl) {
+      ZaoFocus.focusProgrammatic(preferredEl);
+    } else if (fallbackEl) {
+      ZaoFocus.focusProgrammatic(fallbackEl);
+    }
   }
 
   function openAssetActionDialog(config) {
     const dlg = $("asset-action-dialog");
     if (!dlg) return;
-    activeAssetDialogConfig = config;
+    const triggerEl = config.triggerEl || document.activeElement || null;
+    const containerEl = config.containerEl || null;
+    const triggerRow = triggerEl?.closest?.("tr") || null;
+    const rows = containerEl ? Array.from(containerEl.querySelectorAll("tr")) : [];
+    const rowIndex = triggerRow ? rows.indexOf(triggerRow) : 0;
+    const focusIntent = ZaoFocus.captureFocusIntent(triggerEl, containerEl);
+    activeAssetDialogConfig = {
+      ...config,
+      triggerEl,
+      containerEl,
+      rowIndex: rowIndex >= 0 ? rowIndex : 0,
+      focusIntent,
+    };
     $("asset-action-title").textContent = config.title;
     $("asset-action-desc").textContent = config.desc;
     const inputWrap = $("asset-action-input-wrap");
     const input = $("asset-action-input");
-    const errEl = $("asset-action-error");
     const confirmBtn = $("asset-action-confirm");
-    errEl.classList.add("hidden");
-    errEl.textContent = "";
+    clearAssetActionError();
     if (config.mode === "rename") {
       inputWrap.classList.remove("hidden");
       input.value = config.initialValue || "";
@@ -5752,7 +5796,7 @@
       confirmBtn.className = "btn btn-danger-outline";
       confirmBtn.textContent = t("system.delete_btn");
     }
-    confirmBtn.disabled = false;
+    ZaoFocus.setControlDisabled(confirmBtn, false);
     dlg.showModal();
     if (config.mode === "rename") {
       input.focus();
@@ -5762,38 +5806,56 @@
     }
   }
 
-  $("asset-action-close")?.addEventListener("click", closeAssetActionDialog);
-  $("asset-action-cancel")?.addEventListener("click", closeAssetActionDialog);
+  $("asset-action-close")?.addEventListener("click", () => closeAssetActionDialog());
+  $("asset-action-cancel")?.addEventListener("click", () => closeAssetActionDialog());
+  $("asset-action-dialog")?.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    closeAssetActionDialog();
+  });
+  $("asset-action-input")?.addEventListener("input", () => {
+    clearAssetActionError();
+  });
 
   $("asset-action-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const cfg = activeAssetDialogConfig;
     if (!cfg) return;
+    const dlg = $("asset-action-dialog");
     const errEl = $("asset-action-error");
     const confirmBtn = $("asset-action-confirm");
     const input = $("asset-action-input");
-    errEl.classList.add("hidden");
-    errEl.textContent = "";
+    clearAssetActionError();
 
     let value = "";
     if (cfg.mode === "rename") {
       value = (input.value || "").trim();
       if (!value) {
-        errEl.textContent = t("system.err_empty_name");
+        const msg = t("system.err_empty_name");
+        errEl.textContent = msg;
         errEl.classList.remove("hidden");
-        input.focus();
+        setFieldError(input, msg, { errorEl: errEl, announce: false });
         return;
       }
     }
 
-    confirmBtn.disabled = true;
+    ZaoFocus.setControlDisabled(confirmBtn, true, {
+      container: dlg,
+      fallbacks: [$("asset-action-cancel"), $("asset-action-close")],
+    });
     try {
-      await cfg.onConfirm(value);
-      closeAssetActionDialog();
+      const result = await cfg.onConfirm(value);
+      closeAssetActionDialog({
+        preferredEl: result?.preferredEl || null,
+        afterDelete: cfg.mode === "delete",
+      });
     } catch (err) {
-      errEl.textContent = err?.message || t("common.job_failed");
+      const msg = err?.message || t("common.job_failed");
+      errEl.textContent = msg;
       errEl.classList.remove("hidden");
-      confirmBtn.disabled = false;
+      ZaoFocus.setControlDisabled(confirmBtn, false);
+      if (cfg.mode === "rename") {
+        setFieldError(input, msg, { errorEl: errEl, announce: false });
+      }
     }
   });
 
@@ -5844,6 +5906,9 @@
         title: t("system.rename_model_title"),
         desc: t("system.rename_model_desc", { name }),
         initialValue: name,
+        triggerEl: renameBtn,
+        containerEl: $("sys-models-tbody"),
+        fallbackEl: $("btn-open-models-dir") || $("btn-refresh-system") || $("panel-system"),
         onConfirm: async (newName) => {
           const res = await apiJson(`/api/models/${encodeURIComponent(name)}`, {
             method: "PATCH",
@@ -5855,6 +5920,11 @@
           showToast(msg);
           ZAO_ANNOUNCE.status(msg);
           await afterAssetMutation({ preferredModelName: finalName });
+          const preferredEl =
+            Array.from($("sys-models-tbody")?.querySelectorAll("button[data-rename-model]") || []).find(
+              (b) => b.dataset.renameModel === finalName
+            ) || null;
+          return { preferredEl };
         },
       });
       return;
@@ -5867,6 +5937,10 @@
         mode: "delete",
         title: t("system.delete_model_title"),
         desc: t("system.delete_model_desc", { name }),
+        triggerEl: deleteBtn,
+        containerEl: $("sys-models-tbody"),
+        fallbackEl: $("btn-open-models-dir") || $("btn-refresh-system") || $("panel-system"),
+        deleteControlSelectors: ["button[data-delete-model]", "button"],
         onConfirm: async () => {
           await apiJson(`/api/models/${encodeURIComponent(name)}`, { method: "DELETE" });
           const msg = t("system.toast_model_deleted", { name });
@@ -5895,6 +5969,9 @@
         title: t("system.rename_lib_title"),
         desc: t("system.rename_lib_desc", { name: stem }),
         initialValue: stem,
+        triggerEl: renameBtn,
+        containerEl: $("sys-libraries-tbody"),
+        fallbackEl: $("btn-refresh-sys-libraries") || $("btn-refresh-system") || $("panel-system"),
         onConfirm: async (newName) => {
           const res = await apiJson(`/api/libraries/${encodeURIComponent(stem)}`, {
             method: "PATCH",
@@ -5906,6 +5983,11 @@
           showToast(msg);
           ZAO_ANNOUNCE.status(msg);
           await afterAssetMutation({ refreshLibs: true });
+          const preferredEl =
+            Array.from($("sys-libraries-tbody")?.querySelectorAll("button[data-rename-library]") || []).find(
+              (b) => b.dataset.renameLibrary === finalStem
+            ) || null;
+          return { preferredEl };
         },
       });
       return;
@@ -5918,6 +6000,10 @@
         mode: "delete",
         title: t("system.delete_lib_title"),
         desc: t("system.delete_lib_desc", { name: stem }),
+        triggerEl: deleteBtn,
+        containerEl: $("sys-libraries-tbody"),
+        fallbackEl: $("btn-refresh-sys-libraries") || $("btn-refresh-system") || $("panel-system"),
+        deleteControlSelectors: ["button[data-delete-library]", "button"],
         onConfirm: async () => {
           await apiJson(`/api/libraries/${encodeURIComponent(stem)}`, { method: "DELETE" });
           const msg = t("system.toast_lib_deleted", { name: stem });

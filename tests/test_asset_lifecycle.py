@@ -703,6 +703,195 @@ class AssetLifecycleBrowserTests(unittest.TestCase):
 
         self.assertEqual(errors, [])
 
+    def test_asset_action_dialog_aria_validation_and_focus_restoration(self) -> None:
+        from urllib.parse import urlsplit
+
+        static_dir = Path(__file__).resolve().parents[1] / "app" / "static"
+        context = self.browser.new_context(viewport={"width": 1440, "height": 960})
+        self.addCleanup(context.close)
+        context.add_init_script("localStorage.setItem('zao-lang', 'en')")
+        page = context.new_page()
+        page.set_default_timeout(5000)
+
+        errors: list[str] = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        models_state = [
+            {
+                "name": "solubility_rf",
+                "file": "solubility_rf.joblib",
+                "size_kb": 124.5,
+                "task": "regression",
+                "model_type": "rf",
+                "target": "logS",
+                "n_samples": 1200,
+                "created_at": "2026-04-12 09:30",
+                "signature_status": "valid",
+                "has_sig": True,
+                "has_meta": True,
+                "bundle_warnings": [],
+                "job_id": "",
+                "library_stem": "",
+                "source_dataset": "",
+            },
+        ]
+        libraries_state = [
+            {
+                "stem": "esol_2026",
+                "npy_name": "esol_2026.npy",
+                "csv_name": "esol_2026_index.csv",
+                "n_molecules": 1200,
+                "dim": 256,
+                "size_kb": 1280.0,
+                "mtime": "2026-04-12 09:20",
+                "usable": True,
+                "health": "healthy",
+            },
+            {
+                "stem": "orphan_only",
+                "npy_name": None,
+                "csv_name": "orphan_only_index.csv",
+                "n_molecules": 55,
+                "dim": None,
+                "size_kb": 8.4,
+                "mtime": "2026-04-11 11:00",
+                "usable": False,
+                "health": "orphaned_csv",
+            },
+        ]
+        fail_next = {"rename": True, "delete": True}
+
+        def route(r):
+            url = urlsplit(r.request.url)
+            path = url.path
+            method = r.request.method
+            if path == "/":
+                return r.fulfill(path=static_dir / "index.html")
+            if path.startswith("/static/"):
+                return r.fulfill(path=static_dir / path.removeprefix("/static/"))
+            if path == "/api/system":
+                return r.fulfill(json={
+                    "workbench_version": "0.6.0",
+                    "windows": {"zao": "0.1.0", "python": "3.11"},
+                    "ram": {"avail_gb": 8, "total_gb": 16},
+                    "models": models_state,
+                    "recent_files": [],
+                })
+            if path == "/api/system/telemetry":
+                return r.fulfill(json={"windows": {"zao": "0.1.0"}, "ram": {"avail_gb": 8, "total_gb": 16}})
+            if path == "/api/models" and method == "GET":
+                return r.fulfill(json={"models": models_state, "orphaned_files": []})
+            if path.startswith("/api/models/") and method == "PATCH":
+                if fail_next["rename"]:
+                    fail_next["rename"] = False
+                    return r.fulfill(status=409, json={"detail": "Model name already exists"})
+                old_name = path.removeprefix("/api/models/")
+                new_name = (r.request.post_data_json or {}).get("new_name", "")
+                for m in models_state:
+                    if m["name"] == old_name:
+                        m["name"] = new_name
+                        m["file"] = f"{new_name}.joblib"
+                return r.fulfill(json={"renamed": True, "old_name": old_name, "new_name": new_name})
+            if path.startswith("/api/libraries") and method == "GET":
+                return r.fulfill(json={"libraries": libraries_state})
+            if path.startswith("/api/libraries/") and method == "DELETE":
+                if fail_next["delete"]:
+                    fail_next["delete"] = False
+                    return r.fulfill(status=409, json={"detail": "Library is busy"})
+                stem = path.removeprefix("/api/libraries/")
+                libraries_state[:] = [lib for lib in libraries_state if lib["stem"] != stem]
+                return r.fulfill(json={"deleted": True, "stem": stem, "deleted_files": [f"{stem}_index.csv"]})
+            if path == "/api/outputs" and method == "GET":
+                return r.fulfill(json={"files": [], "total": 0, "offset": 0, "limit": 25, "has_more": False})
+            if path == "/api/presets":
+                return r.fulfill(json={})
+            if path == "/api/egmof/status":
+                return r.fulfill(json={})
+            if path == "/api/queue":
+                return r.fulfill(json={"running": None, "queued": [], "background": [], "total": 0, "active_total": 0})
+            if path == "/api/history":
+                return r.fulfill(json={
+                    "stats": {"total": 0, "by_status": {}, "by_kind": {}, "total_runtime_sec": 0},
+                    "records": [],
+                })
+            return r.fulfill(status=404, json={"detail": f"Unhandled {method} {path}"})
+
+        page.route("http://workbench.test/**", route)
+        page.goto("http://workbench.test/")
+        _pw_expect(page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        page.click("#tab-btn-system")
+        _pw_expect(page.locator("#sys-models-tbody")).to_contain_text("solubility_rf")
+        _pw_expect(page.locator("#sys-libraries-tbody")).to_contain_text("orphan_only")
+
+        dlg = page.locator("#asset-action-dialog")
+        inp = page.locator("#asset-action-input")
+        err = page.locator("#asset-action-error")
+        _pw_expect(dlg).to_have_attribute("aria-describedby", "asset-action-desc")
+
+        # 1. Empty-name submit sets aria-invalid + aria-describedby, typing clears them, Escape restores trigger focus
+        rename_btn = page.locator("#sys-models-tbody button[data-rename-model='solubility_rf']")
+        rename_btn.click()
+        _pw_expect(dlg).to_be_visible()
+        inp.fill("   ")
+        page.click("#asset-action-confirm")
+        _pw_expect(err).to_be_visible()
+        _pw_expect(inp).to_have_attribute("aria-invalid", "true")
+        described_by = inp.get_attribute("aria-describedby") or ""
+        self.assertIn("asset-action-error", described_by.split())
+        _pw_expect(inp).to_be_focused()
+
+        inp.fill("solubility_rf_v2")
+        _pw_expect(err).to_be_hidden()
+        self.assertIsNone(inp.get_attribute("aria-invalid"))
+        self.assertIsNone(inp.get_attribute("aria-describedby"))
+
+        page.keyboard.press("Escape")
+        _pw_expect(dlg).to_be_hidden()
+        _pw_expect(rename_btn).to_be_focused()
+
+        # 2. Rename server error wires setFieldError; successful rename restores focus to renamed row button
+        rename_btn.click()
+        _pw_expect(dlg).to_be_visible()
+        inp.fill("solubility_rf_v2")
+        page.click("#asset-action-confirm")
+        _pw_expect(err).to_be_visible()
+        _pw_expect(err).to_contain_text("Model name already exists")
+        _pw_expect(inp).to_have_attribute("aria-invalid", "true")
+        self.assertIn("asset-action-error", (inp.get_attribute("aria-describedby") or "").split())
+        _pw_expect(inp).to_be_focused()
+
+        page.click("#asset-action-confirm")
+        _pw_expect(dlg).to_be_hidden()
+        renamed_btn = page.locator("#sys-models-tbody button[data-rename-model='solubility_rf_v2']")
+        _pw_expect(renamed_btn).to_be_visible()
+        _pw_expect(renamed_btn).to_be_focused()
+
+        # 3. Delete server error keeps input hidden without aria-invalid and keeps focus inside dialog
+        page.locator("#sys-libraries-tbody button[data-delete-library='orphan_only']").click()
+        _pw_expect(dlg).to_be_visible()
+        page.click("#asset-action-confirm")
+        _pw_expect(err).to_be_visible()
+        _pw_expect(err).to_contain_text("Library is busy")
+        self.assertIsNone(inp.get_attribute("aria-invalid"))
+        self.assertTrue(
+            page.evaluate("() => document.getElementById('asset-action-dialog').contains(document.activeElement)")
+        )
+
+        # 4. Successful delete restores focus to remaining row button; deleting last row falls back to section button
+        page.click("#asset-action-confirm")
+        _pw_expect(dlg).to_be_hidden()
+        remaining_del_btn = page.locator("#sys-libraries-tbody button[data-delete-library='esol_2026']")
+        _pw_expect(remaining_del_btn).to_be_focused()
+
+        remaining_del_btn.click()
+        _pw_expect(dlg).to_be_visible()
+        page.click("#asset-action-confirm")
+        _pw_expect(dlg).to_be_hidden()
+        _pw_expect(page.locator("#btn-refresh-sys-libraries")).to_be_focused()
+
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
