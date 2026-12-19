@@ -124,6 +124,17 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
 
     saved: dict[str, types.ModuleType | None] = {}
     targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
+    before_modules = set(sys.modules)
+    app_pkg = sys.modules.get("app")
+    saved_app_attrs: dict[str, tuple[bool, object]] = {}
+    if app_pkg is not None:
+        for name in targets:
+            if name.startswith("app."):
+                attr = name.split(".", 1)[1]
+                if "." not in attr and attr not in saved_app_attrs:
+                    had = hasattr(app_pkg, attr)
+                    saved_app_attrs[attr] = (had, getattr(app_pkg, attr, None))
+
     for name in targets:
         saved[name] = sys.modules.get(name)
         sys.modules.pop(name, None)
@@ -135,11 +146,28 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         server = importlib.import_module("app.server")
         return server, _FakeGZipMiddleware
     finally:
+        # Remove any app.* submodules newly imported while stubs were active so
+        # they cannot retain references to stubbed fastapi/pydantic/rdkit/torch.
+        for name in list(sys.modules):
+            if name not in before_modules and name not in saved and name.startswith("app."):
+                sys.modules.pop(name, None)
+                if app_pkg is not None:
+                    attr = name.split(".", 1)[1]
+                    if "." not in attr and hasattr(app_pkg, attr):
+                        delattr(app_pkg, attr)
+
         for name, orig in saved.items():
             if orig is None:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+
+        if app_pkg is not None:
+            for attr, (had, orig_val) in saved_app_attrs.items():
+                if had:
+                    setattr(app_pkg, attr, orig_val)
+                elif hasattr(app_pkg, attr):
+                    delattr(app_pkg, attr)
 
 
 class TestPresetsModule(unittest.TestCase):
