@@ -19,10 +19,12 @@ import io
 import itertools
 import json
 import math
+import os
 import re
 import struct
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -112,14 +114,41 @@ def find_index_csv(npy_path: Path) -> tuple[Path | None, str | None]:
 
 
 _DESCRIBE_CACHE_LOCK = threading.Lock()
-_DESCRIBE_CACHE: dict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+_DESCRIBE_CACHE: OrderedDict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
 _DESCRIBE_CACHE_MAX_ENTRIES = 512
+_NON_LIBRARY_CSV_CACHE: OrderedDict[tuple[Path, int, int], bool] = OrderedDict()
+_NON_LIBRARY_CSV_CACHE_MAX_ENTRIES = 4096
+_NON_LIBRARY_OUTPUT_CSV_PREFIXES = (
+    "pred_",
+    "cluster_",
+    "search_",
+    "scaffold_",
+    "egmof_",
+)
+
+
+def _describe_cache_get(cache_key: Path, cache_sig: tuple[Any, ...]) -> dict[str, Any] | None:
+    with _DESCRIBE_CACHE_LOCK:
+        cached = _DESCRIBE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == cache_sig:
+            _DESCRIBE_CACHE.move_to_end(cache_key)
+            return dict(cached[1])
+    return None
+
+
+def _describe_cache_set(cache_key: Path, cache_sig: tuple[Any, ...], info: dict[str, Any]) -> None:
+    with _DESCRIBE_CACHE_LOCK:
+        _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+        _DESCRIBE_CACHE.move_to_end(cache_key)
+        while len(_DESCRIBE_CACHE) > _DESCRIBE_CACHE_MAX_ENTRIES:
+            _DESCRIBE_CACHE.popitem(last=False)
 
 
 def clear_library_description_cache() -> None:
-    """Clear cached ``describe_library`` metadata."""
+    """Clear cached ``describe_library`` and negative non-library CSV metadata."""
     with _DESCRIBE_CACHE_LOCK:
         _DESCRIBE_CACHE.clear()
+        _NON_LIBRARY_CSV_CACHE.clear()
 
 
 def describe_library(npy_path: Path) -> dict[str, Any]:
@@ -135,10 +164,9 @@ def describe_library(npy_path: Path) -> dict[str, Any]:
             csv_path, layout = None, None
     cache_key = npy_path.resolve()
     cache_sig = (stat.st_mtime_ns, stat.st_size, csv_sig)
-    with _DESCRIBE_CACHE_LOCK:
-        cached = _DESCRIBE_CACHE.get(cache_key)
-        if cached is not None and cached[0] == cache_sig:
-            return dict(cached[1])
+    cached_info = _describe_cache_get(cache_key, cache_sig)
+    if cached_info is not None:
+        return cached_info
 
     info: dict[str, Any] = {
         "stem": npy_path.stem,
@@ -155,10 +183,7 @@ def describe_library(npy_path: Path) -> dict[str, Any]:
         "reason": "缺少同名 .csv 或 _index.csv 索引（名称与 SMILES），无法回溯分子",
     }
     if csv_path is None:
-        with _DESCRIBE_CACHE_LOCK:
-            if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
-                _DESCRIBE_CACHE.clear()
-            _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+        _describe_cache_set(cache_key, cache_sig, info)
         return info
 
     header = read_library_header(csv_path)
@@ -169,34 +194,22 @@ def describe_library(npy_path: Path) -> dict[str, Any]:
         info.update({"n_molecules": rows, "dim": dim or None})
         if len(header) < 2 or header[0] != "name" or header[1] != "smiles":
             info["reason"] = "CSV 表头不是 name,smiles,zao0…，可能不是编码输出"
-            with _DESCRIBE_CACHE_LOCK:
-                if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
-                    _DESCRIBE_CACHE.clear()
-                _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+            _describe_cache_set(cache_key, cache_sig, info)
             return info
         if dim == 0:
             info["reason"] = "CSV 中没有 zao* 向量列"
-            with _DESCRIBE_CACHE_LOCK:
-                if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
-                    _DESCRIBE_CACHE.clear()
-                _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+            _describe_cache_set(cache_key, cache_sig, info)
             return info
     else:
         dim = shape[1] if shape and len(shape) == 2 else 0
         info.update({"n_molecules": rows, "dim": dim or None})
         if "name" not in header or "smiles" not in header:
             info["reason"] = "_index.csv 缺少 name / smiles 列"
-            with _DESCRIBE_CACHE_LOCK:
-                if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
-                    _DESCRIBE_CACHE.clear()
-                _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+            _describe_cache_set(cache_key, cache_sig, info)
             return info
         if not dim:
             info["reason"] = ".npy 不是二维矩阵"
-            with _DESCRIBE_CACHE_LOCK:
-                if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
-                    _DESCRIBE_CACHE.clear()
-                _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+            _describe_cache_set(cache_key, cache_sig, info)
             return info
     if rows == 0:
         info["reason"] = "CSV 中没有数据行"
@@ -204,14 +217,16 @@ def describe_library(npy_path: Path) -> dict[str, Any]:
         info["reason"] = f".npy 有 {shape[0]} 行，索引有 {rows} 行，两者不匹配"
     else:
         info.update({"usable": True, "health": "healthy", "reason": "可用"})
-    with _DESCRIBE_CACHE_LOCK:
-        if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
-            _DESCRIBE_CACHE.clear()
-        _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+    _describe_cache_set(cache_key, cache_sig, info)
     return info
 
 
-def describe_orphaned_library_csv(csv_path: Path) -> dict[str, Any] | None:
+def describe_orphaned_library_csv(
+    csv_path: Path,
+    *,
+    _stat: os.stat_result | None = None,
+    _resolved_path: Path | None = None,
+) -> dict[str, Any] | None:
     """Return metadata if ``csv_path`` looks like a library index CSV whose ``.npy`` is missing."""
     name = csv_path.name
     if name.startswith("._") or not name.endswith(".csv"):
@@ -225,17 +240,25 @@ def describe_orphaned_library_csv(csv_path: Path) -> dict[str, Any] | None:
     if not stem:
         return None
 
-    try:
-        stat = csv_path.stat()
-    except OSError:
-        return None
+    if _stat is None:
+        try:
+            stat = csv_path.stat()
+        except OSError:
+            return None
+    else:
+        stat = _stat
 
-    cache_key = csv_path.resolve()
+    cache_key = _resolved_path if _resolved_path is not None else csv_path.resolve()
     cache_sig = ("orphan_csv", layout, stat.st_mtime_ns, stat.st_size)
+    neg_key = (cache_key, stat.st_mtime_ns, stat.st_size)
     with _DESCRIBE_CACHE_LOCK:
+        if neg_key in _NON_LIBRARY_CSV_CACHE:
+            _NON_LIBRARY_CSV_CACHE.move_to_end(neg_key)
+            return None
         cached = _DESCRIBE_CACHE.get(cache_key)
         if cached is not None and cached[0] == cache_sig:
-            return dict(cached[1]) if cached[1] else None
+            _DESCRIBE_CACHE.move_to_end(cache_key)
+            return dict(cached[1])
 
     try:
         header = read_library_header(csv_path)
@@ -254,9 +277,11 @@ def describe_orphaned_library_csv(csv_path: Path) -> dict[str, Any] | None:
 
     if not is_lib_csv:
         with _DESCRIBE_CACHE_LOCK:
-            if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
-                _DESCRIBE_CACHE.clear()
-            _DESCRIBE_CACHE[cache_key] = (cache_sig, {})
+            _DESCRIBE_CACHE.pop(cache_key, None)
+            _NON_LIBRARY_CSV_CACHE[neg_key] = True
+            _NON_LIBRARY_CSV_CACHE.move_to_end(neg_key)
+            while len(_NON_LIBRARY_CSV_CACHE) > _NON_LIBRARY_CSV_CACHE_MAX_ENTRIES:
+                _NON_LIBRARY_CSV_CACHE.popitem(last=False)
         return None
 
     try:
@@ -278,10 +303,7 @@ def describe_orphaned_library_csv(csv_path: Path) -> dict[str, Any] | None:
         "health": "orphaned_csv",
         "reason": f"缺少配套的 {stem}.npy 向量文件（孤立索引 CSV）",
     }
-    with _DESCRIBE_CACHE_LOCK:
-        if len(_DESCRIBE_CACHE) >= _DESCRIBE_CACHE_MAX_ENTRIES:
-            _DESCRIBE_CACHE.clear()
-        _DESCRIBE_CACHE[cache_key] = (cache_sig, dict(info))
+    _describe_cache_set(cache_key, cache_sig, info)
     return info
 
 
@@ -289,23 +311,57 @@ def discover_orphaned_library_csvs(outputs_dir: Path) -> list[dict[str, Any]]:
     """Detect library ``.csv`` / ``_index.csv`` files in ``outputs/`` without a matching ``.npy``."""
     if not outputs_dir.is_dir():
         return []
-    npy_stems = {
-        p.stem
-        for p in outputs_dir.glob("*.npy")
-        if not p.name.startswith("._") and p.is_file()
-    }
+    resolved_dir = outputs_dir.resolve()
+    npy_stems: set[str] = set()
+    csv_candidates: list[tuple[str, Path, os.stat_result | None, Path | None]] = []
+    try:
+        with os.scandir(outputs_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("._"):
+                    continue
+                if name.endswith(".npy"):
+                    try:
+                        if entry.is_file():
+                            npy_stems.add(name[:-4])
+                    except OSError:
+                        continue
+                elif name.endswith(".csv"):
+                    if name.startswith(_NON_LIBRARY_OUTPUT_CSV_PREFIXES):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        is_link = entry.is_symlink()
+                        st = entry.stat(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    resolved_path = None if is_link else (resolved_dir / name)
+                    csv_candidates.append((name, Path(entry.path), st, resolved_path))
+    except OSError:
+        return []
+
     orphans: list[dict[str, Any]] = []
-    for p in outputs_dir.glob("*.csv"):
-        if p.name.startswith("._") or not p.is_file():
-            continue
-        stem = p.name[: -len("_index.csv")] if p.name.endswith("_index.csv") else p.stem
+    for name, p, st, resolved_path in csv_candidates:
+        stem = name[: -len("_index.csv")] if name.endswith("_index.csv") else name[:-4]
         if stem in npy_stems:
             continue
-        desc = describe_orphaned_library_csv(p)
+        desc = describe_orphaned_library_csv(p, _stat=st, _resolved_path=resolved_path)
         if desc:
             orphans.append(desc)
     orphans.sort(key=lambda item: item.get("mtime_epoch", 0), reverse=True)
     return orphans
+
+
+def _library_sort_key(item: dict[str, Any]) -> tuple[int, float]:
+    """Rank usable libraries first, then unpaired/invalid .npy files, then orphaned CSVs."""
+    if item.get("usable"):
+        tier = 0
+    elif item.get("health") == "orphaned_csv":
+        tier = 2
+    else:
+        tier = 1
+    return (tier, -float(item.get("mtime_epoch") or 0.0))
 
 
 def discover_libraries(
@@ -314,22 +370,42 @@ def discover_libraries(
     *,
     include_orphans: bool = True,
 ) -> list[dict[str, Any]]:
-    """All embedding libraries (and optional orphaned library CSVs) in ``outputs/``, newest first."""
-    if not outputs_dir.is_dir():
+    """All embedding libraries (and optional orphaned library CSVs) in ``outputs/``, usable first then newest first."""
+    if limit <= 0 or not outputs_dir.is_dir():
         return []
-    pairs = sorted(
-        (p for p in outputs_dir.glob("*.npy") if not p.name.startswith("._")),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    items = [describe_library(p) for p in pairs[:limit]]
-    if include_orphans:
+    npy_entries: list[tuple[float, Path]] = []
+    try:
+        with os.scandir(outputs_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("._") or not name.endswith(".npy"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                npy_entries.append((mtime, Path(entry.path)))
+    except OSError:
+        return []
+    npy_entries.sort(key=lambda pair: pair[0], reverse=True)
+
+    items: list[dict[str, Any]] = []
+    usable_count = 0
+    for _mtime, p in npy_entries:
+        info = describe_library(p)
+        items.append(info)
+        if info.get("usable"):
+            usable_count += 1
+            if usable_count >= limit:
+                break
+    if include_orphans and usable_count < limit:
         orphans = discover_orphaned_library_csvs(outputs_dir)
         if orphans:
             items.extend(orphans)
-            items.sort(key=lambda item: item.get("mtime_epoch", 0), reverse=True)
-            items = items[:limit]
-    return items
+    items.sort(key=_library_sort_key)
+    return items[:limit]
 
 
 def resolve_library(outputs_dir: Path, stem: str) -> tuple[Path, Path]:

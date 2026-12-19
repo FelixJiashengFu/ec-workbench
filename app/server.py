@@ -3041,7 +3041,11 @@ def best_match_library(req: LibraryMatchRequest):
             "truncated": False,
         }
 
-    discovered = sim.discover_libraries(OUTPUTS_DIR, limit=max(60, BEST_MATCH_MAX_LIBRARIES * 2))
+    discovered = sim.discover_libraries(
+        OUTPUTS_DIR,
+        limit=max(60, BEST_MATCH_MAX_LIBRARIES * 2),
+        include_orphans=False,
+    )
     usable = [lib for lib in discovered if lib.get("usable")]
     truncated = len(usable) > BEST_MATCH_MAX_LIBRARIES
     candidates = usable[:BEST_MATCH_MAX_LIBRARIES]
@@ -4455,7 +4459,7 @@ def list_outputs_paginated(
 
     library_files: set[str] = set()
     if exclude_libraries:
-        for lib in sim.discover_libraries(OUTPUTS_DIR, limit=500):
+        for lib in sim.discover_libraries(OUTPUTS_DIR, limit=500, include_orphans=False):
             if lib.get("npy_name"):
                 library_files.add(lib["npy_name"])
             if lib.get("csv_name"):
