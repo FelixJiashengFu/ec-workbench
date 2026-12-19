@@ -1968,3 +1968,141 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
         expect(wl.locator("#system option:checked")).to_have_text("Water")
         self.assertGreaterEqual(frame.evaluate("() => window.__batchRenderCount"), 1)
+
+    def test_calc_prefs_smiles_ux_advisor_fixes_batch_esp_and_map_guidance(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Open WaveLens tab directly
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        frame = p.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+
+        # 1. Open single-point dialog, change method, basis, engine, and esp, then verify persistence after reload
+        wl.locator("#compute").click()
+        run = wl.get_by_role("button", name="Run PySCF")
+        expect(run).to_be_enabled(timeout=60000)
+        wl.locator('#dialog select[aria-label="Method"]').select_option("B3LYP")
+        wl.locator('#dialog select[aria-label="Basis"]').select_option("def2-svp")
+        wl.locator('#dialog input[type="checkbox"]').check()
+        wl.locator("#dismiss").click()
+
+        # Reload host page and reopen WaveLens dialog -> exact settings restored
+        p.reload()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        wl.locator("#compute").click()
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value("B3LYP")
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value("def2-svp")
+        expect(wl.locator('#dialog select[aria-label="Engine"]')).to_have_value("local")
+        expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
+
+        # 2. Custom molecule name survives SMILES edit, and pressing Enter builds conformers
+        name_input = wl.locator('#dialog input[aria-label="Name"]')
+        smiles_input = wl.locator('#dialog input[aria-label="SMILES"]')
+        name_input.fill("My Custom Water")
+        smiles_input.fill("O")
+        expect(name_input).to_have_value("My Custom Water")
+        smiles_input.press("Enter")
+        expect(wl.locator('#dialog select[aria-label="Conformer"]')).to_be_visible(timeout=30000)
+        expect(name_input).to_have_value("My Custom Water")
+        expect(wl.locator("#dialog textarea")).to_have_value(re.compile("My Custom Water"))
+
+        # 3. Advisor quick fix for spin_mismatch (OH radical: 9 e-, M=1 -> Set M = 2)
+        wl.locator("#dialog textarea").fill("2\nOH\nO 0 0 0\nH 0.97 0 0\n")
+        mult_sel = wl.locator('#dialog select[aria-label="Multiplicity"]')
+        mult_sel.select_option("1")
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_disabled()
+        fix_mult = wl.locator("#calc-advisor button").filter(has_text="Set M = 2")
+        expect(fix_mult).to_be_visible()
+        expect(wl.locator("#calc-advisor")).not_to_contain_text("ORCA")
+        fix_mult.click()
+        expect(mult_sel).to_have_value("2")
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled()
+        active_mult = p.frame(name=None, url=re.compile(r"/static/wavelens\.html")).evaluate(
+            "() => document.activeElement?.getAttribute('aria-label')"
+        )
+        self.assertEqual(active_mult, "Multiplicity")
+
+        # 4. Advisor quick fix for no_virtual_orbitals (He on sto-3g -> Use 6-31g*)
+        basis_sel = wl.locator('#dialog select[aria-label="Basis"]')
+        basis_sel.select_option("sto-3g")
+        mult_sel.select_option("1")
+        wl.locator("#dialog textarea").fill("1\nHelium\nHe 0 0 0\n")
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_disabled()
+        fix_basis = wl.locator("#calc-advisor button").filter(has_text="Use 6-31g*")
+        expect(fix_basis).to_be_visible()
+        expect(wl.locator("#calc-advisor")).not_to_contain_text("ORCA")
+        fix_basis.click()
+        expect(basis_sel).to_have_value("6-31g*")
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled()
+        active_basis = p.frame(name=None, url=re.compile(r"/static/wavelens\.html")).evaluate(
+            "() => document.activeElement?.getAttribute('aria-label')"
+        )
+        self.assertEqual(active_basis, "Basis")
+        expect(wl.locator("#wl-status-announcer")).to_contain_text("6-31g*")
+        wl.locator("#dismiss").click()
+
+        # 5. Batch review restores persisted method, basis, esp and sends esp in quantum/calculate payload
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("WaterBatch,O")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(1)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#dialog").get_by_label("Method")).to_have_value("B3LYP")
+        expect(wl.locator("#dialog").get_by_label("Basis")).to_have_value("6-31g*")
+        expect(wl.locator("#batch-esp")).to_be_checked()
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=60000)
+        self.assertEqual(len(self.submitted), 1)
+        self.assertIs(self.submitted[0].get("esp"), True)
+        self.assertEqual(self.submitted[0].get("method"), "B3LYP")
+        self.assertEqual(self.submitted[0].get("basis"), "6-31g*")
+
+        # 6. Map mode on an ESP-less dataset shows notice without overwriting field-a/field-b and opens ESP-checked dialog
+        wl.locator("#files").set_input_files(
+            {
+                "name": "no_esp_water.xyz",
+                "mimeType": "text/plain",
+                "buffer": b"3\nWater\nO 0 0 0\nH -.75695 .58588 0\nH .75695 .58588 0\n",
+            }
+        )
+        expect(wl.locator("#system option:checked")).to_have_text("no_esp_water.xyz")
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        # Run a quick browser RHF (which produces orbitals without ESP)
+        wl.locator("#compute").click()
+        wl.locator('#dialog select[aria-label="Engine"]').select_option("browser")
+        wl.get_by_role("button", name="Run in browser").click()
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("RHF"), timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        # Uncheck saved ESP preference first so we prove Map's "Compute with ESP" forces it checked
+        wl.locator("#compute").click()
+        wl.locator('#dialog select[aria-label="Engine"]').select_option("local")
+        wl.locator('#dialog input[type="checkbox"]').uncheck()
+        wl.locator("#dismiss").click()
+
+        before_a = wl.locator("#field-a").input_value()
+        before_b = wl.locator("#field-b").input_value()
+        wl.locator('[data-mode="map"]').click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#map-esp-notice")).to_be_visible()
+        expect(wl.locator("#map-esp-notice")).to_contain_text("no ESP grid")
+        # User's field-a and field-b choices were not overwritten
+        expect(wl.locator("#field-a")).to_have_value(before_a)
+        expect(wl.locator("#field-b")).to_have_value(before_b)
+
+        # Clicking Compute with ESP opens dialog with active molecule pre-filled and ESP checked
+        wl.locator("#map-compute-esp").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator('#dialog select[aria-label="Engine"]')).to_have_value("local")
+        expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
+        expect(wl.locator("#dialog textarea")).to_have_value(re.compile(r"O\s+"))
+        wl.locator("#dismiss").click()
+

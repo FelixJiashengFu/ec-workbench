@@ -178,10 +178,17 @@ button.icon {
   margin: 0 0 10px;
 }
 #notice button,
-#job button {
+#job button,
+.map-esp-notice button {
   margin-left: auto;
   color: var(--text-primary);
   flex: none;
+}
+.map-esp-notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
 }
 #job {
   background: var(--success-soft);

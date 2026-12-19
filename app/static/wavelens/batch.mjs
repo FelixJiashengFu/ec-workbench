@@ -21,6 +21,8 @@ import {
     focusControl,
     announceStatus,
     announceAlert,
+    loadCalcPrefs,
+    saveCalcPrefs,
 } from "./ui.mjs";
 import { EV, BOHR, symbols, check, frontier } from "./model.mjs";
 import { table } from "./inspect.mjs";
@@ -192,6 +194,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             multiplicity: 1,
             method: run.method,
             basis: run.basis,
+            esp: Boolean(run.esp),
             geometry: "ETKDGv3 · " + c.method + " #" + (c.conformers.indexOf(conf) + 1) + " · lowest converged",
             atoms: mol.atoms.map((a) => [symbols[a.z], ...a.r.map((x) => x * BOHR)]),
         };
@@ -236,12 +239,12 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         }
     }
 
-    async function start(rows, method, basis) {
+    async function start(rows, method, basis, esp = false) {
         if (busy()) return;
         const runnable = rows.filter((r) => !r.skipped);
         if (!runnable.length) return;
         $("dialog").close();
-        const run = { rows, method, basis, results: [], stop: false, job: null };
+        const run = { rows, method, basis, esp: Boolean(esp), results: [], stop: false, job: null };
         state = run;
         onBatchResults?.([]);
         setJob("batch");
@@ -280,17 +283,29 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             .filter((r, i) => batch.findIndex((a) => a.smiles === r.smiles) === i)
             .map((r) => ({ ...r }));
         const body = modal(t("批量单点计算", "Batch single points"));
+        const prefs = loadCalcPrefs({ local: true });
         const method = node("select"),
             basis = node("select");
         choose(
             method,
             ["HF", "PBE0", "B3LYP"].map((s) => [s, s]),
-            "PBE0",
+            prefs.method,
         );
         choose(
             basis,
             ["sto-3g", "6-31g*", "def2-svp"].map((s) => [s, s]),
-            "6-31g*",
+            prefs.basis,
+        );
+        const esp = node("input");
+        esp.type = "checkbox";
+        esp.id = "batch-esp";
+        esp.checked = prefs.esp;
+        const espChoice = add(
+            node("label"),
+            esp,
+            document.createTextNode(
+                t("计算静电势 · 40³ 网格，需额外时间", "Compute electrostatic potential · 40³ grid, extra time"),
+            ),
         );
         const heading = node(
             "strong",
@@ -310,7 +325,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 const reason = ev.reasons.map((code) => preflightReasonText(info, code, ev.ao)).join("; ");
                 return { ...r, skipped: true, status: t("预检跳过 · ", "Skipped · ") + reason };
             });
-            start(prepared, method.value, basis.value);
+            start(prepared, method.value, basis.value, esp.checked);
         }, "primary");
         launch.id = "start-batch";
         launch.disabled = true;
@@ -418,6 +433,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     const useBtn = button(t(`改用 ${basisSuggestion.basis}`, `Use ${basisSuggestion.basis}`), () => {
                         focusControl(basis);
                         basis.value = basisSuggestion.basis;
+                        saveCalcPrefs({ basis: basis.value });
                         renderReview();
                     });
                     useBtn.id = "batch-use-basis";
@@ -474,6 +490,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 const useBtn = button(t(`改用 ${basisSuggestion.basis}`, `Use ${basisSuggestion.basis}`), () => {
                     focusControl(basis);
                     basis.value = basisSuggestion.basis;
+                    saveCalcPrefs({ basis: basis.value });
                     renderReview();
                 });
                 useBtn.id = "batch-use-basis";
@@ -490,7 +507,12 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             }
         }
 
-        basis.onchange = renderReview;
+        method.onchange = () => saveCalcPrefs({ method: method.value });
+        basis.onchange = () => {
+            saveCalcPrefs({ basis: basis.value });
+            renderReview();
+        };
+        esp.onchange = () => saveCalcPrefs({ esp: esp.checked });
         body.append(
             heading,
             node(
@@ -506,6 +528,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 add(node("label", t("方法", "Method")), method),
                 add(node("label", t("基组", "Basis")), basis),
             ),
+            espChoice,
             node(
                 "p",
                 t(

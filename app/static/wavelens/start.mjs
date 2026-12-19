@@ -324,6 +324,7 @@ function setControls() {
     $("slice-options").hidden = !planar;
     $("diff-options").hidden = mode !== "diff";
     $("map-options").hidden = mode !== "map";
+    hideWithFallback($("map-esp-notice"), !(mode === "map" && grid && !m.hasEsp), [$("map-limit"), $("field-a")]);
     $("align-label").hidden = $("operation").value !== "raw";
     $("iso-options").hidden = planar || !grid;
     $("resolution-label").hidden =
@@ -1001,6 +1002,7 @@ function bind() {
         activate,
     });
     $("compute").onclick = () => calc.open();
+    $("map-compute-esp").onclick = () => calc.open(null, { esp: true });
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
         $("plot-single-studio").onclick = () => {
