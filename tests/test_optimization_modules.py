@@ -122,10 +122,18 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         _stub("starlette.middleware", __path__=[])
         _stub("starlette.middleware.gzip", GZipMiddleware=_FakeGZipMiddleware)
 
+    before_modules = set(sys.modules.keys())
     saved: dict[str, types.ModuleType | None] = {}
-    targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
+    saved_parent_attrs: list[tuple[types.ModuleType, str, bool, object]] = []
+    targets = list(dict.fromkeys(list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]))
     for name in targets:
         saved[name] = sys.modules.get(name)
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent_mod = sys.modules.get(parent_name)
+            if parent_mod is not None:
+                has_attr = hasattr(parent_mod, attr)
+                saved_parent_attrs.append((parent_mod, attr, has_attr, getattr(parent_mod, attr, None)))
         sys.modules.pop(name, None)
 
     for name, mod in installed.items():
@@ -135,11 +143,24 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         server = importlib.import_module("app.server")
         return server, _FakeGZipMiddleware
     finally:
+        for name in list(sys.modules.keys()):
+            if name not in before_modules and name not in saved:
+                sys.modules.pop(name, None)
+                if "." in name:
+                    parent_name, attr = name.rsplit(".", 1)
+                    parent_mod = sys.modules.get(parent_name)
+                    if parent_mod is not None and parent_name in before_modules and hasattr(parent_mod, attr):
+                        delattr(parent_mod, attr)
         for name, orig in saved.items():
             if orig is None:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+        for parent_mod, attr, has_attr, old_val in saved_parent_attrs:
+            if has_attr:
+                setattr(parent_mod, attr, old_val)
+            elif hasattr(parent_mod, attr):
+                delattr(parent_mod, attr)
 
 
 class TestPresetsModule(unittest.TestCase):
