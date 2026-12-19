@@ -212,7 +212,58 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         if path == "/api/jobs/enc-1":
             return route.fulfill(json=self.encode_result)
         if path == "/api/inspect":
-            return route.fulfill(json={"items": [], "inspected": 0, "total_received": 0})
+            body = req.post_data_json or {}
+            smiles_list = body.get("smiles") or []
+            return route.fulfill(
+                json={
+                    "items": [
+                        {
+                            "index": i,
+                            "smiles": s,
+                            "valid": True,
+                            "canonical_smiles": s,
+                            "eligible": True,
+                            "mw": 46.07,
+                            "atoms_with_h": 9,
+                            "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
+                        }
+                        for i, s in enumerate(smiles_list)
+                    ],
+                    "inspected": len(smiles_list),
+                    "total_received": len(smiles_list),
+                }
+            )
+        if path == "/api/decimer/status":
+            return route.fulfill(
+                json={
+                    "available": True,
+                    "endpoint": "https://decimer.ai",
+                    "max_bytes": 10 * 1024 * 1024,
+                    "max_pages": 10,
+                }
+            )
+        if path == "/api/decimer/recognize":
+            done_event = {
+                "type": "done",
+                "results": [
+                    {
+                        "page": 1,
+                        "index": 0,
+                        "smiles": "CCN",
+                        "confidence": 0.96,
+                        "is_structure": True,
+                        "valid": True,
+                    }
+                ],
+                "warnings": [],
+                "truncated": False,
+                "structures_dropped": 0,
+            }
+            return route.fulfill(
+                status=200,
+                content_type="application/x-ndjson",
+                body=json.dumps(done_event) + "\n",
+            )
         if path in {"/api/libraries", "/api/presets", "/api/preflight"}:
             return route.fulfill(json={})
         self.issues.append(path)
@@ -511,4 +562,45 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         p.locator("#studio-parked-opt-resume").click()
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#rows tr")).to_have_count(1)
+
+    def test_decimer_handoff_to_studio_guards_parked_session(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Park Studio with Water via WaveLens
+        p.locator("#encode-smiles-input").fill("Water,O")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(1)
+        st.locator("#quantum").click()
+        expect(p.locator("#studio-parked-pill")).to_be_visible()
+        wl.locator("#dismiss").click()
+
+        # Open DECIMER from Encode panel, upload a dummy PNG, and click Send to Molecular Studio
+        p.locator("#tab-btn-encode").click()
+        p.locator("#btn-decimer-encode").click()
+        expect(p.locator("#decimer-dialog")).to_be_visible()
+        expect(p.locator("#decimer-file")).to_be_enabled()
+        p.locator("#decimer-file").set_input_files(
+            {
+                "name": "sample.png",
+                "mimeType": "image/png",
+                "buffer": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde",
+            }
+        )
+        p.locator("#decimer-consent").check()
+        p.locator("#decimer-start").click()
+        expect(p.locator("#decimer-select-valid")).to_be_enabled()
+        p.locator("#decimer-select-valid").click()
+        expect(p.locator("#decimer-studio")).to_be_enabled()
+        p.locator("#decimer-studio").click()
+
+        # Parked Studio reconciliation dialog opens; Cancel keeps Studio parked
+        expect(p.locator("#studio-parked-dialog")).to_be_visible()
+        p.locator("#studio-parked-cancel").click()
+        expect(p.locator("#studio-parked-dialog")).to_be_hidden()
+        expect(p.locator("#studio-parked-pill")).to_be_visible()
+
+        # Triggering Resume restores the parked Water session untouched
+        p.locator("#btn-studio-parked-resume").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#rows tr")).to_have_count(1)
+        expect(st.locator("#rows tr").first).to_contain_text("Water")
 

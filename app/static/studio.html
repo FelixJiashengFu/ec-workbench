@@ -161,6 +161,7 @@
           <option value="search" data-en="Search">相似性检索</option>
         </select>
         <select id="send-mode" aria-label="回传方式" data-aria-en="Handoff mode">
+          <option value="patch-slice" data-en="Update slice" hidden disabled>更新当前分批</option>
           <option value="replace" data-en="Replace">替换面板</option>
           <option value="append" data-en="Append">追加到末尾</option>
         </select>
@@ -207,6 +208,18 @@
       <button class="btn btn-primary" id="compare" data-en="Compare neighbors">对照近邻</button>
     </section>
     <p id="source-status" role="status"></p>
+  </dialog>
+  <dialog id="chunk-guard" aria-labelledby="chunk-guard-title">
+    <div class="section-title">
+      <h2 id="chunk-guard-title" data-en="Switch Studio slice?">切换分批前确认</h2>
+      <button type="button" id="chunk-guard-close" data-en="Close">关闭</button>
+    </div>
+    <p id="chunk-guard-summary"></p>
+    <div class="tools chunk-guard-actions">
+      <button type="button" id="chunk-guard-save" class="btn btn-primary" data-en="Save slice & continue">保存当前分批并切换</button>
+      <button type="button" id="chunk-guard-discard" data-en="Discard & continue">放弃改动并切换</button>
+      <button type="button" id="chunk-guard-cancel" data-en="Cancel">取消</button>
+    </div>
   </dialog>
   <script src="/static/studio-viewer.js"></script>
   <script src="/static/studio.js"></script>

@@ -1759,3 +1759,186 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#dismiss").click()
         # Accept discard confirmation? Wait: undo stack / dirty is true from Acetone import; test ends cleanly.
 
+    def test_subset_slice_defaults_to_patch_slice_and_preserves_other_rows(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        large = "\n".join(f"Mol_{i},CCO" for i in range(1, 251))
+        self.draft.fill(large)
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-slice").click()
+        expect(self.rows).to_have_count(200)
+        expect(self.studio.locator("#send-mode")).to_have_value("patch-slice")
+        expect(self.studio.locator("#send")).to_have_text("Update slice")
+        expect(self.studio.locator("#send")).to_be_enabled()
+
+        # Rename Mol_1 and send back via default patch-slice mode without losing rows 201-250.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("Mol_1_Edited")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#name")).to_have_text("Mol_1_Edited")
+        self.studio.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        lines = self.draft.input_value().splitlines()
+        self.assertEqual(len(lines), 250)
+        self.assertEqual(lines[0], "Mol_1_Edited,CCO")
+        self.assertEqual(lines[200], "Mol_201,CCO")
+        self.assertEqual(lines[-1], "Mol_250,CCO")
+
+        # Switching to full replace while subset is active requires confirmation stating hidden rows.
+        dialogs = []
+        decision = {"accept": False}
+
+        def on_dialog(dialog):
+            dialogs.append(dialog.message)
+            if decision["accept"]:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self.page.on("dialog", on_dialog)
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-slice").click()
+        expect(self.rows).to_have_count(200)
+        self.studio.locator("#send-mode").select_option("replace")
+        expect(self.studio.locator("#send")).to_have_text("Replace panel")
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#send").click()
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("50", dialogs[0])
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        self.assertEqual(len(self.draft.input_value().splitlines()), 250)
+
+        decision["accept"] = True
+        self.studio.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.assertEqual(self.draft.input_value().splitlines(), ["Mol_1_Edited,CCO"])
+
+    def test_subset_sample_and_empty_default_to_append_and_confirm_replace(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        large = "\n".join(f"Mol_{i},CCO" for i in range(1, 251))
+        self.draft.fill(large)
+
+        dialogs = []
+        self.page.on("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
+
+        # 1) Uniform sample defaults to append and confirms replace with 50 hidden rows.
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-sample").click()
+        expect(self.rows).to_have_count(200)
+        expect(self.studio.locator("#send-mode")).to_have_value("append")
+        expect(self.studio.locator('#send-mode option[value="patch-slice"]')).to_be_disabled()
+        self.studio.locator("#send-mode").select_option("replace")
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#send").click()
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("50", dialogs[0])
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+
+        # 2) Empty canvas defaults to append and confirms replace with 250 hidden rows.
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-empty").click()
+        expect(self.rows).to_have_count(0)
+        expect(self.studio.locator("#send-mode")).to_have_value("append")
+        expect(self.studio.locator('#send-mode option[value="patch-slice"]')).to_be_disabled()
+        self.studio.locator("#input").click()
+        self.studio.locator("#lines").fill("Fresh,CCN")
+        self.studio.locator("#load-input").click()
+        expect(self.rows).to_have_count(1)
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#send-mode").select_option("replace")
+        self.studio.locator("#send").click()
+        self.assertEqual(len(dialogs), 2)
+        self.assertIn("250", dialogs[1])
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        self.assertEqual(len(self.draft.input_value().splitlines()), 250)
+
+    def test_chunk_navigation_guard_prompts_for_dirty_picked_and_qm(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        large = "\n".join(f"Mol_{i},CCO" for i in range(1, 251))
+        self.draft.fill(large)
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-slice").click()
+        expect(self.rows).to_have_count(200)
+
+        guard = self.studio.locator("#chunk-guard")
+
+        # 1) Selection triggers chunk guard; Cancel preserves selection and stays on slice 1.
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#chunk-next").click()
+        expect(guard).to_be_visible()
+        expect(self.studio.locator("#chunk-guard-summary")).to_contain_text("1 selected row")
+        self.studio.locator("#chunk-guard-cancel").click()
+        expect(guard).to_be_hidden()
+        expect(self.rows.first.get_by_role("checkbox")).to_be_checked()
+        expect(self.studio.locator("#context")).to_contain_text("Rows 1–200 of 250")
+        self.studio.locator("#none").click()
+
+        # 2) Attached WaveLens QM columns trigger chunk guard; Cancel keeps QM columns intact.
+        self.page.evaluate("""() => {
+          document.getElementById("studio-frame").contentWindow.postMessage({
+            kind: "studio-properties",
+            rows: [{ smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" }],
+          }, location.origin);
+        }""")
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        self.studio.locator("#chunk-next").click()
+        expect(guard).to_be_visible()
+        expect(self.studio.locator("#chunk-guard-summary")).to_contain_text("QM")
+        self.studio.locator("#chunk-guard-cancel").click()
+        expect(guard).to_be_hidden()
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        self.studio.locator("#clear-qm").click()
+
+        # 3) Dirty edit + Save slice & continue persists edits to panel and loads rows 201-250.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("Mol_1_Saved")
+        self.studio.locator("#rename-save").click()
+        self.studio.locator("#chunk-next").click()
+        expect(guard).to_be_visible()
+        expect(self.studio.locator("#chunk-guard-save")).to_be_visible()
+        self.studio.locator("#chunk-guard-save").click()
+        expect(guard).to_be_hidden()
+        expect(self.rows).to_have_count(50)
+        expect(self.studio.locator("#context")).to_contain_text("Rows 201–250 of 250")
+        saved_lines = self.draft.input_value().splitlines()
+        self.assertEqual(len(saved_lines), 250)
+        self.assertEqual(saved_lines[0], "Mol_1_Saved,CCO")
+        self.assertEqual(saved_lines[200], "Mol_201,CCO")
+
+        # 4) Dirty edit + Discard & continue returns to slice 1 without overwriting Mol_201.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("Mol_201_Discarded")
+        self.studio.locator("#rename-save").click()
+        self.studio.locator("#chunk-prev").click()
+        expect(guard).to_be_visible()
+        self.studio.locator("#chunk-guard-discard").click()
+        expect(guard).to_be_hidden()
+        expect(self.rows).to_have_count(200)
+        expect(self.rows.first).to_contain_text("Mol_1_Saved")
+        self.assertEqual(self.draft.input_value().splitlines()[200], "Mol_201,CCO")
+
+    def test_partial_wavelens_writeback_warns_unmatched_count(self):
+        self.page.evaluate("""() => {
+          document.getElementById("studio-frame").contentWindow.postMessage({
+            kind: "studio-properties",
+            rows: [
+              { smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" },
+              { smiles: "CCN", qm_homo: -6.5, qm_lumo: 2.1, qm_gap: 8.6, qm_source: "PBE0/6-31g*" },
+              { smiles: "CCCC", qm_homo: -8.0, qm_lumo: 3.0, qm_gap: 11.0, qm_source: "PBE0/6-31g*" },
+              { smiles: "O", qm_homo: -7.9, qm_lumo: 2.5, qm_gap: 10.4, qm_source: "PBE0/6-31g*" },
+            ],
+          }, location.origin);
+        }""")
+        status_el = self.studio.locator("#status")
+        expect(status_el).to_have_class(re.compile(r"\bwarning\b"))
+        expect(status_el).to_contain_text("2 matched")
+        expect(status_el).to_contain_text("2 returned rows did not match")
+        expect(self.rows.filter(has_text="Seed").locator("td.qm-gap")).to_have_text("9.40")
+        expect(self.rows.filter(has_text="Near").locator("td.qm-gap")).to_have_text("8.60")
+        expect(self.rows.filter(has_text="Ring").locator("td.qm-gap")).to_have_text("—")
+
+

@@ -10297,7 +10297,7 @@
     showToast(t("decimer.appended", { n: additions.length }));
   }
 
-  function replaceReviewed(target, molecules) {
+  function replaceReviewed(target, molecules, { toastMessage = null } = {}) {
     const importer = { encode: encodeImporter, pred: predictImporter, scaffold: scaffoldImporter, search: searchImporter }[target];
     const textarea = getPanelSmilesTextarea(target);
     if (!textarea) return;
@@ -10318,7 +10318,7 @@
       scheduleSearchPreflight(100);
     }
     saveWorkbenchState();
-    showToast(t("studio.replaced", { n: molecules.length }));
+    showToast(toastMessage || t("studio.replaced", { n: molecules.length }));
   }
 
   // Isolate large editors in a lazy, same-origin page, keeping the current
@@ -10369,7 +10369,7 @@
       openStudioModal({
         target,
         molecules: chunk,
-        subset: { mode: "slice", offset: 0, limit: STUDIO_BATCH_LIMIT, total },
+        subset: { mode: "slice", offset: 0, limit: STUDIO_BATCH_LIMIT, total, originalCount: chunk.length },
         fullMolecules: all,
       });
     } else if (mode === "sample") {
@@ -10591,15 +10591,48 @@
       }
     }
   });
-  function receiveStudio({ target, molecules, mode = "append" }) {
-    if (!studioPanels.includes(target) || !Array.isArray(molecules) || !molecules.length ||
-        molecules.length > STUDIO_BATCH_LIMIT || !molecules.every(m => m && typeof m.name === "string" &&
-        typeof m.smiles === "string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles))) return;
-    const handoffMode = mode === "replace" ? "replace" : "append";
+  function isValidStudioMolecules(molecules) {
+    return Array.isArray(molecules) && molecules.length > 0 && molecules.length <= STUDIO_BATCH_LIMIT &&
+      molecules.every(m => m && typeof m.name === "string" &&
+        typeof m.smiles === "string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles));
+  }
+  function patchStudioSlice(molecules, slice = null) {
+    if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return null;
+    const srcSubset = studioSource?.subset?.mode === "slice"
+      ? studioSource.subset
+      : (slice?.mode === "slice" ? slice : null);
+    if (!srcSubset) return null;
+    const offset = Number(srcSubset.offset);
+    const originalCount = Number.isInteger(srcSubset.originalCount)
+      ? srcSubset.originalCount
+      : Math.min(Number(srcSubset.limit) || STUDIO_BATCH_LIMIT, Math.max(0, studioFullMolecules.length - offset));
+    if (!Number.isInteger(offset) || offset < 0 || offset > studioFullMolecules.length) return null;
+    const deleteCount = Math.max(0, Math.min(originalCount, studioFullMolecules.length - offset));
+    const merged = studioFullMolecules.slice();
+    merged.splice(offset, deleteCount, ...molecules.map(m => ({ name: m.name, smiles: m.smiles })));
+    return { merged, offset, deleteCount, insertedCount: molecules.length };
+  }
+  function receiveStudio({ target, molecules, mode = "append", subset = null }) {
+    if (!studioPanels.includes(target) || !isValidStudioMolecules(molecules)) return;
+    const handoffMode = mode === "patch-slice" ? "patch-slice" : (mode === "replace" ? "replace" : "append");
+    const patched = handoffMode === "patch-slice" && studioSource?.target === target
+      ? patchStudioSlice(molecules, subset)
+      : null;
     studioDirty = false;
     studio.close();
-    if (handoffMode === "replace") replaceReviewed(target, molecules);
-    else appendReviewed(target, molecules);
+    if (patched) {
+      replaceReviewed(target, patched.merged, {
+        toastMessage: t("studio.patched_slice", {
+          start: patched.offset + 1,
+          end: patched.offset + patched.insertedCount,
+          total: patched.merged.length,
+        }),
+      });
+    } else if (handoffMode === "replace") {
+      replaceReviewed(target, molecules);
+    } else {
+      appendReviewed(target, molecules);
+    }
     activateTab("tab-btn-" + (target === "pred" ? "train" : target), { focusTarget: "none" });
     if (target === "search" && state.searchMode !== "new") setSearchMode("new", { persist: false });
     getPanelSmilesTextarea(target)?.focus();
@@ -10646,7 +10679,7 @@
     t,
     tx,
     append: appendReviewed,
-    openStudio,
+    openStudio: requestOpenStudio,
     setFieldError,
     clearFieldError,
   });
@@ -10673,12 +10706,32 @@
       studioDirty = Boolean(message.dirty);
     } else if (message?.kind === "studio-chunk") {
       if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return;
-      const total = studioFullMolecules.length;
       const limit = Math.max(1, Math.min(STUDIO_BATCH_LIMIT, Number(message.limit) || STUDIO_BATCH_LIMIT));
-      const requested = Number(message.offset);
-      if (!Number.isInteger(requested) || requested < 0 || requested >= total) return;
+      let requested = Number(message.offset);
+      if (!Number.isInteger(requested) || requested < 0) return;
+      if (message.patch && isValidStudioMolecules(message.patch.molecules) && studioSource?.subset?.mode === "slice") {
+        const patched = patchStudioSlice(message.patch.molecules, message.patch.subset);
+        if (patched) {
+          studioFullMolecules = patched.merged;
+          if (studioSource?.target && studioPanels.includes(studioSource.target)) {
+            replaceReviewed(studioSource.target, studioFullMolecules, {
+              toastMessage: t("studio.patched_slice", {
+                start: patched.offset + 1,
+                end: patched.offset + patched.insertedCount,
+                total: studioFullMolecules.length,
+              }),
+            });
+          }
+          if (requested >= patched.offset + patched.deleteCount) {
+            requested = Math.max(0, requested + (patched.insertedCount - patched.deleteCount));
+          }
+        }
+      }
+      const total = studioFullMolecules.length;
+      if (!total) return;
+      if (requested >= total) requested = Math.max(0, total - limit);
       const chunk = studioFullMolecules.slice(requested, requested + limit);
-      const subset = { mode: "slice", offset: requested, limit, total };
+      const subset = { mode: "slice", offset: requested, limit, total, originalCount: chunk.length };
       studioSource = { ...studioSource, molecules: chunk, subset };
       event.source.postMessage({ kind: "studio-batch", molecules: chunk, subset }, location.origin);
     } else if (message?.kind === "studio-quantum") {

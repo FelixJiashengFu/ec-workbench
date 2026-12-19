@@ -58,16 +58,37 @@
     undoStack.length = 0;
     updateUndoButton();
   }
+  function canPatchOriginSlice(targetValue = $("target")?.value) {
+    return Boolean(embedded && state.subset?.mode === "slice" && state.originTarget && targetValue === state.originTarget);
+  }
   function syncSendMode({ resetMode = false } = {}) {
     const modeEl = $("send-mode");
     const targetEl = $("target");
     const sendEl = $("send");
     if (!modeEl || !targetEl || !sendEl) return;
-    if (resetMode) {
-      modeEl.value = (state.originTarget && targetEl.value === state.originTarget) ? "replace" : "append";
+    const canPatchSlice = canPatchOriginSlice(targetEl.value);
+    const patchOpt = modeEl.querySelector('option[value="patch-slice"]');
+    if (patchOpt) {
+      patchOpt.hidden = !canPatchSlice;
+      patchOpt.disabled = !canPatchSlice;
     }
-    const isReplace = modeEl.value === "replace";
-    sendEl.textContent = isReplace ? t("替换面板分子", "Replace panel") : t("追加已选分子", "Append selected");
+    if (resetMode || (modeEl.value === "patch-slice" && !canPatchSlice)) {
+      if (canPatchSlice) {
+        modeEl.value = "patch-slice";
+      } else if (state.subset) {
+        modeEl.value = "append";
+      } else {
+        modeEl.value = (state.originTarget && targetEl.value === state.originTarget) ? "replace" : "append";
+      }
+    }
+    if (modeEl.value === "patch-slice") {
+      sendEl.textContent = t("更新当前分批", "Update slice");
+    } else if (modeEl.value === "replace") {
+      sendEl.textContent = t("替换面板分子", "Replace panel");
+    } else {
+      sendEl.textContent = t("追加已选分子", "Append selected");
+    }
+    updateSelection(false);
   }
   function syncBusyControls() {
     const busy = state.busy;
@@ -204,7 +225,8 @@
   function status(text = "", error = false) {
     const slot = $("source").open ? $("source-status") : $("status");
     slot.textContent = text;
-    slot.classList.toggle("error",error);
+    slot.classList.toggle("error", error === true || error === "error");
+    slot.classList.toggle("warning", error === "warning");
   }
   function renderContext() {
     const host = $("context");
@@ -253,9 +275,82 @@
     }
     host.textContent = t("本机分析 · 手性 Morgan 指纹 · 半径 2 / 2048 位","Local · Chiral Morgan · Radius 2 / 2048 bits");
   }
+  let pendingChunkRequest = null;
+  function validSliceMolecules() {
+    return state.rows.filter(r => r.valid).map(({ name, smiles }) => ({ name, smiles }));
+  }
+  function hasQuantumData() {
+    return state.rows.some(r => Number.isFinite(r.qm_gap));
+  }
+  function closeChunkGuard() {
+    pendingChunkRequest = null;
+    const dialog = $("chunk-guard");
+    if (dialog?.open) dialog.close();
+  }
+  function openChunkGuard({ offset, limit, hasDirty, hasPicked, hasQm }) {
+    const dialog = $("chunk-guard");
+    if (!dialog) {
+      if (confirm(t("切换分批将清空当前编辑、勾选与量化列，是否继续？", "Switching slices will reset current edits, selections, and QM columns. Continue?"))) {
+        parent.postMessage({ kind: "studio-chunk", offset, limit }, location.origin);
+      }
+      return;
+    }
+    pendingChunkRequest = { offset, limit };
+    const items = [];
+    if (hasDirty) items.push(t("未保存的分子编辑", "unsaved edits"));
+    if (hasPicked) items.push(t(`${state.picked.size} 条已勾选行`, `${state.picked.size} selected ${state.picked.size === 1 ? "row" : "rows"}`));
+    if (hasQm) items.push(t("WaveLens 量化列", "WaveLens QM columns"));
+    const listText = items.join(t("、", ", "));
+    const canSave = canPatchOriginSlice(state.originTarget) && validSliceMolecules().length > 0;
+    const saveBtn = $("chunk-guard-save");
+    if (saveBtn) saveBtn.hidden = !canSave;
+    const summaryEl = $("chunk-guard-summary");
+    if (summaryEl) {
+      summaryEl.textContent = canSave && hasDirty
+        ? t(
+            `当前分批包含${listText}。切换分批会重置工作室视图与量化列；你可以先将当前分批分子写回原面板再切换，或放弃改动继续。`,
+            `This slice has ${listText}. Switching slices will reset the Studio view and any QM columns. Save current slice edits back to the panel first, or discard and continue?`
+          )
+        : t(
+            `当前分批包含${listText}。切换分批会重置当前勾选与 WaveLens 量化列，是否继续？`,
+            `This slice has ${listText}. Switching slices will clear current selections and any WaveLens QM columns. Continue?`
+          );
+    }
+    dialog.showModal();
+  }
+  $("chunk-guard-save")?.addEventListener("click", () => {
+    const req = pendingChunkRequest;
+    closeChunkGuard();
+    if (!req || !embedded || state.busy) return;
+    const molecules = validSliceMolecules();
+    if (!molecules.length) return;
+    setDirty(false);
+    parent.postMessage({
+      kind: "studio-chunk",
+      offset: req.offset,
+      limit: req.limit,
+      patch: { molecules, subset: state.subset ? { ...state.subset } : null },
+    }, location.origin);
+  });
+  $("chunk-guard-discard")?.addEventListener("click", () => {
+    const req = pendingChunkRequest;
+    closeChunkGuard();
+    if (!req || !embedded || state.busy) return;
+    parent.postMessage({ kind: "studio-chunk", offset: req.offset, limit: req.limit }, location.origin);
+  });
+  $("chunk-guard-cancel")?.addEventListener("click", closeChunkGuard);
+  $("chunk-guard-close")?.addEventListener("click", closeChunkGuard);
+  $("chunk-guard")?.addEventListener("close", () => { pendingChunkRequest = null; });
   function requestChunk(offset, limit = 200) {
     if (!embedded || state.busy) return;
-    parent.postMessage({ kind: "studio-chunk", offset, limit }, location.origin);
+    const hasDirty = Boolean(state.dirty);
+    const hasPicked = state.picked.size > 0;
+    const hasQm = hasQuantumData();
+    if (!hasDirty && !hasPicked && !hasQm) {
+      parent.postMessage({ kind: "studio-chunk", offset, limit }, location.origin);
+      return;
+    }
+    openChunkGuard({ offset, limit, hasDirty, hasPicked, hasQm });
   }
   async function task(work) {
     if (state.busy) return;
@@ -417,6 +512,7 @@
         : current && current !== "cosine" && current !== "similarity" ? current : id === "axis-x" ? "mw" : "logp";
     }
     if (markDirty != null) setDirty(markDirty);
+    syncSendMode();
     renderContext();
     status(warning || (wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled.")),!wasm || !!warning);
     render();
@@ -430,7 +526,8 @@
       status(); return false;
     }
     if (state.demo || state.library || !state.rows.length) {
-      await analyze(items, { active: 0, warning, keepOpen, preserveFilters: false, preservePicked: false, recordUndo: true, markDirty: true });
+      const nextSubset = (state.demo || state.library) ? null : state.subset;
+      await analyze(items, { active: 0, subset: nextSubset, warning, keepOpen, preserveFilters: false, preservePicked: false, recordUndo: true, markDirty: true });
       return true;
     }
     if (state.items.length + items.length > 200) throw new Error(t("请提供 1 至 200 个分子。","Provide 1–200 molecules."));
@@ -541,9 +638,11 @@
       : t("已选 ", "Selected ") + totalPicked + " / " + visibleTotal;
     const footer = $("none").closest("footer");
     const footerOpts = { fallbacks: [$("pick"), $("k")], container: footer };
+    const sendMode = $("send-mode")?.value;
+    const canSend = sendMode === "patch-slice" ? state.rows.some(r => r.valid) : totalPicked > 0;
     $("pick").disabled = state.busy || !wasm || !visibleTotal;
     setDisabled($("download"), state.busy || !totalPicked, footerOpts);
-    setDisabled($("send"), state.busy || !totalPicked, footerOpts);
+    setDisabled($("send"), state.busy || !canSend, footerOpts);
     setDisabled($("none"), state.busy || !totalPicked, footerOpts);
     setDisabled($("quantum-batch"), state.busy || !totalPicked || totalPicked > 12, footerOpts);
     const hintText = ineligible > 0
@@ -1411,7 +1510,7 @@
       if (state.demo || state.library) {
         const items = state.items.slice();
         items[current.index] = {name:nextName,smiles};
-        return analyze(items,{active:current.index,ref:state.ref,pattern:state.smarts,recordUndo:true,markDirty:true});
+        return analyze(items,{active:current.index,ref:state.ref,pattern:state.smarts,subset:state.subset,recordUndo:true,markDirty:true});
       }
       const molecules = normalizeMolecules([{name:nextName,smiles}], current.index);
       wasm = await fp;
@@ -1543,6 +1642,7 @@
     syncQuantumAxes();
     reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(row => row.valid)?.index ?? null);
     setDirty(snap.dirty);
+    syncSendMode();
     renderContext();
     render();
     updateUndoButton();
@@ -1575,13 +1675,23 @@
   }
   function applyQuantumRows(rows, { allowIndexFallback = false } = {}) {
     if (!validQuantumRows(rows)) return false;
-    const byStructure = new Map(rows.map(r => [r.smiles.trim(), r]));
+    const byStructure = new Map();
+    rows.forEach((r, idx) => {
+      const key = r.smiles.trim();
+      if (!byStructure.has(key)) byStructure.set(key, []);
+      byStructure.get(key).push(idx);
+    });
+    const matchedIncoming = new Set();
     const hits = [];
     for (const r of state.rows) {
       if (!r.valid) continue;
-      let data = byStructure.get(r.canonical) || byStructure.get(String(r.smiles || "").trim());
-      if (!data && allowIndexFallback && r.index >= 0 && r.index < rows.length) {
+      const matchedIndices = byStructure.get(r.canonical) || byStructure.get(String(r.smiles || "").trim());
+      let data = matchedIndices ? rows[matchedIndices[matchedIndices.length - 1]] : null;
+      if (matchedIndices) {
+        for (const idx of matchedIndices) matchedIncoming.add(idx);
+      } else if (allowIndexFallback && r.index >= 0 && r.index < rows.length) {
         data = rows[r.index];
+        matchedIncoming.add(r.index);
       }
       if (!data) continue;
       for (const key of quantumFields) r[key] = data[key];
@@ -1595,7 +1705,20 @@
     $("axis-y").value = "qm_gap";
     state.active = hits[0].index;
     const totalQm = state.rows.filter(r => Number.isFinite(r.qm_gap)).length;
-    status("WaveLens · " + totalQm + " / " + state.rows.length + " · " + rows[0].qm_source);
+    const matchedCount = matchedIncoming.size;
+    const unmatchedCount = rows.length - matchedCount;
+    const baseStatus = "WaveLens · " + totalQm + " / " + state.rows.length + " · " + rows[0].qm_source;
+    if (unmatchedCount > 0) {
+      status(
+        baseStatus + t(
+          ` · 已匹配 ${matchedCount} 条，${unmatchedCount} 条返回结果未匹配`,
+          ` · ${matchedCount} matched, ${unmatchedCount} returned ${unmatchedCount === 1 ? "row" : "rows"} did not match`
+        ),
+        "warning"
+      );
+    } else {
+      status(baseStatus);
+    }
     render();
     return true;
   }
@@ -1773,18 +1896,54 @@
   });
   $("target").onchange = () => syncSendMode({ resetMode: true });
   $("send-mode")?.addEventListener("change", () => syncSendMode());
+  function hiddenSubsetRowCount() {
+    if (!state.subset) return 0;
+    const total = Math.max(0, Number(state.subset.total) || 0);
+    if (!total) return 0;
+    if (state.subset.mode === "empty") return total;
+    const loaded = Number.isInteger(state.subset.originalCount)
+      ? state.subset.originalCount
+      : Math.min(Number(state.subset.limit) || 200, Math.max(0, total - (Number(state.subset.offset) || 0)));
+    return Math.max(0, total - loaded);
+  }
   $("send").onclick = () => {
-    const molecules = chosenMolecules();
+    const rawMode = $("send-mode")?.value;
+    const mode = rawMode === "patch-slice" && canPatchOriginSlice()
+      ? "patch-slice"
+      : (rawMode === "replace" ? "replace" : "append");
+    const picked = chosenMolecules();
+    const molecules = mode === "patch-slice" && !picked.length ? validSliceMolecules() : picked;
     if (state.busy || !molecules.length) return;
-    const mode = $("send-mode")?.value === "replace" ? "replace" : "append";
-    const message = {kind:"studio-import",molecules,target:$("target").value,mode};
+    if (mode === "replace" && state.subset) {
+      const hiddenCount = hiddenSubsetRowCount();
+      if (hiddenCount > 0) {
+        const total = Number(state.subset.total) || hiddenCount;
+        const promptText = state.subset.mode === "empty"
+          ? t(
+              `当前是空白画布模式，原面板中共有 ${total} 个分子未载入。用当前 ${molecules.length} 个分子替换面板将删除这 ${hiddenCount} 条记录，确定继续？`,
+              `Studio is in empty-canvas mode; ${total} existing row(s) in the panel are not loaded. Replacing the panel with ${molecules.length} molecule(s) will remove those ${hiddenCount} row(s). Continue?`
+            )
+          : t(
+              `当前仅载入了原面板 ${total} 个分子中的一部分（另有 ${hiddenCount} 条未显示）。用当前 ${molecules.length} 个分子替换整个面板将丢失这 ${hiddenCount} 条未显示的分子，确定继续？`,
+              `Only part of the ${total} panel rows is loaded in Studio (${hiddenCount} hidden row(s) are outside this subset). Replacing the entire panel with ${molecules.length} molecule(s) will remove those ${hiddenCount} hidden row(s). Continue?`
+            );
+        if (!confirm(promptText)) return;
+      }
+    }
+    const message = {
+      kind: "studio-import",
+      molecules,
+      target: $("target").value,
+      mode,
+      ...(mode === "patch-slice" && state.subset ? { subset: { ...state.subset } } : {}),
+    };
     setDirty(false);
-    if (embedded) parent.postMessage(message,location.origin);
+    if (embedded) parent.postMessage(message, location.origin);
     else {
       try {
-        sessionStorage.setItem("zao-studio-transfer",JSON.stringify(message));
+        sessionStorage.setItem("zao-studio-transfer", JSON.stringify(message));
         location.assign("/#studio-import");
-      } catch { status(t("请允许会话存储，或导出文件。","Enable session storage or export a file."),true); }
+      } catch { status(t("请允许会话存储，或导出文件。", "Enable session storage or export a file."), true); }
     }
   };
   function closeStudio() {
@@ -1832,6 +1991,7 @@
         started = true;
         const { molecules = [], target, subset = null, pendingQmRows = null } = data;
         state.originTarget = target || null;
+        state.subset = subset ? { ...subset } : null;
         $("target").value = target;
         syncSendMode({ resetMode: true });
         if (subset?.mode === "empty") {
