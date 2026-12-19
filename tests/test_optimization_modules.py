@@ -123,9 +123,18 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         _stub("starlette.middleware.gzip", GZipMiddleware=_FakeGZipMiddleware)
 
     saved: dict[str, types.ModuleType | None] = {}
-    targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
+    targets = list(dict.fromkeys(list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]))
+    missing = object()
+    saved_parent_attrs: list[tuple[types.ModuleType, str, object]] = []
+    seen_parent_attrs: set[tuple[int, str]] = set()
     for name in targets:
         saved[name] = sys.modules.get(name)
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent_mod = sys.modules.get(parent_name)
+            if parent_mod is not None and (id(parent_mod), attr) not in seen_parent_attrs:
+                seen_parent_attrs.add((id(parent_mod), attr))
+                saved_parent_attrs.append((parent_mod, attr, getattr(parent_mod, attr, missing)))
         sys.modules.pop(name, None)
 
     for name, mod in installed.items():
@@ -140,6 +149,12 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+        for parent_mod, attr, orig_attr in saved_parent_attrs:
+            if orig_attr is missing:
+                if hasattr(parent_mod, attr):
+                    delattr(parent_mod, attr)
+            else:
+                setattr(parent_mod, attr, orig_attr)
 
 
 class TestPresetsModule(unittest.TestCase):
