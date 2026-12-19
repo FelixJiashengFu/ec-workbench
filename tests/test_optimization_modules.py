@@ -122,8 +122,17 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         _stub("starlette.middleware", __path__=[])
         _stub("starlette.middleware.gzip", GZipMiddleware=_FakeGZipMiddleware)
 
+    app_pkg = sys.modules.get("app")
+    app_submodules = ("server", "schemas", "decimer", "studio")
+    _missing = object()
+    saved_app_attrs = (
+        {attr: getattr(app_pkg, attr, _missing) for attr in app_submodules}
+        if app_pkg is not None
+        else {}
+    )
+
     saved: dict[str, types.ModuleType | None] = {}
-    targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
+    targets = list(installed.keys()) + [f"app.{attr}" for attr in app_submodules]
     for name in targets:
         saved[name] = sys.modules.get(name)
         sys.modules.pop(name, None)
@@ -140,6 +149,13 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+        if app_pkg is not None:
+            for attr, orig_attr in saved_app_attrs.items():
+                if orig_attr is _missing:
+                    if hasattr(app_pkg, attr):
+                        delattr(app_pkg, attr)
+                else:
+                    setattr(app_pkg, attr, orig_attr)
 
 
 class TestPresetsModule(unittest.TestCase):
