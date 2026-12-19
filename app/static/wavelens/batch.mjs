@@ -58,12 +58,136 @@ function preflightReasonText(row, reason, ao) {
     }
 }
 
+export const BATCH_WORKSPACE_LIMIT = 16;
+
+export function formatElapsed(ms) {
+    const totalSeconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    if (hours > 0) {
+        return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+    }
+    return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function batchPhaseLabel(phase, lang) {
+    const useEn =
+        lang != null
+            ? lang === "en"
+            : typeof document !== "undefined" && document.documentElement?.lang === "en";
+    const pick = (zh, eng) => (useEn ? eng : zh);
+    const key = String(phase || "").toLowerCase();
+    switch (key) {
+        case "conformers":
+            return pick("构象生成", "Conformers");
+        case "queued":
+            return pick("排队中", "Queued");
+        case "starting":
+            return pick("启动中", "Starting");
+        case "scf":
+            return pick("SCF 迭代", "SCF");
+        case "population":
+            return pick("布居分析", "Population");
+        case "molden":
+            return pick("波函数导出", "Molden");
+        case "esp":
+            return pick("静电势", "ESP");
+        case "done":
+            return pick("完成", "Done");
+        case "running":
+        case "":
+            return pick("计算中", "Running");
+        default:
+            return String(phase);
+    }
+}
+
+export function moleculeSubFraction(stage, backendPercent = 0) {
+    const key = String(stage || "").toLowerCase();
+    if (key === "conformers") return 0.05;
+    if (key === "done") return 1;
+    const pct = Math.max(0, Math.min(100, Number(backendPercent) || 0));
+    return 0.1 + 0.9 * (pct / 100);
+}
+
+export function computeBatchProgress(doneCount, totalCount, subFraction = 0) {
+    if (!Number.isFinite(totalCount) || totalCount <= 0) return 0;
+    const clampedSub = Math.max(0, Math.min(1, Number(subFraction) || 0));
+    const done = Math.max(0, Number(doneCount) || 0);
+    return Math.max(0, Math.min(100, ((done + clampedSub) / totalCount) * 100));
+}
+
+export function getRetryableRows(rows) {
+    return Array.isArray(rows) ? rows.filter((r) => !r.skipped && !r.datasetId) : [];
+}
+
+export function checkRetryCapacity(loadedCount, targetCount, limit = BATCH_WORKSPACE_LIMIT) {
+    const loaded = Math.max(0, Number(loadedCount) || 0);
+    const needed = Math.max(0, Number(targetCount) || 0);
+    return {
+        ok: loaded + needed <= limit,
+        loaded,
+        needed,
+        limit,
+    };
+}
+
 export function batches({ entries, restore, fromMolblock, setJob, busy, clearInactive, onBatchResults, activate }) {
     let state = null,
         statusView = null,
         lastBatchAnnouncement = "",
         lastBatchWorking = false;
     const area = $("batch-status");
+
+    function clearRetryHint(fallback = null) {
+        if (!statusView?.retryHint) return;
+        const hint = statusView.retryHint;
+        if (typeof document !== "undefined" && hint.contains(document.activeElement)) {
+            focusControl(fallback) || focusControl($("retry-batch")) || focusControl($("system"));
+        }
+        hint.replaceChildren();
+        hint.hidden = true;
+    }
+
+    function showRetryCapacityWarning(run, targets, cap) {
+        if (!statusView?.retryHint) return;
+        const hint = statusView.retryHint;
+        const msg = t(
+            `对照表最多 ${cap.limit} 个体系（当前已载入 ${cap.loaded} 个，重试需要 ${cap.needed} 个空位）。请清除非当前数据后再重试。`,
+            `Workspace holds ${cap.limit} datasets (${cap.loaded} loaded, ${cap.needed} needed for retry). Clear inactive datasets to continue.`,
+        );
+        hint.replaceChildren(node("p", msg));
+        if (clearInactive && cap.loaded > 1) {
+            const inactiveCount = cap.loaded - 1;
+            const clearBtn = button(
+                t(`清除非当前数据（${inactiveCount}）`, `Clear inactive datasets (${inactiveCount})`),
+                async () => {
+                    const hadFocus = typeof document !== "undefined" && document.activeElement === clearBtn;
+                    disableWithFallback(clearBtn, true, [$("retry-batch"), $("system")]);
+                    try {
+                        await clearInactive();
+                    } finally {
+                        if (hint.isConnected) {
+                            const updated = checkRetryCapacity(entries().length, targets.length);
+                            describe(run, Boolean(state));
+                            if (updated.ok) {
+                                clearRetryHint($("retry-batch"));
+                                if (hadFocus) focusControl($("retry-batch")) || focusControl($("system"));
+                            } else {
+                                showRetryCapacityWarning(run, targets, updated);
+                            }
+                        }
+                    }
+                },
+            );
+            clearBtn.id = "clear-inactive-retry";
+            hint.append(add(node("div", null, "actions"), clearBtn));
+        }
+        hint.hidden = false;
+        announceStatus(msg);
+    }
+
     function describe(run, working = false) {
         const wasOpen = area.querySelector("details")?.open ?? false;
         area.hidden = false;
@@ -85,6 +209,9 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             const summaryText = node("strong", summaryStr);
             const actions = node("div", null, "actions");
             const summary = add(node("div", null, "titlebar"), summaryText, actions);
+            const retryHint = node("div", null, "advisor warn");
+            retryHint.id = "batch-retry-hint";
+            retryHint.hidden = true;
             const detail = add(node("details"), node("summary", t("查看各行结果", "Review rows")));
             const rowsTable = table(
                 [t("名称", "Name"), "SMILES", t("状态或能隙", "Status or gap"), t("操作", "Action")],
@@ -96,8 +223,17 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             const actionCells = bodyRows.map((tr) => tr.children[3]);
             detail.append(scrollBox(rowsTable, t("批量计算各行结果", "Batch calculation rows")));
             detail.open = wasOpen;
-            area.replaceChildren(summary, detail);
-            statusView = { run, summaryText, actions, detail, statusCells, actionCells };
+            area.replaceChildren(summary, retryHint, detail);
+            statusView = {
+                run,
+                summaryText,
+                actions,
+                retryHint,
+                detail,
+                statusCells,
+                actionCells,
+                lastActionsKey: "",
+            };
             lastBatchAnnouncement = "";
             lastBatchWorking = false;
         } else {
@@ -107,29 +243,81 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             }
         }
 
+        const currentEntries = entries();
+        const summaryEl = statusView.detail.querySelector("summary");
         run.rows.forEach((r, i) => {
             const cell = statusView.actionCells[i];
-            if (!cell || cell.childElementCount || !r.datasetId || !activate) return;
-            if (!entries().some((x) => x.id === r.datasetId)) return;
-            const inspectBtn = button(
-                t("查看", "Inspect"),
-                () => {
-                    const current = entries().find((x) => x.id === r.datasetId);
-                    if (current) activate(current);
-                },
-                "batch-inspect",
-            );
-            inspectBtn.setAttribute("aria-label", t("查看 ", "Inspect ") + r.name);
-            cell.append(inspectBtn);
+            if (!cell) return;
+            const canInspect = Boolean(r.datasetId && activate && currentEntries.some((x) => x.id === r.datasetId));
+            const canRetry = !working && !r.skipped && !r.datasetId;
+            if (canInspect) {
+                if (cell.firstElementChild?.classList?.contains("batch-inspect")) return;
+                if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
+                    focusControl(summaryEl) || focusControl($("system"));
+                }
+                const inspectBtn = button(
+                    t("查看", "Inspect"),
+                    () => {
+                        const current = entries().find((x) => x.id === r.datasetId);
+                        if (current) activate(current);
+                    },
+                    "batch-inspect",
+                );
+                inspectBtn.setAttribute("aria-label", t("查看 ", "Inspect ") + r.name);
+                cell.replaceChildren(inspectBtn);
+            } else if (canRetry) {
+                if (cell.firstElementChild?.classList?.contains("batch-retry")) return;
+                if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
+                    focusControl(summaryEl) || focusControl($("system"));
+                }
+                const retryBtn = button(
+                    t("重试", "Retry"),
+                    () => retry(run, [r]),
+                    "batch-retry",
+                );
+                retryBtn.setAttribute("aria-label", t("重试 ", "Retry ") + r.name);
+                cell.replaceChildren(retryBtn);
+            } else if (cell.childElementCount) {
+                if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
+                    focusControl($("cancel-job")) || focusControl(summaryEl) || focusControl($("system"));
+                }
+                cell.replaceChildren();
+            }
         });
 
         const { actions, detail } = statusView;
         if (working) {
-            if (actions.childElementCount) actions.replaceChildren();
+            clearRetryHint($("cancel-job"));
+            if (actions.childElementCount) {
+                if (typeof document !== "undefined" && actions.contains(document.activeElement)) {
+                    focusControl($("cancel-job")) || focusControl(summaryEl) || focusControl($("system"));
+                }
+                actions.replaceChildren();
+            }
+            statusView.lastActionsKey = "working";
         } else {
             if (run.results.length < run.rows.length || run.results.length > 0) detail.open = true;
-            if (!actions.childElementCount) {
-                if (run.results.length && embedded && local) {
+            const retryable = getRetryableRows(run.rows);
+            const showPlot = Boolean(run.results.length && embedded && local);
+            const actionsKey = `done:${retryable.length}:${showPlot ? 1 : 0}:${t("zh", "en")}`;
+            if (statusView.lastActionsKey !== actionsKey || !actions.childElementCount) {
+                if (typeof document !== "undefined" && actions.contains(document.activeElement)) {
+                    focusControl(summaryEl) || focusControl($("system"));
+                }
+                actions.replaceChildren();
+                if (retryable.length > 0) {
+                    const retryAll = button(
+                        t(
+                            `重试失败/已停止（${retryable.length}）`,
+                            `Retry failed/stopped (${retryable.length})`,
+                        ),
+                        () => retry(run, getRetryableRows(run.rows)),
+                        showPlot ? "batch-retry-all" : "primary batch-retry-all",
+                    );
+                    retryAll.id = "retry-batch";
+                    actions.append(retryAll);
+                }
+                if (showPlot) {
                     const send = button(
                         t("写回工作室散点图", "Plot in Studio"),
                         () => {
@@ -146,6 +334,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                         hideWithFallback(area, true, [$("system"), $("open")]);
                     }),
                 );
+                statusView.lastActionsKey = actionsKey;
             }
         }
 
@@ -173,7 +362,8 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         return true;
     }
 
-    async function single(run, row) {
+    async function single(run, row, onProgress) {
+        onProgress?.({ stage: "conformers", percent: 0 });
         const c = await api("studio/conformers", { smiles: row.smiles, count: 8 });
         if (run.stop) return;
         check(!c.unspecified_stereo, t("请先指定立体化学", "Resolve stereochemistry"));
@@ -197,6 +387,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         };
         const { job_id } = await api("quantum/calculate", payload);
         run.job = job_id;
+        onProgress?.({ stage: "queued", percent: 0 });
         emit({ kind: "wl-queue" });
         if (run.stop) await cancel();
         let failures = 0;
@@ -213,26 +404,136 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     }
                 }
                 if (snapshot?.status === "done") {
+                    onProgress?.({ stage: "done", percent: 100 });
                     const m = await restore(snapshot.result, job_id, { select: false });
                     const { h, l, gap } = frontier(m.mos);
                     check(h && l && gap != null, "No frontier pair");
                     row.datasetId = m.id;
                     row.status = fmt(gap, 5) + " eV";
-                    run.results.push({
+                    row.result = {
                         name: row.name,
                         smiles: row.smiles,
                         qm_source: "PySCF · " + run.method + "/" + run.basis + " · " + payload.geometry,
                         qm_homo: h.energy * EV,
                         qm_lumo: l.energy * EV,
                         qm_gap: gap,
-                    });
+                    };
+                    run.results = run.rows.filter((r) => r.result).map((r) => r.result);
                     return;
                 }
                 if (["error", "cancelled"].includes(snapshot?.status)) throw Error(snapshot.error || snapshot.status);
+                if (snapshot) {
+                    const phase = snapshot.progress?.phase || snapshot.status || "running";
+                    const pct = snapshot.progress?.percent ?? 0;
+                    onProgress?.({ stage: phase, percent: pct });
+                }
                 await new Promise((resolve) => setTimeout(resolve, 550));
             }
         } finally {
             run.job = null;
+        }
+    }
+
+    async function executeRun(run, targets, { isRetry = false } = {}) {
+        if (busy()) return;
+        if (!targets.length) return;
+        run.stop = false;
+        run.job = null;
+        state = run;
+        if (!isRetry) onBatchResults?.([]);
+        setJob("batch");
+        const jobEl = $("job");
+        const jobText = $("job-text") || jobEl?.querySelector("span");
+        const progressEl = jobEl?.querySelector("progress");
+        if (progressEl) progressEl.value = 0;
+
+        let doneCount = 0;
+        const batchStartMs = Date.now();
+        let activeRow = null;
+        let activeRowIndex = -1;
+        let activeTargetIndex = 0;
+        let activePhase = "conformers";
+        let molStartMs = batchStartMs;
+        let maxSubFraction = 0;
+        let lastPhaseAnnouncement = "";
+
+        const renderLiveStatus = ({ announce = false } = {}) => {
+            if (!activeRow) return;
+            const now = Date.now();
+            const molElapsed = formatElapsed(now - molStartMs);
+            const batchElapsed = formatElapsed(now - batchStartMs);
+            const phaseText = batchPhaseLabel(activePhase);
+            const baseText =
+                "PySCF · " +
+                activeTargetIndex +
+                " / " +
+                targets.length +
+                " · " +
+                activeRow.name +
+                " · " +
+                phaseText;
+            const elapsedSuffix =
+                targets.length > 1 && doneCount > 0
+                    ? ` · ${molElapsed} (${t("总计", "total")} ${batchElapsed})`
+                    : ` · ${molElapsed}`;
+            if (jobText) jobText.textContent = baseText + elapsedSuffix;
+            activeRow.status = `${phaseText} · ${molElapsed}`;
+            if (statusView?.run === run && activeRowIndex >= 0 && statusView.statusCells[activeRowIndex]) {
+                statusView.statusCells[activeRowIndex].textContent = activeRow.status;
+            }
+            if (announce && baseText !== lastPhaseAnnouncement) {
+                lastPhaseAnnouncement = baseText;
+                announceStatus(baseText);
+            }
+        };
+
+        const elapsedTimer = setInterval(() => {
+            renderLiveStatus({ announce: false });
+        }, 1000);
+
+        try {
+            for (const row of targets) {
+                if (run.stop) {
+                    row.status = t("已停止", "Stopped");
+                    continue;
+                }
+                activeRow = row;
+                activeRowIndex = run.rows.indexOf(row);
+                activeTargetIndex = doneCount + 1;
+                activePhase = "conformers";
+                molStartMs = Date.now();
+                maxSubFraction = 0;
+                row.status = `${batchPhaseLabel("conformers")} · 0:00`;
+                describe(run, true);
+                renderLiveStatus({ announce: true });
+                try {
+                    await single(run, row, ({ stage, percent }) => {
+                        const prevPhase = activePhase;
+                        activePhase = stage || "running";
+                        const nextSub = moleculeSubFraction(activePhase, percent);
+                        if (nextSub > maxSubFraction) maxSubFraction = nextSub;
+                        if (progressEl) {
+                            progressEl.value = computeBatchProgress(doneCount, targets.length, maxSubFraction);
+                        }
+                        renderLiveStatus({ announce: activePhase !== prevPhase });
+                    });
+                } catch (e) {
+                    row.status = e.message;
+                }
+                if (run.stop && !row.datasetId) row.status = t("已停止", "Stopped");
+                activeRow = null;
+                activeRowIndex = -1;
+                doneCount++;
+                if (progressEl) progressEl.value = computeBatchProgress(doneCount, targets.length, 0);
+                describe(run, true);
+            }
+        } finally {
+            clearInterval(elapsedTimer);
+            activeRow = null;
+            state = null;
+            setJob(null);
+            onBatchResults?.(run.results.map((r) => ({ ...r })));
+            describe(run, false);
         }
     }
 
@@ -242,36 +543,20 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         if (!runnable.length) return;
         $("dialog").close();
         const run = { rows, method, basis, results: [], stop: false, job: null };
-        state = run;
-        onBatchResults?.([]);
-        setJob("batch");
-        $("job").querySelector("progress").value = 0;
-        let doneCount = 0;
-        try {
-            for (const row of runnable) {
-                if (run.stop) {
-                    row.status = t("已停止", "Stopped");
-                    continue;
-                }
-                $("job").querySelector("span").textContent =
-                    "PySCF · " + (doneCount + 1) + " / " + runnable.length + " · " + row.name;
-                row.status = t("计算中", "Running");
-                describe(run, true);
-                try {
-                    await single(run, row);
-                } catch (e) {
-                    row.status = e.message;
-                }
-                if (run.stop && !row.status.endsWith(" eV")) row.status = t("已停止", "Stopped");
-                doneCount++;
-                $("job").querySelector("progress").value = (doneCount * 100) / runnable.length;
-            }
-        } finally {
-            state = null;
-            setJob(null);
-            onBatchResults?.(run.results.map((r) => ({ ...r })));
-            describe(run);
+        await executeRun(run, runnable, { isRetry: false });
+    }
+
+    async function retry(run, targets) {
+        if (busy()) return;
+        const retryTargets = getRetryableRows(targets);
+        if (!retryTargets.length) return;
+        const cap = checkRetryCapacity(entries().length, retryTargets.length);
+        if (!cap.ok) {
+            showRetryCapacityWarning(run, retryTargets, cap);
+            return;
         }
+        clearRetryHint($("cancel-job"));
+        await executeRun(run, retryTargets, { isRetry: true });
     }
     async function review(batch) {
         check(!busy(), t("请先等待当前计算完成。", "Another calculation is active."));

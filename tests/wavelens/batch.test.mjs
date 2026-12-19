@@ -1,0 +1,104 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+    BATCH_WORKSPACE_LIMIT,
+    formatElapsed,
+    batchPhaseLabel,
+    moleculeSubFraction,
+    computeBatchProgress,
+    getRetryableRows,
+    checkRetryCapacity,
+} from "../../app/static/wavelens/batch.mjs";
+
+test("formatElapsed renders m:ss and h:mm:ss cleanly", () => {
+    assert.equal(formatElapsed(0), "0:00");
+    assert.equal(formatElapsed(999), "0:00");
+    assert.equal(formatElapsed(1000), "0:01");
+    assert.equal(formatElapsed(18_400), "0:18");
+    assert.equal(formatElapsed(65_000), "1:05");
+    assert.equal(formatElapsed(3_661_000), "1:01:01");
+    assert.equal(formatElapsed(-500), "0:00");
+});
+
+test("batchPhaseLabel returns bilingual labels for all PySCF and conformer stages", () => {
+    const expected = [
+        ["conformers", "构象生成", "Conformers"],
+        ["queued", "排队中", "Queued"],
+        ["starting", "启动中", "Starting"],
+        ["scf", "SCF 迭代", "SCF"],
+        ["population", "布居分析", "Population"],
+        ["molden", "波函数导出", "Molden"],
+        ["esp", "静电势", "ESP"],
+        ["done", "完成", "Done"],
+        ["running", "计算中", "Running"],
+    ];
+    for (const [phase, zh, en] of expected) {
+        assert.equal(batchPhaseLabel(phase, "zh-CN"), zh);
+        assert.equal(batchPhaseLabel(phase, "en"), en);
+    }
+    assert.equal(batchPhaseLabel("custom_stage", "en"), "custom_stage");
+    assert.equal(batchPhaseLabel("custom_stage", "zh-CN"), "custom_stage");
+});
+
+test("moleculeSubFraction and computeBatchProgress advance monotonically across phases and molecules", () => {
+    const stages = [
+        ["conformers", 0],
+        ["queued", 0],
+        ["starting", 5],
+        ["scf", 25],
+        ["population", 80],
+        ["molden", 85],
+        ["esp", 90],
+        ["done", 100],
+    ];
+
+    // Single molecule slice: conformers in (0, 0.1], backend percent mapped to [0.1, 1.0].
+    const fracs = stages.map(([stage, pct]) => moleculeSubFraction(stage, pct));
+    assert.ok(fracs[0] > 0 && fracs[0] <= 0.1, `conformers fraction ${fracs[0]} should be in (0, 0.1]`);
+    assert.equal(fracs[1], 0.1);
+    assert.ok(Math.abs(fracs[2] - 0.145) < 1e-9);
+    assert.ok(Math.abs(fracs[3] - 0.325) < 1e-9);
+    assert.ok(Math.abs(fracs[4] - 0.82) < 1e-9);
+    assert.ok(Math.abs(fracs[5] - 0.865) < 1e-9);
+    assert.ok(Math.abs(fracs[6] - 0.91) < 1e-9);
+    assert.equal(fracs[7], 1);
+
+    for (let i = 1; i < fracs.length; i++) {
+        assert.ok(fracs[i] > fracs[i - 1], `fraction should increase: ${fracs[i - 1]} -> ${fracs[i]}`);
+    }
+
+    // Multi-molecule (N = 3) overall progress advances strictly monotonically across molecules.
+    let prev = -1;
+    for (let done = 0; done < 3; done++) {
+        for (const frac of fracs) {
+            const overall = computeBatchProgress(done, 3, frac);
+            assert.ok(overall >= prev, `overall progress should be monotonic: ${prev} -> ${overall}`);
+            assert.ok(overall >= 0 && overall <= 100);
+            prev = overall;
+        }
+    }
+    assert.equal(prev, 100);
+    assert.equal(computeBatchProgress(0, 0, 0.5), 0);
+});
+
+test("getRetryableRows identifies only non-skipped rows without datasetId", () => {
+    const rows = [
+        { name: "Done", skipped: false, datasetId: "ds-1", status: "8.12345 eV" },
+        { name: "Failed", skipped: false, datasetId: null, status: "SCF did not converge" },
+        { name: "Stopped", skipped: false, status: "Stopped" },
+        { name: "Skipped", skipped: true, status: "Skipped · Atom limit" },
+    ];
+    const retryable = getRetryableRows(rows);
+    assert.deepEqual(
+        retryable.map((r) => r.name),
+        ["Failed", "Stopped"],
+    );
+});
+
+test("checkRetryCapacity enforces the 16-dataset workspace limit", () => {
+    assert.equal(BATCH_WORKSPACE_LIMIT, 16);
+    assert.deepEqual(checkRetryCapacity(14, 2), { ok: true, loaded: 14, needed: 2, limit: 16 });
+    assert.deepEqual(checkRetryCapacity(15, 2), { ok: false, loaded: 15, needed: 2, limit: 16 });
+    assert.deepEqual(checkRetryCapacity(16, 1), { ok: false, loaded: 16, needed: 1, limit: 16 });
+    assert.deepEqual(checkRetryCapacity(1, 12), { ok: true, loaded: 1, needed: 12, limit: 16 });
+});
