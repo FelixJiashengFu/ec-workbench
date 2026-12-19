@@ -1759,3 +1759,23 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#dismiss").click()
         # Accept discard confirmation? Wait: undo stack / dirty is true from Acetone import; test ends cleanly.
 
+    def test_standalone_studio_preserves_localized_document_title_after_dom_content_loaded(self):
+        # Main Workbench page declares <title data-i18n="app.title"> and keeps localized Workbench titles.
+        self.assertEqual(self.page.title(), "ZAO Molecular Workbench")
+        self.page.evaluate('() => window.ZAO_I18N.setLang("zh", false)')
+        self.assertEqual(self.page.title(), "ZAO 分子工作台")
+
+        # Standalone Studio in English keeps its descriptive title after DOMContentLoaded and setLang().
+        self.page.goto("http://workbench.test/static/studio.html?lang=en", wait_until="load")
+        expect(self.page.locator("header h1")).to_have_text("Molecular Studio")
+        self.assertEqual(self.page.title(), "ZAO · Molecular Studio")
+        self.page.evaluate('() => window.ZAO_I18N.setLang("zh", false)')
+        self.assertEqual(self.page.title(), "ZAO · Molecular Studio")
+
+        # Standalone Studio in Chinese keeps its descriptive title after DOMContentLoaded and setLang().
+        self.page.goto("http://workbench.test/static/studio.html?lang=zh", wait_until="load")
+        expect(self.page.locator("header h1")).to_have_text("分子工作室")
+        self.assertEqual(self.page.title(), "ZAO · 分子工作室")
+        self.page.evaluate('() => window.ZAO_I18N.setLang("en", false)')
+        self.assertEqual(self.page.title(), "ZAO · 分子工作室")
+

@@ -2749,11 +2749,23 @@
     return str;
   }
 
+  function applyDocumentTitle() {
+    if (typeof document === "undefined" || typeof document.querySelector !== "function") return;
+    const titleEl = document.querySelector("title[data-i18n]");
+    const key = titleEl ? (titleEl.getAttribute("data-i18n") || "").trim() : "";
+    if (key) {
+      document.title = t(key);
+    }
+  }
+
   function applyDom(rootEl) {
     if (typeof document === "undefined") return;
     const scope = rootEl || document;
     scope.querySelectorAll("[data-i18n]").forEach((el) => {
-      el.textContent = t(el.getAttribute("data-i18n"));
+      const key = (el.getAttribute("data-i18n") || "").trim();
+      if (key) {
+        el.textContent = t(key);
+      }
     });
     scope.querySelectorAll("[data-i18n-html]").forEach((el) => {
       el.innerHTML = t(el.getAttribute("data-i18n-html"));
@@ -2784,7 +2796,7 @@
       const root = document.documentElement;
       root.lang = next === "en" ? "en" : "zh-CN";
       root.setAttribute("data-lang", next);
-      document.title = t("app.title");
+      applyDocumentTitle();
       const applyAndNotify = () => {
         applyDom(document);
         updateToggleButton();
@@ -2816,7 +2828,7 @@
     document.documentElement.setAttribute("data-lang", initial);
 
     document.addEventListener("DOMContentLoaded", () => {
-      document.title = t("app.title");
+      applyDocumentTitle();
       applyDom(document);
       updateToggleButton();
       const btn = document.getElementById("btn-lang-toggle");
