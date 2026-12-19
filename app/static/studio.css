@@ -94,7 +94,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio .presets-label { font-size:var(--text-xs); font-weight:600; color:var(--text-secondary); margin-right:2px; }
 #studio button.filter-chip {
   padding:3px 10px; font-size:var(--text-xs); border-radius:var(--radius-pill);
-  background:var(--glass-inset); color:var(--text-secondary); border:1px solid var(--border-strong);
+  background:var(--glass-inset); color:var(--text-secondary); border:1px solid var(--control-border);
 }
 #studio button.filter-chip[aria-pressed="true"] {
   background:var(--accent-soft); color:var(--accent); border-color:var(--accent-border); font-weight:600;

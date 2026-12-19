@@ -300,9 +300,10 @@ class ContrastTokenRegressionTests(unittest.TestCase):
         self.assertIn("var(--control-border)", studio_option_block)
         self.assertNotIn("var(--border-strong)", studio_option_block)
 
-        picker_block = self._extract_block(self.studio_css, ".library-picker-list")
-        self.assertIn("var(--control-border)", picker_block)
-        self.assertNotIn("var(--border-strong)", picker_block)
+        for selector in (".library-picker-list", "#studio button.filter-chip"):
+            block = self._extract_block(self.studio_css, selector)
+            self.assertIn("var(--control-border)", block, f"{selector} should use --control-border")
+            self.assertNotIn("var(--border-strong)", block, f"{selector} should not use --border-strong")
 
         for selector in (".queue-progress", ".job-progress-track"):
             block = self._extract_block(self.glass_css, selector)
@@ -857,23 +858,50 @@ class ContrastComputedStyleTests(unittest.TestCase):
                     ratio = _contrast_ratio(opt_rgb, bg)
                     self.assertGreaterEqual(ratio, 3.0, f"{theme}/{contrast} .studio-entry-option vs {surf_name}: {ratio:.2f}")
 
-                # Verify .library-picker-list in Studio.
+                # Verify .library-picker-list and preset .filter-chip buttons in Studio.
                 studio_page = self._open_page(theme, route_path="/studio.html", contrast=contrast)
-                picker_data = studio_page.evaluate("""() => {
+                studio_data = studio_page.evaluate("""() => {
+                    const studio = document.getElementById('studio');
+                    if (studio) studio.classList.add('has-qm');
+                    const chips = ['#preset-druglike', '#preset-wavelens', '#preset-has-qm'].map(sel => {
+                        const el = document.querySelector(sel);
+                        const cs = getComputedStyle(el);
+                        return {
+                            selector: sel,
+                            pressed: el.getAttribute('aria-pressed'),
+                            display: cs.display,
+                            borderColor: cs.borderTopColor,
+                            borderWidth: cs.borderTopWidth,
+                        };
+                    });
                     const dialog = document.getElementById('source');
                     if (dialog && !dialog.open) dialog.showModal();
                     const libSec = document.getElementById('source-library');
                     if (libSec) libSec.hidden = false;
                     const picker = document.getElementById('library-molecules');
                     const cs = getComputedStyle(picker);
-                    return { borderColor: cs.borderTopColor, borderWidth: cs.borderTopWidth };
+                    return {
+                        chips,
+                        picker: { borderColor: cs.borderTopColor, borderWidth: cs.borderTopWidth },
+                    };
                 }""")
+                picker_data = studio_data["picker"]
                 self.assertNotEqual(picker_data["borderWidth"], "0px")
                 picker_rgb = _parse_rgb_or_hex(picker_data["borderColor"])[:3]
                 self.assertEqual(picker_rgb, expected_border)
                 for surf_name, bg in (("sky", sky_rgb), ("card", card_bg), ("glass-strong", strong_bg)):
                     ratio = _contrast_ratio(picker_rgb, bg)
                     self.assertGreaterEqual(ratio, 3.0, f"{theme}/{contrast} .library-picker-list vs {surf_name}: {ratio:.2f}")
+
+                for chip in studio_data["chips"]:
+                    self.assertEqual(chip["pressed"], "false", f"{chip['selector']} should default to unselected")
+                    self.assertNotEqual(chip["display"], "none", f"{chip['selector']} should be visible")
+                    self.assertNotEqual(chip["borderWidth"], "0px", f"{chip['selector']} missing border")
+                    chip_rgb = _parse_rgb_or_hex(chip["borderColor"])[:3]
+                    self.assertEqual(chip_rgb, expected_border, f"{theme}/{contrast} {chip['selector']} border token mismatch")
+                    for surf_name, bg in (("sky", sky_rgb), ("card", card_bg), ("glass-strong", strong_bg)):
+                        ratio = _contrast_ratio(chip_rgb, bg)
+                        self.assertGreaterEqual(ratio, 3.0, f"{theme}/{contrast} {chip['selector']} vs {surf_name}: {ratio:.2f}")
 
     def test_updated_controls_preserve_focus_visible_and_forced_colors(self):
         for forced_colors in ("none", "active"):
@@ -925,6 +953,28 @@ class ContrastComputedStyleTests(unittest.TestCase):
                 self.assertNotEqual(opt_info["outlineWidth"], "0px")
 
                 studio_page = self._open_page("light", route_path="/studio.html", forced_colors=forced_colors)
+                studio_page.evaluate("""() => {
+                    const studio = document.getElementById('studio');
+                    if (studio) studio.classList.add('has-qm');
+                }""")
+                for selector in ("#preset-druglike", "#preset-wavelens", "#preset-has-qm"):
+                    studio_page.locator(selector).focus()
+                    studio_page.keyboard.press("Tab")
+                    studio_page.keyboard.press("Shift+Tab")
+                    studio_page.locator(selector).focus()
+                    chip_info = studio_page.evaluate("""(sel) => {
+                        const el = document.querySelector(sel);
+                        const cs = getComputedStyle(el);
+                        return {
+                            borderWidth: cs.borderTopWidth,
+                            outlineStyle: cs.outlineStyle,
+                            outlineWidth: cs.outlineWidth,
+                        };
+                    }""", selector)
+                    self.assertNotEqual(chip_info["borderWidth"], "0px", f"{selector} missing border ({forced_colors})")
+                    self.assertNotEqual(chip_info["outlineStyle"], "none", f"{selector} missing focus outline ({forced_colors})")
+                    self.assertNotEqual(chip_info["outlineWidth"], "0px", f"{selector} 0px focus outline ({forced_colors})")
+
                 studio_page.evaluate("""() => {
                     const dialog = document.getElementById('source');
                     if (dialog && !dialog.open) dialog.showModal();
