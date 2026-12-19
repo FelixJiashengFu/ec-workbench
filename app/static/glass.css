@@ -1150,7 +1150,8 @@ input[type="range"].slider::-moz-range-thumb {
 }
 
 .data-table th {
-  background: transparent;
+  background: var(--surface-solid);
+  z-index: 1;
   color: var(--text-muted);
   font-size: var(--text-2xs);
   font-weight: 600;
@@ -2326,6 +2327,7 @@ input[type="range"].slider::-moz-range-thumb {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  scroll-padding-top: var(--table-sticky-clear);
   margin-top: 12px;
   border: 1px solid var(--glass-border);
   border-radius: 14px;
@@ -2354,7 +2356,7 @@ input[type="range"].slider::-moz-range-thumb {
 .compare-table thead th {
   position: sticky;
   top: 0;
-  background: var(--bg-surface);
+  background: var(--surface-solid);
   z-index: 1;
   font-weight: 600;
 }

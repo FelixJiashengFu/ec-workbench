@@ -958,6 +958,7 @@ fieldset.checkbox-row {
 .table-wrap {
   overflow-x: auto;
   max-height: 360px;
+  scroll-padding-top: var(--table-sticky-clear);
 }
 
 .data-table {
@@ -975,7 +976,8 @@ fieldset.checkbox-row {
 .data-table th {
   position: sticky;
   top: 0;
-  background: var(--bg-subtle);
+  z-index: 1;
+  background: var(--surface-solid);
   font-weight: 600;
   color: var(--text-secondary);
 }
@@ -2873,6 +2875,7 @@ math {
   overflow: auto;
   max-height: 260px;
   background: var(--glass);
+  scroll-padding-top: var(--table-sticky-clear);
 }
 .clean-preview-scroll:focus-visible {
   outline: 2px solid var(--accent);

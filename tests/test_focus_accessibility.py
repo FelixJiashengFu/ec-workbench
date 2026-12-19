@@ -178,6 +178,49 @@ class FocusTokenAndRuleTests(unittest.TestCase):
         self.assertRegex(base_footer, r"\bwidth\s*:\s*100%(?=[;\s]|$)")
         self.assertNotRegex(base_footer, r"\b(?:bottom|left|z-index)\s*:")
 
+    def test_sticky_table_scroll_padding_token_and_opaque_headers(self) -> None:
+        theme = (STATIC / "theme.css").read_text(encoding="utf-8")
+        self.assertRegex(
+            theme,
+            r"--table-sticky-clear\s*:\s*\d+px\s*;",
+            "theme.css: missing --table-sticky-clear token",
+        )
+
+        def rule_body(css: str, pattern: str, label: str) -> str:
+            m = re.search(pattern, css, flags=re.S)
+            self.assertIsNotNone(m, f"missing CSS rule for {label}")
+            return m.group(1)
+
+        for label, css, pattern in (
+            ("styles.css .table-wrap", self.styles, r"(?m)^\.table-wrap\s*\{([^}]*)\}"),
+            ("styles.css .clean-preview-scroll", self.styles, r"(?m)^\.clean-preview-scroll\s*\{([^}]*)\}"),
+            ("glass.css .compare-drawer-body", self.glass, r"(?m)^\.compare-drawer-body\s*\{([^}]*)\}"),
+            ("studio.css #studio .grid-scroll", self.studio, r"#studio\s+\.grid-scroll\s*\{([^}]*)\}"),
+        ):
+            body = rule_body(css, pattern, label)
+            self.assertRegex(
+                body,
+                r"\bscroll-padding-top\s*:\s*var\(--table-sticky-clear\)",
+                f"{label} must set scroll-padding-top: var(--table-sticky-clear)",
+            )
+
+        for label, css, pattern in (
+            ("styles.css .data-table th", self.styles, r"(?m)^\.data-table\s+th\s*\{([^}]*)\}"),
+            ("glass.css .data-table th", self.glass, r"(?m)^\.data-table\s+th\s*\{([^}]*)\}"),
+            ("glass.css .compare-table thead th", self.glass, r"(?m)^\.compare-table\s+thead\s+th\s*\{([^}]*)\}"),
+        ):
+            body = rule_body(css, pattern, label)
+            self.assertRegex(
+                body,
+                r"\bbackground\s*:\s*var\(--surface-solid\)",
+                f"{label} must use opaque var(--surface-solid) background",
+            )
+            self.assertRegex(
+                body,
+                r"\bz-index\s*:\s*[1-9]\d*",
+                f"{label} must declare an explicit stacking context z-index",
+            )
+
 
 class ScrollFocusAndShortcutTests(unittest.TestCase):
     def setUp(self) -> None:

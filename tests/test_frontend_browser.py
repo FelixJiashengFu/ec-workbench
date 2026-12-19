@@ -3193,6 +3193,113 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
         expect(self.page.locator("#train-dataset-status")).to_contain_text("2")
 
+    def test_sticky_table_scroll_padding_prevents_reverse_tab_obscuration(self):
+        # Populate 30 rows with checkboxes inside #encode-results .table-wrap > .data-table
+        setup = self.page.evaluate("""() => {
+            const results = document.getElementById('encode-results');
+            results.classList.remove('hidden');
+            const wrap = results.querySelector('.table-wrap');
+            const tbody = wrap.querySelector('.data-table tbody');
+            tbody.innerHTML = Array.from({ length: 30 }, (_, i) => `
+                <tr>
+                    <td class="col-check"><input type="checkbox" id="chk-${i}" aria-label="Select row ${i}"></td>
+                    <td>${i + 1}</td>
+                    <td>Mol-${i}</td>
+                    <td class="mono-cell">CCO${'C'.repeat(i % 6)}</td>
+                    <td>2048</td>
+                </tr>
+            `).join('');
+
+            // Ensure compare-drawer-body and clean-preview-scroll exist in DOM for computed style checks
+            const compareBody = document.querySelector('.compare-drawer-body');
+            let cleanScroll = document.querySelector('.clean-preview-scroll');
+            let createdClean = false;
+            if (!cleanScroll) {
+                cleanScroll = document.createElement('div');
+                cleanScroll.className = 'clean-preview-scroll';
+                cleanScroll.innerHTML = '<table class="clean-preview-table"><thead><tr><th>Row</th><th>Name</th></tr></thead><tbody><tr><td>1</td><td>Mol</td></tr></tbody></table>';
+                document.body.appendChild(cleanScroll);
+                createdClean = true;
+            }
+            const th = wrap.querySelector('.data-table thead th');
+            return {
+                wrapScrollPaddingTop: parseFloat(getComputedStyle(wrap).scrollPaddingTop),
+                thHeight: th.getBoundingClientRect().height,
+                compareScrollPaddingTop: compareBody ? parseFloat(getComputedStyle(compareBody).scrollPaddingTop) : null,
+                cleanScrollPaddingTop: parseFloat(getComputedStyle(cleanScroll).scrollPaddingTop),
+                createdClean,
+            };
+        }""")
+        self.assertGreaterEqual(setup["wrapScrollPaddingTop"], setup["thHeight"])
+        self.assertGreaterEqual(setup["wrapScrollPaddingTop"], 44.0)
+        self.assertEqual(setup["compareScrollPaddingTop"], setup["wrapScrollPaddingTop"])
+        self.assertEqual(setup["cleanScrollPaddingTop"], setup["wrapScrollPaddingTop"])
+
+        # Focus row 29 checkbox and Shift+Tab upward all the way to row 0
+        self.page.locator("#chk-29").focus()
+        obscured = []
+        for expected_idx in range(29, -1, -1):
+            metrics = self.page.evaluate("""() => {
+                const active = document.activeElement;
+                const wrap = document.querySelector('#encode-results .table-wrap');
+                const th = wrap.querySelector('.data-table thead th');
+                const aRect = active.getBoundingClientRect();
+                const thRect = th.getBoundingClientRect();
+                const wRect = wrap.getBoundingClientRect();
+                return {
+                    id: active.id,
+                    top: aRect.top,
+                    bottom: aRect.bottom,
+                    thBottom: thRect.bottom,
+                    wrapBottom: wRect.bottom,
+                };
+            }""")
+            self.assertEqual(metrics["id"], f"chk-{expected_idx}")
+            if metrics["top"] < metrics["thBottom"]:
+                obscured.append(metrics)
+            self.assertLessEqual(metrics["bottom"], metrics["wrapBottom"] + 1)
+            if expected_idx > 0:
+                self.page.keyboard.press("Shift+Tab")
+        self.assertEqual(obscured, [], f"Checkboxes obscured behind sticky thead: {obscured}")
+
+        # Verify opaque sticky header background and explicit z-index in both light and dark themes
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                header_styles = self.page.evaluate("""(theme) => {
+                    if (theme === 'dark') {
+                        document.documentElement.setAttribute('data-theme', 'dark');
+                    } else {
+                        document.documentElement.removeAttribute('data-theme');
+                    }
+                    const parseAlpha = (bg) => {
+                        const m = bg.match(/rgba?\\([^,]+,[^,]+,[^,]+(?:,\\s*([\\d.]+))?\\)/);
+                        if (!m) return 0;
+                        return m[1] === undefined ? 1 : parseFloat(m[1]);
+                    };
+                    const dataTh = document.querySelector('#encode-results .data-table thead th');
+                    const compareTh = document.querySelector('.compare-table thead th');
+                    const cleanTh = document.querySelector('.clean-preview-table thead th');
+                    const read = (el) => {
+                        if (!el) return null;
+                        const cs = getComputedStyle(el);
+                        return {
+                            bg: cs.backgroundColor,
+                            alpha: parseAlpha(cs.backgroundColor),
+                            zIndex: Number(cs.zIndex),
+                        };
+                    };
+                    return {
+                        dataTh: read(dataTh),
+                        compareTh: read(compareTh),
+                        cleanTh: read(cleanTh),
+                    };
+                }""", theme)
+                for key in ("dataTh", "compareTh", "cleanTh"):
+                    info = header_styles[key]
+                    if info is not None:
+                        self.assertEqual(info["alpha"], 1.0, f"{theme} {key} background not opaque: {info}")
+                        self.assertGreaterEqual(info["zIndex"], 1, f"{theme} {key} missing z-index: {info}")
+
 
 if __name__ == "__main__":
     unittest.main()
