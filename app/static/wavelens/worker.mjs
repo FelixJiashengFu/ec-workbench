@@ -1,7 +1,7 @@
 import { MAX_BYTES, check, describe } from "./model.mjs";
 import { parseFile } from "./formats.mjs";
 import { GridCache, evaluateAsync, onGrid, pair, stats, subtract } from "./field.mjs";
-import { isosurface, exportObj } from "./surface.mjs";
+import { isosurfaces, exportObj } from "./surface.mjs";
 import { writeCube } from "./cube.mjs";
 
 const molecules = new Map();
@@ -35,6 +35,28 @@ async function field(ref, resolution, id, mapRatio = (r) => r) {
     throwIfCancelled(id);
     cache.set(key, ref.id, g);
     return g;
+}
+
+function extractMeshes(g, summary, iso, mapping = null) {
+    const levels = [];
+    if (summary.max >= iso) levels.push(iso);
+    if (summary.min <= -iso) levels.push(-iso);
+    if (!levels.length) return [];
+    return isosurfaces(g, levels, mapping).filter((m) => m.faces.length);
+}
+
+function collectMeshTransfers(value) {
+    if (!value?.meshes) return [];
+    const buffers = new Set();
+    for (const group of value.meshes) {
+        for (const mesh of group) {
+            if (mesh.vertices?.buffer) buffers.add(mesh.vertices.buffer);
+            if (mesh.normals?.buffer) buffers.add(mesh.normals.buffer);
+            if (mesh.faces?.buffer) buffers.add(mesh.faces.buffer);
+            if (mesh.colors?.buffer) buffers.add(mesh.colors.buffer);
+        }
+    }
+    return [...buffers];
 }
 
 async function render(req) {
@@ -75,18 +97,11 @@ async function render(req) {
     }
     check(Number.isFinite(iso) && iso > 0, "Invalid isovalue · 等值须为有限正数");
     throwIfCancelled(id);
-    const meshes = fields.map((g, i) => {
-        if (mode === "slice") return [];
-        const s = summaries[i],
-            levels = [];
-        if (s.max >= iso) levels.push(iso);
-        if (s.min <= -iso) levels.push(-iso);
-        return levels
-            .map((level) => isosurface(g, level, mode === "map" ? second : null))
-            .filter((m) => m.faces.length);
-    });
+    const meshes = fields.map((g, i) =>
+        mode === "slice" ? [] : extractMeshes(g, summaries[i], iso, mode === "map" ? second : null),
+    );
     throwIfCancelled(id);
-    result = { id, fields, meshes, a, b };
+    result = { id, fields, summaries, iso, mode, a, b };
     // Send one physical grid for slice picking; the second view needs only its mesh.
     const grids = fields.map(({ dims, origin, axes, kind, values }, i) => ({
         dims,
@@ -127,7 +142,11 @@ async function run(req) {
     if (req.op === "render") return render(req);
     check(result && result.id === req.renderId, "Wait for the current calculation · 请等待当前计算完成");
     if (req.op === "cube") return new Blob([writeCube(result.fields[0], molecules.get(result.a.id).atoms, req.label)]);
-    if (req.op === "obj") return new Blob([exportObj(result.meshes[0])]);
+    if (req.op === "obj") {
+        const surfaces =
+            result.mode === "slice" ? [] : extractMeshes(result.fields[0], result.summaries[0], result.iso);
+        return new Blob([exportObj(surfaces)]);
+    }
     throw new Error("Unsupported operation");
 }
 
@@ -143,7 +162,9 @@ self.onmessage = async ({ data }) => {
     }
     try {
         const value = await run(data);
-        self.postMessage({ id: data.id, value });
+        const transfer = data.op === "render" ? collectMeshTransfers(value) : [];
+        if (transfer.length) self.postMessage({ id: data.id, value }, transfer);
+        else self.postMessage({ id: data.id, value });
     } catch (e) {
         if (e?.cancelled) self.postMessage({ id: data.id, cancelled: true });
         else self.postMessage({ id: data.id, error: String(e.message || e) });
