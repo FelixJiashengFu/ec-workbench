@@ -1244,6 +1244,37 @@ class WaveLensBrowserTests(BrowserCase):
         bare_row = p.locator("#ledger tbody tr").filter(has_text="bare.xyz")
         expect(bare_row.locator(".row-compare")).to_be_disabled()
 
+        # WCAG 2.2 SC 2.5.3 Label in Name: every Compare button aria-label starts with its visible text
+        # and unrestricted spin rows keep the system name + (α)/(β) suffix in both en and zh-CN
+        def check_compare_aria_labels(expected_label):
+            rows = p.evaluate(
+                """() => [...document.querySelectorAll("#ledger tbody tr")].map(tr => {
+                    const btn = tr.querySelector(".row-compare");
+                    return {
+                        name: tr.children[0].textContent.trim(),
+                        spin: tr.children[2].textContent.trim(),
+                        text: btn ? btn.textContent.trim() : "",
+                        aria: btn ? btn.getAttribute("aria-label") || "" : "",
+                    };
+                })"""
+            )
+            self.assertGreater(len(rows), 0)
+            spin_rows = [r for r in rows if r["spin"] in ("α", "β")]
+            self.assertEqual({r["spin"] for r in spin_rows}, {"α", "β"})
+            for r in rows:
+                self.assertEqual(r["text"], expected_label)
+                self.assertTrue(r["aria"].startswith(r["text"]), r)
+                self.assertIn(r["name"], r["aria"])
+                if r["spin"] in ("α", "β"):
+                    self.assertIn(f"({r['spin']})", r["aria"])
+
+        check_compare_aria_labels("Compare")
+        p.locator("#lang").click()
+        expect(p.locator("#ledger tbody .row-compare").first).to_have_text("对照")
+        check_compare_aria_labels("对照")
+        p.locator("#lang").click()
+        expect(p.locator("#ledger tbody .row-compare").first).to_have_text("Compare")
+
         # Set sticky style + Population tab + LUMO on A, then click Compare on Pyridine row
         p.locator("#resolution").select_option("40")
         self.ready()

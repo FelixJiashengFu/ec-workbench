@@ -359,7 +359,7 @@ export function ledger(molecules, m, activate, remove = null, compare = null) {
                     cmp.disabled = x.id === m.id || !canCompare;
                     cmp.setAttribute(
                         "aria-label",
-                        t("与 ", "Compare with ") + nameText + (x.unrestricted ? " (" + spin + ")" : ""),
+                        t("对照 ", "Compare with ") + nameText + (x.unrestricted ? " (" + spin + ")" : ""),
                     );
                     actionWrap.append(cmp);
                 }
