@@ -128,6 +128,17 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         saved[name] = sys.modules.get(name)
         sys.modules.pop(name, None)
 
+    app_pkg = sys.modules.get("app")
+    _missing = object()
+    saved_app_attrs: dict[str, object] = {}
+    if app_pkg is not None:
+        for attr in ("server", "schemas", "decimer", "studio"):
+            saved_app_attrs[attr] = getattr(app_pkg, attr, _missing)
+            if hasattr(app_pkg, attr):
+                delattr(app_pkg, attr)
+
+    pre_existing_app_mods = {name for name in sys.modules if name.startswith("app.")}
+
     for name, mod in installed.items():
         sys.modules[name] = mod
 
@@ -135,11 +146,29 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         server = importlib.import_module("app.server")
         return server, _FakeGZipMiddleware
     finally:
+        # Remove any app.* submodules newly imported while stubs were active so
+        # they do not retain references to stubbed fastapi/rdkit/numpy/torch.
+        for name in list(sys.modules):
+            if name.startswith("app.") and name not in pre_existing_app_mods and name not in saved:
+                sys.modules.pop(name, None)
+                sub_attr = name.split(".", 1)[1]
+                if "." not in sub_attr and app_pkg is not None and sub_attr not in saved_app_attrs:
+                    if hasattr(app_pkg, sub_attr):
+                        delattr(app_pkg, sub_attr)
+
         for name, orig in saved.items():
             if orig is None:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+
+        if app_pkg is not None:
+            for attr, orig in saved_app_attrs.items():
+                if orig is _missing:
+                    if hasattr(app_pkg, attr):
+                        delattr(app_pkg, attr)
+                else:
+                    setattr(app_pkg, attr, orig)
 
 
 class TestPresetsModule(unittest.TestCase):
