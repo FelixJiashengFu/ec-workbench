@@ -1899,7 +1899,9 @@ class PanelBridgeBrowserTests(unittest.TestCase):
                 window.__pendingBulk = [];
                 window.fetch = (url, opts = {}) => {
                     const urlStr = String(url);
-                    if (urlStr.includes("/api/cluster/members") && urlStr.includes("limit=5000")) {
+                    const isBulkExport = urlStr.includes("/api/cluster/members/export");
+                    const isBulkMembers = urlStr.includes("/api/cluster/members") && urlStr.includes("limit=5000");
+                    if (isBulkExport || isBulkMembers) {
                         window.__bulkFetchCount += 1;
                         return new Promise((resolve, reject) => {
                             const entry = {
@@ -1907,6 +1909,13 @@ class PanelBridgeBrowserTests(unittest.TestCase):
                                 resolveSuccess() {
                                     if (this.settled) return;
                                     this.settled = true;
+                                    if (isBulkExport) {
+                                        resolve(new Response("name,smiles,cluster,is_representative,is_maxmin_pick,library_index\\r\\n", {
+                                            status: 200,
+                                            headers: { "Content-Type": "text/csv; charset=utf-8" },
+                                        }));
+                                        return;
+                                    }
                                     resolve(new Response(JSON.stringify({
                                         csv_name: "cluster_out.csv",
                                         cluster_id: 0,
@@ -2069,6 +2078,236 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-cluster").click()
         open_drawer()
         assert_all_bulk_buttons_idle()
+
+    def test_cluster_drawer_studio_upfront_guard_bulk_export_and_parallel_fetch(self):
+        total_members = 12_000
+        first_page_rows = [
+            {
+                "index": i,
+                "name": f"BigMol_{i + 1}",
+                "smiles": "c1ccccc1" if i % 2 == 0 else "CCO",
+                "cluster": 0,
+                "is_representative": i == 0,
+                "is_maxmin_pick": i == 0,
+                "svg": "<svg role='img' aria-label='mol'></svg>",
+            }
+            for i in range(24)
+        ]
+
+        def handle_cluster_members(route):
+            qs = parse_qs(urlsplit(route.request.url).query)
+            offset = int(qs.get("offset", ["0"])[0])
+            limit = int(qs.get("limit", ["24"])[0])
+            q = qs.get("q", [""])[0]
+            if limit <= 24:
+                rows = first_page_rows if not q else first_page_rows[:2]
+                total = total_members if not q else 2
+                return route.fulfill(
+                    status=200,
+                    json={
+                        "csv_name": "cluster_big.csv",
+                        "cluster_id": 0,
+                        "q": q,
+                        "offset": offset,
+                        "limit": limit,
+                        "total": total,
+                        "cluster_total": total_members,
+                        "has_more": offset + len(rows) < total,
+                        "items": rows,
+                    },
+                )
+            return route.fulfill(status=500, json={"detail": "unexpected unintercepted bulk call"})
+
+        self.page.route("**/api/cluster/members?*", handle_cluster_members)
+
+        cluster_payload = {
+            "ok": True,
+            "library": "big_lib",
+            "n_molecules": total_members,
+            "library_size": total_members,
+            "k": 1,
+            "inertia": 1.0,
+            "silhouette": None,
+            "pick_spread": {"min_distance": 0.4, "mean_distance": 0.5},
+            "clusters": [
+                {
+                    "id": 0,
+                    "size": total_members,
+                    "share": 1.0,
+                    "mean_similarity": 0.9,
+                    "representative": {"index": 0, "name": "BigMol_1", "smiles": "c1ccccc1"},
+                }
+            ],
+            "picked": [{"rank": 1, "index": 0, "cluster": 0, "name": "BigMol_1", "smiles": "c1ccccc1"}],
+            "n_picked": 1,
+            "pca": {
+                "explained_ratio": [0.6, 0.3],
+                "points": [
+                    {"x": 0.1, "y": 0.2, "c": 0, "name": "BigMol_1", "smiles": "c1ccccc1", "index": 0, "rep": True, "pick": True},
+                ],
+            },
+            "output_csv_name": "cluster_big.csv",
+        }
+        self.page.route(
+            "**/api/jobs/job-cluster-big",
+            lambda route: route.fulfill(
+                status=200,
+                json={"job_id": "job-cluster-big", "status": "done", "result": cluster_payload, "logs": []},
+            ),
+        )
+        self.page.route(
+            "**/api/cluster",
+            lambda route: route.fulfill(status=200, json={"job_id": "job-cluster-big"}),
+        )
+
+        self.page.evaluate(
+            """() => {
+                const origFetch = window.fetch.bind(window);
+                window.__bulkMemberCalls = [];
+                window.__exportCalls = [];
+                window.__exportAborted = 0;
+                window.__pendingExport = [];
+                window.__pendingParallel = [];
+                window.__maxConcurrentParallel = 0;
+                let activeParallel = 0;
+                window.fetch = (url, opts = {}) => {
+                    const urlStr = String(url);
+                    if (urlStr.includes("/api/cluster/members/export")) {
+                        const body = JSON.parse(opts.body || "{}");
+                        window.__exportCalls.push(body);
+                        return new Promise((resolve, reject) => {
+                            const entry = {
+                                settled: false,
+                                resolveCsv(csvText) {
+                                    if (this.settled) return;
+                                    this.settled = true;
+                                    resolve(new Response(csvText, {
+                                        status: 200,
+                                        headers: { "Content-Type": "text/csv; charset=utf-8" },
+                                    }));
+                                },
+                            };
+                            const signal = opts && opts.signal;
+                            if (signal) {
+                                const onAbort = () => {
+                                    if (entry.settled) return;
+                                    entry.settled = true;
+                                    window.__exportAborted += 1;
+                                    reject(new DOMException("Aborted", "AbortError"));
+                                };
+                                if (signal.aborted) {
+                                    onAbort();
+                                    return;
+                                }
+                                signal.addEventListener("abort", onAbort, { once: true });
+                            }
+                            window.__pendingExport.push(entry);
+                        });
+                    }
+                    if (urlStr.includes("/api/cluster/members") && urlStr.includes("limit=5000")) {
+                        const qs = new URL(urlStr, window.location.origin).searchParams;
+                        const offset = Number(qs.get("offset") || "0");
+                        window.__bulkMemberCalls.push(offset);
+                        activeParallel += 1;
+                        window.__maxConcurrentParallel = Math.max(window.__maxConcurrentParallel, activeParallel);
+                        return new Promise((resolve, reject) => {
+                            const entry = {
+                                offset,
+                                settled: false,
+                                resolvePage(items, hasMore) {
+                                    if (this.settled) return;
+                                    this.settled = true;
+                                    activeParallel -= 1;
+                                    resolve(new Response(JSON.stringify({
+                                        csv_name: "cluster_big.csv",
+                                        cluster_id: 0,
+                                        q: "",
+                                        offset,
+                                        limit: 5000,
+                                        total: 12000,
+                                        cluster_total: 12000,
+                                        has_more: hasMore,
+                                        items,
+                                    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+                                },
+                            };
+                            const signal = opts && opts.signal;
+                            if (signal) {
+                                signal.addEventListener("abort", () => {
+                                    if (entry.settled) return;
+                                    entry.settled = true;
+                                    activeParallel -= 1;
+                                    reject(new DOMException("Aborted", "AbortError"));
+                                }, { once: true });
+                            }
+                            window.__pendingParallel.push(entry);
+                        });
+                    }
+                    return origFetch(url, opts);
+                };
+            }"""
+        )
+
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        self.page.locator('#cluster-list .cluster-inspect-btn[data-inspect-cluster="0"]').click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_visible()
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(24)
+
+        # 1. Upfront Studio limit guard rejects immediately with ZERO /api/cluster/members bulk requests
+        self.page.locator("#btn-cluster-member-to-studio").click()
+        expect(self.page.locator("#global-toast")).to_be_visible()
+        expect(self.page.locator("#global-toast")).to_contain_text("200")
+        self.assertEqual(self.page.evaluate("() => window.__bulkMemberCalls.length"), 0)
+
+        # 2. Export CSV sends ONE POST /api/cluster/members/export with exclusions and aborts cleanly on drawer close
+        self.page.locator("#cluster-member-drawer-body .cluster-member-check").nth(0).uncheck()
+        self.page.locator("#btn-cluster-member-export-csv").click()
+        expect(self.page.locator("#btn-cluster-member-export-csv")).to_have_attribute("aria-busy", "true")
+        self.assertEqual(self.page.evaluate("() => window.__exportCalls.length"), 1)
+        self.assertEqual(self.page.evaluate("() => window.__bulkMemberCalls.length"), 0)
+        export_req = self.page.evaluate("() => window.__exportCalls[0]")
+        self.assertEqual(export_req["csv_name"], "cluster_big.csv")
+        self.assertEqual(export_req["cluster_id"], 0)
+        self.assertTrue(export_req["select_all"])
+        self.assertEqual(export_req["excluded_keys"], ["0:c1ccccc1"])
+
+        # Closing drawer aborts in-flight export
+        self.page.locator("#btn-cluster-member-close").click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        self.assertEqual(self.page.evaluate("() => window.__exportAborted"), 1)
+        expect(self.page.locator("#global-toast")).to_contain_text("Cluster member bulk action cancelled")
+
+        # Reopen and test successful single-request export
+        self.page.locator('#cluster-list .cluster-inspect-btn[data-inspect-cluster="0"]').click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_visible()
+        expect(self.page.locator("#cluster-member-drawer-body .cluster-member-row")).to_have_count(24)
+        self.page.locator("#btn-cluster-member-export-csv").click()
+        self.assertEqual(self.page.evaluate("() => window.__exportCalls.length"), 2)
+        self.page.evaluate(
+            """() => window.__pendingExport.pop().resolveCsv("name,smiles,cluster,is_representative,is_maxmin_pick,library_index\\r\\nBigMol_1,c1ccccc1,0,1,1,0\\r\\n")"""
+        )
+        expect(self.page.locator("#global-toast")).to_contain_text("cluster_big_c1_members.csv")
+
+        # 3. Non-CSV bulk handoff fetches 3 pages (12,000 / 5,000) in parallel and preserves exact row order
+        self.page.locator("#btn-cluster-member-to-predict").click()
+        self.page.wait_for_function("() => window.__pendingParallel.length === 3")
+        self.assertEqual(self.page.evaluate("() => window.__bulkMemberCalls"), [0, 5000, 10000])
+        self.assertEqual(self.page.evaluate("() => window.__maxConcurrentParallel"), 3)
+
+        # Resolve out of order: offset 10000 -> offset 0 -> offset 5000
+        self.page.evaluate(
+            """() => {
+                const byOff = Object.fromEntries(window.__pendingParallel.map((e) => [e.offset, e]));
+                byOff[10000].resolvePage([{ index: 10000, name: "Page2_Mol", smiles: "CCC", cluster: 0 }], false);
+                byOff[0].resolvePage([{ index: 0, name: "Page0_Mol", smiles: "c1ccccc1", cluster: 0 }], true);
+                byOff[5000].resolvePage([{ index: 5000, name: "Page1_Mol", smiles: "CCO", cluster: 0 }], true);
+            }"""
+        )
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        pred_lines = [ln for ln in self.page.locator("#pred-smiles-input").input_value().splitlines() if ln.strip()]
+        self.assertEqual(pred_lines, ["Page0_Mol,c1ccccc1", "Page1_Mol,CCO", "Page2_Mol,CCC"])
 
     def test_predict_applicability_badges_filtering_export_and_legacy_fallback(self):
         self.page.locator("#tab-btn-train").click()

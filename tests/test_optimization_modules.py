@@ -90,7 +90,7 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
     )
     _stub("app.decimer", router=object())
     _stub("app.studio", router=object())
-    _stub("fastapi.responses", FileResponse=object, HTMLResponse=object, JSONResponse=object)
+    _stub("fastapi.responses", FileResponse=object, HTMLResponse=object, JSONResponse=object, StreamingResponse=object)
     _stub("fastapi.staticfiles", StaticFiles=lambda *a, **k: object())
     _stub("pydantic", BaseModel=_FakeBaseModel, Field=lambda *a, **k: k.get("default"))
     _stub("rdkit", Chem=types.SimpleNamespace(MolFromSmiles=lambda s: None))

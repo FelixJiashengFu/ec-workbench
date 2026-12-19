@@ -50,6 +50,7 @@
 | `GET` | `/api/queue` | 模型任务队列、正在处理的独立任务和提交容量 | `{running, queued, total, background, active_total, capacity}` |
 | `GET` | `/api/history` | 运行历史与统计，支持 `limit`、`offset`、`kind`、`status`、关键词 `q` 与 `include_replay`（默认 `true`） | `{records, stats, total, offset, limit, has_more}` |
 | `GET` | `/api/cluster/members` | 按簇浏览已保存的聚类 CSV，支持名称、SMILES 与行号筛选 | `{csv_name, cluster_id, q, offset, limit, total, cluster_total, has_more, items}` |
+| `POST` | `/api/cluster/members/export` | 单次请求流式导出选中簇成员为防公式注入 CSV | `text/csv` 流式下载 |
 | `GET` | `/api/history/{job_id}` | 单条历史记录 | 记录对象；不存在时 404 |
 | `GET` | `/api/history/{job_id}/result` | 重新打开成功任务的结果，来源为快照或可还原的输出文件 | `{job_id, kind, result, source}` |
 | `DELETE` | `/api/history/{job_id}` | 删除一条历史记录（不删除输出文件） | `{ok}` |
@@ -183,7 +184,11 @@
 
 ### `GET /api/cluster/members`
 
-必填 `csv_name`（输出目录下的 `cluster_*.csv` 文件名）和 `cluster_id`（从 0 开始）。可传 `q`、`offset`（默认 0）、`limit`（默认 24，受 `ZAO_MAX_SMILES_PER_REQUEST` 限制）和 `render_svg`（默认 false，单页最多绘制 36 个结构）。`total` 为筛选后的成员数，`cluster_total` 为该簇总数。返回的 `index` 是原库的零基行号，搜索时用 `#1` 表示第一行。
+必填 `csv_name`（输出目录下的 `cluster_*.csv` 文件名）和 `cluster_id`（从 0 开始）。可传 `q`、`offset`（默认 0）、`limit`（默认 24，受 `ZAO_MAX_SMILES_PER_REQUEST` 限制）和 `render_svg`（默认 false，单页最多绘制 36 个结构）。`total` 为筛选后的成员数，`cluster_total` 为该簇总数。返回的 `index` 是原库的零基行号，搜索时用 `#1` 表示第一行。后端按文件指纹缓存每簇行字节偏移索引，热缓存翻页仅读取请求窗口内的行。
+
+### `POST /api/cluster/members/export`
+
+请求体为 `ClusterMembersExportRequest`：`csv_name`、`cluster_id`、可选筛选词 `q`、`select_all`（默认 `true`）、`selected_keys`（`select_all=false` 时生效，格式 `"{index}:{smiles}"`）和 `excluded_keys`（`select_all=true` 时生效）。执行与 `GET /api/cluster/members` 相同的路径校验后，基于缓存的簇偏移索引单次流式返回 RFC 4180 CSV（`\r\n` 换行、带公式注入防护、`Content-Disposition: attachment; filename="<stem>_c<cluster_id+1>_members.csv"`）。
 
 ### `ClusterRequest` — `/api/cluster`
 

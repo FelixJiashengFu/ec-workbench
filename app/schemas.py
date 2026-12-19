@@ -202,6 +202,17 @@ class ClusterRequest(BaseModel):
     save_csv: bool = True
 
 
+class ClusterMembersExportRequest(BaseModel):
+    """Stream selected cluster members from a saved cluster CSV in one request."""
+
+    csv_name: str
+    cluster_id: int
+    q: str = ""
+    select_all: bool = True
+    selected_keys: list[str] = Field(default_factory=list)
+    excluded_keys: list[str] = Field(default_factory=list)
+
+
 class OpenFolderRequest(BaseModel):
     folder: str = "outputs"
 

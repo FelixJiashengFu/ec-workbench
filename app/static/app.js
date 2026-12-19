@@ -794,13 +794,7 @@
     return `${lines.join("\r\n")}\r\n`;
   }
 
-  function exportRowsToCsv({ filename, headers, rows }) {
-    if (!rows || !rows.length) {
-      showToast(t("handoff.toast_none_selected"), "error");
-      return false;
-    }
-    const csvText = buildCsvContent(headers, rows);
-    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+  function triggerBlobDownload(blob, filename) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -810,6 +804,16 @@
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportRowsToCsv({ filename, headers, rows }) {
+    if (!rows || !rows.length) {
+      showToast(t("handoff.toast_none_selected"), "error");
+      return false;
+    }
+    const csvText = buildCsvContent(headers, rows);
+    const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+    triggerBlobDownload(blob, filename);
     showToast(t("export.csv_done", { n: rows.length, file: filename }), "success");
     return true;
   }
@@ -17020,7 +17024,9 @@
     }
   }
 
-  async function resolveSelectedClusterMembers({ signal } = {}) {
+  const CLUSTER_BULK_FETCH_CONCURRENCY = 4;
+
+  function getCachedSelectedClusterMembers() {
     const selectedCount = getClusterMemberSelectedCount();
     if (selectedCount <= 0) return [];
     if (!clusterMemberDrawer.selectAllMode) {
@@ -17035,30 +17041,107 @@
     } else if (clusterMemberDrawer.offset === 0 && clusterMemberDrawer.items.length >= clusterMemberDrawer.total) {
       return clusterMemberDrawer.items.filter((item) => !clusterMemberDrawer.excludedKeys.has(clusterMemberKey(item)));
     }
+    return null;
+  }
+
+  async function resolveSelectedClusterMembers({ signal } = {}) {
+    const cached = getCachedSelectedClusterMembers();
+    if (cached !== null) return cached;
 
     // A close, page change or new query invalidates pending multi-page actions.
     const seq = clusterMemberDrawer.reqSeq;
-    const allItems = [];
-    let nextOffset = 0;
     const batchLimit = 5000;
-    while (true) {
-      if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) return null;
+    const knownTotal = Math.max(0, Number(clusterMemberDrawer.total) || 0);
+    const pageCount = Math.max(1, Math.ceil(knownTotal / batchLimit));
+    const offsets = Array.from({ length: pageCount }, (_, idx) => idx * batchLimit);
+    const pageResults = new Array(pageCount);
+
+    const internalController = typeof AbortController === "function" ? new AbortController() : null;
+    const onExternalAbort = () => {
+      internalController?.abort();
+    };
+    if (signal) {
+      if (signal.aborted) {
+        internalController?.abort();
+        return null;
+      }
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const effectiveSignal = internalController ? internalController.signal : signal;
+
+    const fetchPage = async (offset) => {
       const params = new URLSearchParams({
         csv_name: clusterMemberDrawer.csvName,
         cluster_id: String(clusterMemberDrawer.clusterId),
         q: clusterMemberDrawer.q,
-        offset: String(nextOffset),
+        offset: String(offset),
         limit: String(batchLimit),
         render_svg: "false",
       });
-      const data = await apiJson(`/api/cluster/members?${params.toString()}`, signal ? { signal } : undefined);
-      if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) return null;
-      const pageItems = data.items || [];
-      allItems.push(...pageItems);
-      if (!data.has_more || !pageItems.length) break;
-      nextOffset += pageItems.length;
+      return apiJson(
+        `/api/cluster/members?${params.toString()}`,
+        effectiveSignal ? { signal: effectiveSignal } : undefined
+      );
+    };
+
+    try {
+      let nextTaskIdx = 0;
+      let firstError = null;
+      const workerCount = Math.min(CLUSTER_BULK_FETCH_CONCURRENCY, offsets.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          if (firstError || signal?.aborted || seq !== clusterMemberDrawer.reqSeq) return;
+          const idx = nextTaskIdx++;
+          if (idx >= offsets.length) return;
+          try {
+            const data = await fetchPage(offsets[idx]);
+            if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) return;
+            pageResults[idx] = data;
+          } catch (err) {
+            if (!firstError) {
+              firstError = err;
+              internalController?.abort();
+            }
+            return;
+          }
+        }
+      });
+      await Promise.all(workers);
+
+      if (signal?.aborted) {
+        if (firstError && isAbortError(firstError)) throw firstError;
+        return null;
+      }
+      if (firstError) throw firstError;
+      if (seq !== clusterMemberDrawer.reqSeq) return null;
+
+      const allItems = [];
+      let lastData = null;
+      for (let i = 0; i < pageResults.length; i += 1) {
+        const data = pageResults[i];
+        if (!data) continue;
+        lastData = data;
+        const pageItems = data.items || [];
+        allItems.push(...pageItems);
+        if (!data.has_more || !pageItems.length) break;
+      }
+
+      while (lastData && lastData.has_more && (lastData.items || []).length > 0) {
+        if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) return null;
+        const data = await fetchPage(allItems.length);
+        if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) return null;
+        const pageItems = data.items || [];
+        allItems.push(...pageItems);
+        lastData = data;
+        if (!data.has_more || !pageItems.length) break;
+      }
+
+      return allItems.filter((item) => isClusterMemberSelected(item));
+    } finally {
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
     }
-    return allItems.filter((item) => isClusterMemberSelected(item));
   }
 
   async function runClusterDrawerBulkAction(controlEl, actionFn, options = {}) {
@@ -17100,6 +17183,18 @@
   }
 
   async function sendClusterDrawerMembersTo(target, controlEl = null) {
+    const selectedCount = getClusterMemberSelectedCount();
+    if (selectedCount <= 0) {
+      showToast(t("handoff.toast_none_selected"), "error");
+      return;
+    }
+    if (target === "studio" && selectedCount > STUDIO_BATCH_LIMIT) {
+      showToast(
+        t("handoff.toast_studio_limit", { n: selectedCount, limit: STUDIO_BATCH_LIMIT }),
+        "error"
+      );
+      return;
+    }
     return runClusterDrawerBulkAction(controlEl, async ({ signal }) => {
       const selected = await resolveSelectedClusterMembers({ signal });
       if (!selected) {
@@ -17224,22 +17319,24 @@
     fetchClusterMembersPage({ resetSelection: false });
   });
 
-  $("btn-cluster-member-export-csv")?.addEventListener("click", (e) =>
-    runClusterDrawerBulkAction(e.currentTarget, async ({ signal }) => {
-      const selected = await resolveSelectedClusterMembers({ signal });
-      if (!selected) {
-        showToast(t("cluster.drawer_bulk_aborted"), "info");
-        return;
-      }
-      if (!selected.length) {
+  $("btn-cluster-member-export-csv")?.addEventListener("click", (e) => {
+    const selectedCount = getClusterMemberSelectedCount();
+    if (selectedCount <= 0) {
+      showToast(t("handoff.toast_none_selected"), "error");
+      return;
+    }
+    const baseName = (clusterMemberDrawer.csvName || "cluster.csv").replace(/\.csv$/i, "");
+    const filename = `${baseName}_c${clusterMemberDrawer.clusterId + 1}_members.csv`;
+    const cached = getCachedSelectedClusterMembers();
+    if (cached !== null) {
+      if (!cached.length) {
         showToast(t("handoff.toast_none_selected"), "error");
         return;
       }
-      const baseName = (clusterMemberDrawer.csvName || "cluster.csv").replace(/\.csv$/i, "");
       exportRowsToCsv({
-        filename: `${baseName}_c${clusterMemberDrawer.clusterId + 1}_members.csv`,
+        filename,
         headers: ["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"],
-        rows: selected.map((m) => [
+        rows: cached.map((m) => [
           m.name ?? "",
           m.smiles ?? "",
           m.cluster ?? clusterMemberDrawer.clusterId,
@@ -17248,8 +17345,43 @@
           m.index ?? "",
         ]),
       });
-    })
-  );
+      return;
+    }
+
+    runClusterDrawerBulkAction(e.currentTarget, async ({ signal }) => {
+      const seq = clusterMemberDrawer.reqSeq;
+      const res = await fetch("/api/cluster/members/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          csv_name: clusterMemberDrawer.csvName,
+          cluster_id: clusterMemberDrawer.clusterId,
+          q: clusterMemberDrawer.q,
+          select_all: clusterMemberDrawer.selectAllMode,
+          selected_keys: clusterMemberDrawer.selectAllMode ? [] : Array.from(clusterMemberDrawer.selectedKeys),
+          excluded_keys: clusterMemberDrawer.selectAllMode ? Array.from(clusterMemberDrawer.excludedKeys) : [],
+        }),
+        signal,
+      });
+      if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) {
+        showToast(t("cluster.drawer_bulk_aborted"), "info");
+        return;
+      }
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        const err = new Error(errData.detail || errData.error || `HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
+      const blob = await res.blob();
+      if (signal?.aborted || seq !== clusterMemberDrawer.reqSeq) {
+        showToast(t("cluster.drawer_bulk_aborted"), "info");
+        return;
+      }
+      triggerBlobDownload(blob, filename);
+      showToast(t("export.csv_done", { n: selectedCount, file: filename }), "success");
+    });
+  });
 
   $("btn-cluster-member-copy-smiles")?.addEventListener("click", (e) =>
     runClusterDrawerBulkAction(e.currentTarget, async ({ signal }) => {

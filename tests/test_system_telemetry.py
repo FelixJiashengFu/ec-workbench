@@ -152,6 +152,7 @@ def _stub_missing_server_deps() -> tuple[dict[str, object | None], bool]:
         responses = types.ModuleType("fastapi.responses")
         responses.FileResponse = object
         responses.HTMLResponse = object
+        responses.StreamingResponse = object
         staticfiles = types.ModuleType("fastapi.staticfiles")
         staticfiles.StaticFiles = lambda *a, **k: None
         put("fastapi", fastapi)

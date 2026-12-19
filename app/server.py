@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import asyncio
 import contextlib
 import csv
@@ -29,7 +30,7 @@ import numpy as np
 import torch
 import zao as zao_pkg
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 try:
     from starlette.middleware.gzip import GZipMiddleware
@@ -65,7 +66,7 @@ from .advisor import (
     infer_target_profile,
     stratified_scaffold_train_test_split,
 )
-from .csv_safety import sanitize_csv_row, unsanitize_csv_cell
+from .csv_safety import sanitize_csv_cell, sanitize_csv_row, unsanitize_csv_cell
 from .decimer import router as decimer_router
 from .egmof_bridge import (
     DEFAULT_MAX_SVG_RENDER,
@@ -119,6 +120,7 @@ from .asset_ops import (
 )
 from .presets import ENCODE_PRESETS, SCAFFOLD_PRESET, TRAIN_DEMO_ESOL
 from .schemas import (
+    ClusterMembersExportRequest,
     ClusterRequest,
     CompoundLookup,
     EgmofBuildCifRequest,
@@ -201,12 +203,16 @@ _jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _jobs_lock = threading.Lock()
 _LIBRARY_CACHE_MAX_ENTRIES = 4
 _LIBRARY_INDEX_CACHE_MAX_ENTRIES = 16
+_CLUSTER_INDEX_CACHE_MAX_ENTRIES = 16
 # Cache of loaded embedding libraries: stem -> {stamp, names, smiles, valid_idx, valid_mask, unit, dim}.
 _library_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _library_cache_lock = threading.Lock()
 # Lightweight metadata-only LRU cache for browsing/matching: stem -> {stamp, names, smiles, valid_idx, valid_mask, dim, [smiles_lookup]}.
 _library_index_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _library_index_cache_lock = threading.Lock()
+# Per-file byte-offset index LRU cache for outputs/cluster_*.csv: resolved path -> {stamp, clusters: {cid: array('Q')}}.
+_cluster_index_cache: OrderedDict[Path, dict[str, Any]] = OrderedDict()
+_cluster_index_cache_lock = threading.Lock()
 # Per-stem single-flight locks to deduplicate concurrent disk loads while releasing global cache locks.
 _library_inflight_locks_guard = threading.Lock()
 _library_inflight_locks: dict[tuple[str, str], tuple[threading.Lock, int]] = {}
@@ -280,6 +286,8 @@ def invalidate_system_caches() -> None:
         _saved_models_cache.clear()
     with _library_index_cache_lock:
         _library_index_cache.clear()
+    with _cluster_index_cache_lock:
+        _cluster_index_cache.clear()
 
 
 def _probe_gpu_info() -> dict[str, Any]:
@@ -3780,26 +3788,19 @@ def start_cluster(req: ClusterRequest):
 
 MAX_CLUSTER_MEMBER_SVG = 36
 _CLUSTER_CSV_HEADER = ["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"]
+_CLUSTER_EXPORT_FLUSH_ROWS = 512
 
 
-@app.get("/api/cluster/members")
-def get_cluster_members(
-    csv_name: str,
-    cluster_id: int,
-    q: str = "",
-    offset: int = 0,
-    limit: int = 24,
-    render_svg: bool = False,
-):
-    """Read paginated molecule rows for one cluster from a saved outputs/cluster_*.csv file."""
+def _cluster_csv_stamp(path: Path) -> tuple[int, int, int, int]:
+    """Identify a cluster CSV file version via ``(st_dev, st_ino, st_mtime_ns, st_size)``."""
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _resolve_cluster_csv_path(csv_name: str, cluster_id: int) -> Path:
+    """Validate ``cluster_id`` and ``csv_name`` against ``OUTPUTS_DIR`` path-safety rules."""
     if cluster_id < 0:
         raise HTTPException(status_code=400, detail="cluster_id 不能为负数")
-    if offset < 0:
-        raise HTTPException(status_code=400, detail="offset 不能为负数")
-    if limit <= 0:
-        raise HTTPException(status_code=400, detail="limit 必须大于 0")
-    limit = min(limit, MAX_SMILES_PER_REQUEST)
-
     raw_name = str(csv_name or "").strip()
     if (
         not raw_name
@@ -3816,50 +3817,219 @@ def get_cluster_members(
     if path.parent != base or not path.name.startswith("cluster_") or path.suffix != ".csv":
         raise HTTPException(status_code=400, detail="聚类 CSV 路径超出输出目录范围")
     if not path.is_file():
+        with _cluster_index_cache_lock:
+            _cluster_index_cache.pop(path, None)
         raise HTTPException(status_code=404, detail="找不到指定的聚类输出 CSV")
+    return path
 
+
+def _read_csv_record_bytes(raw_stream: Any) -> tuple[list[str] | None, int]:
+    """Read one RFC 4180 CSV record from a binary stream, returning ``(row, bytes_read)``.
+
+    Uses a fast single-line unquoted path while preserving exact ``csv.reader(..., strict=True)``
+    parsing for quoted cells (including embedded commas, quotes, ``\\r``, and ``\\n``).
+    """
+    chunk = raw_stream.readline()
+    if not chunk:
+        return None, 0
+
+    if b'"' not in chunk:
+        body = chunk[:-2] if chunk.endswith(b"\r\n") else (chunk[:-1] if chunk.endswith(b"\n") else chunk)
+        if b"\r" not in body:
+            text = body.decode("utf-8")
+            if not text:
+                return [], len(chunk)
+            return text.split(","), len(chunk)
+
+    buf = chunk
+    while buf.count(b'"') % 2 == 1:
+        extra = raw_stream.readline()
+        if not extra:
+            break
+        buf += extra
+
+    rows = list(csv.reader(io.StringIO(buf.decode("utf-8"), newline=""), strict=True))
+    if not rows:
+        return [], len(buf)
+    if len(rows) > 1:
+        raise ValueError("聚类 CSV 行格式不符合预期")
+    return rows[0], len(buf)
+
+
+def _lookup_cluster_index_cached(path: Path, stamp: tuple[int, int, int, int]) -> dict[str, Any] | None:
+    with _cluster_index_cache_lock:
+        cached = _cluster_index_cache.get(path)
+        if cached is not None:
+            if cached["stamp"] == stamp:
+                _cluster_index_cache.move_to_end(path)
+                return cached
+            _cluster_index_cache.pop(path, None)
+    return None
+
+
+def _put_cluster_index_cache(path: Path, entry: dict[str, Any]) -> None:
+    with _cluster_index_cache_lock:
+        _cluster_index_cache[path] = entry
+        _cluster_index_cache.move_to_end(path)
+        while len(_cluster_index_cache) > _CLUSTER_INDEX_CACHE_MAX_ENTRIES:
+            _cluster_index_cache.popitem(last=False)
+
+
+def _build_cluster_csv_index(path: Path, stamp: tuple[int, int, int, int]) -> dict[str, Any]:
+    """Build a per-cluster row byte-offset index in one streaming pass."""
+    clusters: dict[int, array] = {}
+    with path.open("rb") as raw_stream:
+        header, pos = _read_csv_record_bytes(raw_stream)
+        if header != _CLUSTER_CSV_HEADER:
+            raise ValueError("聚类 CSV 表头不符合预期")
+        while True:
+            row_offset = pos
+            row, nbytes = _read_csv_record_bytes(raw_stream)
+            if row is None:
+                break
+            pos += nbytes
+            if len(row) != 6:
+                raise ValueError("聚类 CSV 列数不符合预期")
+            cid = int(row[2])
+            offsets = clusters.get(cid)
+            if offsets is None:
+                offsets = array("Q")
+                clusters[cid] = offsets
+            offsets.append(row_offset)
+    return {"stamp": stamp, "clusters": clusters}
+
+
+def _get_cluster_csv_index(path: Path) -> dict[str, Any]:
+    """Return a cached or freshly indexed per-cluster byte-offset map without holding the LRU lock on I/O."""
+    try:
+        stamp = _cluster_csv_stamp(path)
+    except FileNotFoundError:
+        with _cluster_index_cache_lock:
+            _cluster_index_cache.pop(path, None)
+        raise
+
+    cached = _lookup_cluster_index_cached(path, stamp)
+    if cached is not None:
+        return cached
+
+    with _acquire_library_inflight_lock(("cluster_index", str(path))):
+        try:
+            stamp = _cluster_csv_stamp(path)
+        except FileNotFoundError:
+            with _cluster_index_cache_lock:
+                _cluster_index_cache.pop(path, None)
+            raise
+        cached = _lookup_cluster_index_cached(path, stamp)
+        if cached is not None:
+            return cached
+        entry = _build_cluster_csv_index(path, stamp)
+        _put_cluster_index_cache(path, entry)
+        return entry
+
+
+def _parse_cluster_member_row(row: list[str]) -> tuple[str, str, int, int, int, int]:
+    """Decode and validate one 6-column cluster CSV row."""
+    if len(row) != 6:
+        raise ValueError("聚类 CSV 列数不符合预期")
+    cid = int(row[2])
+    name = unsanitize_csv_cell(row[0])
+    smi = unsanitize_csv_cell(row[1])
+    is_rep = 1 if int(row[3]) else 0
+    is_pick = 1 if int(row[4]) else 0
+    lib_idx = int(row[5])
+    display_name = name or f"Mol_{lib_idx + 1}"
+    return display_name, smi, cid, is_rep, is_pick, lib_idx
+
+
+def _matches_cluster_member_query(q_norm: str, display_name: str, smi: str, lib_idx: int) -> bool:
+    return (
+        q_norm in display_name.lower()
+        or q_norm in smi.lower()
+        or q_norm in f"#{lib_idx + 1}"
+    )
+
+
+@app.get("/api/cluster/members")
+def get_cluster_members(
+    csv_name: str,
+    cluster_id: int,
+    q: str = "",
+    offset: int = 0,
+    limit: int = 24,
+    render_svg: bool = False,
+):
+    """Read paginated molecule rows for one cluster from a saved outputs/cluster_*.csv file."""
+    if offset < 0:
+        raise HTTPException(status_code=400, detail="offset 不能为负数")
+    if limit <= 0:
+        raise HTTPException(status_code=400, detail="limit 必须大于 0")
+    limit = min(limit, MAX_SMILES_PER_REQUEST)
+
+    path = _resolve_cluster_csv_path(csv_name, cluster_id)
     q_norm = str(q or "").strip().lower()
     window_end = offset + limit
-    cluster_total = 0
-    filtered_total = 0
     items: list[dict[str, Any]] = []
 
     try:
-        with path.open(encoding="utf-8", newline="") as stream:
-            reader = csv.reader(stream, strict=True)
-            header = next(reader, None)
-            if header != _CLUSTER_CSV_HEADER:
-                raise ValueError("聚类 CSV 表头不符合预期")
-            for row in reader:
-                if len(row) != 6:
-                    raise ValueError("聚类 CSV 列数不符合预期")
-                cid = int(row[2])
-                if cid != cluster_id:
-                    continue
-                cluster_total += 1
-                name = unsanitize_csv_cell(row[0])
-                smi = unsanitize_csv_cell(row[1])
-                lib_idx = int(row[5])
-                display_name = name or f"Mol_{lib_idx + 1}"
-                if q_norm:
-                    if (
-                        q_norm not in display_name.lower()
-                        and q_norm not in smi.lower()
-                        and q_norm not in f"#{lib_idx + 1}"
-                    ):
-                        continue
-                if offset <= filtered_total < window_end:
-                    items.append(
-                        {
-                            "name": display_name,
-                            "smiles": smi,
-                            "cluster": cid,
-                            "is_representative": bool(int(row[3])),
-                            "is_maxmin_pick": bool(int(row[4])),
-                            "index": lib_idx,
-                        }
-                    )
-                filtered_total += 1
+        index = _get_cluster_csv_index(path)
+        cluster_offsets = index["clusters"].get(cluster_id)
+        cluster_total = len(cluster_offsets) if cluster_offsets is not None else 0
+
+        if not q_norm:
+            filtered_total = cluster_total
+            page_offsets = cluster_offsets[offset:window_end] if cluster_offsets is not None else ()
+            if page_offsets:
+                with path.open("rb") as raw_stream:
+                    cur_pos = -1
+                    for row_offset in page_offsets:
+                        if cur_pos != row_offset:
+                            raw_stream.seek(row_offset)
+                            cur_pos = row_offset
+                        row, nbytes = _read_csv_record_bytes(raw_stream)
+                        if row is None:
+                            raise ValueError("聚类 CSV 行数不符合预期")
+                        cur_pos += nbytes
+                        display_name, smi, cid, is_rep, is_pick, lib_idx = _parse_cluster_member_row(row)
+                        items.append(
+                            {
+                                "name": display_name,
+                                "smiles": smi,
+                                "cluster": cid,
+                                "is_representative": bool(is_rep),
+                                "is_maxmin_pick": bool(is_pick),
+                                "index": lib_idx,
+                            }
+                        )
+        else:
+            filtered_total = 0
+            if cluster_offsets:
+                with path.open("rb") as raw_stream:
+                    cur_pos = -1
+                    for row_offset in cluster_offsets:
+                        if cur_pos != row_offset:
+                            raw_stream.seek(row_offset)
+                            cur_pos = row_offset
+                        row, nbytes = _read_csv_record_bytes(raw_stream)
+                        if row is None:
+                            raise ValueError("聚类 CSV 行数不符合预期")
+                        cur_pos += nbytes
+                        display_name, smi, cid, is_rep, is_pick, lib_idx = _parse_cluster_member_row(row)
+                        if not _matches_cluster_member_query(q_norm, display_name, smi, lib_idx):
+                            continue
+                        if offset <= filtered_total < window_end:
+                            items.append(
+                                {
+                                    "name": display_name,
+                                    "smiles": smi,
+                                    "cluster": cid,
+                                    "is_representative": bool(is_rep),
+                                    "is_maxmin_pick": bool(is_pick),
+                                    "index": lib_idx,
+                                }
+                            )
+                        filtered_total += 1
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到指定的聚类输出 CSV") from exc
     except (OSError, ValueError, csv.Error) as exc:
         raise HTTPException(status_code=400, detail=f"无法读取聚类 CSV：{exc}") from exc
 
@@ -3880,6 +4050,71 @@ def get_cluster_members(
         "has_more": offset + len(items) < filtered_total,
         "items": items,
     }
+
+
+@app.post("/api/cluster/members/export")
+def export_cluster_members(req: ClusterMembersExportRequest):
+    """Stream selected cluster members as a sanitized RFC 4180 CSV in one HTTP request."""
+    path = _resolve_cluster_csv_path(req.csv_name, req.cluster_id)
+    try:
+        index = _get_cluster_csv_index(path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到指定的聚类输出 CSV") from exc
+    except (OSError, ValueError, csv.Error) as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取聚类 CSV：{exc}") from exc
+
+    cluster_offsets = index["clusters"].get(req.cluster_id)
+    q_norm = str(req.q or "").strip().lower()
+    select_all = bool(req.select_all)
+    selected_set = set(req.selected_keys or ()) if not select_all else set()
+    excluded_set = set(req.excluded_keys or ()) if select_all else set()
+    download_name = f"{path.stem}_c{req.cluster_id + 1}_members.csv"
+
+    def _iter_csv():
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\r\n")
+        writer.writerow(_CLUSTER_CSV_HEADER)
+        if not cluster_offsets or (not select_all and not selected_set):
+            yield buf.getvalue().encode("utf-8")
+            return
+
+        buffered_rows = 0
+        with path.open("rb") as raw_stream:
+            cur_pos = -1
+            for row_offset in cluster_offsets:
+                if cur_pos != row_offset:
+                    raw_stream.seek(row_offset)
+                    cur_pos = row_offset
+                row, nbytes = _read_csv_record_bytes(raw_stream)
+                if row is None:
+                    break
+                cur_pos += nbytes
+                display_name, smi, cid, is_rep, is_pick, lib_idx = _parse_cluster_member_row(row)
+                if q_norm and not _matches_cluster_member_query(q_norm, display_name, smi, lib_idx):
+                    continue
+                member_key = f"{lib_idx}:{smi}"
+                if select_all:
+                    if member_key in excluded_set:
+                        continue
+                elif member_key not in selected_set:
+                    continue
+                writer.writerow([sanitize_csv_cell(display_name), sanitize_csv_cell(smi), cid, is_rep, is_pick, lib_idx])
+                buffered_rows += 1
+                if buffered_rows >= _CLUSTER_EXPORT_FLUSH_ROWS:
+                    yield buf.getvalue().encode("utf-8")
+                    buf.seek(0)
+                    buf.truncate(0)
+                    buffered_rows = 0
+
+        tail = buf.getvalue()
+        if tail:
+            yield tail.encode("utf-8")
+
+    return StreamingResponse(
+        _iter_csv(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+    )
 
 
 # ---------------------------------------------------------------------------
