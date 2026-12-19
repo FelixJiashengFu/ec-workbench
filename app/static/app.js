@@ -157,6 +157,24 @@
       scaffold: null,
       search: null,
     },
+    jobRecovery: {
+      encode: null,
+      train: null,
+      predict: null,
+      egmof_generate: null,
+      egmof_cif: null,
+      search: null,
+      cluster: null,
+    },
+    nextStepHints: {
+      encode: null,
+      train: null,
+      predict: null,
+      scaffold: null,
+      egmof: null,
+      search: null,
+      cluster: null,
+    },
     searchTriage: {
       viewMode: "grouped",
       statusFilter: "all",
@@ -6701,6 +6719,850 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Client-Side Job Failure Recovery & Smart Artifact-Aware Next-Step Bars
+  // ---------------------------------------------------------------------------
+  const JOB_RECOVERY_PANELS = {
+    encode: {
+      bannerId: "encode-recovery-banner",
+      logId: "encode-log-box",
+      tabId: "tab-btn-encode",
+      cleanPanel: "encode",
+      supportsHardware: true,
+      supportsEngine: true,
+      retry: () => submitEncodeJob(),
+      getFallbackFocus: () => $("btn-run-encode") || $("encode-log-box") || $("panel-encode"),
+    },
+    train: {
+      bannerId: "train-recovery-banner",
+      logId: "train-log-box",
+      tabId: "tab-btn-train",
+      cleanPanel: "train",
+      supportsHardware: true,
+      supportsEngine: true,
+      supportsCv: true,
+      retry: () => submitTrainJob(),
+      getFallbackFocus: () => $("btn-run-train") || $("train-log-box") || $("panel-train"),
+    },
+    predict: {
+      bannerId: "predict-recovery-banner",
+      logId: "pred-log-box",
+      tabId: "tab-btn-train",
+      cleanPanel: "predict",
+      supportsHardware: false,
+      supportsEngine: true,
+      supportsModel: true,
+      retry: () => submitPredictJob(),
+      getFallbackFocus: () => $("btn-run-predict") || $("pred-log-box") || $("card-predict"),
+    },
+    egmof_generate: {
+      bannerId: "egmof-gen-recovery-banner",
+      logId: "egmof-gen-log-box",
+      tabId: "tab-btn-egmof",
+      cleanPanel: null,
+      supportsHardware: true,
+      supportsEngine: false,
+      retry: () => $("btn-run-egmof-gen")?.click(),
+      getFallbackFocus: () => $("btn-run-egmof-gen") || $("egmof-gen-log-box") || $("panel-egmof"),
+    },
+    egmof_cif: {
+      bannerId: "egmof-cif-recovery-banner",
+      logId: "egmof-cif-log-box",
+      tabId: "tab-btn-egmof",
+      cleanPanel: null,
+      supportsHardware: false,
+      supportsEngine: false,
+      retry: () => $("btn-egmof-build-cif")?.click(),
+      getFallbackFocus: () => $("btn-egmof-build-cif") || $("egmof-cif-log-box") || $("panel-egmof"),
+    },
+    search: {
+      bannerId: "search-recovery-banner",
+      logId: "search-log-box",
+      tabId: "tab-btn-search",
+      cleanPanel: "search",
+      supportsHardware: false,
+      supportsEngine: true,
+      retry: () => submitSearchJob(),
+      getFallbackFocus: () => $("btn-run-search") || $("search-log-box") || $("panel-search"),
+    },
+    cluster: {
+      bannerId: "cluster-recovery-banner",
+      logId: "cluster-log-box",
+      tabId: "tab-btn-cluster",
+      cleanPanel: null,
+      supportsHardware: true,
+      supportsEngine: false,
+      retry: () => submitClusterJob(),
+      getFallbackFocus: () => $("btn-run-cluster") || $("cluster-log-box") || $("panel-cluster"),
+    },
+  };
+
+  function computeSafeCvFolds() {
+    const cur = Number($("tr-cv")?.value) || 5;
+    if (cur > 3) return 3;
+    return Math.max(2, cur - 1);
+  }
+
+  function classifyJobFailure(errMsg, panel, job = null) {
+    const cfg = JOB_RECOVERY_PANELS[panel] || JOB_RECOVERY_PANELS.encode;
+    const rawMsg = String(errMsg || "");
+    const logTail = Array.isArray(job?.logs) ? job.logs.slice(-8).join("\n") : "";
+    const combined = `${rawMsg}\n${logTail}`;
+    const lower = combined.toLowerCase();
+
+    const isOom =
+      /\b(out of memory|oom|cudaerrormemoryallocation|cublas_status_alloc_failed|memoryerror)\b/i.test(lower) ||
+      /mps backend out of memory|cuda.*memory|tried to allocate|显存不足|内存不足|显存溢出/i.test(combined);
+
+    const isWsl2 =
+      /\bwsl2?\b|nvmolkit/i.test(lower) ||
+      /wsl2|仅支持\s*windows/i.test(combined);
+
+    const isCvFolds =
+      /\bn_splits\b|cannot have number of splits|less than.*splits|insufficient.*fold|cross[- ]?validation.*fold/i.test(lower) ||
+      /交叉验证折数|独特骨架数.*少于|少于交叉验证|减少折数|折数不足/i.test(combined);
+
+    const isMissingModel =
+      /model.*not found|no such file.*\.joblib|missing model|model.*signature|cannot load model/i.test(lower) ||
+      /未找到模型|模型不存在|找不到模型|模型签名/i.test(combined);
+
+    const isInvalidSmiles =
+      /\binvalid smiles\b|\bsmiles\b.*(fail|error|invalid|parse|ineligible|empty)|no valid.*(smiles|molecule)|mmff94|sanitiz/i.test(lower) ||
+      /smiles\s*(无法解析|解析失败|不合格|无效)|无法解析的\s*smiles|没有有效|不符合编码域|不合格分子/i.test(combined);
+
+    let category = "unknown";
+    if (isOom) {
+      category = "memory_oom";
+    } else if (isWsl2) {
+      category = "wsl2_engine";
+    } else if (isCvFolds) {
+      category = "cv_folds";
+    } else if (isMissingModel) {
+      category = "missing_model";
+    } else if (isInvalidSmiles) {
+      category = "invalid_smiles";
+    }
+
+    const actions = [];
+    let badgeKey = "recovery.badge_unknown";
+    let titleKey = "recovery.title_unknown";
+    let detailKey = "recovery.detail_unknown";
+
+    if (category === "memory_oom") {
+      badgeKey = "recovery.badge_oom";
+      titleKey = "recovery.title_oom";
+      detailKey = "recovery.detail_oom";
+      if (cfg.supportsHardware) {
+        actions.push({ id: "apply_hardware", labelKey: "recovery.btn_apply_hw", primary: true });
+      }
+      actions.push({ id: "retry_job", labelKey: "recovery.btn_retry", primary: !cfg.supportsHardware });
+      actions.push({ id: "copy_logs", labelKey: "recovery.btn_copy_logs", primary: false });
+      actions.push({ id: "open_logs", labelKey: "recovery.btn_open_logs", primary: false });
+    } else if (category === "wsl2_engine") {
+      badgeKey = "recovery.badge_wsl2";
+      titleKey = "recovery.title_wsl2";
+      detailKey = "recovery.detail_wsl2";
+      if (cfg.supportsEngine) {
+        const targetEng = state.engine === "wsl2" || /wsl2|仅支持\s*windows/i.test(combined) ? "windows" : "wsl2";
+        actions.push({
+          id: "switch_engine",
+          targetEngine: targetEng,
+          labelKey: targetEng === "windows" ? "recovery.btn_switch_local" : "recovery.btn_switch_wsl2",
+          primary: true,
+        });
+      }
+      actions.push({ id: "retry_job", labelKey: "recovery.btn_retry", primary: !cfg.supportsEngine });
+      actions.push({ id: "copy_logs", labelKey: "recovery.btn_copy_logs", primary: false });
+      actions.push({ id: "open_logs", labelKey: "recovery.btn_open_logs", primary: false });
+    } else if (category === "invalid_smiles") {
+      badgeKey = "recovery.badge_smiles";
+      titleKey = "recovery.title_smiles";
+      detailKey = "recovery.detail_smiles";
+      if (cfg.cleanPanel && CLEAN_UNDO_PANELS[cfg.cleanPanel]) {
+        actions.push({ id: "clean_smiles", labelKey: "recovery.btn_clean_smiles", primary: true });
+      }
+      actions.push({ id: "retry_job", labelKey: "recovery.btn_retry", primary: !cfg.cleanPanel });
+      actions.push({ id: "copy_logs", labelKey: "recovery.btn_copy_logs", primary: false });
+      actions.push({ id: "open_logs", labelKey: "recovery.btn_open_logs", primary: false });
+    } else if (category === "cv_folds") {
+      badgeKey = "recovery.badge_cv";
+      titleKey = "recovery.title_cv";
+      detailKey = "recovery.detail_cv";
+      if (cfg.supportsCv) {
+        actions.push({
+          id: "adjust_cv",
+          folds: computeSafeCvFolds(),
+          labelKey: "recovery.btn_adjust_cv",
+          labelVars: { folds: computeSafeCvFolds() },
+          primary: true,
+        });
+      }
+      actions.push({ id: "retry_job", labelKey: "recovery.btn_retry", primary: !cfg.supportsCv });
+      actions.push({ id: "copy_logs", labelKey: "recovery.btn_copy_logs", primary: false });
+      actions.push({ id: "open_logs", labelKey: "recovery.btn_open_logs", primary: false });
+    } else if (category === "missing_model") {
+      badgeKey = "recovery.badge_model";
+      titleKey = "recovery.title_model";
+      detailKey = "recovery.detail_model";
+      if (cfg.supportsModel) {
+        actions.push({ id: "refresh_models", labelKey: "recovery.btn_refresh_models", primary: true });
+        actions.push({ id: "open_train", labelKey: "recovery.btn_go_train", primary: false });
+      }
+      actions.push({ id: "retry_job", labelKey: "recovery.btn_retry", primary: !cfg.supportsModel });
+      actions.push({ id: "open_logs", labelKey: "recovery.btn_open_logs", primary: false });
+    } else {
+      actions.push({ id: "copy_logs", labelKey: "recovery.btn_copy_logs", primary: true });
+      actions.push({ id: "open_logs", labelKey: "recovery.btn_open_logs", primary: false });
+      actions.push({ id: "retry_job", labelKey: "recovery.btn_retry", primary: false });
+    }
+
+    return {
+      category,
+      badgeKey,
+      titleKey,
+      detailKey,
+      rawError: rawMsg,
+      actions,
+    };
+  }
+
+  function getRecoveryRemediationAction(diagnosis) {
+    if (!diagnosis || !Array.isArray(diagnosis.actions)) return null;
+    const remediationIds = new Set(["apply_hardware", "switch_engine", "clean_smiles", "adjust_cv", "refresh_models"]);
+    return diagnosis.actions.find((a) => remediationIds.has(a.id)) || null;
+  }
+
+  function applySafeHardwareForRecovery(panel) {
+    const hw = state.hardwareProfile || { batch_size: 8, chunk_size: 200, n_jobs: 2 };
+    if (panel === "encode") {
+      const batchEl = $("enc-batch");
+      const chunkEl = $("enc-chunk");
+      const jobsEl = $("enc-jobs");
+      const curBatch = Number(batchEl?.value) || hw.batch_size || 16;
+      const safeBatch = curBatch > hw.batch_size ? hw.batch_size : Math.max(4, Math.min(hw.batch_size, Math.floor(curBatch / 2) || 4));
+      const curChunk = Number(chunkEl?.value) || hw.chunk_size || 500;
+      const safeChunk = curChunk > hw.chunk_size ? hw.chunk_size : Math.max(50, Math.min(hw.chunk_size, Math.floor(curChunk / 2) || 100));
+      const safeJobs = Math.max(1, Number(hw.n_jobs) || 2);
+      if (batchEl) batchEl.value = String(safeBatch);
+      if (chunkEl) chunkEl.value = String(safeChunk);
+      if (jobsEl) jobsEl.value = String(safeJobs);
+      state.dirtyFields.encode.delete("enc-batch");
+      state.dirtyFields.encode.delete("enc-chunk");
+      state.dirtyFields.encode.delete("enc-jobs");
+      saveWorkbenchState();
+      return { key: "recovery.applied_hw", vars: { batch: safeBatch, chunk: safeChunk, jobs: safeJobs } };
+    }
+    if (panel === "train") {
+      const batchEl = $("tr-batch");
+      const jobsEl = $("tr-jobs");
+      const mordredEl = $("tr-use-mordred");
+      const curBatch = Number(batchEl?.value) || hw.batch_size || 16;
+      const safeBatch = curBatch > hw.batch_size ? hw.batch_size : Math.max(4, Math.min(hw.batch_size, Math.floor(curBatch / 2) || 4));
+      const safeJobs = Math.max(1, Number(hw.n_jobs) || 2);
+      if (batchEl) batchEl.value = String(safeBatch);
+      if (jobsEl) jobsEl.value = String(safeJobs);
+      if (mordredEl && mordredEl.checked) mordredEl.checked = false;
+      state.dirtyFields.train.delete("tr-batch");
+      state.dirtyFields.train.delete("tr-jobs");
+      saveWorkbenchState();
+      return { key: "recovery.applied_hw_train", vars: { batch: safeBatch, jobs: safeJobs } };
+    }
+    if (panel === "cluster") {
+      const maxEl = $("cluster-max");
+      const curMax = Number(maxEl?.value) || 4000;
+      const safeMax = Math.max(200, Math.min(1000, Math.floor(curMax / 2) || 1000));
+      if (maxEl) maxEl.value = String(safeMax);
+      state.dirtyFields.cluster.delete("cluster-max");
+      saveWorkbenchState();
+      return { key: "recovery.applied_hw_cluster", vars: { max: safeMax } };
+    }
+    if (panel === "egmof_generate") {
+      const samplesEl = $("egmof-num-samples");
+      const deviceEl = $("egmof-device");
+      const curSamples = Number(samplesEl?.value) || 64;
+      const safeSamples = Math.max(8, Math.min(32, Math.floor(curSamples / 2) || 16));
+      if (samplesEl) samplesEl.value = String(safeSamples);
+      if (deviceEl) deviceEl.value = "cpu";
+      saveWorkbenchState();
+      return { key: "recovery.applied_hw_egmof", vars: { samples: safeSamples, device: "cpu" } };
+    }
+    return { key: "recovery.applied_hw", vars: { batch: hw.batch_size, chunk: hw.chunk_size, jobs: hw.n_jobs } };
+  }
+
+  function triggerPanelCleanForRecovery(panel) {
+    const cleanCfg = CLEAN_UNDO_PANELS[panel];
+    if (!cleanCfg) return false;
+    if (state.dismissedRecs && Object.prototype.hasOwnProperty.call(state.dismissedRecs, panel)) {
+      state.dismissedRecs[panel] = false;
+    }
+    if (panel === "train") {
+      $("train-rec-card")?.classList.remove("hidden");
+    } else if (panel === "predict") {
+      $("predict-rec-card")?.classList.remove("hidden");
+    } else if (panel === "search") {
+      $("search-rec-card")?.classList.remove("hidden");
+    }
+    const cleanBtn = $(cleanCfg.cleanBtnId);
+    if (!cleanBtn) return false;
+    cleanBtn.click();
+    return true;
+  }
+
+  async function copyRecoveryLogs(panel) {
+    const cfg = JOB_RECOVERY_PANELS[panel];
+    const logText = cfg ? ($(cfg.logId)?.textContent || "").trim() : "";
+    if (!logText) {
+      showToast(t("recovery.logs_empty"), "info");
+      return;
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(logText);
+        showToast(t("recovery.logs_copied"), "success");
+        return;
+      }
+    } catch (_) {
+      // Fallback below
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = logText;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      showToast(t(ok ? "recovery.logs_copied" : "recovery.copy_failed"), ok ? "success" : "error");
+    } catch (_) {
+      showToast(t("recovery.copy_failed"), "error");
+    }
+  }
+
+  function openJobLogsViewer() {
+    activateTab("tab-btn-history", { focusTarget: "panel" });
+    refreshQueue();
+    if (typeof loadHistory === "function") {
+      loadHistory();
+    }
+  }
+
+  async function executeRecoveryAction(panel, action, { fromChain = false } = {}) {
+    const cfg = JOB_RECOVERY_PANELS[panel];
+    if (!cfg || !action) return;
+    if (fromChain && cfg.tabId) {
+      activateTab(cfg.tabId, { focusTarget: "panel" });
+    }
+    const recState = state.jobRecovery[panel];
+
+    if (action.id === "apply_hardware") {
+      const note = applySafeHardwareForRecovery(panel);
+      if (recState) {
+        recState.appliedNote = note;
+        renderJobRecoveryBanner(panel);
+      }
+      showToast(t(note.key, note.vars), "success");
+      const retryEl = $(cfg.bannerId)?.querySelector('[data-recovery-action="retry_job"]');
+      if (retryEl && !fromChain) focusProgrammatic(retryEl);
+      if (fromChain) focusProgrammatic($("btn-retry-chain"));
+      return;
+    }
+
+    if (action.id === "switch_engine") {
+      const targetEngine = action.targetEngine || (state.engine === "wsl2" ? "windows" : "wsl2");
+      state.dirtyFields.encode.delete("enc-chunk");
+      setEngine(targetEngine);
+      const chunkVal = $("enc-chunk")?.value || (targetEngine === "wsl2" ? "200" : "500");
+      const note = {
+        key: "recovery.applied_engine",
+        vars: { engine: engineLabel(targetEngine), chunk: chunkVal },
+      };
+      if (recState) {
+        recState.appliedNote = note;
+        renderJobRecoveryBanner(panel);
+      }
+      showToast(t(note.key, note.vars), "success");
+      const retryEl = $(cfg.bannerId)?.querySelector('[data-recovery-action="retry_job"]');
+      if (retryEl && !fromChain) focusProgrammatic(retryEl);
+      if (fromChain) focusProgrammatic($("btn-retry-chain"));
+      return;
+    }
+
+    if (action.id === "clean_smiles") {
+      triggerPanelCleanForRecovery(cfg.cleanPanel || panel);
+      return;
+    }
+
+    if (action.id === "adjust_cv") {
+      const folds = Number(action.folds) || computeSafeCvFolds();
+      const cvEl = $("tr-cv");
+      if (cvEl) cvEl.value = String(folds);
+      state.dirtyFields.train.delete("tr-cv");
+      saveWorkbenchState();
+      const note = { key: "recovery.applied_cv", vars: { folds } };
+      if (recState) {
+        recState.appliedNote = note;
+        renderJobRecoveryBanner(panel);
+      }
+      showToast(t(note.key, note.vars), "success");
+      const retryEl = $(cfg.bannerId)?.querySelector('[data-recovery-action="retry_job"]');
+      if (retryEl && !fromChain) focusProgrammatic(retryEl);
+      if (fromChain) focusProgrammatic($("btn-retry-chain"));
+      return;
+    }
+
+    if (action.id === "refresh_models") {
+      await refreshSystem(false);
+      const note = { key: "recovery.applied_models", vars: {} };
+      if (recState) {
+        recState.appliedNote = note;
+        renderJobRecoveryBanner(panel);
+      }
+      showToast(t(note.key), "success");
+      const sel = $("pred-model-select");
+      if (sel) focusProgrammatic(sel);
+      return;
+    }
+
+    if (action.id === "open_train") {
+      activateTab("tab-btn-train", { focusTarget: "panel" });
+      const runTrainBtn = $("btn-run-train");
+      if (runTrainBtn) {
+        runTrainBtn.scrollIntoView({ behavior: "smooth", block: "center" });
+        focusProgrammatic(runTrainBtn);
+      }
+      return;
+    }
+
+    if (action.id === "retry_job") {
+      clearJobRecoveryBanner(panel);
+      if (typeof cfg.retry === "function") {
+        await cfg.retry();
+      }
+      return;
+    }
+
+    if (action.id === "copy_logs") {
+      await copyRecoveryLogs(panel);
+      return;
+    }
+
+    if (action.id === "open_logs") {
+      openJobLogsViewer();
+    }
+  }
+
+  function renderJobRecoveryBanner(panel) {
+    const cfg = JOB_RECOVERY_PANELS[panel];
+    if (!cfg) return;
+    const el = $(cfg.bannerId);
+    if (!el) return;
+    const recState = state.jobRecovery[panel];
+    if (!recState) {
+      ZaoFocus.setElementHidden(el, true, { fallbacks: [cfg.getFallbackFocus(), $("main-content")] });
+      el.classList.remove("is-applied");
+      el.innerHTML = "";
+      return;
+    }
+
+    const diag = recState.diagnosis;
+    const appliedNote = recState.appliedNote;
+    el.classList.toggle("is-applied", Boolean(appliedNote));
+    el.innerHTML = "";
+
+    const header = document.createElement("div");
+    header.className = "job-recovery-header";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "job-recovery-title-row";
+
+    const badge = document.createElement("span");
+    badge.className = appliedNote ? "badge badge-ok" : "badge badge-error";
+    badge.textContent = t(diag.badgeKey);
+
+    const title = document.createElement("strong");
+    title.className = "job-recovery-title";
+    title.textContent = t(diag.titleKey);
+
+    titleRow.appendChild(badge);
+    titleRow.appendChild(title);
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "btn btn-secondary btn-sm job-recovery-dismiss";
+    dismissBtn.dataset.recoveryAction = "dismiss";
+    dismissBtn.textContent = t("recovery.btn_dismiss");
+    dismissBtn.addEventListener("click", () => {
+      clearJobRecoveryBanner(panel, { restoreFocus: true });
+    });
+
+    header.appendChild(titleRow);
+    header.appendChild(dismissBtn);
+    el.appendChild(header);
+
+    const detail = document.createElement("p");
+    detail.className = "job-recovery-detail";
+    detail.textContent = t(diag.detailKey);
+    el.appendChild(detail);
+
+    if (diag.rawError) {
+      const snippet = document.createElement("p");
+      snippet.className = "job-recovery-error-snippet";
+      snippet.textContent = diag.rawError;
+      el.appendChild(snippet);
+    }
+
+    if (appliedNote) {
+      const noteEl = document.createElement("p");
+      noteEl.className = "job-recovery-applied-note";
+      noteEl.setAttribute("role", "status");
+      noteEl.textContent = t(appliedNote.key, appliedNote.vars || {});
+      el.appendChild(noteEl);
+    }
+
+    const actionsWrap = document.createElement("div");
+    actionsWrap.className = "job-recovery-actions";
+
+    diag.actions.forEach((action) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isPrimary = appliedNote ? action.id === "retry_job" : Boolean(action.primary);
+      btn.className = `btn ${isPrimary ? "btn-primary" : "btn-secondary"} btn-sm`;
+      btn.dataset.recoveryAction = action.id;
+      btn.dataset.recoveryCategory = diag.category;
+      btn.textContent = t(action.labelKey, action.labelVars || {});
+      btn.addEventListener("click", () => {
+        void executeRecoveryAction(panel, action);
+      });
+      actionsWrap.appendChild(btn);
+    });
+
+    el.appendChild(actionsWrap);
+    el.dataset.recoveryCategory = diag.category;
+    ZaoFocus.setElementHidden(el, false);
+  }
+
+  function showJobRecoveryBanner(panel, errMsg, job = null) {
+    const cfg = JOB_RECOVERY_PANELS[panel];
+    if (!cfg) return null;
+    const diagnosis = classifyJobFailure(errMsg, panel, job);
+    state.jobRecovery[panel] = {
+      diagnosis,
+      appliedNote: null,
+      errMsg: String(errMsg || ""),
+    };
+    renderJobRecoveryBanner(panel);
+    ZAO_ANNOUNCE.alert(t("recovery.announce_shown", { title: t(diagnosis.titleKey) }));
+
+    const primaryAction = getRecoveryRemediationAction(diagnosis) || diagnosis.actions[0] || null;
+    if (!primaryAction) return null;
+    return {
+      actionLabel: t(primaryAction.labelKey, primaryAction.labelVars || {}),
+      onAction: () => {
+        if (cfg.tabId) activateTab(cfg.tabId, { focusTarget: "panel" });
+        void executeRecoveryAction(panel, primaryAction);
+      },
+    };
+  }
+
+  function clearJobRecoveryBanner(panel, { restoreFocus = false } = {}) {
+    if (!Object.prototype.hasOwnProperty.call(state.jobRecovery, panel)) return;
+    const hadState = Boolean(state.jobRecovery[panel]);
+    state.jobRecovery[panel] = null;
+    if (hadState || !$(JOB_RECOVERY_PANELS[panel]?.bannerId)?.classList.contains("hidden")) {
+      renderJobRecoveryBanner(panel);
+      if (restoreFocus) {
+        const fb = JOB_RECOVERY_PANELS[panel]?.getFallbackFocus?.();
+        if (fb) focusProgrammatic(fb);
+      }
+    }
+  }
+
+  function rerenderAllRecoveryBanners() {
+    Object.keys(JOB_RECOVERY_PANELS).forEach((panel) => {
+      if (state.jobRecovery[panel]) {
+        renderJobRecoveryBanner(panel);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Smart Artifact-Aware Next-Step Recommendations for Standalone Results
+  // ---------------------------------------------------------------------------
+  const SMART_NEXT_STEP_PANELS = {
+    encode: {
+      barId: "encode-bridge-bar",
+      hintId: "encode-next-step-hint",
+      buttonIds: ["btn-encode-to-search", "btn-encode-to-cluster"],
+    },
+    train: {
+      barId: "train-bridge-bar",
+      hintId: "train-next-step-hint",
+      buttonIds: ["btn-train-to-predict"],
+    },
+    predict: {
+      barId: "pred-bridge-bar",
+      hintId: "predict-next-step-hint",
+      buttonIds: [
+        "btn-pred-to-encode",
+        "btn-pred-to-scaffold",
+        "btn-pred-to-cluster",
+        "btn-pred-to-search",
+        "btn-pred-to-wavelens",
+        "btn-pred-to-studio",
+      ],
+    },
+    scaffold: {
+      barId: "scaffold-bridge-bar",
+      hintId: "scaffold-next-step-hint",
+      buttonIds: [
+        "btn-scaffold-train-holdout",
+        "btn-scaffold-to-train",
+        "btn-scaffold-to-predict",
+        "btn-scaffold-to-encode",
+        "btn-scaffold-to-wavelens",
+        "btn-scaffold-to-studio",
+      ],
+    },
+    egmof: {
+      barId: "egmof-linker-bridge-bar",
+      hintId: "egmof-next-step-hint",
+      buttonIds: [
+        "btn-send-zao-encode",
+        "btn-send-zao-encode-predict",
+        "btn-send-zao-predict",
+        "btn-send-zao-scaffold",
+        "btn-send-zao-wavelens",
+        "btn-send-zao-studio",
+      ],
+    },
+    search: {
+      barId: "search-bridge-bar",
+      hintId: "search-next-step-hint",
+      buttonIds: [
+        "btn-search-to-predict",
+        "btn-search-to-encode",
+        "btn-search-to-scaffold",
+        "btn-search-to-wavelens",
+        "btn-search-to-studio",
+      ],
+    },
+    cluster: {
+      barId: "cluster-bridge-bar",
+      hintId: "cluster-next-step-hint",
+      buttonIds: [
+        "btn-cluster-to-predict",
+        "btn-cluster-to-encode",
+        "btn-cluster-to-scaffold",
+        "btn-cluster-to-wavelens",
+        "btn-cluster-to-studio",
+      ],
+    },
+  };
+
+  function hasSavedModelsAvailable() {
+    const models = state.lastSystem?.models;
+    if (Array.isArray(models) && models.length > 0) return true;
+    const sel = $("pred-model-select");
+    return Boolean(sel && Array.from(sel.options || []).some((opt) => Boolean(opt.value)));
+  }
+
+  function evaluateSmartNextStep(panel, res) {
+    if (!res) return null;
+    const hasModels = hasSavedModelsAvailable();
+
+    if (panel === "encode") {
+      const stem = (res.output_npy_name || "").replace(/\.npy$/i, "") || "library";
+      const valid = Number(res.valid_count) || 0;
+      if (valid >= 12) {
+        return {
+          buttonId: "btn-encode-to-cluster",
+          reasonKey: "next_step.encode_cluster",
+          reasonVars: { valid, stem },
+        };
+      }
+      if (valid >= 1) {
+        return {
+          buttonId: "btn-encode-to-search",
+          reasonKey: "next_step.encode_search",
+          reasonVars: { valid, stem },
+        };
+      }
+      return null;
+    }
+
+    if (panel === "train") {
+      return {
+        buttonId: "btn-train-to-predict",
+        reasonKey: "next_step.train_predict",
+        reasonVars: { name: res.model_name || "-" },
+      };
+    }
+
+    if (panel === "predict") {
+      const count = Array.isArray(res.rows) ? res.rows.length : Number(res.count) || 0;
+      if (count >= 8) {
+        return {
+          buttonId: "btn-pred-to-cluster",
+          reasonKey: "next_step.predict_cluster",
+          reasonVars: { count },
+        };
+      }
+      if (count > 0) {
+        return {
+          buttonId: "btn-pred-to-encode",
+          reasonKey: "next_step.predict_encode",
+          reasonVars: { count },
+        };
+      }
+      return null;
+    }
+
+    if (panel === "scaffold") {
+      const rows = Array.isArray(res.rows) ? res.rows : [];
+      const total = Number(res.total_molecules) || rows.length;
+      const hasTargets = Boolean(res.has_targets) || rows.some((r) => r.target !== null && r.target !== undefined && r.target !== "");
+      const hasTrain = rows.some((r) => String(r.split || "").toLowerCase() === "train");
+      const hasTest = rows.some((r) => String(r.split || "").toLowerCase() === "test");
+      if (hasTargets && hasTrain && hasTest) {
+        return {
+          buttonId: "btn-scaffold-train-holdout",
+          reasonKey: "next_step.scaffold_holdout",
+          reasonVars: { total },
+        };
+      }
+      if (hasTargets) {
+        return {
+          buttonId: "btn-scaffold-to-train",
+          reasonKey: "next_step.scaffold_train",
+          reasonVars: { total },
+        };
+      }
+      if (total > 0) {
+        return {
+          buttonId: "btn-scaffold-to-encode",
+          reasonKey: "next_step.scaffold_encode",
+          reasonVars: { total },
+        };
+      }
+      return null;
+    }
+
+    if (panel === "egmof") {
+      const sum = res.summary || {};
+      const linkers = Array.isArray(res.linkers) ? res.linkers : [];
+      const total = Number(sum.unique_linkers) || linkers.length;
+      const eligible = Number(sum.zao_eligible_count ?? linkers.filter((l) => l.eligible).length) || 0;
+      if (eligible > 0 && hasModels) {
+        return {
+          buttonId: "btn-send-zao-encode-predict",
+          reasonKey: "next_step.egmof_chain",
+          reasonVars: { eligible },
+        };
+      }
+      if (eligible > 0) {
+        return {
+          buttonId: "btn-send-zao-encode",
+          reasonKey: "next_step.egmof_encode",
+          reasonVars: { eligible },
+        };
+      }
+      if (total > 0) {
+        return {
+          buttonId: "btn-send-zao-scaffold",
+          reasonKey: "next_step.egmof_scaffold",
+          reasonVars: { total },
+        };
+      }
+      return null;
+    }
+
+    if (panel === "search") {
+      const returned = Number(res.returned ?? state.searchValidCount ?? (res.hits || []).length) || 0;
+      if (returned <= 0) return null;
+      if (hasModels) {
+        return {
+          buttonId: "btn-search-to-predict",
+          reasonKey: "next_step.search_predict",
+          reasonVars: { returned },
+        };
+      }
+      return {
+        buttonId: "btn-search-to-scaffold",
+        reasonKey: "next_step.search_scaffold",
+        reasonVars: { returned },
+      };
+    }
+
+    if (panel === "cluster") {
+      const picked = Number(res.n_picked ?? (res.picked || []).length) || 0;
+      if (picked > 0 && hasModels) {
+        return {
+          buttonId: "btn-cluster-to-predict",
+          reasonKey: "next_step.cluster_predict",
+          reasonVars: { picked },
+        };
+      }
+      if (picked > 0) {
+        return {
+          buttonId: "btn-cluster-to-scaffold",
+          reasonKey: "next_step.cluster_scaffold",
+          reasonVars: { picked },
+        };
+      }
+      return {
+        buttonId: "btn-cluster-to-encode",
+        reasonKey: "next_step.cluster_encode",
+        reasonVars: {},
+      };
+    }
+
+    return null;
+  }
+
+  function renderSmartNextStepBar(panel, res) {
+    const cfg = SMART_NEXT_STEP_PANELS[panel];
+    if (!cfg) return;
+    const hintEl = $(cfg.hintId);
+    const rec = evaluateSmartNextStep(panel, res);
+    state.nextStepHints[panel] = rec;
+
+    cfg.buttonIds.forEach((btnId) => {
+      const btn = $(btnId);
+      if (!btn) return;
+      const isRec = Boolean(rec && btnId === rec.buttonId);
+      btn.classList.toggle("btn-primary", isRec);
+      btn.classList.toggle("btn-secondary", !isRec);
+      btn.classList.toggle("is-recommended-next-step", isRec);
+      if (isRec) {
+        btn.dataset.recommendedNextStep = "true";
+      } else {
+        delete btn.dataset.recommendedNextStep;
+      }
+    });
+
+    if (!hintEl) return;
+    if (!rec) {
+      hintEl.classList.add("hidden");
+      hintEl.innerHTML = "";
+      return;
+    }
+
+    hintEl.innerHTML = "";
+    const badge = document.createElement("span");
+    badge.className = "next-step-badge";
+    badge.textContent = t("next_step.badge");
+
+    const text = document.createElement("span");
+    text.className = "next-step-text";
+    text.textContent = t(rec.reasonKey, rec.reasonVars || {});
+
+    hintEl.appendChild(badge);
+    hintEl.appendChild(text);
+    hintEl.classList.remove("hidden");
+  }
+
+  // ---------------------------------------------------------------------------
   // Tab 1: Encode & Explore
   // ---------------------------------------------------------------------------
 
@@ -7277,6 +8139,7 @@
   function attachEncodeJob(jobId, initialJob = null) {
     const btn = $("btn-run-encode");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    clearJobRecoveryBanner("encode");
     $("encode-progress-card").classList.remove("hidden");
     $("encode-results").classList.add("hidden");
     pollJob(jobId, {
@@ -7294,6 +8157,7 @@
       },
       onDone: (res) => {
         setControlBusy(btn, false);
+        clearJobRecoveryBanner("encode");
         state.lastEncodeStatus = "done";
         renderEncodeResults(res);
         if (isChainBoundToJob("encode", jobId)) {
@@ -7313,7 +8177,13 @@
             pauseWorkflowChain(errMsg || t("common.job_failed"));
           }
         }
-        showToast(errMsg, cancelled ? "info" : "error");
+        if (cancelled) {
+          clearJobRecoveryBanner("encode");
+          showToast(errMsg, "info");
+        } else {
+          const toastOpts = showJobRecoveryBanner("encode", errMsg, info?.job);
+          showToast(errMsg, "error", toastOpts);
+        }
       },
     });
   }
@@ -7575,6 +8445,7 @@
       if (hasLib) {
         $("encode-bridge-meta").textContent = t("encode.bridge_meta", { stem, valid: res.valid_count });
       }
+      renderSmartNextStepBar("encode", hasLib ? res : null);
     }
     if (refreshLibraries && stem && (activePanelId() === "panel-search" || activePanelId() === "panel-cluster")) {
       loadLibraries(stem).catch((err) => showToast(err.message, "error"));
@@ -8778,6 +9649,7 @@
   function attachTrainJob(jobId, initialJob = null) {
     const btn = $("btn-run-train");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    clearJobRecoveryBanner("train");
     $("train-progress-wrap").classList.remove("hidden");
     $("train-results").classList.add("hidden");
     pollJob(jobId, {
@@ -8798,6 +9670,7 @@
       },
       onDone: (res) => {
         setControlBusy(btn, false);
+        clearJobRecoveryBanner("train");
         state.lastTrainStatus = "done";
         renderTrainResults(res);
         if (isChainBoundToJob("train", jobId)) {
@@ -8818,7 +9691,13 @@
             pauseWorkflowChain(errMsg || t("common.job_failed"));
           }
         }
-        showToast(errMsg, cancelled ? "info" : "error");
+        if (cancelled) {
+          clearJobRecoveryBanner("train");
+          showToast(errMsg, "info");
+        } else {
+          const toastOpts = showJobRecoveryBanner("train", errMsg, info?.job);
+          showToast(errMsg, "error", toastOpts);
+        }
       },
     });
   }
@@ -9348,6 +10227,7 @@
     if (trainBridgeMeta) {
       trainBridgeMeta.textContent = t("train.bridge_meta", { name: res.model_name || "-" });
     }
+    renderSmartNextStepBar("train", res);
     const metricItems = [
       `<div class="metric-box"><span class="metric-label">${escapeHtml(t("train.metric_elapsed"))}</span><strong>${res.elapsed_sec}s</strong></div>`,
       `<div class="metric-box"><span class="metric-label">CV (SVM / LGB)</span><strong>${res.cv_scores?.kernel ?? "-"} / ${res.cv_scores?.trees ?? "-"}</strong></div>`,
@@ -9742,6 +10622,7 @@
     $("pred-results").classList.remove("hidden");
     $("dl-pred-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
     $("dl-pred-csv").classList.remove("hidden");
+    renderSmartNextStepBar("predict", res);
 
     const hasHoldout = Boolean(res?._hasHoldout);
     const isClf = res?.task_type === "classification";
@@ -9971,6 +10852,7 @@
   function attachPredictJob(jobId, initialJob = null) {
     const btn = $("btn-run-predict");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    clearJobRecoveryBanner("predict");
     $("pred-progress-wrap").classList.remove("hidden");
     $("pred-results").classList.add("hidden");
     pollJob(jobId, {
@@ -9988,6 +10870,7 @@
       },
       onDone: (res) => {
         setControlBusy(btn, false);
+        clearJobRecoveryBanner("predict");
         state.lastPredictStatus = "done";
         if (isChainBoundToJob("predict", jobId)) {
           completeWorkflowChain({
@@ -10010,7 +10893,13 @@
             pauseWorkflowChain(errMsg || t("common.job_failed"));
           }
         }
-        showToast(errMsg, cancelled ? "info" : "error");
+        if (cancelled) {
+          clearJobRecoveryBanner("predict");
+          showToast(errMsg, "info");
+        } else {
+          const toastOpts = showJobRecoveryBanner("predict", errMsg, info?.job);
+          showToast(errMsg, "error", toastOpts);
+        }
       },
     });
   }
@@ -11431,6 +12320,7 @@
     $("scaf-stat-unique").textContent = String(res.unique_scaffolds);
     $("scaf-stat-max").textContent = t("scaffold.max_val", { cnt: res.max_cluster_count, pct: res.max_cluster_pct });
     $("dl-scaf-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
+    renderSmartNextStepBar("scaffold", res);
 
     const diag = renderScaffoldDiagnostics(res);
     const statBySplit = new Map();
@@ -12229,6 +13119,7 @@
     $("egmof-stat-linkers").textContent = String(sum.unique_linkers ?? 0);
     $("egmof-stat-novel").textContent = `${sum.known_linkers ?? 0} / ${sum.novel_linkers ?? 0}`;
     $("egmof-stat-eligible").textContent = `${sum.zao_eligible_count ?? 0} / ${sum.unique_linkers ?? 0}`;
+    renderSmartNextStepBar("egmof", data);
 
     if (data.output_linkers_csv_name) {
       $("dl-egmof-linkers-csv").href = `/api/download/outputs/${encodeURIComponent(data.output_linkers_csv_name)}`;
@@ -12409,6 +13300,7 @@
   function attachEgmofGenJob(jobId, initialJob = null) {
     const btn = $("btn-run-egmof-gen");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    clearJobRecoveryBanner("egmof_generate");
     $("egmof-gen-progress-wrap").classList.remove("hidden");
     pollJob(jobId, {
       slot: "egmof_generate",
@@ -12425,6 +13317,7 @@
       },
       onDone: (res) => {
         setControlBusy(btn, false);
+        clearJobRecoveryBanner("egmof_generate");
         state.lastEgmofGenStatus = "done";
         $("egmof-mof-input").value = formatMofTextarea(res.raw_mofs || res.mofs || []);
         saveWorkbenchState();
@@ -12440,7 +13333,13 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastEgmofGenStatus = cancelled ? "cancelled" : "error";
-        showToast(errMsg, cancelled ? "info" : "error");
+        if (cancelled) {
+          clearJobRecoveryBanner("egmof_generate");
+          showToast(errMsg, "info");
+        } else {
+          const toastOpts = showJobRecoveryBanner("egmof_generate", errMsg, info?.job);
+          showToast(errMsg, "error", toastOpts);
+        }
       },
     });
   }
@@ -12448,6 +13347,7 @@
   function attachEgmofCifJob(jobId, initialJob = null) {
     const btn = $("btn-egmof-build-cif");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    clearJobRecoveryBanner("egmof_cif");
     $("egmof-cif-progress-wrap").classList.remove("hidden");
     pollJob(jobId, {
       slot: "egmof_cif",
@@ -12464,14 +13364,22 @@
       },
       onDone: (res) => {
         setControlBusy(btn, false);
+        clearJobRecoveryBanner("egmof_cif");
         $("dl-egmof-cif-zip").href = `/api/download/outputs/${encodeURIComponent(res.zip_filename)}`;
         $("dl-egmof-cif-zip").classList.remove("hidden");
         showToast(t("egmof.toast_cif_done", { ok: res.success_count, req: res.requested_count }));
       },
       onError: (errMsg, info) => {
         setControlBusy(btn, false);
-        state.lastEgmofCifStatus = info?.cancelled ? "cancelled" : "error";
-        showToast(errMsg, info && info.cancelled ? "info" : "error");
+        const cancelled = Boolean(info && info.cancelled);
+        state.lastEgmofCifStatus = cancelled ? "cancelled" : "error";
+        if (cancelled) {
+          clearJobRecoveryBanner("egmof_cif");
+          showToast(errMsg, "info");
+        } else {
+          const toastOpts = showJobRecoveryBanner("egmof_cif", errMsg, info?.job);
+          showToast(errMsg, "error", toastOpts);
+        }
       },
     });
   }
@@ -12683,6 +13591,7 @@
     const pauseToggleWrap = $("chain-pause-toggle-wrap");
     const pauseToggle = $("chain-pause-toggle");
     const continueBtn = $("btn-continue-chain");
+    const remediateBtn = $("btn-chain-remediate");
     const retryBtn = $("btn-retry-chain");
     const dismissBtn = $("btn-dismiss-chain");
     const cancelBtn = $("btn-cancel-chain");
@@ -12699,6 +13608,11 @@
       }
       if (pauseToggleWrap) pauseToggleWrap.classList.remove("hidden");
       if (continueBtn) continueBtn.classList.add("hidden");
+      if (remediateBtn) {
+        remediateBtn.classList.add("hidden");
+        remediateBtn._recoveryAction = null;
+        remediateBtn._recoveryPanel = null;
+      }
       if (retryBtn) retryBtn.classList.add("hidden");
       if (dismissBtn) dismissBtn.classList.add("hidden");
       if (cancelBtn) cancelBtn.classList.remove("hidden");
@@ -12740,11 +13654,32 @@
       }
     }
 
+    const pausedTarget = state.workflowChain.pauseTarget || steps[currentIndex]?.target || state.workflowChain.waitingForSlot || null;
+    const pausedDiag = isPaused && pausedTarget && JOB_RECOVERY_PANELS[pausedTarget]
+      ? classifyJobFailure(resolveChainPauseReason(state.workflowChain), pausedTarget)
+      : null;
+    const pausedRemAction = pausedDiag ? getRecoveryRemediationAction(pausedDiag) : null;
+    if (remediateBtn) {
+      if (isPaused && pausedRemAction) {
+        remediateBtn.textContent = t(pausedRemAction.labelKey, pausedRemAction.labelVars || {});
+        remediateBtn._recoveryAction = pausedRemAction;
+        remediateBtn._recoveryPanel = pausedTarget;
+        remediateBtn.dataset.recoveryAction = pausedRemAction.id;
+        remediateBtn.dataset.recoveryCategory = pausedDiag.category;
+      } else {
+        remediateBtn._recoveryAction = null;
+        remediateBtn._recoveryPanel = null;
+        delete remediateBtn.dataset.recoveryAction;
+        delete remediateBtn.dataset.recoveryCategory;
+      }
+    }
+
     // Show the buttons for this state first, then hide the rest through ZaoFocus so a
     // focused button that disappears hands focus to a visible one (never to <body>).
     ZaoFocus.setElementHidden(banner, false);
     const shownChainButtons = [];
     if (continueBtn && isCheckpoint) shownChainButtons.push(continueBtn);
+    if (remediateBtn && isPaused && pausedRemAction) shownChainButtons.push(remediateBtn);
     if (retryBtn && isPaused) shownChainButtons.push(retryBtn);
     if (dismissBtn && !isRunning) shownChainButtons.push(dismissBtn);
     if (cancelBtn && isRunning) shownChainButtons.push(cancelBtn);
@@ -12752,6 +13687,9 @@
     const chainButtonFallbacks = [...shownChainButtons, activePanel, $("main-content")];
     if (continueBtn && !isCheckpoint) {
       ZaoFocus.setElementHidden(continueBtn, true, { fallbacks: chainButtonFallbacks });
+    }
+    if (remediateBtn && !(isPaused && pausedRemAction)) {
+      ZaoFocus.setElementHidden(remediateBtn, true, { fallbacks: chainButtonFallbacks });
     }
     if (retryBtn && !isPaused) {
       ZaoFocus.setElementHidden(retryBtn, true, { fallbacks: chainButtonFallbacks });
@@ -12835,11 +13773,13 @@
 
   function pauseWorkflowChain(reason, { i18nKey = null, i18nVars = null } = {}) {
     if (!state.workflowChain) return;
+    const stepTarget = state.workflowChain.steps?.[state.workflowChain.currentIndex]?.target || state.workflowChain.waitingForSlot || null;
     state.workflowChain.status = "paused";
     state.workflowChain.activeJobId = null;
     state.workflowChain.pendingSubmission = false;
     state.workflowChain.pauseReason = reason || t("common.job_failed");
     state.workflowChain.pauseReasonI18n = i18nKey ? { key: i18nKey, vars: i18nVars || null } : null;
+    state.workflowChain.pauseTarget = stepTarget;
     saveWorkflowChainSnapshot();
     renderWorkflowChainBanner();
   }
@@ -13607,6 +14547,12 @@
   }
 
   $("btn-cancel-chain")?.addEventListener("click", () => cancelWorkflowChain());
+  $("btn-chain-remediate")?.addEventListener("click", () => {
+    const btn = $("btn-chain-remediate");
+    if (btn && btn._recoveryAction && btn._recoveryPanel) {
+      void executeRecoveryAction(btn._recoveryPanel, btn._recoveryAction, { fromChain: true });
+    }
+  });
   $("btn-retry-chain")?.addEventListener("click", () => retryWorkflowChainStep());
   $("btn-continue-chain")?.addEventListener("click", () => continueWorkflowChainStep());
   $("btn-dismiss-chain")?.addEventListener("click", () => dismissWorkflowChain());
@@ -15349,6 +16295,7 @@
     if (!preserveSelection) resetSearchTriage();
     else if (resetPage) state.searchTriage.page = 1;
     $("search-results").classList.remove("hidden");
+    renderSmartNextStepBar("search", res);
 
     if (isBatch) {
       const qCount = res.query_count ?? res.queries.length;
@@ -15597,6 +16544,7 @@
   function attachSearchJob(jobId, initialJob = null) {
     const btn = $("btn-run-search");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    clearJobRecoveryBanner("search");
     $("search-progress-card").classList.remove("hidden");
     pollJob(jobId, {
       slot: "search",
@@ -15614,6 +16562,7 @@
       },
       onDone: (res) => {
         setControlBusy(btn, false);
+        clearJobRecoveryBanner("search");
         state.lastSearchStatus = "done";
         if (isChainBoundToJob("search", jobId)) {
           completeWorkflowChain({
@@ -15640,7 +16589,13 @@
             pauseWorkflowChain(msg || t("common.job_failed"));
           }
         }
-        showToast(msg, cancelled ? "info" : "error");
+        if (cancelled) {
+          clearJobRecoveryBanner("search");
+          showToast(msg, "info");
+        } else {
+          const toastOpts = showJobRecoveryBanner("search", msg, info?.job);
+          showToast(msg, "error", toastOpts);
+        }
       },
     });
   }
@@ -16680,6 +17635,7 @@
     $("res-cl-spread").textContent = res.pick_spread?.min_distance === null ? "-" : res.pick_spread.min_distance.toFixed(3);
 
     updateClusterBridgeBar({ announce: false });
+    renderSmartNextStepBar("cluster", res);
     renderClusterScatter(res);
 
     const hasCsv = Boolean(res.output_csv_name);
@@ -17300,6 +18256,7 @@
   function attachClusterJob(jobId, initialJob = null) {
     const btn = $("btn-run-cluster");
     setControlBusy(btn, true, { busyKey: "pending.running" });
+    clearJobRecoveryBanner("cluster");
     $("cluster-progress-card").classList.remove("hidden");
     pollJob(jobId, {
       slot: "cluster",
@@ -17317,6 +18274,7 @@
       },
       onDone: (res) => {
         setControlBusy(btn, false);
+        clearJobRecoveryBanner("cluster");
         state.lastClusterStatus = "done";
         if (isChainBoundToJob("cluster", jobId)) {
           completeWorkflowChain({
@@ -17339,7 +18297,13 @@
             pauseWorkflowChain(msg || t("common.job_failed"));
           }
         }
-        showToast(msg, cancelled ? "info" : "error");
+        if (cancelled) {
+          clearJobRecoveryBanner("cluster");
+          showToast(msg, "info");
+        } else {
+          const toastOpts = showJobRecoveryBanner("cluster", msg, info?.job);
+          showToast(msg, "error", toastOpts);
+        }
       },
     });
   }
@@ -19986,6 +20950,7 @@
       }
       refreshBusyControlsOnLangChange();
       refreshToastOnLangChange();
+      rerenderAllRecoveryBanners();
       renderWorkflowChainBanner();
       if (commandPalette.dialog?.open) {
         renderCommandPaletteList();

@@ -222,6 +222,7 @@
               <span data-i18n="chain.pause_between_steps">步间暂停</span>
             </label>
             <button type="button" class="btn btn-primary btn-sm hidden" id="btn-continue-chain" data-i18n="chain.continue_btn">继续下一步</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-chain-remediate"></button>
             <button type="button" class="btn btn-primary btn-sm hidden" id="btn-retry-chain" data-i18n="chain.retry_btn">重试当前步骤</button>
             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-dismiss-chain" data-i18n="chain.dismiss_btn">忽略</button>
             <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
@@ -350,6 +351,7 @@
               <div class="job-progress-track"><div id="encode-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="分子编码进度" data-i18n-aria-label="a11y.progress_encode" style="width: 0%"></div></div>
               <div id="encode-progress-text" class="job-progress-caption"></div>
             </div>
+            <div id="encode-recovery-banner" class="job-recovery-banner hidden" role="region" aria-label="任务失败恢复建议" data-i18n-aria-label="recovery.region_aria" data-recovery-panel="encode"></div>
             <pre id="encode-log-box" class="log-box" tabindex="0"></pre>
           </div>
 
@@ -371,6 +373,7 @@
               <div class="bridge-bar-left">
                 <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong data-i18n="encode.bridge_title">表征库下游探索</strong></span>
                 <span class="muted-text" id="encode-bridge-meta"></span>
+                <div id="encode-next-step-hint" class="next-step-banner hidden" role="status" aria-live="polite"></div>
               </div>
               <div class="toolbar-group">
                 <button type="button" class="btn btn-primary btn-sm" id="btn-encode-to-search" data-i18n="encode.send_search">在相似性检索中打开</button>
@@ -599,6 +602,7 @@
                   <div class="job-progress-track"><div id="train-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="模型训练进度" data-i18n-aria-label="a11y.progress_train" style="width: 0%"></div></div>
                   <div id="train-progress-text" class="job-progress-caption"></div>
                 </div>
+                <div id="train-recovery-banner" class="job-recovery-banner hidden" role="region" aria-label="任务失败恢复建议" data-i18n-aria-label="recovery.region_aria" data-recovery-panel="train"></div>
                 <pre id="train-log-box" class="log-box" tabindex="0"></pre>
               </div>
 
@@ -609,6 +613,7 @@
                   <div class="bridge-bar-left">
                     <span class="bridge-bar-title"><span class="bridge-bar-dot" aria-hidden="true"></span><strong data-i18n="train.bridge_title">模型已就绪</strong></span>
                     <span class="muted-text" id="train-bridge-meta"></span>
+                    <div id="train-next-step-hint" class="next-step-banner hidden" role="status" aria-live="polite"></div>
                   </div>
                   <div class="toolbar-group">
                     <button type="button" class="btn btn-primary btn-sm" id="btn-train-to-predict" data-i18n="train.send_predict">使用该模型预测</button>
@@ -721,6 +726,7 @@
                   <div class="job-progress-track"><div id="pred-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="性质预测进度" data-i18n-aria-label="a11y.progress_predict" style="width: 0%"></div></div>
                   <div id="pred-progress-text" class="job-progress-caption"></div>
                 </div>
+                <div id="predict-recovery-banner" class="job-recovery-banner hidden" role="region" aria-label="任务失败恢复建议" data-i18n-aria-label="recovery.region_aria" data-recovery-panel="predict"></div>
                 <pre id="pred-log-box" class="log-box" tabindex="0"></pre>
               </div>
 
@@ -774,6 +780,7 @@
                         <button type="button" class="bridge-link-btn muted" id="btn-pred-clear" data-i18n="handoff.clear_sel">清空</button>
                       </span>
                     </div>
+                    <div id="predict-next-step-hint" class="next-step-banner hidden" role="status" aria-live="polite"></div>
                   </div>
                   <div class="toolbar-group">
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
@@ -956,6 +963,7 @@
                     <label for="scaffold-split-filter" class="inline-label" data-i18n="scaffold.split_filter_label">筛选划分</label>
                     <select id="scaffold-split-filter" class="input-select input-sm"></select>
                   </div>
+                  <div id="scaffold-next-step-hint" class="next-step-banner hidden" role="status" aria-live="polite"></div>
                 </div>
                 <div class="toolbar-group">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-scaffold-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
@@ -1120,6 +1128,7 @@
                 <div class="job-progress-track"><div id="egmof-gen-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="EG-MOF 生成进度" data-i18n-aria-label="a11y.progress_egmof_gen" style="width: 0%"></div></div>
                 <div id="egmof-gen-progress-text" class="job-progress-caption"></div>
               </div>
+              <div id="egmof-gen-recovery-banner" class="job-recovery-banner hidden" role="region" aria-label="任务失败恢复建议" data-i18n-aria-label="recovery.region_aria" data-recovery-panel="egmof_generate"></div>
               <pre id="egmof-gen-log-box" class="log-box" tabindex="0"></pre>
             </div>
 
@@ -1155,6 +1164,7 @@
                   <div class="job-progress-track"><div id="egmof-cif-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="MOF CIF 组装进度" data-i18n-aria-label="a11y.progress_egmof_cif" style="width: 0%"></div></div>
                   <div id="egmof-cif-progress-text" class="job-progress-caption"></div>
                 </div>
+                <div id="egmof-cif-recovery-banner" class="job-recovery-banner hidden" role="region" aria-label="任务失败恢复建议" data-i18n-aria-label="recovery.region_aria" data-recovery-panel="egmof_cif"></div>
                 <pre id="egmof-cif-log-box" class="log-box" tabindex="0"></pre>
               </div>
               <div class="pagination-row">
@@ -1226,6 +1236,7 @@
                     </span>
                   </div>
                   <label class="check-item"><input type="checkbox" id="egmof-only-eligible" checked /> <span data-i18n="egmof.only_eligible">仅发送通过 ZAO 校验的配体（100~1000 Da / ≤100 原子 / MMFF94）</span></label>
+                  <div id="egmof-next-step-hint" class="next-step-banner hidden" role="status" aria-live="polite"></div>
                 </div>
                 <div class="toolbar-group">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
@@ -1407,6 +1418,7 @@
               <div class="job-progress-track"><div id="search-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="相似性检索进度" data-i18n-aria-label="a11y.progress_search" style="width: 0%"></div></div>
               <div id="search-progress-text" class="job-progress-caption"></div>
             </div>
+            <div id="search-recovery-banner" class="job-recovery-banner hidden" role="region" aria-label="任务失败恢复建议" data-i18n-aria-label="recovery.region_aria" data-recovery-panel="search"></div>
             <pre id="search-log-box" class="log-box" tabindex="0"></pre>
           </div>
 
@@ -1430,6 +1442,7 @@
                       <button type="button" class="bridge-link-btn muted" id="btn-search-clear" data-i18n="handoff.clear_sel">清空</button>
                     </span>
                   </div>
+                  <div id="search-next-step-hint" class="next-step-banner hidden" role="status" aria-live="polite"></div>
                 </div>
                 <div class="toolbar-group">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
@@ -1558,6 +1571,7 @@
               <div class="job-progress-track"><div id="cluster-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="聚类与挑选进度" data-i18n-aria-label="a11y.progress_cluster" style="width: 0%"></div></div>
               <div id="cluster-progress-text" class="job-progress-caption"></div>
             </div>
+            <div id="cluster-recovery-banner" class="job-recovery-banner hidden" role="region" aria-label="任务失败恢复建议" data-i18n-aria-label="recovery.region_aria" data-recovery-panel="cluster"></div>
             <pre id="cluster-log-box" class="log-box" tabindex="0"></pre>
           </div>
 
@@ -1586,6 +1600,7 @@
                   <button type="button" class="active" id="cluster-bridge-src-picked" data-src="picked" aria-pressed="true" data-i18n="cluster.bridge_src_picked">MaxMin 挑选</button>
                   <button type="button" id="cluster-bridge-src-reps" data-src="reps" aria-pressed="false" data-i18n="cluster.bridge_src_reps">簇代表分子</button>
                 </div>
+                <div id="cluster-next-step-hint" class="next-step-banner hidden" role="status" aria-live="polite"></div>
               </div>
               <div class="toolbar-group">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-cluster-export-csv" data-i18n="export.csv_btn">导出选中 CSV</button>
