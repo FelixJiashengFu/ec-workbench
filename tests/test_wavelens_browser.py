@@ -1266,6 +1266,230 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#style")).to_have_value("stick")
         expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
 
+    def test_sticky_isovalue_lock_indicator_and_auto_reset(self):
+        p = self.page
+        p.locator("#resolution").select_option("40")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+
+        # Locking #iso-value displays the bilingual lock badge and Auto button
+        p.locator("#iso-value").fill("0.02")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_visible()
+        expect(p.locator(".iso-lock-badge")).to_have_text("Locked")
+        expect(p.locator("#iso-auto")).to_have_text("Auto")
+
+        # Bilingual toggle updates badge and button
+        p.locator("#lang").click()
+        expect(p.locator(".iso-lock-badge")).to_have_text("已锁定")
+        expect(p.locator("#iso-auto")).to_have_text("自动")
+        p.locator("#lang").click()
+        expect(p.locator(".iso-lock-badge")).to_have_text("Locked")
+
+        # Switching orbitals via #energy-list preserves locked isovalue
+        other_orbital = p.locator('#energy-list button[aria-pressed="false"]').first
+        other_orbital.click()
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Switching orbitals via #field-a preserves locked isovalue
+        lumo_val = p.evaluate(
+            """() => [...document.getElementById("field-a").options].find(o => o.textContent.startsWith("LUMO"))?.value"""
+        )
+        p.locator("#field-a").select_option(lumo_val)
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Swapping A and B with matching fieldKind preserves locked isovalue
+        self.mode("split")
+        p.locator("#swap").click()
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        expect(p.locator("#iso-lock")).to_be_visible()
+        self.mode("single")
+
+        # Switching spin channel on unrestricted Triplet oxygen preserves locked isovalue
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Triplet oxygen").click()
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        p.locator("#spin").select_option("β")
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Switching to a different field kind (rho) clears isoLocked and recalculates
+        p.locator("#field-a").select_option("rho")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+        self.assertNotEqual(p.locator("#iso-value").input_value(), "0.02")
+
+        # Re-lock and click Auto button -> clears lock, recalculates, and announces reset
+        p.locator("#iso-value").fill("0.02")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_visible()
+        p.locator("#iso-auto").click()
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+        self.assertNotEqual(p.locator("#iso-value").input_value(), "0.02")
+
+    def test_interactive_dos_shortcuts_and_inline_recovery(self):
+        p = self.page
+        p.locator("#resolution").select_option("40")
+        self.ready()
+
+        # 1. Interactive DOS ticks: active marker, hover tooltip, click and keyboard Enter selection
+        active_tick = p.locator('#dos g.dos-tick[aria-pressed="true"]')
+        expect(active_tick).to_have_count(1)
+        expect(active_tick.locator(".dos-active-marker")).to_have_count(1)
+
+        inactive_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').first
+        target_idx = inactive_tick.get_attribute("data-mo-index")
+        self.assertIsNotNone(target_idx)
+        inactive_tick.hover()
+        tooltip = p.locator("#dos .dos-tooltip")
+        expect(tooltip).to_be_visible()
+        expect(tooltip).to_contain_text("eV")
+        expect(tooltip).to_contain_text("occ.")
+        inactive_tick.click()
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(target_idx)
+        expect(p.locator(f'#dos g.dos-tick[data-mo-index="{target_idx}"]')).to_have_attribute("aria-pressed", "true")
+
+        # Keyboard Enter on another DOS tick selects it and preserves focus
+        next_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').last
+        next_idx = next_tick.get_attribute("data-mo-index")
+        next_tick.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(next_idx)
+        self.assertEqual(
+            p.evaluate("() => document.activeElement?.getAttribute('data-mo-index')"),
+            next_idx,
+        )
+
+        # 2. Global keyboard shortcuts: H, L, [, ], 1-5, A, plus guards in inputs and dialogs
+        p.locator("#canvas-a").focus()
+        p.keyboard.press("h")
+        self.ready()
+        expect(p.locator("#field-a option:checked")).to_contain_text("HOMO")
+        homo_val = p.locator("#field-a").input_value()
+
+        p.keyboard.press("l")
+        self.ready()
+        expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
+        lumo_val = p.locator("#field-a").input_value()
+
+        p.keyboard.press("[")
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(homo_val)
+
+        p.keyboard.press("]")
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(lumo_val)
+
+        # Mode shortcuts 1-5
+        p.keyboard.press("2")
+        self.ready()
+        expect(p.locator('[data-mode="split"]')).to_have_attribute("aria-pressed", "true")
+
+        # DOS tick assigns to B when #assign is B
+        p.locator("#assign").select_option("B")
+        b_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').first
+        b_idx = b_tick.get_attribute("data-mo-index")
+        b_tick.click()
+        self.ready()
+        expect(p.locator("#field-b")).to_have_value(b_idx)
+        p.locator("#assign").select_option("A")
+
+        p.keyboard.press("4")
+        self.ready()
+        expect(p.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true")
+        p.keyboard.press("1")
+        self.ready()
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+
+        # Shortcut A auto-fits locked isovalue
+        p.locator("#iso-value").fill("0.02")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_visible()
+        p.locator("#canvas-a").focus()
+        p.keyboard.press("a")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+
+        # Shortcuts ignored inside form inputs and open #dialog
+        p.locator("#iso-value").focus()
+        p.keyboard.press("2")
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+
+        p.locator("#help").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        expect(p.locator("#dialog-body")).to_contain_text("Keyboard shortcuts")
+        p.keyboard.press("2")
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+        p.locator("#dismiss").click()
+        expect(p.locator("#dialog")).not_to_be_visible()
+
+        # 3. Empty-isosurface inline Auto-fit isovalue recovery button in #analysis-note
+        p.locator("#iso-value").fill("5")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        note = p.locator("#analysis-note")
+        expect(note).to_be_visible()
+        fit_btn = note.get_by_role("button", name="Auto-fit isovalue")
+        expect(fit_btn).to_be_visible()
+        fit_btn.click()
+        self.ready()
+        expect(note).to_be_hidden()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+        expect(p.locator("#reads")).to_contain_text("Å²")
+
+        # 4. Diff-mode grid mismatch inline recovery buttons in #stage-note
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Water").click()
+        self.ready()
+        butadiene_id = p.evaluate(
+            """() => [...document.getElementById("system-b").options].find(o => o.textContent === "1,3-Butadiene")?.value"""
+        )
+        self.assertIsNotNone(butadiene_id)
+        self.mode("split")
+        p.locator("#system-b").select_option(butadiene_id)
+        self.ready()
+
+        # Enter diff mode without interpolation -> grid mismatch error + two recovery buttons
+        p.locator('[data-mode="diff"]').click()
+        expect(p.locator("#busy")).to_be_hidden(timeout=30000)
+        stage_note = p.locator("#stage-note")
+        expect(stage_note).to_be_visible()
+        expect(stage_note).to_contain_text("Grid mismatch")
+        interp_btn = stage_note.get_by_role("button", name="Enable interpolation")
+        compare_btn = stage_note.get_by_role("button", name="Switch to Compare")
+        expect(interp_btn).to_be_visible()
+        expect(compare_btn).to_be_visible()
+
+        # Switch to Compare resolves blank stage in one click
+        compare_btn.click()
+        self.ready()
+        expect(p.locator('[data-mode="split"]')).to_have_attribute("aria-pressed", "true")
+        expect(stage_note).to_be_hidden()
+
+        # Trigger diff mismatch again and click Enable interpolation -> resolves in one click
+        p.locator('[data-mode="diff"]').click()
+        expect(p.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(stage_note).to_be_visible()
+        stage_note.get_by_role("button", name="Enable interpolation").click()
+        self.ready()
+        expect(p.locator("#interpolate")).to_be_checked()
+        expect(stage_note).to_be_hidden()
+        expect(p.locator("#reads")).to_contain_text("Positive")
+
+
 
 class WaveLensStudioTests(BrowserCase):
     """Use the real sidebar, nested dialogs and worker. Stub only the HTTP chemistry services."""

@@ -158,7 +158,7 @@
               <progress id="busy-progress" max="100" value="0" aria-labelledby="busy-text" hidden></progress>
               <button id="cancel-render" type="button" hidden data-en="Cancel">取消</button>
             </div>
-            <span class="stage-message" id="stage-note" hidden></span>
+            <div class="stage-message" id="stage-note" hidden></div>
             <div class="stage-footer">
               <div id="legend"></div>
               <span id="grid-info"></span>
@@ -212,6 +212,10 @@
                 ><input type="range" id="iso" min="-4" max="0" step=".01" value="-1.35"
               /></label>
               <input type="number" id="iso-value" aria-label="等值数值" data-i18n-aria-label="Isovalue" min="0" step="any" value=".045" />
+              <span id="iso-lock" class="iso-lock" hidden>
+                <span class="iso-lock-badge" data-en="Locked">已锁定</span>
+                <button id="iso-auto" type="button" class="quiet" data-en="Auto">自动</button>
+              </span>
               <label class="grow"
                 ><span data-en="Opacity">不透明度</span
                 ><input type="range" id="opacity" min="10" max="100" value="78" /><output id="opacity-value"

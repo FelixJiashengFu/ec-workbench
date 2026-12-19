@@ -37,40 +37,42 @@ function list(target, rows) {
     for (const [k, v] of rows) if (v != null && v !== "") dl.append(node("dt", k), node("dd", v));
     target.append(dl);
 }
-function plotDOS(mos, reference, sigma) {
+function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
     const graph = $("dos");
-    graph.replaceChildren();
     const firstEmpty = mos.filter((m) => m.occ === 0).map((m) => m.energy * EV);
     const lo = Math.floor(reference - 7),
         hi = Math.ceil(Math.max(reference + 10, firstEmpty.length ? Math.min(...firstEmpty) + 4 : reference));
     const vals = [[], []];
-    const energies = mos
-        .map((m) => [m.energy * EV, m.occ > 0 ? 0 : 1])
-        .filter(([e]) => e > lo - 6 * sigma && e < hi + 6 * sigma);
+    const plotted = mos
+        .map((mo) => ({ mo, e: mo.energy * EV, k: mo.occ > 0 ? 0 : 1 }))
+        .filter(({ e }) => e > lo - 6 * sigma && e < hi + 6 * sigma);
     for (let i = 0; i <= 260; i++) {
         const x = lo + ((hi - lo) * i) / 260;
         const height = [0, 0];
-        for (const [e, j] of energies)
-            height[j] += Math.exp(-0.5 * ((x - e) / sigma) ** 2) / (sigma * Math.sqrt(2 * Math.PI));
+        for (const { e, k } of plotted)
+            height[k] += Math.exp(-0.5 * ((x - e) / sigma) ** 2) / (sigma * Math.sqrt(2 * Math.PI));
         vals.forEach((row, k) => row.push(height[k]));
     }
     const max = Math.max(...vals.flat(), 1e-9);
     const ns = "http://www.w3.org/2000/svg",
         svg = document.createElementNS(ns, "svg");
     svg.setAttribute("viewBox", "0 0 300 118");
-    svg.setAttribute("role", "img");
+    svg.setAttribute("role", "group");
     svg.setAttribute(
         "aria-label",
         t(
-            "态密度 · 绿色为占据轨道，橙色为未占轨道，水平轴为 eV",
-            "Density of states · occupied in teal, virtual in orange. Energy in eV.",
+            "态密度 · 绿色为占据轨道，橙色为未占轨道，水平轴为 eV。点击或按回车选择轨道。",
+            "Density of states · occupied in teal, virtual in orange. Energy in eV. Click or press Enter on a tick to select an orbital.",
         ),
     );
-    function element(tag, attrs, text) {
+    function svgNode(tag, attrs, text) {
         const item = document.createElementNS(ns, tag);
         for (const [key, value] of Object.entries(attrs)) item.setAttribute(key, value);
         if (text != null) item.textContent = text;
-        svg.append(item);
+        return item;
+    }
+    function element(tag, attrs, text) {
+        svg.append(svgNode(tag, attrs, text));
     }
     for (let i = 0; i <= 4; i++) {
         const x = 16 + 65 * i,
@@ -89,16 +91,99 @@ function plotDOS(mos, reference, sigma) {
             "M16 90 " + row.map((v, i) => "L" + (16 + i) + " " + (90 - (78 * v) / max).toFixed(1)).join("") + " V90Z";
         element("path", { d, stroke: color, fill: color, "fill-opacity": 0.12, "stroke-width": 1.65 });
     });
-    for (const [e, k] of energies)
-        if (e >= lo && e <= hi) {
-            const x = 16 + (260 * (e - lo)) / (hi - lo);
-            element("path", {
-                d: "M" + x + " 84V94",
-                stroke: k ? "var(--accent)" : "var(--positive-phase)",
-                "stroke-width": 1.5,
+    const tooltip = node("div", "", "dos-tooltip");
+    tooltip.hidden = true;
+    const showTooltip = (text, x) => {
+        tooltip.textContent = text;
+        tooltip.hidden = false;
+        const width = graph.clientWidth || 300;
+        const tipWidth = tooltip.offsetWidth || 0;
+        const target = (x / 300) * width - tipWidth / 2;
+        const clamped = Math.max(0, Math.min(Math.max(0, width - tipWidth), target));
+        tooltip.style.left = clamped.toFixed(1) + "px";
+    };
+    const hideTooltip = () => {
+        tooltip.hidden = true;
+    };
+    const ticks = plotted
+        .filter(({ e }) => e >= lo && e <= hi)
+        .map((item) => ({ ...item, x: 16 + (260 * (item.e - lo)) / (hi - lo) }))
+        .sort((a, b) => a.x - b.x || a.mo.index - b.mo.index);
+    ticks.forEach((tick, i) => {
+        const prev = i > 0 ? ticks[i - 1].x : -Infinity;
+        const next = i < ticks.length - 1 ? ticks[i + 1].x : Infinity;
+        const left = Math.max(tick.x - 5, (prev + tick.x) / 2);
+        const right = Math.min(tick.x + 5, (tick.x + next) / 2);
+        tick.hitX = right - left >= 1 ? left : tick.x - 0.5;
+        tick.hitW = Math.max(1, right - left);
+    });
+    const orderedTicks = ticks.slice().sort((a, b) => Number(a.mo.index === activeIndex) - Number(b.mo.index === activeIndex));
+    for (const { mo, e, k, x, hitX, hitW } of orderedTicks) {
+        const color = k ? "var(--accent)" : "var(--positive-phase)";
+        const isActive = activeIndex != null && mo.index === activeIndex;
+        const tipText = mo.label + " · " + fmt(e, 3) + " eV · " + t("占据 ", "occ. ") + mo.occ;
+        const groupAttrs = {
+            class: "dos-tick" + (isActive ? " active" : ""),
+            "data-mo-index": String(mo.index),
+            "data-focus-key": "dos-mo:" + mo.index,
+            "aria-label": tipText,
+        };
+        if (onSelect) {
+            groupAttrs.role = "button";
+            groupAttrs.tabindex = "0";
+            groupAttrs["aria-pressed"] = String(isActive);
+        }
+        const g = svgNode("g", groupAttrs);
+        g.append(svgNode("title", {}, tipText));
+        g.append(
+            svgNode("rect", {
+                x: hitX.toFixed(2),
+                y: 72,
+                width: hitW.toFixed(2),
+                height: 28,
+                fill: "transparent",
+                class: "dos-hit",
+            }),
+        );
+        g.append(
+            svgNode("path", {
+                d: "M" + x.toFixed(2) + (isActive ? " 77V95" : " 84V94"),
+                stroke: color,
+                "stroke-width": isActive ? 2.6 : 1.5,
+                class: "dos-line",
+            }),
+        );
+        if (isActive) {
+            g.append(
+                svgNode("circle", {
+                    cx: x.toFixed(2),
+                    cy: 75,
+                    r: 3.1,
+                    fill: color,
+                    class: "dos-active-marker",
+                }),
+            );
+        }
+        g.addEventListener("mouseenter", () => showTooltip(tipText, x));
+        g.addEventListener("mouseleave", hideTooltip);
+        g.addEventListener("focus", () => showTooltip(tipText, x));
+        g.addEventListener("blur", hideTooltip);
+        if (onSelect) {
+            g.addEventListener("click", () => onSelect(mo));
+            g.addEventListener("keydown", (ev) => {
+                if (ev.key === "Enter" || ev.key === " ") {
+                    ev.preventDefault();
+                    onSelect(mo);
+                }
             });
         }
-    graph.append(svg);
+        svg.append(g);
+    }
+    preserveFocus(
+        graph,
+        () => graph.replaceChildren(svg, tooltip),
+        () => graph.querySelector('.dos-tick[aria-pressed="true"]') || graph.querySelector('.dos-tick[role="button"]'),
+    );
 }
 
 let showAll = false;
@@ -156,11 +241,12 @@ export function inspect(m, selectOrbital, changed = false) {
                 const shown = showAll
                     ? levels.slice().sort((a, b) => b.energy - a.energy || b.index - a.index)
                     : [...virtual.slice(0, 4).reverse(), ...occupied.slice(0, 4)];
+                const assigned = $("assign").value.toLowerCase();
+                const activeSlotMatches = $("system" + (assigned === "a" ? "" : "-b")).value === m.id;
+                const activeFieldVal = activeSlotMatches ? $("field-" + assigned).value : "";
+                const activeOrbitalIndex = /^\d+$/.test(activeFieldVal) ? Number(activeFieldVal) : null;
                 for (const mo of shown) {
-                    const assigned = $("assign").value.toLowerCase();
-                    const active =
-                        $("system" + (assigned === "a" ? "" : "-b")).value === m.id &&
-                        $("field-" + assigned).value === String(mo.index);
+                    const active = activeSlotMatches && activeFieldVal === String(mo.index);
                     const item = button("", () => selectOrbital(mo, assigned), "level " + (mo.occ > 0 ? "filled" : "empty"));
                     item.dataset.focusKey = "mo:" + mo.index;
                     item.setAttribute("aria-pressed", String(active));
@@ -189,7 +275,13 @@ export function inspect(m, selectOrbital, changed = false) {
                                 100,
                         );
                 };
-                plotDOS(levels, (h || l).energy * EV, Number($("sigma").value));
+                plotDOS(
+                    levels,
+                    (h || l).energy * EV,
+                    Number($("sigma").value),
+                    activeOrbitalIndex,
+                    m.hasBasis ? (mo) => selectOrbital(mo, assigned) : null,
+                );
             }
         },
         () =>

@@ -40,6 +40,9 @@ let worker,
     turn = 0,
     iso = null,
     isoLocked = false,
+    lastKindA = null,
+    lastKindB = null,
+    lastStageError = null,
     currentMolecule = null,
     rendering = false,
     rerun = false,
@@ -68,6 +71,66 @@ function cancelIsoDebounce() {
         clearTimeout(isoTimer);
         isoTimer = null;
     }
+}
+function shouldKeepIso(prevKind, nextKind) {
+    return Boolean(isoLocked && iso != null && prevKind != null && prevKind === nextKind);
+}
+function schedulePreservingIso(prevKind, nextKind) {
+    schedule(!shouldKeepIso(prevKind, nextKind));
+}
+function syncIsoLock() {
+    const lockEl = $("iso-lock");
+    if (!lockEl) return;
+    hideWithFallback(lockEl, !isoLocked, [$("iso-value"), $("iso")]);
+}
+function resetIsoAuto() {
+    iso = null;
+    isoLocked = false;
+    syncIsoLock();
+    schedule(true);
+    announceStatus(t("已恢复自动等值。", "Isovalue reset to auto."));
+}
+function clearStageNote() {
+    lastStageError = null;
+    const el = $("stage-note");
+    if (!el) return;
+    hideWithFallback(el, true, [$("interpolate"), $("iso-value"), $("system")]);
+    el.replaceChildren();
+}
+function showStageNote(message, { gridMismatch = false, uncoveredGrid = false } = {}) {
+    lastStageError = { message, gridMismatch, uncoveredGrid };
+    const el = $("stage-note");
+    if (!el) return;
+    const nodes = [node("p", message, "stage-note-text")];
+    const actions = [];
+    if (gridMismatch) {
+        actions.push(
+            button(
+                t("启用插值", "Enable interpolation"),
+                () => {
+                    $("interpolate").checked = true;
+                    schedule(true);
+                    announceStatus(t("已启用插值并重新计算。", "Interpolation enabled."));
+                },
+                "stage-action",
+            ),
+        );
+    }
+    if (gridMismatch || uncoveredGrid) {
+        actions.push(
+            button(
+                t("切换双窗对照", "Switch to Compare"),
+                () => {
+                    const btn = document.querySelector('[data-mode="split"]');
+                    if (btn && !btn.disabled) btn.click();
+                },
+                "stage-action",
+            ),
+        );
+    }
+    if (actions.length) nodes.push(add(node("div", null, "stage-actions"), ...actions));
+    el.replaceChildren(...nodes);
+    el.hidden = false;
 }
 function renderBusy() {
     const box = $("busy"),
@@ -340,16 +403,26 @@ function setControls() {
     $("clear-inactive").hidden = items.size < 2;
     $("style").querySelector('[value="hidden"]').disabled = !grid;
     if (!grid && $("style").value === "hidden") $("style").value = "ball";
+    lastKindA = fieldKind(m, $("field-a").value);
+    lastKindB = b ? fieldKind(b, $("field-b").value) : null;
+    syncIsoLock();
     inspect(m, selectOrbital);
     syncStudioPlot();
 }
 
 function selectOrbital(mo, where) {
+    let prevKind, nextKind;
     if (where === "b") {
+        prevKind = fieldKind(other(), $("field-b").value);
         $("system-b").value = active().id;
         choose($("field-b"), fieldOptions(active()), mo.index);
-    } else $("field-a").value = String(mo.index);
-    schedule(true);
+        nextKind = fieldKind(active(), $("field-b").value);
+    } else {
+        prevKind = fieldKind(active(), $("field-a").value);
+        $("field-a").value = String(mo.index);
+        nextKind = fieldKind(active(), $("field-a").value);
+    }
+    schedulePreservingIso(prevKind, nextKind);
 }
 function refreshLedger(m = active()) {
     if (m) ledger(entries(), m, activate, removeDataset, compareDataset);
@@ -391,8 +464,7 @@ function compareDataset(target, spin = "α") {
     mode = "split";
     const kindA = fieldKind(cur, $("field-a").value);
     const kindB = fieldKind(target, $("field-b").value);
-    const keepIso = Boolean(isoLocked && iso != null && kindA != null && kindA === kindB);
-    schedule(!keepIso);
+    schedulePreservingIso(kindA, kindB);
 }
 async function removeDataset(id) {
     if (items.size < 2 || !items.has(id)) return false;
@@ -460,8 +532,7 @@ function activate(m, spin = null, keepMode = true) {
     }
     refreshLedger(m);
     const nextKind = fieldKind(m, $("field-a").value);
-    const keepIso = Boolean(prev && isoLocked && iso != null && prevKind != null && prevKind === nextKind);
-    schedule(!keepIso);
+    schedule(!(prev && shouldKeepIso(prevKind, nextKind)));
 }
 async function load(blob, name, sample = null, select = true) {
     loading++;
@@ -715,24 +786,41 @@ function readings() {
         }
         if (meshes.some((x) => x.clipped))
             notes.push(t("等值面在网格边界处截断，未报告体积。", "Surface clipped at boundary. Volume suppressed."));
-        if (mode !== "slice" && frame.meshes.some((ms) => !ms.length))
+        const emptyIso = Boolean(mode !== "slice" && frame.meshes.some((ms) => !ms.length));
+        if (emptyIso)
             notes.push(
                 t(
                     "当前等值没有交点，请减小等值或检查数据范围。",
                     "No crossings at this isovalue. Check the range or lower the threshold.",
                 ),
             );
+        renderAnalysisNote(notes, emptyIso);
+        return;
     }
+    renderAnalysisNote(notes, false);
+}
+function renderAnalysisNote(notes, emptyIso) {
     const noteEl = $("analysis-note");
     const noteText = notes.join(" ");
-    const changed = Boolean(noteText) && (noteEl.hidden || noteEl.textContent !== noteText);
-    noteEl.hidden = !notes.length;
-    noteEl.textContent = noteText;
+    const prevText = noteEl.dataset.noteText || "";
+    const changed = Boolean(noteText) && (noteEl.hidden || prevText !== noteText);
+    noteEl.dataset.noteText = noteText;
+    if (!notes.length) {
+        hideWithFallback(noteEl, true, [$("iso-value"), $("iso"), $("system")]);
+        noteEl.replaceChildren();
+        return;
+    }
+    const children = [node("span", noteText, "note-text")];
+    if (emptyIso) {
+        children.push(button(t("自动适配等值", "Auto-fit isovalue"), resetIsoAuto, "note-action"));
+    }
+    noteEl.replaceChildren(...children);
+    noteEl.hidden = false;
     if (changed) announceStatus(noteText);
 }
 async function repaint(reset = false) {
     if (!frame || !active()) return;
-    $("stage-note").hidden = true;
+    clearStageNote();
     caption();
     readings();
     if (mode === "slice") {
@@ -748,8 +836,7 @@ async function repaint(reset = false) {
             "三维预览不可用，请启用 WebGL，或使用切片与数据导出。",
             "3D preview unavailable. Enable WebGL or use slices and data export.",
         );
-        $("stage-note").hidden = false;
-        $("stage-note").textContent = msg;
+        showStageNote(msg);
         announceAlert(msg);
         console.warn("WaveLens WebGL", e);
     }
@@ -801,10 +888,13 @@ async function render() {
         $("reads").replaceChildren();
         $("legend").replaceChildren();
         suppressBusyComplete = true;
-        $("analysis-note").hidden = true;
-        $("stage-note").hidden = false;
-        $("stage-note").textContent = e.message;
-        announceAlert(e.message);
+        renderAnalysisNote([], false);
+        const msg = e.message || "";
+        showStageNote(msg, {
+            gridMismatch: mode === "diff" && /Grid mismatch|网格不匹配/i.test(msg),
+            uncoveredGrid: mode === "diff" && /does not cover grid A|未覆盖 A/i.test(msg),
+        });
+        announceAlert(msg);
         $("grid-info").textContent = "";
         $("caption-a").replaceChildren();
         $("caption-b").replaceChildren();
@@ -833,7 +923,7 @@ function schedule(auto = false) {
     if (rendering) cancelWorkerRender();
     setControls();
     if (!loading) setStageBusy({ kind: "evaluating", ratio: 0 });
-    $("stage-note").hidden = true;
+    clearStageNote();
     setBusy($("export"), true);
     setBusy($("snapshot"), true);
     render();
@@ -873,7 +963,10 @@ function setLanguage(lang) {
     fillFields();
     setControls();
     refreshLedger();
-    if (!rendering) repaint();
+    if (!rendering) {
+        if (frame) repaint();
+        else if (lastStageError) showStageNote(lastStageError.message, lastStageError);
+    }
 }
 function bind() {
     initSlice();
@@ -916,7 +1009,9 @@ function bind() {
         const a = active(),
             b = other(),
             ka = $("field-a").value,
-            kb = $("field-b").value;
+            kb = $("field-b").value,
+            prevKind = fieldKind(a, ka),
+            nextKind = fieldKind(b, kb);
         $("system").value = b.id;
         $("system-b").value = a.id;
         choose($("field-a"), fieldOptions(b), kb);
@@ -925,7 +1020,7 @@ function bind() {
         inspect(b, selectOrbital, true);
         if (b.unrestricted && b.mos?.[+kb]?.spin) $("spin").value = b.mos[+kb].spin;
         refreshLedger(b);
-        schedule(true);
+        schedulePreservingIso(prevKind, nextKind);
     };
     for (const el of all("[data-mode]"))
         el.onclick = () => {
@@ -946,22 +1041,27 @@ function bind() {
             schedule(["diff", "map"].includes(mode) || ["diff", "map"].includes(was));
         };
     initTablist(document.querySelector(".tabs"), (tab) => panel(tab.dataset.panel));
-    for (const id of ["field-a", "field-b", "operation", "interpolate", "align", "resolution"])
+    $("field-a").onchange = () => schedulePreservingIso(lastKindA, fieldKind(active(), $("field-a").value));
+    $("field-b").onchange = () => schedulePreservingIso(lastKindB, fieldKind(other(), $("field-b").value));
+    for (const id of ["operation", "interpolate", "align", "resolution"])
         $(id).onchange = () => schedule(id !== "resolution");
     for (const id of ["assign", "sigma"]) $(id).onchange = () => inspect(active(), selectOrbital);
     $("spin").onchange = () => {
         const m = active(),
-            spin = $("spin").value;
+            spin = $("spin").value,
+            prevKind = fieldKind(m, $("field-a").value);
         if (m.hasBasis) {
             $("field-a").value = String(defaultKey(m, 0, spin));
             if (other() === m) $("field-b").value = String(defaultKey(m, 1, spin));
         }
-        schedule(true);
+        schedulePreservingIso(prevKind, fieldKind(m, $("field-a").value));
     };
     $("cancel-render").onclick = cancelRender;
+    $("iso-auto").onclick = resetIsoAuto;
     $("iso").oninput = () => {
         iso = Number((10 ** Number($("iso").value)).toPrecision(3));
         isoLocked = true;
+        syncIsoLock();
         $("iso-value").value = iso;
         cancelIsoDebounce();
         isoTimer = setTimeout(() => {
@@ -977,6 +1077,7 @@ function bind() {
         } else {
             isoLocked = true;
         }
+        syncIsoLock();
         schedule();
     };
     for (const id of ["wire", "style", "map-limit", "opacity"])
@@ -1029,37 +1130,100 @@ function bind() {
                 notice(err.message);
             }
         });
-        window.addEventListener("keydown", (e) => {
-            if (e.defaultPrevented || e.isComposing || e.repeat || $("dialog").open) return;
-            if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === "k" || e.key === "K" || e.code === "KeyK")) {
-                e.preventDefault();
-                emit({ kind: "wl-shortcut", action: "palette" });
-                return;
-            }
-            const target = e.target;
-            if (
-                target &&
-                (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || Boolean(target.isContentEditable))
-            ) {
-                return;
-            }
-            if (e.altKey && !e.ctrlKey && !e.metaKey) {
-                if (/^[0-9]$/.test(e.key) || /^Digit\d$/.test(e.code)) {
-                    e.preventDefault();
-                    emit({
-                        kind: "wl-jump",
-                        digit: /^[0-9]$/.test(e.key) ? Number(e.key) : Number(e.code.at(-1)),
-                    });
-                    return;
-                }
-                if (e.key === "/" || e.key === "?" || e.code === "Slash") {
-                    e.preventDefault();
-                    emit({ kind: "wl-shortcut", action: "shortcuts" });
-                }
-            }
-        });
         emit({ kind: "wl-ready" });
     }
+    const MODE_KEYS = { 1: "single", 2: "split", 3: "diff", 4: "slice", 5: "map" };
+    window.addEventListener("keydown", (e) => {
+        if (e.defaultPrevented || e.isComposing || e.repeat || $("dialog").open) return;
+        if (
+            embedded &&
+            local &&
+            (e.ctrlKey || e.metaKey) &&
+            !e.altKey &&
+            !e.shiftKey &&
+            (e.key === "k" || e.key === "K" || e.code === "KeyK")
+        ) {
+            e.preventDefault();
+            emit({ kind: "wl-shortcut", action: "palette" });
+            return;
+        }
+        const target = e.target;
+        if (
+            target &&
+            (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || Boolean(target.isContentEditable))
+        ) {
+            return;
+        }
+        if (embedded && local && e.altKey && !e.ctrlKey && !e.metaKey) {
+            if (/^[0-9]$/.test(e.key) || /^Digit\d$/.test(e.code)) {
+                e.preventDefault();
+                emit({
+                    kind: "wl-jump",
+                    digit: /^[0-9]$/.test(e.key) ? Number(e.key) : Number(e.code.at(-1)),
+                });
+                return;
+            }
+            if (e.key === "/" || e.key === "?" || e.code === "Slash") {
+                e.preventDefault();
+                emit({ kind: "wl-shortcut", action: "shortcuts" });
+                return;
+            }
+        }
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        const m = active();
+        if (e.key === "[" || e.key === "]") {
+            if (!m?.hasBasis || !m.mos?.length) return;
+            const spin = $("spin").value || "α";
+            const levels = m.mos
+                .filter((o) => o.spin === spin)
+                .sort((a, b) => a.energy - b.energy || a.index - b.index);
+            if (!levels.length) return;
+            const assigned = $("assign").value.toLowerCase();
+            const curKey = assigned === "b" && other()?.id === m.id ? $("field-b").value : $("field-a").value;
+            const curIdx = levels.findIndex((o) => String(o.index) === String(curKey));
+            let nextMo;
+            if (curIdx >= 0) {
+                const nextIdx = Math.max(0, Math.min(levels.length - 1, curIdx + (e.key === "]" ? 1 : -1)));
+                nextMo = levels[nextIdx];
+            } else {
+                const { h, l } = frontier(m.mos, spin);
+                nextMo = h || l || levels[0];
+            }
+            if (nextMo) {
+                e.preventDefault();
+                selectOrbital(nextMo, assigned);
+                announceStatus(nextMo.label);
+            }
+            return;
+        }
+        const lower = e.key.length === 1 ? e.key.toLowerCase() : "";
+        if (lower === "h" || lower === "l") {
+            if (!m?.hasBasis || !m.mos?.length) return;
+            const spin = $("spin").value || "α";
+            const { h, l } = frontier(m.mos, spin);
+            const targetMo = lower === "h" ? h : l;
+            if (targetMo) {
+                e.preventDefault();
+                selectOrbital(targetMo, $("assign").value.toLowerCase());
+                announceStatus(targetMo.label);
+            }
+            return;
+        }
+        if (Object.hasOwn(MODE_KEYS, e.key)) {
+            const btn = document.querySelector(`[data-mode="${MODE_KEYS[e.key]}"]`);
+            if (btn && !btn.disabled) {
+                e.preventDefault();
+                btn.click();
+            }
+            return;
+        }
+        if (lower === "a") {
+            if (!$("iso-options").hidden) {
+                e.preventDefault();
+                resetIsoAuto();
+            }
+        }
+    });
 }
 bind();
 sample("butadiene", false)
