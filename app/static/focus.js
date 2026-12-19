@@ -222,6 +222,195 @@
     return restoreFocusAfterRemoval(container, intent.triggerIndex, fallbackEl);
   }
 
+  function syncPaginationControls(opts = {}) {
+    const {
+      bar = null,
+      hidden = false,
+      prevBtn = null,
+      nextBtn = null,
+      prevDisabled,
+      nextDisabled,
+      fallbacks = [],
+      container = null,
+      focusOptions,
+    } = opts;
+    const extraFallbacks = Array.isArray(fallbacks) ? fallbacks : fallbacks ? [fallbacks] : [];
+    const resolvedContainer =
+      container ||
+      (bar && bar.parentElement) ||
+      (prevBtn && prevBtn.parentElement) ||
+      (nextBtn && nextBtn.parentElement) ||
+      null;
+
+    if (hidden) {
+      let moved = false;
+      if (bar) {
+        moved = setElementHidden(bar, true, {
+          fallbacks: extraFallbacks,
+          container: resolvedContainer,
+          focusOptions,
+        });
+      }
+      if (prevBtn && prevDisabled !== undefined) {
+        moved =
+          setControlDisabled(prevBtn, Boolean(prevDisabled), {
+            fallbacks: extraFallbacks,
+            container: resolvedContainer,
+            focusOptions,
+          }) || moved;
+      }
+      if (nextBtn && nextDisabled !== undefined) {
+        moved =
+          setControlDisabled(nextBtn, Boolean(nextDisabled), {
+            fallbacks: extraFallbacks,
+            container: resolvedContainer,
+            focusOptions,
+          }) || moved;
+      }
+      return moved;
+    }
+
+    if (bar) {
+      setElementHidden(bar, false);
+    }
+
+    const disablePrev = Boolean(prevDisabled);
+    const disableNext = Boolean(nextDisabled);
+
+    if (prevBtn && !disablePrev) {
+      setControlDisabled(prevBtn, false, { container: resolvedContainer, focusOptions });
+    }
+    if (nextBtn && !disableNext) {
+      setControlDisabled(nextBtn, false, { container: resolvedContainer, focusOptions });
+    }
+
+    let moved = false;
+    if (disablePrev && disableNext) {
+      const activeEl = document.activeElement;
+      const nextHasFocus = Boolean(
+        nextBtn &&
+        activeEl &&
+        (activeEl === nextBtn || (typeof nextBtn.contains === "function" && nextBtn.contains(activeEl)))
+      );
+      if (nextHasFocus) {
+        if (prevBtn) {
+          setControlDisabled(prevBtn, true, { fallbacks: extraFallbacks, container: resolvedContainer, focusOptions });
+        }
+        if (nextBtn) {
+          moved = setControlDisabled(nextBtn, true, {
+            fallbacks: extraFallbacks,
+            container: resolvedContainer,
+            focusOptions,
+          });
+        }
+      } else {
+        if (nextBtn) {
+          setControlDisabled(nextBtn, true, { fallbacks: extraFallbacks, container: resolvedContainer, focusOptions });
+        }
+        if (prevBtn) {
+          moved = setControlDisabled(prevBtn, true, {
+            fallbacks: extraFallbacks,
+            container: resolvedContainer,
+            focusOptions,
+          });
+        }
+      }
+      return moved;
+    }
+
+    if (prevBtn && disablePrev) {
+      moved =
+        setControlDisabled(prevBtn, true, {
+          fallbacks: [!disableNext ? nextBtn : null, ...extraFallbacks].filter(Boolean),
+          container: resolvedContainer,
+          focusOptions,
+        }) || moved;
+    }
+    if (nextBtn && disableNext) {
+      moved =
+        setControlDisabled(nextBtn, true, {
+          fallbacks: [!disablePrev ? prevBtn : null, ...extraFallbacks].filter(Boolean),
+          container: resolvedContainer,
+          focusOptions,
+        }) || moved;
+    }
+    return moved;
+  }
+
+  function preserveFocusAcrossUpdate(updateFn, opts = {}) {
+    const triggerEl = opts.triggerEl || document.activeElement;
+    const container = opts.container || null;
+    const intent = captureFocusIntent(triggerEl, container);
+
+    const restore = () => {
+      if (intent.consumed) return false;
+      if (!intent.hadFocus && !opts.force) return false;
+      const active = document.activeElement;
+      const activeIsBody = !active || active === document.body || active === document.documentElement;
+      const activeIsTrigger = Boolean(
+        intent.triggerEl &&
+        active &&
+        (active === intent.triggerEl || (typeof intent.triggerEl.contains === "function" && intent.triggerEl.contains(active)))
+      );
+      const activeStillValid = !activeIsBody && !activeIsTrigger && isElementVisibleForFocus(active);
+      if (activeStillValid && !opts.force) {
+        intent.consumed = true;
+        return false;
+      }
+
+      if (typeof opts.resolveTarget === "function") {
+        const resolved = opts.resolveTarget(intent);
+        if (resolved && isElementVisibleForFocus(resolved)) {
+          intent.consumed = true;
+          return focusProgrammatic(resolved, opts.focusOptions);
+        }
+      }
+
+      if (opts.itemSelector || opts.controlSelector || opts.controlSelectors) {
+        intent.consumed = true;
+        const targetContainer = opts.container || intent.container;
+        const fallbackEl = opts.fallbackEl || targetContainer;
+        return restoreFocusAfterRemoval(targetContainer, intent.triggerIndex, fallbackEl, opts);
+      }
+
+      return restoreFocusFromIntent(intent, {
+        preferredEl: opts.preferredEl || null,
+        container: opts.container || intent.container,
+        fallbackEl: opts.fallbackEl || null,
+        force: Boolean(opts.force),
+      });
+    };
+
+    if (typeof updateFn !== "function") {
+      restore();
+      return undefined;
+    }
+
+    let result;
+    try {
+      result = updateFn();
+    } catch (err) {
+      restore();
+      throw err;
+    }
+
+    if (result && typeof result.then === "function") {
+      return result.then(
+        (value) => {
+          restore();
+          return value;
+        },
+        (err) => {
+          restore();
+          throw err;
+        }
+      );
+    }
+
+    restore();
+    return result;
+  }
+
   function createRovingListbox(listboxEl, opts = {}) {
     if (!listboxEl || typeof listboxEl.addEventListener !== "function") return null;
 
@@ -408,6 +597,8 @@
     setElementHidden,
     captureFocusIntent,
     restoreFocusFromIntent,
+    syncPaginationControls,
+    preserveFocusAcrossUpdate,
     createRovingListbox,
   };
 

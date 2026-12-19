@@ -3193,6 +3193,330 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(self.page.locator("#zao-version-pill")).to_have_text("v0.6.0")
         expect(self.page.locator("#train-dataset-status")).to_contain_text("2")
 
+    def test_pagination_focus_boundaries_and_background_refresh_guard(self):
+        p = self.page
+        # 1. System outputs pagination (#sys-outputs-next -> #sys-outputs-prev) + background refresh guard.
+        outputs_page_calls = []
+
+        def handle_outputs(route):
+            url = urlsplit(route.request.url)
+            offset = int(parse_qs(url.query).get("offset", ["0"])[0])
+            limit = int(parse_qs(url.query).get("limit", ["20"])[0])
+            outputs_page_calls.append(offset)
+            total = limit + 2
+            if offset == 0:
+                files = [{"name": f"out_{i}.csv", "size_kb": 1, "mtime": "2026-01-01"} for i in range(limit)]
+                return route.fulfill(json={"files": files, "total": total, "offset": 0, "has_more": True})
+            files = [{"name": f"out_{i}.csv", "size_kb": 1, "mtime": "2026-01-01"} for i in range(limit, total)]
+            return route.fulfill(json={"files": files, "total": total, "offset": offset, "has_more": False})
+
+        p.route("**/api/outputs*", handle_outputs)
+        p.route("**/api/models", lambda route: route.fulfill(json={"models": [], "orphaned_files": []}))
+        p.locator("#tab-btn-system").click()
+        expect(p.locator("#sys-outputs-pager")).to_be_visible()
+        expect(p.locator("#sys-outputs-next")).to_be_enabled()
+        expect(p.locator("#sys-outputs-prev")).to_be_disabled()
+
+        p.locator("#sys-outputs-next").focus()
+        expect(p.locator("#sys-outputs-next")).to_be_focused()
+        p.keyboard.press("Enter")
+        expect(p.locator("#sys-outputs-next")).to_be_disabled()
+        expect(p.locator("#sys-outputs-prev")).to_be_enabled()
+        expect(p.locator("#sys-outputs-prev")).to_be_focused()
+
+        # Going back to page 1 disables #sys-outputs-prev and moves focus back to #sys-outputs-next.
+        p.keyboard.press("Enter")
+        expect(p.locator("#sys-outputs-prev")).to_be_disabled()
+        expect(p.locator("#sys-outputs-next")).to_be_enabled()
+        expect(p.locator("#sys-outputs-next")).to_be_focused()
+
+        # Background refresh while focused elsewhere must NOT steal focus.
+        p.locator("#sys-outputs-search").focus()
+        expect(p.locator("#sys-outputs-search")).to_be_focused()
+        p.evaluate(
+            """() => window.ZaoFocus.syncPaginationControls({
+                bar: document.getElementById('sys-outputs-pager'),
+                hidden: true,
+                prevBtn: document.getElementById('sys-outputs-prev'),
+                nextBtn: document.getElementById('sys-outputs-next'),
+                prevDisabled: true,
+                nextDisabled: true,
+                fallbacks: [document.getElementById('btn-open-outputs-dir')],
+            })"""
+        )
+        expect(p.locator("#sys-outputs-search")).to_be_focused()
+
+        # 2. History pagination (#btn-history-next -> #btn-history-prev).
+        def handle_history(route):
+            url = urlsplit(route.request.url)
+            offset = int(parse_qs(url.query).get("offset", ["0"])[0])
+            limit = int(parse_qs(url.query).get("limit", ["20"])[0])
+            total = limit + 2
+            count = limit if offset == 0 else 2
+            recs = [
+                {
+                    "job_id": f"job_{offset + i}",
+                    "kind": "encode",
+                    "status": "done",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "runtime_sec": 1.0,
+                    "summary": f"Job {offset + i}",
+                }
+                for i in range(count)
+            ]
+            stats = {"total": total, "by_status": {"done": total}, "by_kind": {"encode": total}, "total_runtime_sec": total}
+            return route.fulfill(json={"stats": stats, "records": recs, "total": total, "offset": offset, "limit": limit})
+
+        p.route("**/api/history*", handle_history)
+        p.locator("#tab-btn-history").click()
+        expect(p.locator("#history-pagination")).to_be_visible()
+        expect(p.locator("#btn-history-next")).to_be_enabled()
+        p.locator("#btn-history-next").focus()
+        expect(p.locator("#btn-history-next")).to_be_focused()
+        p.keyboard.press("Enter")
+        expect(p.locator("#btn-history-next")).to_be_disabled()
+        expect(p.locator("#btn-history-prev")).to_be_enabled()
+        expect(p.locator("#btn-history-prev")).to_be_focused()
+
+        # 3. Molecule pager (#search-mol-next -> sibling or container fallback, never BODY).
+        p.locator("#tab-btn-search").click()
+        expect(p.locator("#search-mol-next")).to_be_enabled()
+        p.locator("#search-mol-next").focus()
+        expect(p.locator("#search-mol-next")).to_be_focused()
+        p.keyboard.press("Enter")
+        expect(p.locator("#search-query-index")).to_have_value("200")
+        active_tag = p.evaluate("document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 4. Search results pagination (#btn-search-page-next -> #btn-search-page-prev)
+        #    and createPaginationController (#btn-encode-next -> #btn-encode-prev).
+        search_result = {
+            "library": "first",
+            "batch": False,
+            "query_name": "Q1",
+            "query_smiles": "CCO",
+            "top_k": 25,
+            "hits": [
+                {"rank": i + 1, "name": f"Mol {i + 1}", "smiles": "CCO", "score": 0.99 - i * 0.01, "ok": True}
+                for i in range(25)
+            ],
+        }
+        encode_result = {
+            "count": 105,
+            "n_total": 105,
+            "valid_count": 105,
+            "nan_count": 0,
+            "dim": 2,
+            "elapsed_sec": 0.4,
+            "peak_vram_mib": 128,
+            "engine": "local",
+            "conformer_backend": "rdkit",
+            "output_npy_name": "enc_test.npy",
+            "output_csv_name": "enc_test.csv",
+            "rows": [
+                {"index": i, "name": f"Row {i + 1}", "smiles": "CCO", "ok": True, "norm": 1.0, "preview": [0.1, 0.2, 0.3, 0.4]}
+                for i in range(105)
+            ],
+        }
+        p.evaluate(
+            """([searchRes, encodeRes]) => new Promise((resolve, reject) => {
+                const req = indexedDB.open('zao-workbench-snapshots', 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains('snapshots')) {
+                        req.result.createObjectStore('snapshots');
+                    }
+                };
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const tx = db.transaction('snapshots', 'readwrite');
+                    tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: searchRes }, 'searchResult');
+                    tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: encodeRes }, 'encodeResult');
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = () => reject(tx.error);
+                };
+                req.onerror = () => reject(req.error);
+            })""",
+            [search_result, encode_result],
+        )
+        p.reload()
+        expect(p.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # Encode pagination (createPaginationController): 105 rows with TABLE_PAGE_SIZE 100 -> 2 pages.
+        p.locator("#tab-btn-encode").click()
+        expect(p.locator("#encode-pagination")).to_be_visible()
+        expect(p.locator("#btn-encode-next")).to_be_enabled()
+        p.locator("#btn-encode-next").focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#btn-encode-next")).to_be_disabled()
+        expect(p.locator("#btn-encode-prev")).to_be_enabled()
+        expect(p.locator("#btn-encode-prev")).to_be_focused()
+
+        # Search results pagination: 25 hits with SEARCH_DEFAULT_PAGE_SIZE 24 -> 2 pages; advance to last page.
+        p.locator("#tab-btn-search").click()
+        expect(p.locator("#search-pagination")).to_be_visible()
+        expect(p.locator("#btn-search-page-next")).to_be_enabled()
+        p.locator("#btn-search-page-next").focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#btn-search-page-next")).to_be_disabled()
+        expect(p.locator("#btn-search-page-prev")).to_be_enabled()
+        expect(p.locator("#btn-search-page-prev")).to_be_focused()
+
+    def test_dynamic_list_and_banner_focus_preservation(self):
+        p = self.page
+        # 1. Orphan models cleanup: focus moves to next orphan chip, then to #panel-system fallback when banner hides.
+        orphans = [
+            {"stem": "orphan_a", "name": "orphan_a.joblib"},
+            {"stem": "orphan_b", "name": "orphan_b.joblib"},
+        ]
+
+        def handle_models(route):
+            if route.request.method == "DELETE":
+                stem = route.request.url.rstrip("/").split("/")[-1]
+                orphans[:] = [o for o in orphans if o["stem"] != stem]
+                return route.fulfill(json={"removed": True})
+            return route.fulfill(json={"models": [], "orphaned_files": list(orphans)})
+
+        p.route(re.compile(r".*/api/models(/.*)?$"), handle_models)
+        p.route("**/api/outputs*", lambda route: route.fulfill(json={"files": [], "total": 0, "offset": 0, "has_more": False}))
+        p.locator("#tab-btn-system").click()
+        expect(p.locator("#sys-models-orphans")).to_be_visible()
+        first_clean = p.locator('#sys-models-orphans button[data-clean-orphan="orphan_a"]')
+        expect(first_clean).to_be_visible()
+        first_clean.focus()
+        expect(first_clean).to_be_focused()
+        p.keyboard.press("Enter")
+
+        second_clean = p.locator('#sys-models-orphans button[data-clean-orphan="orphan_b"]')
+        expect(second_clean).to_be_visible()
+        expect(second_clean).to_be_focused()
+
+        # Cleaning the last orphan hides #sys-models-orphans and moves focus to a visible fallback in #panel-system.
+        p.keyboard.press("Enter")
+        expect(p.locator("#sys-models-orphans")).to_be_hidden()
+        active_info = p.evaluate(
+            """() => ({
+                id: document.activeElement?.id || '',
+                tag: document.activeElement?.tagName || '',
+                inSystem: Boolean(document.getElementById('panel-system')?.contains(document.activeElement)),
+            })"""
+        )
+        self.assertNotEqual(active_info["tag"], "BODY")
+        self.assertTrue(active_info["inSystem"], f"expected focus inside #panel-system, got {active_info}")
+
+        # 2. Batch search query group toggle keeps focus on the same button[data-query-toggle].
+        batch_search_result = {
+            "library": "first",
+            "batch": True,
+            "top_k": 2,
+            "queries": [
+                {
+                    "query_index": 0,
+                    "query_name": "Query A",
+                    "query_smiles": "CCO",
+                    "ok": True,
+                    "top_score": 0.95,
+                    "hits": [{"rank": 1, "name": "Hit A1", "smiles": "CCO", "score": 0.95, "ok": True}],
+                },
+                {
+                    "query_index": 1,
+                    "query_name": "Query B",
+                    "query_smiles": "CCC",
+                    "ok": True,
+                    "top_score": 0.88,
+                    "hits": [{"rank": 1, "name": "Hit B1", "smiles": "CCC", "score": 0.88, "ok": True}],
+                },
+            ],
+        }
+        p.evaluate(
+            """(res) => new Promise((resolve, reject) => {
+                const req = indexedDB.open('zao-workbench-snapshots', 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains('snapshots')) {
+                        req.result.createObjectStore('snapshots');
+                    }
+                };
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const tx = db.transaction('snapshots', 'readwrite');
+                    tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: res }, 'searchResult');
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = () => reject(tx.error);
+                };
+                req.onerror = () => reject(req.error);
+            })""",
+            batch_search_result,
+        )
+        p.reload()
+        expect(p.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        p.locator("#tab-btn-search").click()
+        toggle_q1 = p.locator('#search-hit-grid button[data-query-toggle="1"]')
+        expect(toggle_q1).to_be_visible()
+        expect(toggle_q1).to_have_attribute("aria-expanded", "true")
+        toggle_q1.focus()
+        expect(toggle_q1).to_be_focused()
+        p.keyboard.press("Enter")
+        expect(toggle_q1).to_have_attribute("aria-expanded", "false")
+        expect(toggle_q1).to_be_focused()
+
+        # 3. Workflow chain completion while #chain-pause-toggle has focus moves focus to visible chain button.
+        running_chain = {
+            "chainId": "chain_complete_focus",
+            "steps": [{"target": "cluster", "payload": {"library": "first", "validCount": 4}}],
+            "currentIndex": 0,
+            "waitingForSlot": None,
+            "activeJobId": "job_chain_done",
+            "pendingSubmission": False,
+            "status": "running",
+            "pauseBetweenSteps": False,
+            "stepResults": [],
+        }
+        job_status = {"done": False}
+
+        def handle_chain_job(route):
+            if not job_status["done"]:
+                return route.fulfill(json={"job_id": "job_chain_done", "kind": "cluster", "status": "running", "progress": 0.5, "logs": []})
+            return route.fulfill(
+                json={
+                    "job_id": "job_chain_done",
+                    "kind": "cluster",
+                    "status": "done",
+                    "progress": 1.0,
+                    "logs": [],
+                    "result": {"n_clusters": 1, "clusters": [], "points": []},
+                }
+            )
+
+        p.route("**/api/jobs/job_chain_done", handle_chain_job)
+        p.evaluate(
+            """(snap) => new Promise((resolve, reject) => {
+                const req = indexedDB.open('zao-workbench-snapshots', 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains('snapshots')) {
+                        req.result.createObjectStore('snapshots');
+                    }
+                };
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const tx = db.transaction('snapshots', 'readwrite');
+                    tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: snap }, 'workflowChain');
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = () => reject(tx.error);
+                };
+                req.onerror = () => reject(req.error);
+            })""",
+            running_chain,
+        )
+        p.reload()
+        expect(p.locator("#workflow-chain-banner")).to_be_visible()
+        expect(p.locator("#chain-pause-toggle-wrap")).to_be_visible()
+        p.locator("#chain-pause-toggle").focus()
+        expect(p.locator("#chain-pause-toggle")).to_be_focused()
+
+        job_status["done"] = True
+        expect(p.locator("#chain-pause-toggle-wrap")).to_be_hidden()
+        expect(p.locator("#btn-dismiss-chain")).to_be_visible()
+        expect(p.locator("#btn-dismiss-chain")).to_be_focused()
+
 
 if __name__ == "__main__":
     unittest.main()

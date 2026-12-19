@@ -220,10 +220,14 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             "setElementHidden",
             "captureFocusIntent",
             "restoreFocusFromIntent",
+            "syncPaginationControls",
+            "preserveFocusAcrossUpdate",
             "createRovingListbox",
         ):
             self.assertIn(f"function {fn}(", focus_js)
         self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bsetElementHidden\b", "ZaoFocus must export setElementHidden")
+        self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bsyncPaginationControls\b", "ZaoFocus must export syncPaginationControls")
+        self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bpreserveFocusAcrossUpdate\b", "ZaoFocus must export preserveFocusAcrossUpdate")
 
         self.assertLess(self.html.index('src="/static/focus.js"'), self.html.index('src="/static/decimer.js"'))
         self.assertLess(self.html.index('src="/static/focus.js"'), self.html.index('src="/static/app.js"'))
@@ -386,6 +390,67 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn(".compare-drawer-dialog", glass_css)
         self.assertIn(".cluster-member-drawer-dialog", glass_css)
         self.assertNotIn(".compare-drawer-backdrop", glass_css)
+
+    def test_pagination_controllers_and_dynamic_updates_use_shared_zao_focus_helpers(self) -> None:
+        # All five pagination controllers route through ZaoFocus.syncPaginationControls.
+        for fn_name in (
+            "createPaginationController",
+            "renderSystemOutputsTable",
+            "updateMoleculePager",
+            "updateSearchPaginationBar",
+        ):
+            match = re.search(rf"function {fn_name}\([^)]*\)\s*\{{.*?\n  \}}", self.app_js, flags=re.S)
+            self.assertIsNotNone(match, f"missing {fn_name} in app.js")
+            self.assertIn("ZaoFocus.syncPaginationControls(", match.group(0), f"{fn_name} must use ZaoFocus.syncPaginationControls")
+
+        history_pag_match = re.search(
+            r'const pagEl = \$\("history-pagination"\);.*?\n    updateHistoryCompareBar\(\);',
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(history_pag_match, "missing history pagination block in app.js")
+        self.assertIn("ZaoFocus.syncPaginationControls(", history_pag_match.group(0))
+
+        # Orphan models banner hides via ZaoFocus.setElementHidden before clearing innerHTML,
+        # and [data-clean-orphan] wraps cleanup in ZaoFocus.preserveFocusAcrossUpdate.
+        orphan_banner_match = re.search(
+            r"function renderSystemOrphanModelsBanner\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(orphan_banner_match, "missing renderSystemOrphanModelsBanner in app.js")
+        orphan_body = orphan_banner_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(el, true", orphan_body)
+        self.assertLess(orphan_body.index("ZaoFocus.setElementHidden(el, true"), orphan_body.index('el.innerHTML = ""'))
+
+        orphan_click_match = re.search(
+            r'\$\("sys-models-orphans"\)\?\.addEventListener\("click",.*?\n  \}\);',
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(orphan_click_match, "missing sys-models-orphans click handler")
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(", orphan_click_match.group(0))
+
+        # Batch search [data-query-toggle] wraps renderSearchResultsView in ZaoFocus.preserveFocusAcrossUpdate.
+        query_toggle_match = re.search(
+            r'const toggleBtn = e\.target\.closest\("\[data-query-toggle\]"\);.*?\n      return;\n    \}',
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(query_toggle_match, "missing data-query-toggle handler")
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(", query_toggle_match.group(0))
+        self.assertIn('button[data-query-toggle="${qIdx}"]', query_toggle_match.group(0))
+
+        # Workflow chain banner hides #chain-pause-toggle-wrap via ZaoFocus.setElementHidden with chainButtonFallbacks.
+        chain_match = re.search(
+            r"function renderWorkflowChainBanner\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(chain_match, "missing renderWorkflowChainBanner in app.js")
+        chain_body = chain_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(pauseToggleWrap, isCompleted, { fallbacks: chainButtonFallbacks })", chain_body)
+        self.assertNotIn('pauseToggleWrap.classList.toggle("hidden", isCompleted)', chain_body)
 
 
 if __name__ == "__main__":

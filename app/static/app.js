@@ -1181,7 +1181,6 @@
     function updateUi(meta) {
       const bar = $(barId);
       if (!bar) return;
-      bar.classList.toggle("hidden", meta.total <= pageSize);
       const infoEl = $(infoId);
       if (infoEl) {
         infoEl.textContent = t(infoKey, {
@@ -1190,10 +1189,17 @@
           total: meta.total,
         });
       }
-      const prevBtn = $(prevId);
-      if (prevBtn) prevBtn.disabled = meta.page <= 1;
-      const nextBtn = $(nextId);
-      if (nextBtn) nextBtn.disabled = meta.page >= meta.totalPages;
+      const panel = bar.closest(".tab-panel") || $("main-content");
+      ZaoFocus.syncPaginationControls({
+        bar,
+        hidden: meta.total <= pageSize,
+        prevBtn: $(prevId),
+        nextBtn: $(nextId),
+        prevDisabled: meta.page <= 1,
+        nextDisabled: meta.page >= meta.totalPages,
+        container: bar.closest(".card, .tab-panel") || bar.parentElement,
+        fallbacks: [panel, $("main-content")].filter(Boolean),
+      });
     }
 
     function render(options) {
@@ -5517,11 +5523,14 @@
     if (!el) return;
     const orphans = state.systemOrphanedModels || [];
     if (!orphans.length) {
-      el.classList.add("hidden");
+      ZaoFocus.setElementHidden(el, true, {
+        fallbacks: [$("btn-open-models-dir"), $("panel-system"), $("main-content")].filter(Boolean),
+        container: el.closest(".card") || $("panel-system"),
+      });
       el.innerHTML = "";
       return;
     }
-    el.classList.remove("hidden");
+    ZaoFocus.setElementHidden(el, false);
     const chips = orphans
       .map(
         (o) => `<span class="sys-orphan-chip"><span>${escapeHtml(o.name)}</span><button type="button" class="btn btn-danger-outline btn-sm" data-clean-orphan="${escapeHtml(o.stem)}" data-orphan-file="${escapeHtml(o.name)}">${escapeHtml(t("system.clean_orphan_btn"))}</button></span>`
@@ -5660,16 +5669,22 @@
     const prevBtn = $("sys-outputs-prev");
     const nextBtn = $("sys-outputs-next");
     if (pager && info && prevBtn && nextBtn) {
-      if (page && total > state.systemOutputsLimit) {
-        pager.classList.remove("hidden");
+      const showPager = Boolean(page && total > state.systemOutputsLimit);
+      if (showPager) {
         const from = total ? offset + 1 : 0;
         const to = offset + files.length;
         info.textContent = t("system.outputs_page_info", { from, to, total });
-        prevBtn.disabled = offset <= 0;
-        nextBtn.disabled = !hasMore;
-      } else {
-        pager.classList.add("hidden");
       }
+      ZaoFocus.syncPaginationControls({
+        bar: pager,
+        hidden: !showPager,
+        prevBtn,
+        nextBtn,
+        prevDisabled: offset <= 0,
+        nextDisabled: !hasMore,
+        container: pager.closest(".card") || panel,
+        fallbacks: [$("sys-outputs-search"), $("btn-open-outputs-dir"), panel, $("main-content")].filter(Boolean),
+      });
     }
     state.domSigs.systemOutputs = outputsSig;
   }
@@ -5812,15 +5827,25 @@
     const stem = btn.dataset.cleanOrphan;
     const fileName = btn.dataset.orphanFile || stem;
     if (!stem) return;
-    try {
-      await apiJson(`/api/models/${encodeURIComponent(stem)}`, { method: "DELETE" });
-      const msg = t("system.toast_orphan_deleted", { name: fileName });
-      showToast(msg);
-      ZAO_ANNOUNCE.status(msg);
-      await loadSystemModelsHealth();
-    } catch (err) {
-      showToast(err?.message || t("common.job_failed"), "error");
-    }
+    const orphansEl = $("sys-models-orphans");
+    await ZaoFocus.preserveFocusAcrossUpdate(
+      async () => {
+        try {
+          await apiJson(`/api/models/${encodeURIComponent(stem)}`, { method: "DELETE" });
+          const msg = t("system.toast_orphan_deleted", { name: fileName });
+          showToast(msg);
+          ZAO_ANNOUNCE.status(msg);
+          await loadSystemModelsHealth();
+        } catch (err) {
+          showToast(err?.message || t("common.job_failed"), "error");
+        }
+      },
+      {
+        triggerEl: btn,
+        container: orphansEl,
+        fallbackEl: $("btn-open-models-dir") || $("panel-system") || $("main-content"),
+      }
+    );
   });
 
   $("sys-models-tbody")?.addEventListener("click", (e) => {
@@ -12720,9 +12745,6 @@
     if (pauseToggle && typeof state.workflowChain.pauseBetweenSteps === "boolean") {
       pauseToggle.checked = state.workflowChain.pauseBetweenSteps;
     }
-    if (pauseToggleWrap) {
-      pauseToggleWrap.classList.toggle("hidden", isCompleted);
-    }
 
     if (badgeEl) {
       if (isPaused) {
@@ -12761,6 +12783,9 @@
     }
     if (cancelBtn && !isRunning) {
       ZaoFocus.setElementHidden(cancelBtn, true, { fallbacks: chainButtonFallbacks });
+    }
+    if (pauseToggleWrap) {
+      ZaoFocus.setElementHidden(pauseToggleWrap, isCompleted, { fallbacks: chainButtonFallbacks });
     }
 
     if (stepsEl) {
@@ -14462,16 +14487,32 @@
     const prevBtn = $("search-mol-prev");
     const nextBtn = $("search-mol-next");
     if (!summaryEl || !prevBtn || !nextBtn) return;
+    const pager = $("search-mol-pager");
+    const panel = $("panel-search");
+    const container = pager?.closest(".card, .form-group") || panel;
+    const fallbacks = [$("search-query-index"), $("search-query-filter"), panel, $("main-content")].filter(Boolean);
     if (state.molPending) {
       summaryEl.textContent = t("common.loading");
-      prevBtn.disabled = true;
-      nextBtn.disabled = true;
+      ZaoFocus.syncPaginationControls({
+        prevBtn,
+        nextBtn,
+        prevDisabled: true,
+        nextDisabled: true,
+        container,
+        fallbacks,
+      });
       return;
     }
     if (!data) {
       summaryEl.textContent = "";
-      prevBtn.disabled = true;
-      nextBtn.disabled = true;
+      ZaoFocus.syncPaginationControls({
+        prevBtn,
+        nextBtn,
+        prevDisabled: true,
+        nextDisabled: true,
+        container,
+        fallbacks,
+      });
       return;
     }
     const total = Number(data.total ?? data.molecules.length);
@@ -14488,8 +14529,14 @@
         ? t("search.mol_summary_filtered", { start, end, filtered, total })
         : t("search.mol_summary", { start, end, total });
     }
-    prevBtn.disabled = offset <= 0;
-    nextBtn.disabled = !data.has_more;
+    ZaoFocus.syncPaginationControls({
+      prevBtn,
+      nextBtn,
+      prevDisabled: offset <= 0,
+      nextDisabled: !data.has_more,
+      container,
+      fallbacks,
+    });
   }
 
   function renderLibraryMolecules(data) {
@@ -15070,7 +15117,6 @@
   function updateSearchPaginationBar({ page, totalPages, total, pageSize }) {
     const bar = $("search-pagination");
     if (!bar) return;
-    bar.classList.toggle("hidden", total <= pageSize);
     const infoEl = $("search-page-info");
     if (infoEl) {
       infoEl.textContent = t("search.page_info_cards", {
@@ -15079,10 +15125,17 @@
         total,
       });
     }
-    const prevBtn = $("btn-search-page-prev");
-    if (prevBtn) prevBtn.disabled = page <= 1;
-    const nextBtn = $("btn-search-page-next");
-    if (nextBtn) nextBtn.disabled = page >= totalPages;
+    const panel = $("panel-search");
+    ZaoFocus.syncPaginationControls({
+      bar,
+      hidden: total <= pageSize,
+      prevBtn: $("btn-search-page-prev"),
+      nextBtn: $("btn-search-page-next"),
+      prevDisabled: page <= 1,
+      nextDisabled: page >= totalPages,
+      container: bar.closest(".card") || panel,
+      fallbacks: [panel, $("main-content")].filter(Boolean),
+    });
   }
 
   function updateBatchQuerySelectionCounters() {
@@ -15400,12 +15453,23 @@
     if (toggleBtn) {
       const qIdx = Number(toggleBtn.dataset.queryToggle);
       if (Number.isFinite(qIdx)) {
-        if (state.searchTriage.collapsedQueries.has(qIdx)) {
-          state.searchTriage.collapsedQueries.delete(qIdx);
-        } else {
-          state.searchTriage.collapsedQueries.add(qIdx);
-        }
-        renderSearchResultsView();
+        const gridEl = $("search-hit-grid");
+        ZaoFocus.preserveFocusAcrossUpdate(
+          () => {
+            if (state.searchTriage.collapsedQueries.has(qIdx)) {
+              state.searchTriage.collapsedQueries.delete(qIdx);
+            } else {
+              state.searchTriage.collapsedQueries.add(qIdx);
+            }
+            renderSearchResultsView();
+          },
+          {
+            triggerEl: toggleBtn,
+            container: gridEl,
+            fallbackEl: $("panel-search") || $("main-content"),
+            resolveTarget: () => gridEl?.querySelector(`button[data-query-toggle="${qIdx}"]`) || null,
+          }
+        );
       }
       return;
     }
@@ -18801,18 +18865,24 @@
     const pagEl = $("history-pagination");
     if (pagEl) {
       const showPag = total > 0;
-      pagEl.classList.toggle("hidden", !showPag);
       if (showPag) {
         const start = offset + 1;
         const end = Math.min(offset + data.records.length, total);
         $("history-page-info").textContent = data.records.length
           ? t("history.page_info", { start, end, total })
           : t("history.page_empty");
-        const prevBtn = $("btn-history-prev");
-        const nextBtn = $("btn-history-next");
-        if (prevBtn) prevBtn.disabled = offset <= 0;
-        if (nextBtn) nextBtn.disabled = offset + limit >= total;
       }
+      const panel = $("panel-history");
+      ZaoFocus.syncPaginationControls({
+        bar: pagEl,
+        hidden: !showPag,
+        prevBtn: $("btn-history-prev"),
+        nextBtn: $("btn-history-next"),
+        prevDisabled: offset <= 0,
+        nextDisabled: offset + limit >= total,
+        container: pagEl.closest(".card") || panel,
+        fallbacks: [$("history-search-input"), panel, $("main-content")].filter(Boolean),
+      });
     }
     updateHistoryCompareBar();
   }
