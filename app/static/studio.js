@@ -45,8 +45,8 @@
     const undoBtn = $("undo");
     if (!undoBtn) return;
     setDisabled(undoBtn, state.busy || !undoStack.length, {
-      fallbacks: [$("draw"), $("input")],
-      container: undoBtn.closest(".tools"),
+      fallbacks: [$("draw"), $("input"), $("btn-theme-toggle"), $("close")].filter(Boolean),
+      container: undoBtn.closest("header") || undoBtn.closest(".tools"),
     });
   }
   function pushUndo() {
@@ -71,14 +71,43 @@
   }
   function syncBusyControls() {
     const busy = state.busy;
-    for (const id of ["draw", "input", "catalog", "library", "demo", "clear-qm", "load-input"]) {
+    for (const id of ["draw", "input", "catalog", "library", "demo"]) {
       const el = $(id);
-      if (el) el.disabled = busy;
+      if (el) {
+        setDisabled(el, busy, {
+          fallbacks: [$("btn-theme-toggle"), $("close")].filter(Boolean),
+          container: el.closest("header"),
+        });
+      }
+    }
+    const clearQm = $("clear-qm");
+    if (clearQm) {
+      setDisabled(clearQm, busy, {
+        fallbacks: [$("axis-y"), $("axis-x")].filter(Boolean),
+        container: clearQm.closest(".axes"),
+      });
+    }
+    const loadInput = $("load-input");
+    if (loadInput) {
+      setDisabled(loadInput, busy, {
+        fallbacks: [$("lines"), $("file"), $("dismiss")].filter(Boolean),
+        container: $("source-input"),
+      });
     }
     const searchSubmit = $("search")?.querySelector('button[type="submit"]');
-    if (searchSubmit) searchSubmit.disabled = busy;
+    if (searchSubmit) {
+      setDisabled(searchSubmit, busy, {
+        fallbacks: [$("smarts"), $("find")].filter(Boolean),
+        container: $("search"),
+      });
+    }
     const lookupSubmit = $("lookup-form")?.querySelector("button");
-    if (lookupSubmit) lookupSubmit.disabled = busy;
+    if (lookupSubmit) {
+      setDisabled(lookupSubmit, busy, {
+        fallbacks: [$("keyword"), $("provider"), $("dismiss")].filter(Boolean),
+        container: $("lookup-form"),
+      });
+    }
     for (const btn of document.querySelectorAll("#hits .hit:not(.added) button")) {
       setDisabled(btn, busy, {
         fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
@@ -148,7 +177,13 @@
       }
     }
     const clearBtn = $("clear-qm");
-    if (clearBtn) clearBtn.hidden = !available;
+    if (clearBtn) {
+      setHidden(clearBtn, !available, {
+        useAttribute: true,
+        fallbacks: [$("axis-y"), $("axis-x")].filter(Boolean),
+        container: clearBtn.closest(".axes"),
+      });
+    }
     const noticeEl = $("qm-notice");
     if (noticeEl) {
       const sources = [...new Set(
@@ -170,6 +205,9 @@
     .then(({instance}) => instance.exports).catch(() => null);
   let wasm;
   let sourceTask = null;
+  let sourceOpener = null;
+  let pendingSourceClose = false;
+  let pendingSourceFocusOpener = null;
   let catalogAddedCount = 0;
   const LIBRARY_PAGE_SIZE = 50;
   const libraryPicker = {
@@ -202,7 +240,7 @@
     return button;
   }
   function status(text = "", error = false) {
-    const slot = $("source").open ? $("source-status") : $("status");
+    const slot = ($("source").open && !pendingSourceClose) ? $("source-status") : $("status");
     slot.textContent = text;
     slot.classList.toggle("error",error);
   }
@@ -257,13 +295,60 @@
     if (!embedded || state.busy) return;
     parent.postMessage({ kind: "studio-chunk", offset, limit }, location.origin);
   }
-  async function task(work) {
+  function focusElement(el) {
+    if (!el) return false;
+    if (window.ZaoFocus && typeof window.ZaoFocus.focusProgrammatic === "function") {
+      if (window.ZaoFocus.isElementVisibleForFocus(el)) {
+        return window.ZaoFocus.focusProgrammatic(el);
+      }
+      return false;
+    }
+    if (!el.disabled && !el.hidden) {
+      el.focus();
+      return document.activeElement === el;
+    }
+    return false;
+  }
+  function requestSourceClose() {
+    if (!$("source").open) return;
+    if (state.busy) {
+      pendingSourceClose = true;
+      return;
+    }
+    const opener = sourceOpener;
+    sourceOpener = null;
+    $("source").close();
+    focusElement(opener);
+  }
+  async function task(work, { restoreFocus = true } = {}) {
     if (state.busy) return;
+    const activeBefore = document.activeElement;
+    const triggerEl =
+      activeBefore && activeBefore !== document.body && activeBefore !== document.documentElement
+        ? activeBefore
+        : null;
+    const triggerStringAction =
+      triggerEl?.closest?.("#strings [data-string-action]")?.dataset.stringAction || "";
+    const triggerContainer =
+      triggerEl?.closest?.("form, header, dialog, .detail, .axes, footer, #studio") || $("studio");
+    const focusIntent =
+      triggerEl && window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
+        ? window.ZaoFocus.captureFocusIntent(triggerEl, triggerContainer)
+        : null;
     state.busy = true;
     const controller = new AbortController();
     if ($("source").open) sourceTask = controller;
     $("studio").setAttribute("aria-busy","true");
     syncBusyControls();
+    const activeAfterDisable = document.activeElement;
+    const handoffEl =
+      triggerEl &&
+      activeAfterDisable &&
+      activeAfterDisable !== triggerEl &&
+      activeAfterDisable !== document.body &&
+      activeAfterDisable !== document.documentElement
+        ? activeAfterDisable
+        : null;
     status(t("正在处理…","Working…"));
     try { await work(); }
     catch (e) { status(controller.signal.aborted ? "" : e.message || String(e), !controller.signal.aborted); }
@@ -272,6 +357,36 @@
       state.busy = false;
       $("studio").setAttribute("aria-busy","false");
       syncBusyControls();
+      if (pendingSourceClose) {
+        pendingSourceClose = false;
+        const opener = sourceOpener;
+        sourceOpener = null;
+        if ($("source").open) $("source").close();
+        focusElement(opener);
+      } else if (pendingSourceFocusOpener) {
+        const opener = pendingSourceFocusOpener;
+        pendingSourceFocusOpener = null;
+        focusElement(opener);
+      } else if (restoreFocus && focusIntent && focusIntent.hadFocus) {
+        const activeNow = document.activeElement;
+        const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
+        const stillOnHandoff = Boolean(handoffEl && activeNow === handoffEl);
+        if (activeIsBody || stillOnHandoff) {
+          const preferredEl = triggerStringAction
+            ? $("strings")?.querySelector(`[data-string-action="${CSS.escape(triggerStringAction)}"]`) || null
+            : null;
+          if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
+            window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
+              preferredEl,
+              container: triggerContainer,
+              fallbackEl: $("btn-theme-toggle") || $("close"),
+              force: true,
+            });
+          } else {
+            focusElement(preferredEl || triggerEl);
+          }
+        }
+      }
     }
   }
   async function request(path, body, headers = {}, binary = false) {
@@ -385,7 +500,7 @@
     sourceTask?.signal.throwIfAborted();
     if (library && !rows[0]?.valid)
       throw new Error(t("原参照分子无法解析，请换一个库内行号。","Cannot parse the original reference. Choose a different library row."));
-    if (!keepOpen && $("source").open) $("source").close();
+    if (!keepOpen && $("source").open) requestSourceClose();
     if (recordUndo) pushUndo();
     else if (resetUndo) clearUndo();
     state.items = items.map((m,i) => ({...m,...molecules[i]}));
@@ -440,7 +555,7 @@
     const {rows} = await request("studio/analyze", {molecules, smarts:activeSmarts, draw:false, fingerprints:true, query:null});
     if (rows.length !== items.length) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
     sourceTask?.signal.throwIfAborted();
-    if (!keepOpen && $("source").open) $("source").close();
+    if (!keepOpen && $("source").open) requestSourceClose();
     pushUndo();
     const active = state.items.length;
     const addedItems = items.map((m,i) => ({...m,...molecules[i]}));
@@ -497,6 +612,16 @@
       return window.ZaoFocus.setControlDisabled(el, disabled, opts);
     }
     if (el) el.disabled = Boolean(disabled);
+    return false;
+  }
+  function setHidden(el, hidden, opts) {
+    if (window.ZaoFocus && typeof window.ZaoFocus.setElementHidden === "function") {
+      return window.ZaoFocus.setElementHidden(el, hidden, opts);
+    }
+    if (el) {
+      if (opts?.useAttribute) el.hidden = Boolean(hidden);
+      else el.classList.toggle("hidden", Boolean(hidden));
+    }
     return false;
   }
   function selected() { return state.rows.filter(r => r.valid && state.picked.has(r.index)); }
@@ -674,31 +799,73 @@
     if (nameEl) nameEl.hidden = false;
     if (restoreFocus && $("rename") && !$("rename").disabled) $("rename").focus();
   }
+  function restoreStringActionFocus(actionKey, prevIndex) {
+    if (!actionKey) return;
+    const stringsEl = $("strings");
+    const exact = stringsEl?.querySelector(`[data-string-action="${CSS.escape(actionKey)}"]`);
+    if (exact && focusElement(exact)) return;
+    const detailFallback = [$("edit"), $("rename"), $("view"), $("btn-theme-toggle"), $("close")].find(
+      el => el && (!window.ZaoFocus || window.ZaoFocus.isElementVisibleForFocus(el))
+    );
+    if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusAfterRemoval === "function") {
+      window.ZaoFocus.restoreFocusAfterRemoval(stringsEl, prevIndex, detailFallback);
+    } else {
+      const remaining = stringsEl?.querySelectorAll("button") || [];
+      const target = remaining[Math.min(Math.max(prevIndex, 0), remaining.length - 1)] || detailFallback;
+      focusElement(target);
+    }
+  }
   function renderDetail() {
     closeRenameForm();
+    const stringsEl = $("strings");
+    const activeStringBtn = document.activeElement?.closest?.("#strings [data-string-action]");
+    const activeStringAction = activeStringBtn ? activeStringBtn.dataset.stringAction : "";
+    const activeStringIndex = activeStringBtn
+      ? Array.from(stringsEl.querySelectorAll("[data-string-action]")).indexOf(activeStringBtn)
+      : -1;
     const r = state.rows[state.active];
     $("name").textContent = r?.name || t("没有匹配的分子","No matching molecules");
     $("counter").textContent = r ? "#" + (r.index + 1) : "";
     for (const id of ["strings","picture","stats","notice"]) $(id).replaceChildren();
     clearDrawLoading();
-    $("edit").disabled = state.busy || !r;
-    if ($("rename")) $("rename").disabled = state.busy || !r;
+    const detailTools = $("reference")?.closest(".tools");
+    const detailBusyFallbacks = [$("btn-theme-toggle"), $("close")].filter(Boolean);
+    setDisabled($("edit"), state.busy || !r, {
+      fallbacks: [$("rename"), $("view"), ...detailBusyFallbacks].filter(Boolean),
+      container: detailTools,
+    });
+    if ($("rename")) {
+      setDisabled($("rename"), state.busy || !r, {
+        fallbacks: [$("edit"), $("view"), ...detailBusyFallbacks].filter(Boolean),
+        container: detailTools,
+      });
+    }
     if ($("delete-row")) {
       setDisabled($("delete-row"), state.busy || !r, {
-        fallbacks: [$("undo"), $("draw")],
+        fallbacks: [$("undo"), $("draw"), ...detailBusyFallbacks].filter(Boolean),
         container: $("studio"),
       });
     }
-    $("view").disabled = state.busy || !r?.valid;
-    $("quantum").disabled = state.busy || !r?.valid;
+    setDisabled($("view"), state.busy || !r?.valid, {
+      fallbacks: [$("edit"), $("rename"), ...detailBusyFallbacks].filter(Boolean),
+      container: detailTools,
+    });
+    setDisabled($("quantum"), state.busy || !r?.valid, {
+      fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
+      container: detailTools,
+    });
     const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
     const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
     setDisabled($("reference"), state.busy || !(canPivotLibrary || canSetLocalRef), {
-      fallbacks: [$("view"), $("edit")],
-      container: $("reference").closest(".tools"),
+      fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
+      container: detailTools,
     });
-    if (!r) { abortDraw(); return; }
-    function identifier(label, value, extraActions = []) {
+    if (!r) {
+      abortDraw();
+      restoreStringActionFocus(activeStringAction, activeStringIndex);
+      return;
+    }
+    function identifier(label, value, extraActions = [], key = "") {
       if (!value) return;
       const group = node("div", null, extraActions.length ? "string-row-actions" : "");
       const copy = action(t("复制","Copy"),async () => {
@@ -706,6 +873,7 @@
         catch { status(t("请选中文字手动复制。","Select the text to copy manually."),true); }
       });
       copy.setAttribute("aria-label", t("复制 ","Copy ") + label);
+      if (key) copy.dataset.stringAction = "copy-" + key;
       if (extraActions.length) {
         const actions = node("span", null, "string-actions");
         actions.append(...extraActions, copy);
@@ -718,7 +886,8 @@
     if (!r.valid) {
       abortDraw();
       $("picture").textContent = r.error;
-      identifier("SMILES",r.smiles);
+      identifier("SMILES", r.smiles, [], "smiles");
+      restoreStringActionFocus(activeStringAction, activeStringIndex);
       return;
     }
     const key = r.canonical + "\0" + state.smarts;
@@ -780,27 +949,30 @@
     ]) {
       const pair = node("div"); pair.append(node("dt",key),node("dd",val)); $("stats").append(pair);
     }
-    identifier("SMILES", r.canonical);
+    identifier("SMILES", r.canonical, [], "smiles");
     if (Number.isFinite(r.qm_gap)) {
       for (const [key,label] of Object.entries(quantumAxes)) {
         const pair=node("div");pair.append(node("dt",label),node("dd",num(r[key],4)));$("stats").append(pair);
       }
-      identifier("WaveLens",r.qm_source);
+      identifier("WaveLens", r.qm_source, [], "wavelens");
     }
-    identifier("InChIKey",r.inchikey);
-    identifier("InChI",r.inchi);
+    identifier("InChIKey", r.inchikey, [], "inchikey");
+    identifier("InChI", r.inchi, [], "inchi");
     if (r.scaffold) {
       const filterScaffold = action(t("筛选骨架","Filter scaffold"), () => {
         state.scaffold = state.scaffold === r.scaffold ? "" : r.scaffold;
         render();
       });
+      filterScaffold.dataset.stringAction = "scaffold-filter";
       filterScaffold.setAttribute("aria-label", t("筛选骨架","Filter scaffold"));
       filterScaffold.setAttribute("aria-pressed", String(state.scaffold === r.scaffold));
       const matchScaffold = action(t("SMARTS 匹配","Match SMARTS"), () => rescan(r.scaffold));
+      matchScaffold.dataset.stringAction = "scaffold-match";
       matchScaffold.setAttribute("aria-label", t("SMARTS 匹配","Match SMARTS"));
-      identifier(t("Murcko 骨架","Murcko scaffold"), r.scaffold, [filterScaffold, matchScaffold]);
+      identifier(t("Murcko 骨架","Murcko scaffold"), r.scaffold, [filterScaffold, matchScaffold], "scaffold");
     }
-    if (r.source) identifier(t("数据来源","Source"), r.source + " · " + r.id);
+    if (r.source) identifier(t("数据来源","Source"), r.source + " · " + r.id, [], "source");
+    restoreStringActionFocus(activeStringAction, activeStringIndex);
   }
   function svgNode(tag, attrs) {
     const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -1219,6 +1391,12 @@
   }
   function openSource(mode) {
     if (state.busy) return;
+    const active = document.activeElement;
+    sourceOpener =
+      $(mode) ||
+      (active && active !== document.body && active !== document.documentElement ? active : null);
+    pendingSourceClose = false;
+    pendingSourceFocusOpener = null;
     for (const id of ["catalog","library","input"]) $("source-" + id).hidden = id !== mode;
     $("source-title").textContent = $(mode).textContent;
     $("source-status").textContent = "";
@@ -1229,7 +1407,14 @@
   function cancelSource() {
     abortLibraryPicker();
     sourceTask?.abort();
-    $("source").close();
+    pendingSourceClose = false;
+    const opener = sourceOpener;
+    sourceOpener = null;
+    if ($("source").open) $("source").close();
+    if (opener) {
+      if (state.busy) pendingSourceFocusOpener = opener;
+      else focusElement(opener);
+    }
   }
   $("dismiss").onclick = cancelSource;
   $("source").addEventListener("cancel",cancelSource);
@@ -1329,7 +1514,7 @@
               `已加入 ${item.name}（本次共加入 ${catalogAddedCount} 个分子）`,
               `Added ${item.name} (${catalogAddedCount} added this session)`
             ));
-          });
+          }, { restoreFocus: false });
           if (added) {
             const hitButtons = Array.from($("hits").querySelectorAll(".hit button"));
             const idx = hitButtons.indexOf(addBtn);
@@ -1385,7 +1570,7 @@
     if (file && text) throw new Error(t("请选择文件或粘贴输入中的一种。","Choose either pasted text or a file."));
     const data = file ? await readFile(file) : {molecules:parseLines(text)};
     await add(data.molecules,data.warnings?.join(" "));
-    if (!$("source").open) $("lines").value = $("file").value = "";
+    if (!$("source").open || pendingSourceClose) $("lines").value = $("file").value = "";
   });
   function sketch(edit) {
     if (state.busy) return;

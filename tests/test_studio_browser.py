@@ -96,7 +96,9 @@ class StudioBrowserTests(unittest.TestCase):
         self.analyze_hook = None
         self.analyze_route_hook = None
         self.draw_hook = None
+        self.match_hook = None
         self.lookup_hook = None
+        self.presets_hook = None
         self.neighbors_override = None
         self.libraries_override = None
         self.library_mol_hook = None
@@ -166,6 +168,8 @@ class StudioBrowserTests(unittest.TestCase):
         if path == "/api/studio/match":
             payload = req.post_data_json
             self.matches.append(payload)
+            if self.match_hook is not None:
+                return self.match_hook(route, payload)
             return route.fulfill(json=match_fixture(payload))
         if path == "/api/studio/lookup":
             payload = req.post_data_json
@@ -224,7 +228,11 @@ class StudioBrowserTests(unittest.TestCase):
                     {"index": 2, "name": "Aspirin", "smiles": "CCO", "cosine": 0.88},
                 ]
             return route.fulfill(json={"library": lib, "valid_count": 59, "molecules": mols})
-        if path in ("/api/presets", "/api/egmof/status"):
+        if path == "/api/presets":
+            if self.presets_hook is not None:
+                return self.presets_hook(route)
+            return route.fulfill(json={})
+        if path == "/api/egmof/status":
             return route.fulfill(json={})
         return route.fulfill(status=404, json={"detail": "Not mocked"})
 
@@ -1758,4 +1766,267 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#draw")).to_be_enabled()
         self.studio.locator("#dismiss").click()
         # Accept discard confirmation? Wait: undo stack / dirty is true from Acetone import; test ends cleanly.
+
+    def test_clear_qm_and_scaffold_buttons_preserve_keyboard_focus(self):
+        # 1. Clearing QM columns via keyboard on #clear-qm moves focus to #axis-y (never BODY).
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_gap: 5.42, qm_homo: -6.78, qm_lumo: -1.36, qm_source: "PBE0 / 6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+        clear_qm = self.studio.locator("#clear-qm")
+        expect(clear_qm).to_be_visible()
+        clear_qm.focus()
+        clear_qm.press("Enter")
+        expect(clear_qm).to_be_hidden()
+        expect(self.studio.locator("#axis-y")).to_be_focused()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 2. Load a batch with Murcko scaffolds + an acyclic row to verify #strings rebuild focus preservation.
+        self.analyze_hook = lambda req: {
+            "rows": [
+                {
+                    "index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "valid": True,
+                    "canonical": "CC(=O)Oc1ccccc1C(=O)O", "formula": "C9H8O4", "inchi": "InChI=1",
+                    "inchikey": "KEY0", "charge": 0, "mw": 180.16, "exact_mass": 180.04, "logp": 1.31,
+                    "tpsa": 63.6, "hbd": 1, "hba": 4, "rotors": 3, "fsp3": 0.11, "heavy_atoms": 13,
+                    "scaffold": "c1ccccc1", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.55, "similarity": None, "bits": [0, 1], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 1, "name": "Ethanol", "smiles": "CCO", "valid": True,
+                    "canonical": "CCO", "formula": "C2H6O", "inchi": "InChI=2",
+                    "inchikey": "KEY1", "charge": 0, "mw": 46.07, "exact_mass": 46.04, "logp": -0.31,
+                    "tpsa": 20.2, "hbd": 1, "hba": 1, "rotors": 0, "fsp3": 1.0, "heavy_atoms": 3,
+                    "scaffold": "", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.40, "similarity": None, "bits": [2, 3], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+            ]
+        }
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Aspirin", smiles: "CC(=O)Oc1ccccc1C(=O)O" },
+                    { name: "Ethanol", smiles: "CCO" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(2)
+
+        # Filter scaffold toggles synchronously and keeps focus on the rebuilt Filter scaffold button.
+        filter_btn = self.studio.locator('#strings [data-string-action="scaffold-filter"]')
+        expect(filter_btn).to_be_visible()
+        filter_btn.focus()
+        filter_btn.press("Enter")
+        expect(self.rows).to_have_count(1)
+        expect(filter_btn).to_have_attribute("aria-pressed", "true")
+        expect(filter_btn).to_be_focused()
+
+        filter_btn.press("Space")
+        expect(self.rows).to_have_count(2)
+        expect(filter_btn).to_have_attribute("aria-pressed", "false")
+        expect(filter_btn).to_be_focused()
+
+        # Match SMARTS runs async rescan(), keeps focus off BODY during busy, and restores to rebuilt Match SMARTS button.
+        held_match = []
+
+        def hold_match(route, payload):
+            held_match.append((route, payload))
+
+        self.match_hook = hold_match
+        match_btn = self.studio.locator('#strings [data-string-action="scaffold-match"]')
+        match_btn.focus()
+        match_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        busy_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(busy_tag, "BODY")
+        expect(match_btn).to_be_focused()
+
+        route, _ = held_match.pop()
+        route.fulfill(json={"rows": [
+            {"index": 0, "match": True, "matched_atoms": [0]},
+            {"index": 1, "match": False, "matched_atoms": []},
+        ]})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.rows).to_have_count(1)
+        expect(match_btn).to_be_focused()
+
+        # If Match SMARTS switches active row to one without a scaffold, focus falls back inside detail (never BODY).
+        match_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        route, _ = held_match.pop()
+        self.match_hook = None
+        route.fulfill(json={"rows": [
+            {"index": 0, "match": False, "matched_atoms": []},
+            {"index": 1, "match": True, "matched_atoms": [0]},
+        ]})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.rows).to_have_count(1)
+        expect(self.studio.locator("#name")).to_have_text("Ethanol")
+        expect(match_btn).to_have_count(0)
+        fallback_info = self.studio.locator(":root").evaluate("""() => ({
+            tag: document.activeElement?.tagName || "",
+            inDetail: Boolean(document.activeElement?.closest?.(".detail")),
+        })""")
+        self.assertNotEqual(fallback_info["tag"], "BODY")
+        self.assertTrue(fallback_info["inDetail"])
+
+    def test_async_task_triggers_handoff_and_restore_focus_without_stealing_user_navigation(self):
+        self.page.on("dialog", lambda d: d.accept())
+        # 1. #demo -> hands off focus during busy, restores to #demo on completion.
+        demo_presets = {
+            "encode_presets": {
+                "classic_drugs": {
+                    "items": [
+                        {"name": "DemoEthanol", "smiles": "CCO"},
+                        {"name": "DemoAmine", "smiles": "CCN"},
+                    ]
+                }
+            }
+        }
+        held_presets = []
+        self.presets_hook = lambda route: held_presets.append(route)
+        demo_btn = self.studio.locator("#demo")
+        demo_btn.focus()
+        demo_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(demo_btn).to_be_disabled()
+        busy_active = self.studio.locator(":root").evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertNotEqual(busy_active["tag"], "BODY")
+        self.assertIn(busy_active["id"], ("btn-theme-toggle", "close"))
+
+        self.assertEqual(len(held_presets), 1)
+        held_presets.pop().fulfill(json=demo_presets)
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(demo_btn).to_be_enabled()
+        expect(demo_btn).to_be_focused()
+
+        # If user moves focus manually during #demo task, do not steal focus back.
+        demo_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        self.studio.locator("#find").focus()
+        expect(self.studio.locator("#find")).to_be_focused()
+        self.assertEqual(len(held_presets), 1)
+        held_presets.pop().fulfill(json=demo_presets)
+        self.presets_hook = None
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#find")).to_be_focused()
+
+        # 2. #search button[type="submit"] -> hands off to #smarts during busy, restores on completion.
+        held_match = []
+        self.match_hook = lambda route, payload: held_match.append((route, payload))
+        self.studio.locator("#smarts").fill("[#7]")
+        search_btn = self.studio.locator('#search button[type="submit"]')
+        search_btn.focus()
+        search_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(search_btn).to_be_disabled()
+        expect(self.studio.locator("#smarts")).to_be_focused()
+
+        route, payload = held_match.pop()
+        route.fulfill(json=match_fixture(payload))
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(search_btn).to_be_enabled()
+        expect(search_btn).to_be_focused()
+
+        # Manual focus move during #search submit is preserved.
+        search_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        self.studio.locator("#find").focus()
+        expect(self.studio.locator("#find")).to_be_focused()
+        route, payload = held_match.pop()
+        self.match_hook = None
+        route.fulfill(json=match_fixture(payload))
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#find")).to_be_focused()
+
+        # 3. #lookup-form button -> hands off to #keyword during busy, restores on completion.
+        held_lookup = []
+        self.lookup_hook = lambda route, payload: held_lookup.append((route, payload))
+        self.studio.locator("#catalog").focus()
+        self.studio.locator("#catalog").press("Enter")
+        self.studio.locator("#keyword").fill("CHEMBL25")
+        lookup_btn = self.studio.locator("#lookup-form button")
+        lookup_btn.focus()
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(lookup_btn).to_be_disabled()
+        expect(self.studio.locator("#keyword")).to_be_focused()
+
+        route, _ = held_lookup.pop()
+        route.fulfill(json={"molecules": self.lookup_hits})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(lookup_btn).to_be_enabled()
+        expect(lookup_btn).to_be_focused()
+
+        # Manual focus move during #lookup-form submit is preserved.
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        self.studio.locator("#provider").focus()
+        expect(self.studio.locator("#provider")).to_be_focused()
+        route, _ = held_lookup.pop()
+        self.lookup_hook = None
+        route.fulfill(json={"molecules": self.lookup_hits})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#provider")).to_be_focused()
+
+        # Dismissing #source returns focus to #catalog.
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(self.studio.locator("#catalog")).to_be_focused()
+
+    def test_source_dialog_load_input_and_compare_restore_focus_to_enabled_opener(self):
+        # 1. #load-input inside #source -> stays off BODY during busy, closes #source after busy resets, focuses #input.
+        held_analyze = []
+        self.analyze_route_hook = lambda route, payload: held_analyze.append((route, payload))
+        input_opener = self.studio.locator("#input")
+        input_opener.focus()
+        input_opener.press("Enter")
+        expect(self.studio.locator("#source")).to_be_visible()
+        self.studio.locator("#lines").fill("Acetone,CC(=O)C")
+        load_btn = self.studio.locator("#load-input")
+        load_btn.focus()
+        load_btn.press("Enter")
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(load_btn).to_be_disabled()
+        expect(input_opener).to_be_disabled()
+        expect(self.studio.locator("#lines")).to_be_focused()
+
+        route, payload = held_analyze.pop()
+        self.analyze_route_hook = None
+        route.fulfill(json=analysis_fixture(payload))
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(input_opener).to_be_enabled()
+        expect(input_opener).to_be_focused()
+        expect(self.studio.locator("#lines")).to_have_value("")
+
+        # 2. #compare inside #source -> closes #source after busy resets and focuses #library.
+        self.page.on("dialog", lambda d: d.accept())
+        lib_opener = self.studio.locator("#library")
+        lib_opener.focus()
+        lib_opener.press("Enter")
+        expect(self.studio.locator("#source")).to_be_visible()
+        expect(self.studio.locator("#library-molecules .library-mol-row")).to_have_count(50)
+        compare_btn = self.studio.locator("#compare")
+        expect(compare_btn).to_be_enabled()
+        compare_btn.focus()
+        compare_btn.press("Enter")
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(lib_opener).to_be_enabled()
+        expect(lib_opener).to_be_focused()
+
 
