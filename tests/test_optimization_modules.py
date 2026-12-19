@@ -123,7 +123,7 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         _stub("starlette.middleware.gzip", GZipMiddleware=_FakeGZipMiddleware)
 
     saved: dict[str, types.ModuleType | None] = {}
-    targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
+    targets = list(dict.fromkeys([*installed.keys(), "app.server", "app.schemas", "app.decimer", "app.studio"]))
     _missing = object()
     saved_attrs: list[tuple[str, str, object]] = []
     for name in targets:
@@ -133,6 +133,7 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
             parent_mod = sys.modules.get(parent_name)
             orig_attr = getattr(parent_mod, attr, _missing) if parent_mod is not None else _missing
             saved_attrs.append((parent_name, attr, orig_attr))
+    for name in targets:
         sys.modules.pop(name, None)
 
     for name, mod in installed.items():
