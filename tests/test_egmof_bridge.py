@@ -7,8 +7,10 @@ The second group needs RDKit + SELFIES and is skipped automatically otherwise.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import types
@@ -626,6 +628,202 @@ class ConfigAndDiscoveryTests(unittest.TestCase):
             detected = eb.detect_egmof_environment(workspace, config=config, probe_binary=False)
             self.assertTrue(detected["cif_builder_ready"])
             self.assertEqual(detected["egmof_python_bin"], str(python))
+
+
+class BuildCifSubprocessScriptTests(unittest.TestCase):
+    def _run_cif_script(
+        self,
+        mof_names: list[str],
+        *,
+        opt_engine: str = "mmff",
+        fail_tokens: set[str] | None = None,
+    ) -> dict:
+        fail_list = sorted(fail_tokens or set())
+        with tempfile.TemporaryDirectory(prefix="zao-cif-script-") as tmp:
+            td = Path(tmp)
+            stub_root = td / "stubs"
+            (stub_root / "egmof" / "builder").mkdir(parents=True)
+            (stub_root / "egmof" / "__init__.py").write_text("", encoding="utf-8")
+            (stub_root / "egmof" / "builder" / "__init__.py").write_text("", encoding="utf-8")
+            (stub_root / "pormake.py").write_text(
+                "class Database:\n    pass\n",
+                encoding="utf-8",
+            )
+            (stub_root / "egmof" / "builder" / "make_bbs.py").write_text(
+                "import json\n"
+                "from pathlib import Path\n\n"
+                f"FAIL_TOKENS = set({fail_list!r})\n\n"
+                "def make_bb(tok, bb_dir, engine='mmff'):\n"
+                "    p = Path(bb_dir)\n"
+                "    with (p / '_make_bb_calls.jsonl').open('a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps({'tok': tok, 'engine': engine}) + '\\n')\n"
+                "    if tok in FAIL_TOKENS:\n"
+                "        return False, ''\n"
+                "    idx = sum(1 for _ in p.glob('NOVEL_BB_*.xyz')) + 1\n"
+                "    bb_name = f'NOVEL_BB_{idx}'\n"
+                "    (p / f'{bb_name}.xyz').write_text(tok, encoding='utf-8')\n"
+                "    return True, bb_name\n",
+                encoding="utf-8",
+            )
+            (stub_root / "egmof" / "builder" / "build_MOFs.py").write_text(
+                "import json\n"
+                "from pathlib import Path\n\n"
+                "class FakeMof:\n"
+                "    def __init__(self, resolved_name):\n"
+                "        self.resolved_name = resolved_name\n"
+                "    def write_cif(self, path):\n"
+                "        Path(path).write_text(self.resolved_name, encoding='utf-8')\n\n"
+                "def name_to_mof(resolved_name, db=None, new_bb_dir=None):\n"
+                "    bb_path = Path(new_bb_dir)\n"
+                "    for tok in resolved_name.split('+')[1:]:\n"
+                "        if tok.startswith('NOVEL_BB_') and not (bb_path / f'{tok}.xyz').is_file():\n"
+                "            raise FileNotFoundError(f'Missing BB file for {tok}')\n"
+                "    with (bb_path / '_name_to_mof_calls.jsonl').open('a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps(resolved_name) + '\\n')\n"
+                "    return FakeMof(resolved_name)\n",
+                encoding="utf-8",
+            )
+
+            script_path = td / "build_cifs_runner.py"
+            req_path = td / "request.json"
+            res_path = td / "result.json"
+            out_dir = td / "cifs"
+            bb_dir = td / "new_bbs"
+
+            script_path.write_text(eb.build_cif_subprocess_script(), encoding="utf-8")
+            req_path.write_text(
+                json.dumps(
+                    {
+                        "mof_names": mof_names,
+                        "out_dir": str(out_dir),
+                        "new_bb_dir": str(bb_dir),
+                        "result_json": str(res_path),
+                        "opt_engine": opt_engine,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = (
+                f"{stub_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(stub_root)
+            )
+            proc = subprocess.run(
+                [sys.executable, str(script_path), str(req_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            make_bb_log = bb_dir / "_make_bb_calls.jsonl"
+            mof_log = bb_dir / "_name_to_mof_calls.jsonl"
+            make_bb_calls = (
+                [json.loads(line) for line in make_bb_log.read_text(encoding="utf-8").splitlines() if line]
+                if make_bb_log.is_file()
+                else []
+            )
+            name_to_mof_calls = (
+                [json.loads(line) for line in mof_log.read_text(encoding="utf-8").splitlines() if line]
+                if mof_log.is_file()
+                else []
+            )
+            return {
+                "returncode": proc.returncode,
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "results": json.loads(res_path.read_text(encoding="utf-8")) if res_path.is_file() else [],
+                "make_bb_calls": make_bb_calls,
+                "name_to_mof_calls": name_to_mof_calls,
+                "bb_files": sorted(p.name for p in bb_dir.glob("NOVEL_BB_*.xyz")) if bb_dir.is_dir() else [],
+                "cif_files": sorted(p.name for p in out_dir.glob("*.cif")) if out_dir.is_dir() else [],
+            }
+
+    def test_memoizes_repeated_valid_and_failing_novel_linkers(self):
+        linker_a = "[Lr][C][=C][C][Lr]"
+        linker_b = "[Lr][C][=N][C][Lr]"
+        bad_linker = "[Lr][Bad][Lr]"
+        mof_names = [
+            f"pcu+N101+{linker_a}",
+            f"pcu+N102+{linker_a}",
+            f"tbo+{linker_a}+{linker_a}+N100",
+            f"pcu+N103+{bad_linker}",
+            f"fcu+N104+{bad_linker}",
+            f"pcu+N105+{linker_b}",
+            "pcu+N101+E1",
+        ]
+
+        run = self._run_cif_script(mof_names, opt_engine="uff", fail_tokens={bad_linker})
+        self.assertEqual(run["returncode"], 0, run["stderr"])
+
+        # Each unique novel SELFIES token (2 valid + 1 failing) is passed to make_bb once.
+        self.assertEqual(
+            run["make_bb_calls"],
+            [
+                {"tok": linker_a, "engine": "uff"},
+                {"tok": bad_linker, "engine": "uff"},
+                {"tok": linker_b, "engine": "uff"},
+            ],
+        )
+        self.assertEqual(run["bb_files"], ["NOVEL_BB_1.xyz", "NOVEL_BB_2.xyz"])
+        self.assertEqual(len(run["cif_files"]), 5)
+
+        results = run["results"]
+        self.assertEqual(len(results), len(mof_names))
+        self.assertEqual([r["filename"] for r in results], mof_names)
+
+        # Valid MOFs reuse cached bb_name across MOFs and within the same MOF.
+        self.assertTrue(results[0]["ok"])
+        self.assertEqual(results[0]["resolved"], "pcu+N101+NOVEL_BB_1")
+        self.assertTrue(results[1]["ok"])
+        self.assertEqual(results[1]["resolved"], "pcu+N102+NOVEL_BB_1")
+        self.assertTrue(results[2]["ok"])
+        self.assertEqual(results[2]["resolved"], "tbo+NOVEL_BB_1+NOVEL_BB_1+N100")
+
+        # Repeated failing tokens preserve exact per-MOF error entries without retrying make_bb.
+        self.assertEqual(
+            results[3],
+            {"filename": mof_names[3], "ok": False, "error": f"Failed to build BB: {bad_linker}"},
+        )
+        self.assertEqual(
+            results[4],
+            {"filename": mof_names[4], "ok": False, "error": f"Failed to build BB: {bad_linker}"},
+        )
+
+        # Second valid linker and known catalog-only MOF continue unaffected.
+        self.assertTrue(results[5]["ok"])
+        self.assertEqual(results[5]["resolved"], "pcu+N105+NOVEL_BB_2")
+        self.assertTrue(results[6]["ok"])
+        self.assertEqual(results[6]["resolved"], "pcu+N101+E1")
+
+    def test_shared_novel_linkers_batch_builds_each_unique_linker_once(self):
+        linkers = [
+            "[Lr][C][=C][C][Lr]",
+            "[Lr][C][=N][C][Lr]",
+            "[Lr][C][#C][C][Lr]",
+        ]
+        mof_names = [f"pcu+N{101 + i}+{linkers[i % len(linkers)]}" for i in range(12)]
+
+        run_xtb = self._run_cif_script(mof_names, opt_engine="xtb")
+        self.assertEqual(run_xtb["returncode"], 0, run_xtb["stderr"])
+        self.assertEqual(len(run_xtb["results"]), 12)
+        self.assertTrue(all(r["ok"] for r in run_xtb["results"]))
+        self.assertEqual(len(run_xtb["make_bb_calls"]), 3)
+        self.assertEqual(
+            run_xtb["make_bb_calls"],
+            [{"tok": tok, "engine": "xtb"} for tok in linkers],
+        )
+        self.assertEqual(run_xtb["bb_files"], ["NOVEL_BB_1.xyz", "NOVEL_BB_2.xyz", "NOVEL_BB_3.xyz"])
+        for i, item in enumerate(run_xtb["results"]):
+            self.assertEqual(item["resolved"], f"pcu+N{101 + i}+NOVEL_BB_{(i % 3) + 1}")
+
+        # Separate batch runs in a fresh subprocess with its own cache and opt_engine.
+        run_mmff = self._run_cif_script(mof_names[:3], opt_engine="mmff")
+        self.assertEqual(run_mmff["returncode"], 0, run_mmff["stderr"])
+        self.assertEqual(
+            run_mmff["make_bb_calls"],
+            [{"tok": tok, "engine": "mmff"} for tok in linkers],
+        )
 
 
 class ChemistryRequirementTests(unittest.TestCase):

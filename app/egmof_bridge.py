@@ -1300,6 +1300,7 @@ def main() -> int:
 
     db = pm.Database()
     results = []
+    bb_cache: dict[str, tuple[bool, str]] = {}
     for idx, mof_name in enumerate(req["mof_names"]):
         tokens = split_tokens(mof_name)
         if len(tokens) < 2:
@@ -1309,7 +1310,12 @@ def main() -> int:
         failed_bb = None
         for tok in tokens[1:]:
             if "[" in tok and "]" in tok:
-                ok, bb_name = make_bb(tok, str(bb_dir), engine=opt_engine)
+                cached = bb_cache.get(tok)
+                if cached is None:
+                    ok, bb_name = make_bb(tok, str(bb_dir), engine=opt_engine)
+                    bb_cache[tok] = (ok, bb_name)
+                else:
+                    ok, bb_name = cached
                 if not ok:
                     failed_bb = tok
                     break
