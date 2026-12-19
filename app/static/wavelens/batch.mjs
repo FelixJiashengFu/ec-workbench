@@ -363,11 +363,11 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     (skipCount ? t(`，${skipCount} 项跳过`, `, ${skipCount} skipped`) : "");
             }
 
-            const showHint = (cls, msg, { alert = false } = {}) => {
+            const showHint = (cls, msg, { alert = false, announce = true } = {}) => {
                 hint.className = cls;
                 hint.hidden = false;
                 hint.append(node("p", msg));
-                if (msg !== lastHintAnnouncement) {
+                if (announce && msg !== lastHintAnnouncement) {
                     lastHintAnnouncement = msg;
                     if (alert) announceAlert(msg);
                     else announceStatus(msg);
@@ -463,14 +463,13 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 launch.disabled = true;
                 return;
             }
+            let basisWarning = "";
             if (basisSuggestion) {
-                showHint(
-                    "advisor warn",
-                    t(
-                        `当前基组 ${basis.value} 有 ${basisSuggestion.aoBlocked} 项超过 400 AO；改用 ${basisSuggestion.basis} 可多运行 ${basisSuggestion.unlocked} 项（共 ${basisSuggestion.nextReady}/${basisSuggestion.total} 项就绪）。`,
-                        `${basisSuggestion.aoBlocked} row(s) exceed 400 AOs in ${basis.value}. Switching to ${basisSuggestion.basis} unlocks ${basisSuggestion.unlocked} more (${basisSuggestion.nextReady}/${basisSuggestion.total} ready).`,
-                    ),
+                basisWarning = t(
+                    `当前基组 ${basis.value} 有 ${basisSuggestion.aoBlocked} 项超过 400 AO；改用 ${basisSuggestion.basis} 可多运行 ${basisSuggestion.unlocked} 项（共 ${basisSuggestion.nextReady}/${basisSuggestion.total} 项就绪）。`,
+                    `${basisSuggestion.aoBlocked} row(s) exceed 400 AOs in ${basis.value}. Switching to ${basisSuggestion.basis} unlocks ${basisSuggestion.unlocked} more (${basisSuggestion.nextReady}/${basisSuggestion.total} ready).`,
                 );
+                showHint("advisor warn", basisWarning, { announce: false });
                 const useBtn = button(t(`改用 ${basisSuggestion.basis}`, `Use ${basisSuggestion.basis}`), () => {
                     focusControl(basis);
                     basis.value = basisSuggestion.basis;
@@ -484,9 +483,12 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     ? t(`开始计算（${readyCount}/${rows.length}）`, `Start batch (${readyCount}/${rows.length})`)
                     : t("按顺序计算", "Start batch");
             launch.disabled = false;
-            if (heading.textContent !== lastHintAnnouncement) {
-                lastHintAnnouncement = heading.textContent;
-                announceStatus(heading.textContent);
+            const summaryAnnouncement = basisWarning
+                ? `${heading.textContent}${t("。", ". ")}${basisWarning}`
+                : heading.textContent;
+            if (summaryAnnouncement !== lastHintAnnouncement) {
+                lastHintAnnouncement = summaryAnnouncement;
+                announceStatus(summaryAnnouncement);
             }
         }
 

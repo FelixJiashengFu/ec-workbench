@@ -767,15 +767,18 @@ class WaveLensBrowserTests(BrowserCase):
         for sel, expected_role, expected_live in (
             ("#wl-status-announcer", "status", "polite"),
             ("#wl-alert-announcer", "alert", "assertive"),
+            ("#dialog > #wl-dialog-status-announcer", "status", "polite"),
+            ("#dialog > #wl-dialog-alert-announcer", "alert", "assertive"),
         ):
             el = p.locator(sel)
             expect(el).to_have_count(1)
             expect(el).to_have_attribute("role", expected_role)
             expect(el).to_have_attribute("aria-live", expected_live)
             expect(el).to_have_attribute("aria-atomic", "true")
-            info = el.evaluate("e => ({ hidden: e.hidden, display: getComputedStyle(e).display })")
+            info = el.evaluate("e => ({ hidden: e.hidden, display: getComputedStyle(e).display, inBody: Boolean(e.closest('#dialog-body')) })")
             self.assertFalse(info["hidden"])
             self.assertNotEqual(info["display"], "none")
+            self.assertFalse(info["inBody"])
 
         # 2. Visual containers that toggle hidden or wrap buttons do not carry live roles.
         for sel in ("#notice", "#job", "#busy", "#stage-note", "#analysis-note", "#batch-status"):
@@ -862,6 +865,68 @@ class WaveLensBrowserTests(BrowserCase):
         eval_msgs = [m for m in log if m.startswith("Evaluating")]
         self.assertLessEqual(len(eval_msgs), 5, f"Expected throttled quartile announcements, got: {log}")
         self.assertTrue(any("Cancelling" in m or "Render cancelled" in m for m in log), log)
+
+        # 6. Opening <dialog id="dialog"> via showModal() exposes dialog-scoped announcers in the AX tree,
+        #    routes modal parse errors to #wl-dialog-alert-announcer, clears on Escape/#dismiss, and restores routing.
+        alert_before_modal = p.locator("#wl-alert-announcer").text_content() or ""
+        p.locator("#compute").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        cdp = p.context.new_cdp_session(p)
+        try:
+            doc = cdp.send("DOM.getDocument", {"depth": -1})["root"]
+            ax_nodes = cdp.send("Accessibility.getFullAXTree")["nodes"]
+            ax_by_backend = {n["backendDOMNodeId"]: n for n in ax_nodes if "backendDOMNodeId" in n}
+
+            def ax_info(selector):
+                node_id = cdp.send("DOM.querySelector", {"nodeId": doc["nodeId"], "selector": selector})["nodeId"]
+                backend_id = cdp.send("DOM.describeNode", {"nodeId": node_id})["node"]["backendNodeId"]
+                ax = ax_by_backend.get(backend_id)
+                if ax is None:
+                    partial = cdp.send(
+                        "Accessibility.getPartialAXTree",
+                        {"backendNodeId": backend_id, "fetchRelatives": False},
+                    ).get("nodes", [])
+                    ax = partial[0] if partial else {}
+                return {"role": ax.get("role", {}).get("value"), "ignored": ax.get("ignored")}
+
+            dlg_status_ax = ax_info("#wl-dialog-status-announcer")
+            dlg_alert_ax = ax_info("#wl-dialog-alert-announcer")
+            body_status_ax = ax_info("#wl-status-announcer")
+            body_alert_ax = ax_info("#wl-alert-announcer")
+            self.assertEqual(dlg_status_ax["role"], "status", dlg_status_ax)
+            self.assertFalse(dlg_status_ax["ignored"], dlg_status_ax)
+            self.assertEqual(dlg_alert_ax["role"], "alert", dlg_alert_ax)
+            self.assertFalse(dlg_alert_ax["ignored"], dlg_alert_ax)
+            self.assertTrue(body_status_ax["ignored"], body_status_ax)
+            self.assertTrue(body_alert_ax["ignored"], body_alert_ax)
+        finally:
+            cdp.detach()
+
+        # Invalid XYZ text writes parse error to #wl-dialog-alert-announcer while #wl-alert-announcer stays untouched.
+        p.locator("#dialog textarea").fill("not a valid xyz block\n")
+        expect(p.locator("#wl-dialog-alert-announcer")).not_to_have_text("")
+        self.assertEqual(p.locator("#wl-alert-announcer").text_content() or "", alert_before_modal)
+
+        # Escape dismissal clears dialog announcers.
+        p.keyboard.press("Escape")
+        expect(p.locator("#dialog")).to_be_hidden()
+        expect(p.locator("#wl-dialog-status-announcer")).to_have_text("")
+        expect(p.locator("#wl-dialog-alert-announcer")).to_have_text("")
+
+        # Re-opening and clicking #dismiss also clears dialog announcers, and subsequent notices route to body-level.
+        p.locator("#compute").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        p.locator("#dialog textarea").fill("still invalid xyz\n")
+        expect(p.locator("#wl-dialog-alert-announcer")).not_to_have_text("")
+        p.locator("#dismiss").click()
+        expect(p.locator("#dialog")).to_be_hidden()
+        expect(p.locator("#wl-dialog-status-announcer")).to_have_text("")
+        expect(p.locator("#wl-dialog-alert-announcer")).to_have_text("")
+        p.locator("#files").set_input_files({"name": "bad2.cube", "mimeType": "text/plain", "buffer": b"truncated"})
+        expect(p.locator("#wl-alert-announcer")).to_contain_text("bad2.cube")
+        expect(p.locator("#wl-dialog-alert-announcer")).to_have_text("")
+        p.locator("#notice button").click()
+        expect(p.locator("#notice")).to_be_hidden()
 
     def test_localized_aria_labels_across_language_toggles(self):
         p = self.page
@@ -1332,6 +1397,28 @@ class WaveLensStudioTests(BrowserCase):
                             "error": None,
                         }
                     )
+                elif smi == "CCCCCCCCCCCCCCCCCCCC":
+                    ao_map = {"sto-3g": 180, "6-31g*": 420, "def2-svp": 460}
+                    ao_count = ao_map.get(basis, 420)
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smi,
+                            "canonical": smi,
+                            "eligible": ao_count <= 400,
+                            "atoms": 42,
+                            "electrons": 150,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_count,
+                            "ao_by_basis": ao_map,
+                            "reasons": [] if ao_count <= 400 else ["ao_limit"],
+                            "error": None,
+                        }
+                    )
                 else:
                     ao_map = {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24}
                     rows.append(
@@ -1744,7 +1831,7 @@ class WaveLensStudioTests(BrowserCase):
         wl.locator("#dialog textarea").fill(c8_xyz)
         switch_btn = wl.locator("#calc-advisor button").filter(has_text="Switch to Desktop PySCF")
         expect(switch_btn).to_be_visible()
-        expect(wl.locator("#wl-status-announcer")).to_contain_text("Desktop PySCF")
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("Desktop PySCF")
         switch_btn.focus()
         p.keyboard.press("Enter")
         expect(engine_sel).to_have_value("local")
@@ -1757,6 +1844,7 @@ class WaveLensStudioTests(BrowserCase):
         wl.locator("#dialog textarea").fill(b30_xyz)
         use_sto_btn = wl.locator("#calc-advisor button").filter(has_text="Use sto-3g")
         expect(use_sto_btn).to_be_visible()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("sto-3g")
         use_sto_btn.focus()
         p.keyboard.press("Enter")
         expect(basis_sel).to_have_value("sto-3g")
@@ -1764,6 +1852,8 @@ class WaveLensStudioTests(BrowserCase):
         self.assertEqual(active_basis["tag"], "SELECT", active_basis)
         self.assertEqual(active_basis["label"], "Basis", active_basis)
         wl.locator("#dismiss").click()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_have_text("")
+        expect(wl.locator("#wl-dialog-alert-announcer")).to_have_text("")
 
         # 2. Batch preflight: #batch-hint has no role="status", and #clear-inactive-batch restores focus to #start-batch.
         wl.locator("#examples").click()
@@ -1791,6 +1881,29 @@ class WaveLensStudioTests(BrowserCase):
         active_after_clear = frame.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
         self.assertEqual(active_after_clear["id"], "start-batch", active_after_clear)
         wl.locator("#dismiss").click()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_have_text("")
+
+        # 2b. Batch review with ready rows + smaller-basis warning writes ONE combined announcement to #wl-dialog-status-announcer.
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("Water,O\nLargeChain,CCCCCCCCCCCCCCCCCCCC")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        use_basis_btn = wl.locator("#batch-use-basis")
+        expect(use_basis_btn).to_be_visible(timeout=60000)
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("1 ready, 1 skipped")
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("400 AOs")
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("sto-3g")
+        use_basis_btn.click()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("2 ready")
+        wl.locator("#dismiss").click()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_have_text("")
 
         # 3. Batch run updates #batch-status in place without collapsing <details> or dropping focus,
         #    and wl-settings removing #plot-in-studio + Dismiss button both restore focus cleanly.

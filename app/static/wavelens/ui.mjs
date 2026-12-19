@@ -236,6 +236,25 @@ function cancelAnnounceFrame(handle) {
     if (handle.raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle.id);
     else clearTimeout(handle.id);
 }
+function clearAnnouncer(id) {
+    const el = typeof document !== "undefined" ? $(id) : null;
+    if (!el) return;
+    const prev = announceFrames.get(el);
+    if (prev) {
+        cancelAnnounceFrame(prev);
+        announceFrames.delete(el);
+    }
+    el.textContent = "";
+}
+function clearDialogAnnouncers() {
+    clearAnnouncer("wl-dialog-status-announcer");
+    clearAnnouncer("wl-dialog-alert-announcer");
+}
+function announcerId(kind) {
+    const dialogOpen = typeof document !== "undefined" && Boolean($("dialog")?.open);
+    if (kind === "alert") return dialogOpen ? "wl-dialog-alert-announcer" : "wl-alert-announcer";
+    return dialogOpen ? "wl-dialog-status-announcer" : "wl-status-announcer";
+}
 function announceTo(id, msg) {
     const el = typeof document !== "undefined" ? $(id) : null;
     if (!el) return;
@@ -244,17 +263,19 @@ function announceTo(id, msg) {
     const prev = announceFrames.get(el);
     if (prev) cancelAnnounceFrame(prev);
     el.textContent = "";
+    const isDialogAnnouncer = id === "wl-dialog-status-announcer" || id === "wl-dialog-alert-announcer";
     const handle = scheduleAnnounceFrame(() => {
         announceFrames.delete(el);
+        if (isDialogAnnouncer && !$("dialog")?.open) return;
         el.textContent = text;
     });
     announceFrames.set(el, handle);
 }
 export function announceStatus(text) {
-    announceTo("wl-status-announcer", text);
+    announceTo(announcerId("status"), text);
 }
 export function announceAlert(text) {
-    announceTo("wl-alert-announcer", text);
+    announceTo(announcerId("alert"), text);
 }
 export function button(text, fn, cls = "") {
     const btn = node("button", text, cls);
@@ -294,6 +315,7 @@ export function notice(text = "") {
     box.firstElementChild.textContent = "";
 }
 export function modal(title) {
+    clearDialogAnnouncers();
     $("dialog-title").textContent = title;
     $("dialog-body").replaceChildren();
     if (!$("dialog").open) $("dialog").showModal();
@@ -380,7 +402,11 @@ export function initStatic() {
         el.replaceWith(svg);
     }
     $("notice").lastElementChild.onclick = () => notice();
-    $("dismiss").onclick = () => $("dialog").close();
+    $("dismiss").onclick = () => {
+        $("dialog").close();
+        clearDialogAnnouncers();
+    };
+    $("dialog").addEventListener("close", clearDialogAnnouncers);
 }
 export function translate() {
     for (const el of all("[data-en]")) {
