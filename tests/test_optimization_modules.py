@@ -124,8 +124,15 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
 
     saved: dict[str, types.ModuleType | None] = {}
     targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
+    _missing = object()
+    saved_attrs: list[tuple[str, str, object]] = []
     for name in targets:
         saved[name] = sys.modules.get(name)
+        if "." in name:
+            parent_name, attr = name.rsplit(".", 1)
+            parent_mod = sys.modules.get(parent_name)
+            orig_attr = getattr(parent_mod, attr, _missing) if parent_mod is not None else _missing
+            saved_attrs.append((parent_name, attr, orig_attr))
         sys.modules.pop(name, None)
 
     for name, mod in installed.items():
@@ -140,6 +147,15 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+        for parent_name, attr, orig_attr in saved_attrs:
+            parent_mod = sys.modules.get(parent_name)
+            if parent_mod is None:
+                continue
+            if orig_attr is _missing:
+                if hasattr(parent_mod, attr):
+                    delattr(parent_mod, attr)
+            else:
+                setattr(parent_mod, attr, orig_attr)
 
 
 class TestPresetsModule(unittest.TestCase):

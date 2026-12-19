@@ -205,10 +205,15 @@ class SystemTelemetryTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         if cls._injected:
+            app_pkg = sys.modules.get("app")
             if cls._saved_server is None:
                 sys.modules.pop("app.server", None)
+                if app_pkg is not None and hasattr(app_pkg, "server"):
+                    delattr(app_pkg, "server")
             else:
                 sys.modules["app.server"] = cls._saved_server
+                if app_pkg is not None:
+                    setattr(app_pkg, "server", cls._saved_server)
             for name, orig in cls._saved_modules.items():
                 if orig is None:
                     sys.modules.pop(name, None)
