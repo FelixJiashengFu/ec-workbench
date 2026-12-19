@@ -1025,6 +1025,34 @@
     };
   }
 
+  function setLibraryPickerStatus(message = "", { live = true } = {}) {
+    const list = $("library-molecules");
+    const statusEl = $("library-molecules-status");
+    const text = String(message || "");
+    if (text) {
+      list.replaceChildren();
+      list.hidden = true;
+      if (statusEl) {
+        if (live) {
+          statusEl.setAttribute("role", "status");
+          statusEl.setAttribute("aria-live", "polite");
+        } else {
+          statusEl.removeAttribute("role");
+          statusEl.setAttribute("aria-live", "off");
+        }
+        statusEl.textContent = text;
+        statusEl.hidden = false;
+      }
+      return;
+    }
+    if (statusEl) {
+      statusEl.textContent = "";
+      statusEl.hidden = true;
+      statusEl.setAttribute("role", "status");
+      statusEl.setAttribute("aria-live", "polite");
+    }
+    list.hidden = false;
+  }
   function abortLibraryPicker() {
     clearTimeout(libraryFilterTimer);
     libraryFilterTimer = null;
@@ -1032,6 +1060,7 @@
     libraryPickerController = null;
     libraryPickerSeq += 1;
     $("library-molecules")?.removeAttribute("aria-busy");
+    setLibraryPickerStatus("");
   }
   function updateLibraryCompareButton() {
     setDisabled(
@@ -1083,12 +1112,13 @@
     const molecules = Array.isArray(data.molecules) ? data.molecules : [];
     if (!molecules.length) {
       libraryPicker.selected = null;
-      list.replaceChildren(node("div", t("没有匹配的库内分子。", "No matching library molecules."), "library-picker-empty"));
+      setLibraryPickerStatus(t("没有匹配的库内分子。", "No matching library molecules."));
       libraryListbox?.sync();
       updateLibraryPager();
       updateLibraryCompareButton();
       return;
     }
+    setLibraryPickerStatus("");
     const prev = libraryPicker.selected;
     const stillValid = Number.isInteger(prev) && molecules.some(m => m.index === prev && m.ok);
     const firstValid = molecules.find(m => m.ok);
@@ -1164,6 +1194,7 @@
     const list = $("library-molecules");
     if (!stem) {
       libraryPicker.selected = null;
+      setLibraryPickerStatus("");
       list.replaceChildren();
       list.removeAttribute("aria-busy");
       updateLibraryPager();
@@ -1183,7 +1214,7 @@
     movedFocus = setDisabled($("library-next"), true, loadingOpts) || movedFocus;
     movedFocus = setDisabled($("compare"), true, loadingOpts) || movedFocus;
     const handoffEl = movedFocus ? document.activeElement : null;
-    list.replaceChildren(node("div", t("正在加载分子列表…", "Loading molecules…"), "library-picker-empty"));
+    setLibraryPickerStatus(t("正在加载分子列表…", "Loading molecules…"));
     const params = new URLSearchParams({ offset: String(offset), limit: String(libraryPicker.limit) });
     if (libraryPicker.q) params.set("q", libraryPicker.q);
     try {
@@ -1197,7 +1228,10 @@
       }
       const data = await resp.json();
       if (seq !== libraryPickerSeq || !$("source").open || stem !== $("libraries").value) {
-        if (seq === libraryPickerSeq) list.removeAttribute("aria-busy");
+        if (seq === libraryPickerSeq) {
+          list.removeAttribute("aria-busy");
+          setLibraryPickerStatus("");
+        }
         return;
       }
       libraryPickerController = null;
@@ -1209,7 +1243,7 @@
       if (err?.name === "AbortError" || seq !== libraryPickerSeq) return;
       libraryPickerController = null;
       libraryPicker.selected = null;
-      list.replaceChildren(node("div", err.message || String(err), "library-picker-empty"));
+      setLibraryPickerStatus(err.message || String(err), { live: false });
       list.removeAttribute("aria-busy");
       updateLibraryPager();
       updateLibraryCompareButton();

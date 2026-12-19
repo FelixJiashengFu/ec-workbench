@@ -139,6 +139,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 .library-picker-list { max-height:220px; overflow:auto; border:1px solid var(--control-border); border-radius:var(--radius-control); background:var(--glass); display:grid; }
 .library-picker-list:focus-visible { outline:2px solid var(--focus-ring); outline-offset:2px; }
 .library-picker-empty { padding:14px 12px; font-size:var(--text-sm); color:var(--text-secondary); text-align:center; }
+#library-molecules-status { border:1px solid var(--control-border); border-radius:var(--radius-control); background:var(--glass); }
 #source .library-mol-row { display:flex; align-items:center; gap:8px; width:100%; text-align:left; border:0; border-bottom:1px solid var(--border-default); border-radius:0; background:transparent; padding:8px 10px; font-size:var(--text-sm); font-weight:500; }
 #source .library-mol-row:last-child { border-bottom:0; }
 #source .library-mol-row:enabled:hover { background:var(--glass-inset); color:var(--text-primary); border-color:var(--border-default); }
@@ -191,4 +192,5 @@ body { background: var(--app-background); background-attachment: fixed; }
 @media (forced-colors: active) {
   .library-picker-list { border:1px solid CanvasText; }
   .library-picker-list:focus-visible { outline:2px solid Highlight; outline-offset:2px; }
+  #library-molecules-status { border:1px solid CanvasText; }
 }
