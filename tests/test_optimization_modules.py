@@ -122,9 +122,17 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         _stub("starlette.middleware", __path__=[])
         _stub("starlette.middleware.gzip", GZipMiddleware=_FakeGZipMiddleware)
 
+    _missing = object()
+    before_modules = set(sys.modules.keys())
     saved: dict[str, types.ModuleType | None] = {}
+    saved_parent_attrs: dict[tuple[str, str], object] = {}
     targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
     for name in targets:
+        if "." in name:
+            parent_name, attr_name = name.rsplit(".", 1)
+            parent = sys.modules.get(parent_name)
+            if parent is not None and (parent_name, attr_name) not in saved_parent_attrs:
+                saved_parent_attrs[(parent_name, attr_name)] = getattr(parent, attr_name, _missing)
         saved[name] = sys.modules.get(name)
         sys.modules.pop(name, None)
 
@@ -135,11 +143,28 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         server = importlib.import_module("app.server")
         return server, _FakeGZipMiddleware
     finally:
+        for name in list(sys.modules):
+            if name not in before_modules and (name == "app" or name.startswith("app.")):
+                sys.modules.pop(name, None)
+                if "." in name:
+                    parent_name, attr_name = name.rsplit(".", 1)
+                    parent = sys.modules.get(parent_name)
+                    if parent is not None and (parent_name, attr_name) not in saved_parent_attrs:
+                        if hasattr(parent, attr_name):
+                            delattr(parent, attr_name)
         for name, orig in saved.items():
             if orig is None:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+        for (parent_name, attr_name), orig_val in saved_parent_attrs.items():
+            parent = sys.modules.get(parent_name)
+            if parent is not None:
+                if orig_val is _missing:
+                    if hasattr(parent, attr_name):
+                        delattr(parent, attr_name)
+                else:
+                    setattr(parent, attr_name, orig_val)
 
 
 class TestPresetsModule(unittest.TestCase):
@@ -364,6 +389,20 @@ class TestServerOptimizations(unittest.TestCase):
             r4 = server.get_ram_info()
             self.assertEqual(r4["avail_gb"], 17.0)
             self.assertEqual(calls["n"], 3)
+
+    def test_stubbed_server_import_does_not_leak_app_attributes(self):
+        import app as app_pkg
+
+        before_has_server = hasattr(app_pkg, "server")
+        before_server_attr = getattr(app_pkg, "server", None)
+        before_sys_server = sys.modules.get("app.server")
+
+        stubbed_server, _ = _import_server_with_stubs(include_starlette_gzip=True)
+
+        self.assertIsNot(getattr(app_pkg, "server", None), stubbed_server)
+        self.assertEqual(hasattr(app_pkg, "server"), before_has_server)
+        self.assertIs(getattr(app_pkg, "server", None), before_server_attr)
+        self.assertIs(sys.modules.get("app.server"), before_sys_server)
 
 
 class TestDoctorStaticAssets(unittest.TestCase):
