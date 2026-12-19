@@ -328,6 +328,25 @@
     }
   }
 
+  function setDynamicText(el, text) {
+    if (!el) return;
+    el.setAttribute("data-i18n-dynamic", "true");
+    el.textContent = text;
+  }
+
+  function clearAnnouncers() {
+    for (const id of ["a11y-status-announcer", "a11y-alert-announcer"]) {
+      const el = $(id);
+      if (!el) continue;
+      const prevFrame = announceFrames.get(el);
+      if (prevFrame) {
+        cancelFrame(prevFrame);
+        announceFrames.delete(el);
+      }
+      el.textContent = "";
+    }
+  }
+
   const ZAO_ANNOUNCE = {
     status(msg) {
       announceTo($("a11y-status-announcer"), msg);
@@ -335,6 +354,7 @@
     alert(msg) {
       announceTo($("a11y-alert-announcer"), msg);
     },
+    clear: clearAnnouncers,
     muteDuring,
   };
   window.ZAO_ANNOUNCE = ZAO_ANNOUNCE;
@@ -3564,17 +3584,17 @@
     version.hidden = !data.workbench_version;
 
     if (data.gpu?.apple_mps === true) {
-      $("pill-vram").textContent = t("gpu.mps");
+      setDynamicText($("pill-vram"), t("gpu.mps"));
     } else if (data.gpu?.available) {
       const usedGb = (data.gpu.vram_used_mib / 1024).toFixed(1);
       const totalGb = (data.gpu.vram_total_mib / 1024).toFixed(1);
-      $("pill-vram").textContent = `${data.gpu.name} · ${usedGb} / ${totalGb} GB (${data.gpu.temp_c}°C)`;
+      setDynamicText($("pill-vram"), `${data.gpu.name} · ${usedGb} / ${totalGb} GB (${data.gpu.temp_c}°C)`);
     } else {
-      $("pill-vram").textContent = t("gpu.none");
+      setDynamicText($("pill-vram"), t("gpu.none"));
     }
 
     if (data.ram) {
-      $("pill-ram").textContent = t("ram.pill", { avail: data.ram.avail_gb, total: data.ram.total_gb });
+      setDynamicText($("pill-ram"), t("ram.pill", { avail: data.ram.avail_gb, total: data.ram.total_gb }));
     }
   }
 
@@ -5368,7 +5388,7 @@
       const wasDisconnected = state.lastSystemOk === false;
       state.lastSystemOk = false;
       const msg = t("gpu.disconnected");
-      $("pill-vram").textContent = msg;
+      setDynamicText($("pill-vram"), msg);
       if (!wasDisconnected) {
         ZAO_ANNOUNCE.alert(msg);
       }
@@ -5425,7 +5445,7 @@
       const wasDisconnected = state.lastSystemOk === false;
       state.lastSystemOk = false;
       const msg = t("gpu.disconnected");
-      $("pill-vram").textContent = msg;
+      setDynamicText($("pill-vram"), msg);
       if (notifyError) {
         showToast(err.message, "error");
       } else if (!wasDisconnected) {
@@ -6378,6 +6398,7 @@
 
   function applyJobBadge(badgeEl, status, queuePos, opts = {}) {
     if (!badgeEl) return;
+    badgeEl.setAttribute("data-i18n-dynamic", "true");
     if (status === "queued") {
       badgeEl.className = "badge badge-warn";
       badgeEl.textContent = queuePos > 0 ? t("common.queued_pos", { pos: queuePos }) : t("common.queued");
@@ -11860,22 +11881,34 @@
       .join("\n");
   }
 
+  function renderEgmofStatusPills(status) {
+    setDynamicText($("egmof-catalog-pill"), t("egmof.catalog_pill", { count: status.catalog_organic_count ?? 0 }));
+
+    setDynamicText(
+      $("egmof-pill-bin"),
+      status.binary_found
+        ? t("egmof.bin_ready", { ver: status.binary_version || "CLI" })
+        : t("egmof.bin_missing")
+    );
+    setDynamicText(
+      $("egmof-pill-models"),
+      status.models_ready
+        ? t("egmof.models_ready", { rf: status.has_rf_model ? " (+RF)" : "" })
+        : t("egmof.models_missing", { n: (status.missing_model_files || []).length })
+    );
+    setDynamicText(
+      $("egmof-pill-selfies"),
+      status.selfies_installed ? t("egmof.selfies_ok") : t("egmof.selfies_no")
+    );
+    setDynamicText(
+      $("egmof-pill-cif"),
+      status.cif_builder_ready ? t("egmof.cif_ok") : t("egmof.cif_no")
+    );
+  }
+
   function renderEgmofStatus(status) {
     state.egmofStatus = status;
-    $("egmof-catalog-pill").textContent = t("egmof.catalog_pill", { count: status.catalog_organic_count ?? 0 });
-
-    $("egmof-pill-bin").textContent = status.binary_found
-      ? t("egmof.bin_ready", { ver: status.binary_version || "CLI" })
-      : t("egmof.bin_missing");
-    $("egmof-pill-models").textContent = status.models_ready
-      ? t("egmof.models_ready", { rf: status.has_rf_model ? " (+RF)" : "" })
-      : t("egmof.models_missing", { n: (status.missing_model_files || []).length });
-    $("egmof-pill-selfies").textContent = status.selfies_installed
-      ? t("egmof.selfies_ok")
-      : t("egmof.selfies_no");
-    $("egmof-pill-cif").textContent = status.cif_builder_ready
-      ? t("egmof.cif_ok")
-      : t("egmof.cif_no");
+    renderEgmofStatusPills(status);
 
     const cfg = status.config || {};
     $("cfg-egmof-bin").value = cfg.egmof_rs_bin || status.binary_path || "";
@@ -17538,9 +17571,12 @@
     const active = snap.active_total ?? snap.total;
     const pill = $("btn-queue-pill");
     pill.classList.toggle("busy", active > 0);
-    $("queue-pill-text").textContent = snap.running
-      ? tx(snap.running.label)
-      : background.length ? t("history.background_title") : t("queue.idle");
+    setDynamicText(
+      $("queue-pill-text"),
+      snap.running
+        ? tx(snap.running.label)
+        : background.length ? t("history.background_title") : t("queue.idle")
+    );
     const others = waiting + background.length;
     $("queue-pill-count").textContent = snap.running && others ? `+${others}` : String(active);
     $("queue-progress").classList.toggle("active", active > 0);
@@ -17599,7 +17635,7 @@
       return;
     }
 
-    $("queue-meta").textContent = busy ? t("history.queue_busy", { waiting }) : t("history.idle");
+    setDynamicText($("queue-meta"), busy ? t("history.queue_busy", { waiting }) : t("history.idle"));
     const now = $("queue-now");
     now.classList.toggle("busy", busy);
     const statusEl = $("queue-now-status");
@@ -19961,15 +19997,22 @@
   });
   function rerenderOnLangChange() {
     clearDomSignatures();
+    ZAO_ANNOUNCE.clear();
     muteDuring(() => {
       updateSessionStatusIndicator();
       if (state.lastSystem && state.lastSystemOk) {
         renderSystemTelemetry(state.lastSystem);
       } else if (state.lastSystemOk === false) {
-        $("pill-vram").textContent = t("gpu.disconnected");
+        setDynamicText($("pill-vram"), t("gpu.disconnected"));
       }
       if (state.lastQueue) {
         renderQueueHeader(state.lastQueue);
+        const busy = Boolean(state.lastQueue.running);
+        const waiting = (state.lastQueue.queued || []).length;
+        setDynamicText($("queue-meta"), busy ? t("history.queue_busy", { waiting }) : t("history.idle"));
+      }
+      if (state.egmofStatus) {
+        renderEgmofStatusPills(state.egmofStatus);
       }
       state.smilesImporters.forEach((imp) => imp.rerender());
       renderPredictHoldoutBadge();
@@ -19982,6 +20025,7 @@
           rerenderPanelForLang(panelId);
         } else {
           dirtyTabs.lang.add(panelId);
+          refreshPanelStatusBadge(panelId);
         }
       }
       refreshBusyControlsOnLangChange();

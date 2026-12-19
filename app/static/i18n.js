@@ -594,6 +594,7 @@
       "egmof.refresh_btn": "检测 EGMOF 引擎",
       "egmof.status_title": "独立引擎环境状态（零 Python 依赖冲突）",
       "egmof.catalog_pill": "内置 {count} 个 EGMOF 有机单元目录",
+      "egmof.catalog_pill_default": "内置 248 个 EGMOF 有机单元目录",
       "egmof.bin_checking": "egmof-rs: 检测中…",
       "egmof.bin_ready": "egmof-rs: 已就绪 ({ver})",
       "egmof.bin_missing": "egmof-rs: 未检测到",
@@ -1897,6 +1898,7 @@
       "egmof.refresh_btn": "Detect EGMOF Engine",
       "egmof.status_title": "Standalone Engine Status (Zero Python Conflicts)",
       "egmof.catalog_pill": "Built-in catalog: {count} EGMOF organic linkers",
+      "egmof.catalog_pill_default": "Built-in catalog: 248 EGMOF organic linkers",
       "egmof.bin_checking": "egmof-rs: checking…",
       "egmof.bin_ready": "egmof-rs: Ready ({ver})",
       "egmof.bin_missing": "egmof-rs: Not found",
@@ -2753,6 +2755,7 @@
     if (typeof document === "undefined") return;
     const scope = rootEl || document;
     scope.querySelectorAll("[data-i18n]").forEach((el) => {
+      if (el.getAttribute("data-i18n-dynamic") === "true") return;
       el.textContent = t(el.getAttribute("data-i18n"));
     });
     scope.querySelectorAll("[data-i18n-html]").forEach((el) => {
