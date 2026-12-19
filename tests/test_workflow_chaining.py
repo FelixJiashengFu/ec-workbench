@@ -2212,6 +2212,199 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#cmd-wf-dismiss-chain").click()
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
 
+    def test_recipe_buttons_reflect_missing_inputs_and_active_chain_lock(self):
+        # 1. All 4 panel recipe buttons start with aria-disabled="true" (focusable, not native disabled) and tooltips
+        enc_btn = self.page.locator("#btn-encode-chain-search")
+        train_btn = self.page.locator("#btn-train-chain-predict")
+        scaf_btn = self.page.locator("#btn-scaffold-train-holdout")
+        egmof_btn = self.page.locator("#btn-send-zao-encode-predict")
+
+        expect(enc_btn).to_have_attribute("aria-disabled", "true")
+        expect(enc_btn).to_have_attribute("aria-describedby", "encode-chain-search-hint")
+        self.assertIsNone(enc_btn.get_attribute("disabled"))
+        self.assertIn("SMILES", enc_btn.get_attribute("title") or "")
+
+        expect(train_btn).to_have_attribute("aria-disabled", "true")
+        expect(train_btn).to_have_attribute("aria-describedby", "train-chain-predict-hint")
+        self.assertIsNone(train_btn.get_attribute("disabled"))
+        self.assertIn("training dataset", train_btn.get_attribute("title") or "")
+
+        expect(scaf_btn).to_have_attribute("aria-disabled", "true")
+        expect(scaf_btn).to_have_attribute("aria-describedby", "scaffold-train-holdout-hint")
+        self.assertIsNone(scaf_btn.get_attribute("disabled"))
+
+        expect(egmof_btn).to_have_attribute("aria-disabled", "true")
+        expect(egmof_btn).to_have_attribute("aria-describedby", "egmof-encode-predict-hint")
+        self.assertIsNone(egmof_btn.get_attribute("disabled"))
+
+        # 2. Supplying inputs unlocks each recipe button automatically
+        self.page.locator("#encode-smiles-input").fill("M1,CCO\nM2,CCC")
+        self.assertIsNone(enc_btn.get_attribute("aria-disabled"))
+        self.assertIsNone(enc_btn.get_attribute("title"))
+
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("4")
+        self.assertIsNone(train_btn.get_attribute("aria-disabled"))
+
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        self.assertIsNone(scaf_btn.get_attribute("aria-disabled"))
+
+        self.page.locator("#tab-btn-egmof").click()
+        self.page.locator("#egmof-mof-input").fill("MOF1,Cu,c1ccccc1")
+        self.page.locator("#btn-extract-linkers").click()
+        expect(self.page.locator("#egmof-linker-results")).to_be_visible()
+        self.assertIsNone(egmof_btn.get_attribute("aria-disabled"))
+        # Clearing linker selection re-locks EGMOF button
+        self.page.locator("#btn-egmof-linker-clear").click()
+        expect(egmof_btn).to_have_attribute("aria-disabled", "true")
+        self.page.locator("#btn-egmof-linker-select-all").click()
+        self.assertIsNone(egmof_btn.get_attribute("aria-disabled"))
+
+        # 3. Active chain locks all four recipe buttons with active-chain reason, and cancelling unlocks them
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-encode").click()
+        enc_btn.click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        for btn in (enc_btn, train_btn, scaf_btn, egmof_btn):
+            expect(btn).to_have_attribute("aria-disabled", "true")
+            self.assertIn("already active", btn.get_attribute("title") or "")
+
+        self.page.locator("#btn-cancel-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        for btn in (enc_btn, train_btn, scaf_btn, egmof_btn):
+            self.assertIsNone(btn.get_attribute("aria-disabled"))
+
+    def test_command_palette_recipe_ranking_readiness_badges_and_missing_input_navigation(self):
+        # Load a training dataset so train_to_predict is ready while encode_to_search is missing input
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("4")
+
+        # Switch to Encode (empty SMILES) and open Command Palette
+        self.page.locator("#tab-btn-encode").click()
+        self.page.keyboard.press("Control+k")
+        expect(self.page.locator("#command-palette")).to_be_visible()
+
+        recipe_ids = self.page.locator('#command-palette-list [id^="cmd-recipe-"]').evaluate_all(
+            "els => els.map(el => el.id)"
+        )
+        # Active-panel recipe (encode_to_search) first, then ready recipe (train_to_predict), then not-ready recipes
+        self.assertEqual(recipe_ids[0], "cmd-recipe-encode_to_search")
+        self.assertEqual(recipe_ids[1], "cmd-recipe-train_to_predict")
+        self.assertEqual(set(recipe_ids[2:]), {
+            "cmd-recipe-predict_encode_cluster",
+            "cmd-recipe-scaffold_train_holdout",
+            "cmd-recipe-egmof_encode_predict",
+        })
+
+        expect(self.page.locator("#cmd-recipe-encode_to_search")).to_have_attribute("data-readiness", "missing")
+        expect(self.page.locator("#cmd-recipe-encode_to_search .command-palette-badge")).to_have_text("Needs Input")
+        expect(self.page.locator("#cmd-recipe-encode_to_search .command-palette-item-subhint")).to_contain_text("Enter SMILES in Encode")
+
+        expect(self.page.locator("#cmd-recipe-train_to_predict")).to_have_attribute("data-readiness", "ready")
+        expect(self.page.locator("#cmd-recipe-train_to_predict .command-palette-badge")).to_have_text("Ready")
+
+        # Clicking a missing-input recipe switches to its source panel and shows an info toast (not error)
+        self.page.locator("#cmd-recipe-scaffold_train_holdout").click()
+        expect(self.page.locator("#panel-scaffold")).to_have_class("tab-panel active")
+        expect(self.page.locator("#global-toast")).to_be_visible()
+        self.assertIn("info", (self.page.locator("#global-toast").get_attribute("class") or "").split())
+
+        # On Scaffold panel, scaffold_train_holdout is ranked first; verify Chinese localization as well
+        self.page.locator("#btn-lang-toggle").click()
+        self.page.keyboard.press("Control+k")
+        zh_recipe_ids = self.page.locator('#command-palette-list [id^="cmd-recipe-"]').evaluate_all(
+            "els => els.map(el => el.id)"
+        )
+        self.assertEqual(zh_recipe_ids[0], "cmd-recipe-scaffold_train_holdout")
+        self.assertEqual(zh_recipe_ids[1], "cmd-recipe-train_to_predict")
+        expect(self.page.locator("#cmd-recipe-scaffold_train_holdout .command-palette-badge")).to_have_text("缺输入")
+        expect(self.page.locator("#cmd-recipe-train_to_predict .command-palette-badge")).to_have_text("就绪")
+        self.page.keyboard.press("Escape")
+
+    def test_live_chain_step_rail_visible_during_running_checkpoint_paused_and_completed(self):
+        fail_cluster = {"active": False}
+
+        def flaky_cluster(route):
+            if fail_cluster["active"]:
+                return route.fulfill(status=500, json={"detail": "Cluster OOM"})
+            body = route.request.post_data_json
+            self.cluster_payloads.append(body)
+            return route.fulfill(json={"job_id": "cl_job"})
+
+        self.page.route("**/api/cluster", flaky_cluster)
+        self.hold_encode_running = True
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
+        self.page.locator("#chain-pause-toggle").check()
+
+        # 1. Running state: #workflow-chain-steps is visible with active Running chip and Pending chip
+        steps_el = self.page.locator("#workflow-chain-steps")
+        expect(steps_el).to_be_visible()
+        expect(steps_el.locator(".workflow-chain-step-link")).to_have_count(0)
+        expect(steps_el.locator(".workflow-chain-step-chip.is-current.is-running")).to_have_count(1)
+        expect(steps_el.locator(".workflow-chain-step-chip.is-current.is-running")).to_have_attribute("aria-current", "step")
+        expect(steps_el.locator(".workflow-chain-step-chip.is-current.is-running")).to_contain_text("Running")
+        expect(steps_el.locator(".workflow-chain-step-chip.is-pending")).to_have_count(1)
+        expect(steps_el.locator(".workflow-chain-step-chip.is-pending")).to_contain_text("Pending")
+
+        # 2. Checkpoint state: step 1 becomes clickable artifact link, step 2 shows Checkpoint chip
+        self.hold_encode_running = False
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-checkpoint")
+        expect(steps_el).to_be_visible()
+        expect(steps_el.locator(".workflow-chain-step-link")).to_have_count(1)
+        expect(steps_el.locator(".workflow-chain-step-link").first).to_contain_text("predict_cluster_20261212")
+        expect(steps_el.locator(".workflow-chain-step-chip.is-current.is-checkpoint")).to_contain_text("Checkpoint")
+
+        # Clicking completed step 1 link during checkpoint switches to Encode without cancelling/altering banner
+        steps_el.locator(".workflow-chain-step-link").first.click()
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-checkpoint")
+        expect(self.page.locator("#btn-continue-chain")).to_be_visible()
+        expect(self.page.locator("#btn-dismiss-chain")).to_be_visible()
+
+        # 3. Paused state: step 2 fails -> step 1 link remains clickable, step 2 shows Paused chip
+        fail_cluster["active"] = True
+        self.page.locator("#btn-continue-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(steps_el).to_be_visible()
+        expect(steps_el.locator(".workflow-chain-step-link")).to_have_count(1)
+        expect(steps_el.locator(".workflow-chain-step-link").first).to_contain_text("predict_cluster_20261212")
+        expect(steps_el.locator(".workflow-chain-step-chip.is-current.is-paused")).to_contain_text("Paused")
+
+        # Clicking completed step 1 link during paused switches to Encode and keeps Retry button intact
+        self.page.locator("#tab-btn-cluster").click()
+        steps_el.locator(".workflow-chain-step-link").first.click()
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+
+        # Verify Chinese localization of live step rail
+        self.page.locator("#btn-lang-toggle").click()
+        expect(steps_el.locator(".workflow-chain-step-chip.is-current.is-paused")).to_contain_text("已暂停")
+        self.page.locator("#btn-lang-toggle").click()
+
+        # 4. Retry succeeds -> completed state with 2 clickable step links
+        fail_cluster["active"] = False
+        self.page.locator("#btn-retry-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        expect(steps_el.locator(".workflow-chain-step-link")).to_have_count(2)
+
 
 if __name__ == "__main__":
     unittest.main()

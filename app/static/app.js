@@ -6179,6 +6179,7 @@
       trainStatusEl.textContent = t("train.no_dataset");
       trainStatusEl.dataset.i18n = "train.no_dataset";
     }
+    syncRecipeButtons();
     $("tr-task-autodetect")?.classList.add("hidden");
 
     state.lastInspect = null;
@@ -6768,6 +6769,7 @@
   }
 
   async function runInspect() {
+    syncRecipeButtons();
     const { smiles, names } = parseSmilesLines($("encode-smiles-input").value);
     if (!smiles.length) {
       inspectRunner.abort();
@@ -6803,6 +6805,7 @@
 
   $("encode-smiles-input").addEventListener("input", () => {
     clearCleanUndo("encode");
+    syncRecipeButtons();
     clearTimeout(state.inspectTimer);
     state.inspectTimer = setTimeout(runInspect, 450);
   });
@@ -7816,6 +7819,7 @@
   // ---------------------------------------------------------------------------
 
   function renderTrainDatasetStatus({ refreshMatch = true } = {}) {
+    syncRecipeButtons();
     const statusEl = $("train-dataset-status");
     const info = state.lastTrainDatasetInfo;
     if (!statusEl || !info) return;
@@ -8541,6 +8545,7 @@
           }
           state.trainDataset = { smiles: nextSmiles, y: nextY, names: nextNames };
         }
+        syncRecipeButtons();
         saveWorkbenchState();
         saveTrainDatasetSnapshot();
       }
@@ -9583,6 +9588,7 @@
       headerCb.checked = rows.length > 0 && selCount === rows.length;
       headerCb.indeterminate = selCount > 0 && selCount < rows.length;
     }
+    syncRecipeButtons();
   }
 
   function renderPredictHoldoutBadge() {
@@ -11333,38 +11339,7 @@
         trainBtn.removeAttribute("title");
       }
     }
-    const chainBtn = $("btn-scaffold-train-holdout");
-    const chainHint = $("scaffold-train-holdout-hint");
-    if (chainBtn) {
-      const partitions = getScaffoldTrainHoldoutPartitions();
-      chainBtn.disabled = false;
-      if (!partitions.ready) {
-        const disabledReason = t("scaffold.train_holdout_disabled");
-        if (chainHint) chainHint.textContent = disabledReason;
-        chainBtn.setAttribute("aria-disabled", "true");
-        if (chainHint) chainBtn.setAttribute("aria-describedby", "scaffold-train-holdout-hint");
-        chainBtn.title = disabledReason;
-      } else if (partitions.trainCollapsed) {
-        const collapsedReason = t("scaffold.train_holdout_collapsed_hint");
-        if (chainHint) chainHint.textContent = collapsedReason;
-        chainBtn.setAttribute("aria-disabled", "true");
-        if (chainHint) chainBtn.setAttribute("aria-describedby", "scaffold-train-holdout-hint");
-        chainBtn.title = collapsedReason;
-      } else if (partitions.testMissingClasses.length > 0) {
-        const warnHint = t("scaffold.train_holdout_missing_test_hint", {
-          missing: partitions.testMissingClasses.join(", "),
-        });
-        if (chainHint) chainHint.textContent = warnHint;
-        chainBtn.removeAttribute("aria-disabled");
-        if (chainHint) chainBtn.setAttribute("aria-describedby", "scaffold-train-holdout-hint");
-        chainBtn.title = warnHint;
-      } else {
-        if (chainHint) chainHint.textContent = t("scaffold.train_holdout_disabled");
-        chainBtn.removeAttribute("aria-disabled");
-        chainBtn.removeAttribute("aria-describedby");
-        chainBtn.removeAttribute("title");
-      }
-    }
+    syncRecipeButtons();
   }
 
   const scaffoldPager = createPaginationController({
@@ -11592,24 +11567,7 @@
   });
 
   async function runScaffoldTrainHoldoutChain() {
-    const partitions = getScaffoldTrainHoldoutPartitions();
-    if (!partitions.ready) {
-      showToast(t("scaffold.train_holdout_disabled"), "error");
-      return false;
-    }
-    if (partitions.trainCollapsed) {
-      showToast(t("scaffold.train_holdout_collapsed_hint"), "error");
-      return false;
-    }
-    if (partitions.testMissingClasses.length > 0) {
-      const ok = confirm(
-        t("scaffold.confirm_holdout_missing_classes", {
-          missing: partitions.testMissingClasses.join(", "),
-        })
-      );
-      if (!ok) return false;
-    }
-    return runWorkflowRecipe("scaffold_train_holdout", { partitions });
+    return runWorkflowRecipe("scaffold_train_holdout");
   }
 
   $("btn-scaffold-train-holdout")?.addEventListener("click", () => runScaffoldTrainHoldoutChain());
@@ -12123,6 +12081,7 @@
       headerCb.checked = pool.length > 0 && selInPool === pool.length;
       headerCb.indeterminate = selInPool > 0 && selInPool < pool.length;
     }
+    syncRecipeButtons();
   }
 
   function syncEgmofLinkerCheckboxes({ announce = true } = {}) {
@@ -12219,6 +12178,7 @@
 
     if (!linkers.length) {
       $("egmof-linker-preview-note")?.classList.add("hidden");
+      syncRecipeButtons();
       if ((data.errors || []).length) {
         showToast(t("egmof.toast_extract_err", { n: data.errors.length, err: tx(data.errors[0].error) }), "error");
       }
@@ -12702,6 +12662,7 @@
       if (retryBtn) retryBtn.classList.add("hidden");
       if (dismissBtn) dismissBtn.classList.add("hidden");
       if (cancelBtn) cancelBtn.classList.remove("hidden");
+      syncRecipeButtons();
       return;
     }
     const { steps, currentIndex, status, stepResults } = state.workflowChain;
@@ -12764,8 +12725,94 @@
     }
 
     if (stepsEl) {
+      const hadStepFocus = Boolean(
+        document.activeElement && stepsEl.contains(document.activeElement)
+      );
+      const focusedStepIdx = hadStepFocus ? document.activeElement?.dataset?.chainStepIndex : null;
       stepsEl.innerHTML = "";
-      stepsEl.classList.toggle("hidden", !isCompleted);
+      stepsEl.setAttribute("aria-label", t("chain.steps_group_aria"));
+      const resultsArr = Array.isArray(stepResults) ? stepResults : [];
+      const totalSteps = Math.max(steps.length, isCompleted ? resultsArr.filter(Boolean).length : 0);
+      stepsEl.classList.toggle("hidden", totalSteps === 0);
+
+      for (let idx = 0; idx < totalSteps; idx++) {
+        if (idx > 0) {
+          const sep = document.createElement("span");
+          sep.className = "workflow-chain-step-sep";
+          sep.setAttribute("aria-hidden", "true");
+          sep.textContent = "→";
+          stepsEl.appendChild(sep);
+        }
+        const result = resultsArr[idx] || null;
+        const stepSpec = steps[idx] || null;
+        const target = result?.target || stepSpec?.target || "";
+        const label = chainStepLabel(target);
+        const isStepDone = Boolean(result && result.target) || isCompleted;
+
+        if (isStepDone) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "workflow-chain-step-link is-done";
+          btn.dataset.chainTab = result?.tabId || chainStepTabId(target);
+          btn.dataset.chainTarget = target;
+          btn.dataset.chainStepIndex = String(idx);
+          if (result?.jobId) btn.dataset.chainJobId = result.jobId;
+          btn.textContent = result?.artifactName
+            ? `${idx + 1}. ${label}: ${result.artifactName}`
+            : `${idx + 1}. ${label}`;
+          stepsEl.appendChild(btn);
+        } else if (idx === currentIndex) {
+          const chip = document.createElement("span");
+          const stateClass = isPaused ? "is-paused" : isCheckpoint ? "is-checkpoint" : "is-running";
+          const stateLabel = isPaused
+            ? t("chain.step_state_paused")
+            : isCheckpoint
+              ? t("chain.step_state_checkpoint")
+              : t("chain.step_state_running");
+          chip.className = `workflow-chain-step-chip is-current ${stateClass}`;
+          chip.setAttribute("aria-current", "step");
+          chip.dataset.chainTarget = target;
+          const titleSpan = document.createElement("span");
+          titleSpan.textContent = `${idx + 1}. ${label}`;
+          const stateSpan = document.createElement("span");
+          stateSpan.className = "workflow-chain-step-state";
+          stateSpan.textContent = `· ${stateLabel}`;
+          chip.appendChild(titleSpan);
+          chip.appendChild(stateSpan);
+          stepsEl.appendChild(chip);
+        } else if (idx < currentIndex) {
+          const chip = document.createElement("span");
+          chip.className = "workflow-chain-step-chip is-muted";
+          chip.dataset.chainTarget = target;
+          chip.textContent = `${idx + 1}. ${label}`;
+          stepsEl.appendChild(chip);
+        } else {
+          const chip = document.createElement("span");
+          chip.className = "workflow-chain-step-chip is-pending";
+          chip.dataset.chainTarget = target;
+          const titleSpan = document.createElement("span");
+          titleSpan.textContent = `${idx + 1}. ${label}`;
+          const stateSpan = document.createElement("span");
+          stateSpan.className = "workflow-chain-step-state";
+          stateSpan.textContent = `· ${t("chain.step_state_pending")}`;
+          chip.appendChild(titleSpan);
+          chip.appendChild(stateSpan);
+          stepsEl.appendChild(chip);
+        }
+      }
+
+      if (hadStepFocus) {
+        const nextFocusTarget =
+          (focusedStepIdx != null &&
+            stepsEl.querySelector(`.workflow-chain-step-link[data-chain-step-index="${focusedStepIdx}"]`)) ||
+          stepsEl.querySelector(".workflow-chain-step-link") ||
+          shownChainButtons[0] ||
+          activePanel ||
+          $("main-content");
+        if (nextFocusTarget && typeof nextFocusTarget.focus === "function") {
+          nextFocusTarget.focus();
+        }
+      }
     }
 
     if (isPaused) {
@@ -12785,29 +12832,6 @@
       const results = (Array.isArray(stepResults) ? stepResults : []).filter(Boolean);
       const count = results.length || steps.length;
       textEl.textContent = t("chain.completed_text", { total: count });
-      if (stepsEl) {
-        const displayItems = results.length
-          ? results
-          : steps.map((s) => ({ target: s.target, artifactName: "", tabId: chainStepTabId(s.target) }));
-        displayItems.forEach((item, idx) => {
-          if (idx > 0) {
-            const sep = document.createElement("span");
-            sep.className = "workflow-chain-step-sep";
-            sep.setAttribute("aria-hidden", "true");
-            sep.textContent = "→";
-            stepsEl.appendChild(sep);
-          }
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "workflow-chain-step-link";
-          btn.dataset.chainTab = item.tabId || chainStepTabId(item.target);
-          btn.dataset.chainTarget = item.target || "";
-          if (item.jobId) btn.dataset.chainJobId = item.jobId;
-          const label = chainStepLabel(item.target || "");
-          btn.textContent = item.artifactName ? `${idx + 1}. ${label}: ${item.artifactName}` : `${idx + 1}. ${label}`;
-          stepsEl.appendChild(btn);
-        });
-      }
     } else {
       textEl.textContent = nextStep
         ? t("chain.running_next", {
@@ -12822,6 +12846,7 @@
             active,
           });
     }
+    syncRecipeButtons();
   }
 
   function clearWorkflowChain({ notify = false, toastKey = "chain.toast_cancelled" } = {}) {
@@ -12914,6 +12939,9 @@
     predict_encode_cluster: {
       id: "predict_encode_cluster",
       labelKey: "chain.recipe_predict_encode_cluster",
+      sourcePanel: "panel-train",
+      sourceTabId: "tab-btn-train",
+      sourceFocusId: "card-predict",
       keywords: "predict encode cluster recipe chain 预测 编码 聚类 配方",
       steps: [
         { target: "encode", autoRun: true },
@@ -12931,6 +12959,22 @@
           },
         },
       ],
+      checkReadiness: (options = {}) => {
+        const count = Array.isArray(options.molecules)
+          ? options.molecules.length
+          : getVisiblePredictRows().filter((r) => state.predictSelected.has(r.index)).length;
+        if (count > 0) {
+          return { ready: true, status: "ready", reasonKey: null, reason: "", shortReasonKey: null, shortReason: "" };
+        }
+        return {
+          ready: false,
+          status: "missing",
+          reasonKey: "chain.recipe_need_predict_selection",
+          reason: t("chain.recipe_need_predict_selection"),
+          shortReasonKey: "chain.recipe_short_predict_selection",
+          shortReason: t("chain.recipe_short_predict_selection"),
+        };
+      },
       prepare: (options = {}) => {
         let molecules = Array.isArray(options.molecules) ? options.molecules : null;
         if (!molecules) {
@@ -12958,6 +13002,8 @@
     scaffold_train_holdout: {
       id: "scaffold_train_holdout",
       labelKey: "chain.recipe_scaffold_train_holdout",
+      sourcePanel: "panel-scaffold",
+      sourceTabId: "tab-btn-scaffold",
       keywords: "scaffold train holdout predict recipe chain 骨架 训练 留出 预测 配方",
       steps: [
         { target: "train", autoRun: true },
@@ -12976,6 +13022,42 @@
           },
         },
       ],
+      checkReadiness: (options = {}) => {
+        const partitions = options.partitions || getScaffoldTrainHoldoutPartitions();
+        if (!partitions || !partitions.ready) {
+          return {
+            ready: false,
+            status: "missing",
+            reasonKey: "scaffold.train_holdout_disabled",
+            reason: t("scaffold.train_holdout_disabled"),
+            shortReasonKey: "chain.recipe_short_scaffold_split",
+            shortReason: t("chain.recipe_short_scaffold_split"),
+          };
+        }
+        if (!options.partitions && partitions.trainCollapsed) {
+          return {
+            ready: false,
+            status: "missing",
+            reasonKey: "scaffold.train_holdout_collapsed_hint",
+            reason: t("scaffold.train_holdout_collapsed_hint"),
+            shortReasonKey: "chain.recipe_short_scaffold_collapsed",
+            shortReason: t("chain.recipe_short_scaffold_collapsed"),
+          };
+        }
+        if (!options.partitions && partitions.testMissingClasses.length > 0) {
+          const missing = partitions.testMissingClasses.join(", ");
+          return {
+            ready: true,
+            status: "ready",
+            warning: true,
+            reasonKey: "scaffold.train_holdout_missing_test_hint",
+            reason: t("scaffold.train_holdout_missing_test_hint", { missing }),
+            shortReasonKey: null,
+            shortReason: "",
+          };
+        }
+        return { ready: true, status: "ready", reasonKey: null, reason: "", shortReasonKey: null, shortReason: "" };
+      },
       prepare: (options = {}) => {
         const partitions = options.partitions || getScaffoldTrainHoldoutPartitions();
         if (!partitions || !partitions.ready) {
@@ -13027,6 +13109,8 @@
     encode_to_search: {
       id: "encode_to_search",
       labelKey: "chain.recipe_encode_to_search",
+      sourcePanel: "panel-encode",
+      sourceTabId: "tab-btn-encode",
       keywords: "encode search similarity recipe chain 编码 相似性 检索 配方",
       steps: [
         { target: "encode", autoRun: true },
@@ -13044,6 +13128,21 @@
           },
         },
       ],
+      checkReadiness: (options = {}) => {
+        const lines = typeof options.lines === "string" ? options.lines : ($("encode-smiles-input")?.value || "");
+        const { smiles } = parseSmilesLines(lines);
+        if (smiles.length > 0) {
+          return { ready: true, status: "ready", reasonKey: null, reason: "", shortReasonKey: null, shortReason: "" };
+        }
+        return {
+          ready: false,
+          status: "missing",
+          reasonKey: "chain.recipe_need_encode_smiles",
+          reason: t("chain.recipe_need_encode_smiles"),
+          shortReasonKey: "chain.recipe_short_encode_smiles",
+          shortReason: t("chain.recipe_short_encode_smiles"),
+        };
+      },
       prepare: (options = {}) => {
         const lines = typeof options.lines === "string" ? options.lines : ($("encode-smiles-input")?.value || "");
         const { smiles } = parseSmilesLines(lines);
@@ -13068,6 +13167,8 @@
     train_to_predict: {
       id: "train_to_predict",
       labelKey: "chain.recipe_train_to_predict",
+      sourcePanel: "panel-train",
+      sourceTabId: "tab-btn-train",
       keywords: "train predict model recipe chain 训练 预测 模型 配方",
       steps: [
         { target: "train", autoRun: true },
@@ -13094,6 +13195,20 @@
           },
         },
       ],
+      checkReadiness: (options = {}) => {
+        const ds = options.dataset || state.trainDataset;
+        if (ds && Array.isArray(ds.smiles) && ds.smiles.length > 0) {
+          return { ready: true, status: "ready", reasonKey: null, reason: "", shortReasonKey: null, shortReason: "" };
+        }
+        return {
+          ready: false,
+          status: "missing",
+          reasonKey: "chain.recipe_need_train_data",
+          reason: t("chain.recipe_need_train_data"),
+          shortReasonKey: "chain.recipe_short_train_data",
+          shortReason: t("chain.recipe_short_train_data"),
+        };
+      },
       prepare: (options = {}) => {
         const ds = options.dataset || state.trainDataset;
         if (!ds || !Array.isArray(ds.smiles) || !ds.smiles.length) {
@@ -13125,6 +13240,8 @@
     egmof_encode_predict: {
       id: "egmof_encode_predict",
       labelKey: "chain.recipe_egmof_encode_predict",
+      sourcePanel: "panel-egmof",
+      sourceTabId: "tab-btn-egmof",
       keywords: "egmof linker mof encode predict recipe chain 配体 编码 预测 配方",
       steps: [
         { target: "encode", autoRun: true },
@@ -13146,6 +13263,28 @@
           },
         },
       ],
+      checkReadiness: (options = {}) => {
+        let count = 0;
+        if (Array.isArray(options.molecules)) {
+          count = options.molecules.length;
+        } else {
+          const linkers = state.egmofExtracted?.linkers || [];
+          const onlyEligible = Boolean($("egmof-only-eligible")?.checked);
+          const pool = onlyEligible ? linkers.filter((item) => item.inspection?.eligible) : linkers;
+          count = pool.filter((item) => state.egmofLinkerSelected.has(item.index)).length;
+        }
+        if (count > 0) {
+          return { ready: true, status: "ready", reasonKey: null, reason: "", shortReasonKey: null, shortReason: "" };
+        }
+        return {
+          ready: false,
+          status: "missing",
+          reasonKey: "chain.recipe_need_egmof_linkers",
+          reason: t("chain.recipe_need_egmof_linkers"),
+          shortReasonKey: "chain.recipe_short_egmof_linkers",
+          shortReason: t("chain.recipe_short_egmof_linkers"),
+        };
+      },
       prepare: (options = {}) => {
         let molecules = Array.isArray(options.molecules) ? options.molecules : null;
         if (!molecules) {
@@ -13183,11 +13322,106 @@
     },
   };
 
+  const RECIPE_BUTTON_BINDINGS = [
+    {
+      recipeId: "encode_to_search",
+      buttonId: "btn-encode-chain-search",
+      hintId: "encode-chain-search-hint",
+      defaultHintKey: "chain.recipe_need_encode_smiles",
+    },
+    {
+      recipeId: "train_to_predict",
+      buttonId: "btn-train-chain-predict",
+      hintId: "train-chain-predict-hint",
+      defaultHintKey: "chain.recipe_need_train_data",
+    },
+    {
+      recipeId: "egmof_encode_predict",
+      buttonId: "btn-send-zao-encode-predict",
+      hintId: "egmof-encode-predict-hint",
+      defaultHintKey: "chain.recipe_need_egmof_linkers",
+    },
+    {
+      recipeId: "scaffold_train_holdout",
+      buttonId: "btn-scaffold-train-holdout",
+      hintId: "scaffold-train-holdout-hint",
+      defaultHintKey: "scaffold.train_holdout_disabled",
+    },
+  ];
+
+  function evaluateRecipeReadiness(recipeId, options = {}) {
+    const recipe = WORKFLOW_RECIPES[recipeId];
+    if (!recipe) {
+      return {
+        ready: false,
+        blocked: false,
+        status: "missing",
+        warning: false,
+        reasonKey: null,
+        reason: "",
+        shortReasonKey: null,
+        shortReason: "",
+      };
+    }
+    if (isChainBlockingNewStart()) {
+      return {
+        ready: false,
+        blocked: true,
+        status: "blocked",
+        warning: false,
+        reasonKey: "chain.already_active",
+        reason: t("chain.already_active"),
+        shortReasonKey: "chain.recipe_short_blocked",
+        shortReason: t("chain.recipe_short_blocked"),
+      };
+    }
+    const check = typeof recipe.checkReadiness === "function" ? recipe.checkReadiness(options) : null;
+    const ready = check ? Boolean(check.ready) : true;
+    return {
+      ready,
+      blocked: false,
+      status: check?.status || (ready ? "ready" : "missing"),
+      warning: Boolean(check?.warning),
+      reasonKey: check?.reasonKey || null,
+      reason: check?.reason || "",
+      shortReasonKey: check?.shortReasonKey || null,
+      shortReason: check?.shortReason || "",
+    };
+  }
+
+  function syncRecipeButtons() {
+    RECIPE_BUTTON_BINDINGS.forEach(({ recipeId, buttonId, hintId, defaultHintKey }) => {
+      const btn = $(buttonId);
+      if (!btn) return;
+      const hintEl = hintId ? $(hintId) : null;
+      const readiness = evaluateRecipeReadiness(recipeId);
+      btn.disabled = false;
+      if (!readiness.ready) {
+        const reason = readiness.reason || t(defaultHintKey);
+        if (hintEl) hintEl.textContent = reason;
+        btn.setAttribute("aria-disabled", "true");
+        if (hintEl) btn.setAttribute("aria-describedby", hintId);
+        btn.title = reason;
+      } else if (readiness.warning && readiness.reason) {
+        if (hintEl) hintEl.textContent = readiness.reason;
+        btn.removeAttribute("aria-disabled");
+        if (hintEl) btn.setAttribute("aria-describedby", hintId);
+        btn.title = readiness.reason;
+      } else {
+        if (hintEl && defaultHintKey) hintEl.textContent = t(defaultHintKey);
+        btn.removeAttribute("aria-disabled");
+        btn.removeAttribute("aria-describedby");
+        btn.removeAttribute("title");
+      }
+    });
+  }
+
   async function runWorkflowRecipe(recipeId, options = {}) {
     const recipe = WORKFLOW_RECIPES[recipeId];
     if (!recipe) return false;
-    if (isChainBlockingNewStart()) {
-      showToast(t("chain.already_active"), "error");
+    const readiness = evaluateRecipeReadiness(recipeId, options);
+    if (!readiness.ready) {
+      showToast(readiness.reason || t("chain.already_active"), "error");
       return false;
     }
     const spec = recipe.prepare(options);
@@ -19539,15 +19773,57 @@
     }
 
     const recipeGroup = t("cmd.group_recipes");
-    Object.values(WORKFLOW_RECIPES).forEach((recipe) => {
+    const rankedRecipes = Object.values(WORKFLOW_RECIPES)
+      .map((recipe, order) => {
+        const readiness = evaluateRecipeReadiness(recipe.id);
+        const panelMatch = Boolean(activePanelId && recipe.sourcePanel === activePanelId);
+        const readinessRank = readiness.ready ? 0 : readiness.blocked ? 2 : 1;
+        return { recipe, readiness, panelMatch, readinessRank, order };
+      })
+      .sort((a, b) => {
+        if (a.panelMatch !== b.panelMatch) return a.panelMatch ? -1 : 1;
+        if (a.readinessRank !== b.readinessRank) return a.readinessRank - b.readinessRank;
+        return a.order - b.order;
+      });
+    rankedRecipes.forEach(({ recipe, readiness }) => {
       const label = t(recipe.labelKey);
+      const badgeKey =
+        readiness.status === "ready"
+          ? "chain.readiness_ready"
+          : readiness.status === "blocked"
+            ? "chain.readiness_blocked"
+            : "chain.readiness_missing";
+      const badgeText = t(badgeKey);
+      const stepFlow = recipe.steps.map((s) => chainStepLabel(s.target)).join(" → ");
+      const subHint = !readiness.ready ? readiness.shortReason || readiness.reason : "";
       workflowActions.push({
         id: `cmd-recipe-${recipe.id}`,
         group: recipeGroup,
         label,
-        hint: recipe.steps.map((s) => chainStepLabel(s.target)).join(" → "),
-        keywords: `${label} ${recipe.id} ${recipe.keywords || ""} recipe workflow chain 配方 工作流 串联`.toLowerCase(),
-        run: () => runWorkflowRecipe(recipe.id),
+        badgeText,
+        badgeStatus: readiness.status,
+        subHint,
+        hint: stepFlow,
+        keywords: `${label} ${recipe.id} ${recipe.keywords || ""} ${badgeText} ${subHint} recipe workflow chain 配方 工作流 串联`.toLowerCase(),
+        run: () => {
+          const latest = evaluateRecipeReadiness(recipe.id);
+          if (latest.ready) {
+            return runWorkflowRecipe(recipe.id);
+          }
+          if (latest.status === "missing" && recipe.sourceTabId) {
+            activateTab(recipe.sourceTabId, { focusTarget: "panel" });
+            if (recipe.sourceFocusId) {
+              const focusEl = $(recipe.sourceFocusId);
+              if (focusEl && typeof focusEl.scrollIntoView === "function") {
+                focusEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+              }
+            }
+            showToast(latest.reason || t("chain.already_active"), "info");
+            return false;
+          }
+          showToast(latest.reason || t("chain.already_active"), "info");
+          return false;
+        },
       });
     });
 
@@ -19716,9 +19992,20 @@
         parts.push(`<li class="command-palette-group" role="presentation">${escapeHtml(item.group)}</li>`);
       }
       const active = idx === commandPalette.activeIndex;
+      const badgeHtml = item.badgeText
+        ? `<span class="command-palette-badge is-${escapeHtml(item.badgeStatus || "ready")}">${escapeHtml(item.badgeText)}</span>`
+        : "";
+      const subHintHtml = item.subHint
+        ? `<span class="command-palette-item-subhint">${escapeHtml(item.subHint)}</span>`
+        : "";
+      const mainHtml =
+        badgeHtml || subHintHtml
+          ? `<span class="command-palette-item-main"><span class="command-palette-item-body"><span class="command-palette-item-title-row"><span>${escapeHtml(item.label)}</span>${badgeHtml}</span>${subHintHtml}</span></span>`
+          : `<span class="command-palette-item-main">${escapeHtml(item.label)}</span>`;
+      const readinessAttr = item.badgeStatus ? ` data-readiness="${escapeHtml(item.badgeStatus)}"` : "";
       parts.push(
-        `<li id="${escapeHtml(item.id)}" class="command-palette-item${active ? " is-active" : ""}" role="option" aria-selected="${active ? "true" : "false"}" data-cmd-idx="${idx}">` +
-          `<span class="command-palette-item-main">${escapeHtml(item.label)}</span>` +
+        `<li id="${escapeHtml(item.id)}" class="command-palette-item${active ? " is-active" : ""}" role="option" aria-selected="${active ? "true" : "false"}" data-cmd-idx="${idx}"${readinessAttr}>` +
+          mainHtml +
           (item.hint ? `<span class="command-palette-item-hint"><kbd>${escapeHtml(item.hint)}</kbd></span>` : "") +
           `</li>`
       );
@@ -20338,6 +20625,7 @@
     }
     updateScaffoldParamLabel();
     updateSearchMinScoreVal();
+    syncRecipeButtons();
     if ($("encode-smiles-input")?.value.trim()) {
       runInspect();
     }
@@ -20390,6 +20678,7 @@
     if (state.savedTrainLibrary || state.savedPredictLibrary) {
       ensureLibrariesLoaded({ loadMolecules: false });
     }
+    syncRecipeButtons();
   }
 
   init();

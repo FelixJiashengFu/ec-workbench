@@ -314,6 +314,7 @@
               <div class="param-action">
                 <button type="button" class="btn btn-primary" id="btn-run-encode"><span data-i18n="encode.run_btn">开始编码</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-encode-chain-search" data-i18n="encode.chain_search_btn">编码并检索</button>
+                <span id="encode-chain-search-hint" class="sr-only" data-i18n="chain.recipe_need_encode_smiles">请先在「分子编码与分析」中输入 SMILES 后再启动该配方</span>
               </div>
             </div>
           </div>
@@ -585,6 +586,7 @@
               <div class="action-row">
                 <button type="button" class="btn btn-primary" id="btn-run-train"><span data-i18n="train.run_btn">开始训练模型</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-train-chain-predict" data-i18n="train.chain_predict_btn">训练并预测</button>
+                <span id="train-chain-predict-hint" class="sr-only" data-i18n="chain.recipe_need_train_data">请先在「性质预测建模」中加载训练集后再启动该配方</span>
               </div>
 
               <div id="train-progress-wrap" class="hidden" style="margin-top: 12px;">
@@ -1232,6 +1234,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-egmof-copy-smiles" data-i18n="export.copy_smiles_btn">复制 SMILES</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btn-send-zao-encode" data-i18n="egmof.send_encode">送入「分子编码与分析」(4D PCA / 相似度)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-encode-predict" data-i18n="egmof.chain_encode_predict_btn">配体编码并预测</button>
+                  <span id="egmof-encode-predict-hint" class="sr-only" data-i18n="chain.recipe_need_egmof_linkers">请先在「MOF 逆向生成」中提取并勾选配体后再启动该配方</span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-predict" data-i18n="egmof.send_predict">送入「性质预测建模」(溶解度 / QSAR)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-scaffold" data-i18n="egmof.send_scaffold">送入「骨架划分工具」(Murcko 去重)</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-send-zao-wavelens" data-i18n="handoff.send_wavelens">送入 WaveLens</button>
