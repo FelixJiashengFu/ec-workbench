@@ -137,6 +137,7 @@ const STAGE_BACKGROUND_REGIONS = [
     "#notice",
     "#job",
     "#batch-status",
+    "#batch-pending",
     ".ribbon",
     ".modes",
     ".controls",

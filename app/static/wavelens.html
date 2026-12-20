@@ -30,6 +30,17 @@
         </div>
       </div>
       <div class="actions">
+        <button
+          id="batch-status-toggle"
+          type="button"
+          hidden
+          aria-controls="batch-status"
+          aria-expanded="false"
+          aria-label="批量状态"
+          data-i18n-aria-label="Batch status"
+        >
+          <span data-en="Batch status">批量状态</span><span class="batch-toggle-badge"></span>
+        </button>
         <button id="plot-batch-studio" class="primary" hidden data-en="Plot batch in Studio">写回批量结果</button>
         <button id="plot-single-studio" class="primary" hidden data-en="Plot in Studio">写回工作室散点图</button>
         <button id="back-studio" hidden data-en="Back to Studio">回分子工作室</button>
@@ -60,6 +71,7 @@
       ><button id="cancel-job" data-en="Cancel job">取消计算</button>
     </div>
     <div id="batch-status" class="note" hidden></div>
+    <div id="batch-pending" class="note" hidden></div>
     <main>
       <section class="ribbon" aria-label="当前体系" data-i18n-aria-label="System">
         <div class="system">

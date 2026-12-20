@@ -11611,6 +11611,21 @@
   const lens = $("wavelens-frame");
   let lensReady = false;
   const lensMessages = [];
+  let lensGeometrySeq = 0;
+  const lensGeometryAcks = new Map();
+  function waitForLensGeometryAck(requestId, timeoutMs = 1500) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        lensGeometryAcks.delete(requestId);
+        resolve({ status: "timeout", requestId });
+      }, timeoutMs);
+      lensGeometryAcks.set(requestId, (ack) => {
+        clearTimeout(timer);
+        lensGeometryAcks.delete(requestId);
+        resolve(ack);
+      });
+    });
+  }
   function sendLens(message) {
     if (!lensReady) {
       if (message) lensMessages.push(message);
@@ -11690,6 +11705,10 @@
       lensReady = true;
       syncLens();
       lensMessages.splice(0).forEach(sendLens);
+    } else if (msg?.kind === "wl-geometry-ack") {
+      if (msg.requestId && lensGeometryAcks.has(msg.requestId)) {
+        lensGeometryAcks.get(msg.requestId)(msg);
+      }
     } else if (msg?.kind === "wl-queue") {
       refreshQueue();
     } else if (state.activeTab === "tab-btn-wavelens" && !studio.open) {
@@ -11904,7 +11923,18 @@
       studio.close();
       syncStudioParkedUi();
       syncLens();
-      showLens({...message, kind:"wl-geometry"});
+      if (Array.isArray(message.batch) && message.batch.length > 0) {
+        const requestId = "wl-geo-" + ++lensGeometrySeq;
+        const ackPromise = waitForLensGeometryAck(requestId, lensReady ? 1500 : 2500);
+        showLens({ ...message, kind: "wl-geometry", requestId });
+        ackPromise.then((ack) => {
+          if (ack?.status === "queued") {
+            showToast(t("handoff.toast_wavelens_batch_queued", { n: message.batch.length }));
+          }
+        });
+      } else {
+        showLens({ ...message, kind: "wl-geometry" });
+      }
     } else if (message?.kind === "studio-close") {
       studioDirty = false;
       studio.close();
@@ -15634,11 +15664,18 @@
         }
         return true;
       }
-      showLens({ kind: "wl-geometry", name: cleaned[0].name, smiles: cleaned[0].smiles, batch: cleaned });
+      const requestId = "wl-geo-" + ++lensGeometrySeq;
+      const ackPromise = waitForLensGeometryAck(requestId, lensReady ? 1500 : 2500);
+      showLens({ kind: "wl-geometry", requestId, name: cleaned[0].name, smiles: cleaned[0].smiles, batch: cleaned });
+      const ack = await ackPromise;
       if (!payload.silent) {
-        showToast(payload.toast || t("handoff.toast_wavelens_batch", { n: cleaned.length }));
+        if (ack?.status === "queued") {
+          showToast(t("handoff.toast_wavelens_batch_queued", { n: cleaned.length }));
+        } else if (ack?.status !== "error") {
+          showToast(payload.toast || t("handoff.toast_wavelens_batch", { n: cleaned.length }));
+        }
       }
-      return true;
+      return ack?.status !== "error";
     }
 
     if (target === "studio") {

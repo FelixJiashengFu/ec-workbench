@@ -90,6 +90,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
     const stateText = $("job").querySelector("span"),
         progress = $("job").querySelector("progress");
     const setJob = (job) => {
+        const wasBusy = Boolean(jobID);
         jobID = job;
         setBusy($("cancel-job"), false);
         disableWithFallback($("cancel-job"), !job, $("compute"));
@@ -99,6 +100,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             lastJobAnnouncement = "";
         }
         if (job !== "browser") emit({ kind: "wl-queue" });
+        if (wasBusy && !job) batch.onIdle?.();
     };
     async function restore(result, job, { select = true } = {}) {
         if (job && seen.has(job) && document.querySelector('#system option[value="' + seen.get(job) + '"]')) {
@@ -121,6 +123,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
     }
     const batch = batches({
         entries,
+        active,
         restore,
         fromMolblock,
         setJob,
@@ -128,6 +131,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         clearInactive,
         onBatchResults,
         activate,
+        openCalc: (...args) => open(...args),
     });
     async function watch(id) {
         if (jobID === id) return;
@@ -242,6 +246,14 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         const fromHandoff = Boolean(source && (source.smiles != null || source.conformers != null));
         const forceEsp = Boolean(source?.esp || options?.esp);
         const prefs = loadCalcPrefs({ local });
+        const initialMethod = ["HF", "PBE0", "B3LYP"].includes(source?.method) ? source.method : prefs.method;
+        const initialBasis = ["sto-3g", "6-31g*", "def2-svp"].includes(source?.basis) ? source.basis : prefs.basis;
+        const initialEsp = typeof source?.esp === "boolean" ? source.esp : forceEsp ? true : prefs.esp;
+        const preferLocal = Boolean(
+            forceEsp ||
+                ["HF", "PBE0", "B3LYP"].includes(source?.method) ||
+                ["sto-3g", "6-31g*", "def2-svp"].includes(source?.basis),
+        );
         const m = active();
         const body = modal(t("分子单点计算", "Molecular single point"));
         const name = control("input", null, source?.name || title(m) || "Molecule");
@@ -264,8 +276,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 arr.map((x) => [x, x]),
                 v,
             );
-        const method = choice(["HF", "PBE0", "B3LYP"], prefs.method);
-        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], prefs.basis);
+        const method = choice(["HF", "PBE0", "B3LYP"], initialMethod);
+        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], initialBasis);
         const charge = choice(
             [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5],
             fromHandoff ? 0 : (m?.meta.charge ?? 0),
@@ -296,11 +308,11 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         if (local) modes.unshift(["local", t("本机 PySCF", "Desktop PySCF")]);
         const cachedStatus = local ? peekQuantumStatus() : null;
         let pyscfState = !local ? "unavailable" : cachedStatus ? (cachedStatus.configured ? "ready" : "unavailable") : "checking";
-        let initialEngine = forceEsp && local && pyscfState !== "unavailable" ? "local" : prefs.engine;
+        let initialEngine = preferLocal && local && pyscfState !== "unavailable" ? "local" : prefs.engine;
         if (initialEngine === "local" && (!local || pyscfState === "unavailable")) initialEngine = "browser";
         const engine = control("select", modes, initialEngine);
-        let lastLocalMethod = prefs.method,
-            lastLocalBasis = prefs.basis;
+        let lastLocalMethod = initialMethod,
+            lastLocalBasis = initialBasis;
         const state = node("p");
         const advisor = node("div", null, "advisor");
         advisor.id = "calc-advisor";
@@ -308,7 +320,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         let lastAdvisorAnnouncement = "";
         const esp = node("input");
         esp.type = "checkbox";
-        esp.checked = forceEsp ? true : prefs.esp;
+        esp.checked = initialEsp;
         esp.onchange = () => saveCalcPrefs({ esp: esp.checked });
         const espChoice = add(
             node("label"),
@@ -767,5 +779,11 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             else if (source?.smiles) embed.click();
         }
     }
-    return { open, watch, restore };
+    return {
+        open,
+        watch,
+        restore,
+        markUserDatasetSwitch: batch.markUserDatasetSwitch,
+        refreshLanguage: batch.refreshLanguage,
+    };
 }
