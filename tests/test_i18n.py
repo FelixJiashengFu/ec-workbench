@@ -149,6 +149,129 @@ class I18nStaticWiringTests(unittest.TestCase):
             self.assertNotIn("@import url(http", text, f"{path.name}: remote @import")
             self.assertNotRegex(text, r"cdn\.|googleapis|jsdelivr|unpkg|katex|mathjax", f"{path.name}: CDN reference")
 
+    def test_document_title_updates_only_when_title_has_data_i18n(self):
+        result = _node_eval(
+            f"""
+            const fs = require("fs");
+            const vm = require("vm");
+            const code = fs.readFileSync({json.dumps(str(I18N_JS))}, "utf8");
+
+            function runCase({{ initialTitle, titleKey, hasTitle, search }}) {{
+              const listeners = {{}};
+              let titleEl = null;
+              if (hasTitle) {{
+                titleEl = {{
+                  textContent: initialTitle,
+                  getAttribute(name) {{
+                    return name === "data-i18n" ? titleKey : null;
+                  }},
+                }};
+              }}
+              const document = {{
+                title: initialTitle,
+                documentElement: {{
+                  lang: "",
+                  attrs: {{}},
+                  setAttribute(k, v) {{ this.attrs[k] = v; }},
+                }},
+                querySelector(sel) {{
+                  if (sel === "title[data-i18n]" && titleEl && titleKey !== null && titleKey !== undefined) {{
+                    return titleEl;
+                  }}
+                  return null;
+                }},
+                querySelectorAll(sel) {{
+                  if (sel === "[data-i18n]" && titleEl && titleKey !== null && titleKey !== undefined) {{
+                    return [titleEl];
+                  }}
+                  return [];
+                }},
+                getElementById() {{ return null; }},
+                addEventListener(type, fn) {{ listeners[type] = fn; }},
+              }};
+              const window = {{
+                dispatchEvent() {{}},
+              }};
+              const ctx = {{
+                window,
+                document,
+                location: {{ search }},
+                URLSearchParams,
+                localStorage: {{ getItem() {{ return null; }}, setItem() {{}} }},
+                CustomEvent: function(type, init) {{ this.type = type; this.detail = init && init.detail; }},
+              }};
+              vm.runInNewContext(code, ctx);
+              if (listeners.DOMContentLoaded) listeners.DOMContentLoaded();
+              const afterLoad = document.title;
+              window.ZAO_I18N.setLang("en", false);
+              const afterEn = document.title;
+              window.ZAO_I18N.setLang("zh", false);
+              const afterZh = document.title;
+              return {{
+                afterLoad,
+                afterEn,
+                afterZh,
+                titleText: titleEl ? titleEl.textContent : null,
+              }};
+            }}
+
+            console.log(JSON.stringify({{
+              withAppTitleKey: runCase({{ initialTitle: "Initial", titleKey: "app.title", hasTitle: true, search: "?lang=en" }}),
+              withCustomKey: runCase({{ initialTitle: "Initial", titleKey: "brand.sub", hasTitle: true, search: "?lang=en" }}),
+              withoutAttr: runCase({{ initialTitle: "ZAO · Molecular Studio", titleKey: null, hasTitle: true, search: "?lang=en" }}),
+              withEmptyAttr: runCase({{ initialTitle: "Custom Page", titleKey: "   ", hasTitle: true, search: "?lang=en" }}),
+              withoutTitleEl: runCase({{ initialTitle: "No Title Element", titleKey: null, hasTitle: false, search: "?lang=en" }}),
+            }}));
+            """
+        )
+
+        dicts = _load_dicts()
+        self.assertEqual(
+            result["withAppTitleKey"],
+            {
+                "afterLoad": dicts["en"]["app.title"],
+                "afterEn": dicts["en"]["app.title"],
+                "afterZh": dicts["zh"]["app.title"],
+                "titleText": dicts["zh"]["app.title"],
+            },
+        )
+        self.assertEqual(
+            result["withCustomKey"],
+            {
+                "afterLoad": dicts["en"]["brand.sub"],
+                "afterEn": dicts["en"]["brand.sub"],
+                "afterZh": dicts["zh"]["brand.sub"],
+                "titleText": dicts["zh"]["brand.sub"],
+            },
+        )
+        self.assertEqual(
+            result["withoutAttr"],
+            {
+                "afterLoad": "ZAO · Molecular Studio",
+                "afterEn": "ZAO · Molecular Studio",
+                "afterZh": "ZAO · Molecular Studio",
+                "titleText": "ZAO · Molecular Studio",
+            },
+        )
+        self.assertEqual(
+            result["withEmptyAttr"],
+            {
+                "afterLoad": "Custom Page",
+                "afterEn": "Custom Page",
+                "afterZh": "Custom Page",
+                "titleText": "Custom Page",
+            },
+        )
+        self.assertEqual(
+            result["withoutTitleEl"],
+            {
+                "afterLoad": "No Title Element",
+                "afterEn": "No Title Element",
+                "afterZh": "No Title Element",
+                "titleText": None,
+            },
+        )
+
 
 class I18nDictionaryTests(unittest.TestCase):
     @classmethod
