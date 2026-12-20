@@ -1372,6 +1372,8 @@ class WaveLensStudioTests(BrowserCase):
             return route.fulfill(json={"status": "done", "result": data})
         if path == "/api/inspect":
             return route.fulfill(json={"items": [], "inspected": 0, "total_received": 0})
+        if path == "/api/history":
+            return route.fulfill(json={"records": [], "total": 0, "offset": 0, "limit": 50})
         if path in {"/api/libraries", "/api/presets", "/api/preflight"}:
             return route.fulfill(json={})
         self.issues.append(path)
