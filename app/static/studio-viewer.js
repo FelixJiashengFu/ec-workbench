@@ -19,6 +19,7 @@
   }
 
   function modal(id, label, title) {
+    const opener = document.activeElement;
     const dialog = node(document.body, "dialog", "sv-dialog");
     dialog.id = id;
     dialog.setAttribute("aria-labelledby", id + "-title");
@@ -35,6 +36,17 @@
     dialog.addEventListener("close", () => {
       controller.abort();
       dialog.remove();
+      const active = document.activeElement;
+      if (
+        opener &&
+        opener !== document.body &&
+        opener.isConnected &&
+        !opener.disabled &&
+        typeof opener.focus === "function" &&
+        (!active || active === document.body || active === document.documentElement || !active.isConnected)
+      ) {
+        opener.focus();
+      }
     }, { once: true });
     dialog.showModal();
     return { dialog, body, status, footer, signal: controller.signal };

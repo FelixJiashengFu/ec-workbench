@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/static/theme.css" />
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="stylesheet" href="/static/glass.css" />
+  <link rel="stylesheet" href="/static/studio-viewer.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-content" data-i18n="nav.skip_to_main">跳至主内容</a>
@@ -2060,6 +2061,7 @@
           <input id="decimer-file" type="file" disabled accept=".pdf,.png,.jpg,.jpeg,.webp,.heic" aria-describedby="decimer-drop-hint decimer-limits" />
           <p id="decimer-drop-hint" class="muted-text decimer-drop-hint" data-i18n="decimer.drop_hint">拖放 PDF / 图片到此处，或按 Ctrl+V 粘贴截图</p>
           <p id="decimer-picked" class="decimer-picked hidden" aria-live="polite"></p>
+          <div id="decimer-preview" class="decimer-preview hidden"></div>
         </div>
         <p id="decimer-limits" class="muted-text"></p>
         <label class="decimer-consent">
@@ -2085,7 +2087,10 @@
             <button type="button" id="decimer-select-high" class="btn btn-secondary btn-sm decimer-btn-high" data-i18n="decimer.select_high">选择高置信度</button>
             <button type="button" id="decimer-clear-selection" class="btn btn-secondary btn-sm" data-i18n="decimer.clear_selection">清空选择</button>
           </div>
-          <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
+          <div class="decimer-toolbar-group decimer-toolbar-filters">
+            <select id="decimer-page-filter" class="input-select input-sm hidden" aria-label="按页筛选" data-i18n-aria-label="decimer.page_filter_label"></select>
+            <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
+          </div>
         </div>
         <p id="decimer-filter-empty" class="muted-text decimer-filter-empty hidden" role="status" aria-live="polite" aria-atomic="true" data-i18n="decimer.flagged_empty">当前没有需要人工复核的标记项。</p>
         <div id="decimer-results"></div>
@@ -2106,10 +2111,16 @@
       <figure><button type="button" class="decimer-image" aria-pressed="false" disabled></button><figcaption></figcaption></figure>
       <figure><button type="button" class="decimer-image" aria-pressed="false" disabled></button><figcaption>RDKit</figcaption></figure>
       <div class="decimer-fields">
-        <label><input type="checkbox" disabled /><strong></strong></label>
-        <span class="decimer-confidence muted-text"></span>
+        <div class="decimer-row-head">
+          <label><input type="checkbox" disabled /><strong></strong></label>
+          <span class="decimer-confidence muted-text"></span>
+        </div>
         <div class="decimer-flags"></div>
-        <input type="text" class="input-text" spellcheck="false" autocapitalize="off" autocomplete="off" />
+        <div class="decimer-name-row">
+          <input class="input-text decimer-name-input" maxlength="128" autocomplete="off" />
+          <button type="button" class="btn btn-secondary btn-sm decimer-edit-2d" data-i18n="decimer.edit_2d">2D 编辑</button>
+        </div>
+        <input type="text" class="input-text decimer-smiles-input" spellcheck="false" autocapitalize="off" autocomplete="off" />
         <span class="decimer-check" role="status" aria-live="polite"></span>
       </div>
     </div>
@@ -2134,6 +2145,7 @@
     </form>
   </dialog>
 
+  <script src="/static/studio-viewer.js"></script>
   <script src="/static/decimer.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/theory_en.js"></script>
