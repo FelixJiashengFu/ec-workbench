@@ -1030,6 +1030,103 @@ class ContrastComputedStyleTests(unittest.TestCase):
         }""")
         self.assertEqual(default_anim, "tab-badge-pulse")
 
+    def test_workflow_chain_pending_and_muted_chips_meet_wcag_aa_in_both_themes(self):
+        banner_variants = (
+            ("default", "workflow-chain-banner"),
+            ("paused", "workflow-chain-banner is-paused"),
+            ("completed", "workflow-chain-banner is-completed"),
+        )
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                page = self._open_page(theme)
+                for variant_name, banner_class in banner_variants:
+                    with self.subTest(banner=variant_name):
+                        styles = page.evaluate(
+                            """(bannerClass) => {
+                                const rootCs = getComputedStyle(document.documentElement);
+                                const banner = document.getElementById('workflow-chain-banner');
+                                const steps = document.getElementById('workflow-chain-steps');
+                                banner.className = bannerClass;
+                                steps.classList.remove('hidden');
+                                steps.innerHTML = `
+                                    <span class="workflow-chain-step-chip is-muted">1. Encode</span>
+                                    <span class="workflow-chain-step-chip is-current is-running" aria-current="step">
+                                        <span>2. Train</span>
+                                        <span class="workflow-chain-step-state">· Running</span>
+                                    </span>
+                                    <span class="workflow-chain-step-chip is-pending">
+                                        <span>3. Cluster</span>
+                                        <span class="workflow-chain-step-state">· Pending</span>
+                                    </span>
+                                `;
+                                const pendingChip = steps.querySelector('.workflow-chain-step-chip.is-pending');
+                                const pendingState = pendingChip.querySelector('.workflow-chain-step-state');
+                                const mutedChip = steps.querySelector('.workflow-chain-step-chip.is-muted');
+                                const pendingCs = getComputedStyle(pendingChip);
+                                const pendingStateCs = getComputedStyle(pendingState);
+                                const mutedCs = getComputedStyle(mutedChip);
+                                return {
+                                    sky0: rootCs.getPropertyValue('--sky-0').trim(),
+                                    sky1: rootCs.getPropertyValue('--sky-1').trim(),
+                                    controlBorder: rootCs.getPropertyValue('--control-border').trim(),
+                                    bannerBg: getComputedStyle(banner).backgroundColor,
+                                    pending: {
+                                        bg: pendingCs.backgroundColor,
+                                        color: pendingCs.color,
+                                        borderStyle: pendingCs.borderTopStyle,
+                                        borderColor: pendingCs.borderTopColor,
+                                    },
+                                    pendingState: {
+                                        color: pendingStateCs.color,
+                                    },
+                                    muted: {
+                                        bg: mutedCs.backgroundColor,
+                                        color: mutedCs.color,
+                                        borderStyle: mutedCs.borderTopStyle,
+                                        borderColor: mutedCs.borderTopColor,
+                                    },
+                                };
+                            }""",
+                            banner_class,
+                        )
+
+                        sky0_rgb = _parse_rgb_or_hex(styles["sky0"])[:3]
+                        sky1_rgb = _parse_rgb_or_hex(styles["sky1"])[:3]
+                        expected_border_rgb = _parse_rgb_or_hex(styles["controlBorder"])[:3]
+                        banner_rgba = _parse_rgb_or_hex(styles["bannerBg"])
+
+                        for chip_name in ("pending", "muted"):
+                            chip = styles[chip_name]
+                            self.assertEqual(
+                                chip["borderStyle"],
+                                "dashed",
+                                f"{theme}/{variant_name} .{chip_name} border-style",
+                            )
+                            self.assertEqual(
+                                _parse_rgb_or_hex(chip["borderColor"])[:3],
+                                expected_border_rgb,
+                                f"{theme}/{variant_name} .{chip_name} border-color",
+                            )
+
+                        pending_bg_rgba = _parse_rgb_or_hex(styles["pending"]["bg"])
+                        muted_bg_rgba = _parse_rgb_or_hex(styles["muted"]["bg"])
+
+                        checks = (
+                            (".is-pending", styles["pending"]["color"], pending_bg_rgba),
+                            (".is-pending .workflow-chain-step-state", styles["pendingState"]["color"], pending_bg_rgba),
+                            (".is-muted", styles["muted"]["color"], muted_bg_rgba),
+                        )
+                        for sky_name, sky_rgb in (("sky0", sky0_rgb), ("sky1", sky1_rgb)):
+                            banner_surface = _composite(banner_rgba, sky_rgb)
+                            for label, fg_color, chip_bg_rgba in checks:
+                                chip_surface = _composite(chip_bg_rgba, banner_surface)
+                                ratio = _contrast_ratio(_parse_rgb_or_hex(fg_color)[:3], chip_surface)
+                                self.assertGreaterEqual(
+                                    ratio,
+                                    4.5,
+                                    f"{theme}/{variant_name}/{sky_name} {label}: {ratio:.2f}",
+                                )
+
 
 if __name__ == "__main__":
     unittest.main()
