@@ -7458,6 +7458,9 @@
     if (diag.rawError) {
       const snippet = document.createElement("p");
       snippet.className = "job-recovery-error-snippet";
+      snippet.setAttribute("tabindex", "0");
+      snippet.setAttribute("role", "region");
+      snippet.setAttribute("aria-label", t("recovery.error_snippet_label"));
       snippet.textContent = diag.rawError;
       el.appendChild(snippet);
     }
