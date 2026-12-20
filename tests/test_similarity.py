@@ -262,6 +262,135 @@ class NumericTests(unittest.TestCase):
         with self.assertRaises(sim.LibraryError):
             sim.cosine_scores(self.np.zeros(32), self.U)
 
+    def test_batch_top_k_cosine_matches_serial_random_and_chunk_sizes(self):
+        np = self.np
+        rng = np.random.default_rng(2026)
+        unit = sim.normalize_rows(rng.standard_normal((137, 64)).astype(np.float32))
+        queries = rng.standard_normal((9, 64)).astype(np.float32) * 3.5
+
+        for k in (1, 5, 20, 137, 200):
+            expected_idx = []
+            expected_sc = []
+            for q in queries:
+                sc = sim.cosine_scores(q, unit)
+                rows = sim.top_k_indices(sc, k)
+                expected_idx.append(rows)
+                expected_sc.append(sc[rows])
+            exp_idx_arr = np.asarray(expected_idx, dtype=np.int64)
+            exp_sc_arr = np.asarray(expected_sc, dtype=np.float32)
+
+            for chunk_rows in (3, 17, 64, 137, 512):
+                got_idx, got_sc = sim.batch_top_k_cosine(queries, unit, k, chunk_rows=chunk_rows)
+                self.assertEqual(got_idx.dtype, np.int64)
+                self.assertEqual(got_sc.dtype, np.float32)
+                self.assertEqual(got_idx.shape, (9, min(k, 137)))
+                self.assertEqual(got_sc.shape, (9, min(k, 137)))
+                self.assertTrue(
+                    np.array_equal(got_idx, exp_idx_arr),
+                    f"index mismatch for k={k}, chunk_rows={chunk_rows}",
+                )
+                self.assertTrue(
+                    np.allclose(got_sc, exp_sc_arr, atol=1e-6),
+                    f"score mismatch for k={k}, chunk_rows={chunk_rows}",
+                )
+
+    def test_batch_top_k_cosine_exact_tie_breaking_across_chunks(self):
+        np = self.np
+        # Construct unit rows with exact duplicate vectors and orthogonal/negated vectors
+        # so scores tie heavily across chunk boundaries (including +0.0/-0.0).
+        basis = np.eye(4, dtype=np.float32)
+        unit = np.vstack([
+            basis[0], basis[1], basis[0], basis[2], basis[0],
+            -basis[1], basis[0], basis[1], basis[2], basis[0],
+            basis[3], basis[0], -basis[0], basis[1], basis[2],
+        ]).astype(np.float32)
+        queries = np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, -2.0],
+        ], dtype=np.float32)
+
+        for k in (1, 3, 6, 10, 15, 25):
+            exp_idx = [sim.top_k_indices(sim.cosine_scores(q, unit), k) for q in queries]
+            exp_sc = [sim.cosine_scores(q, unit)[rows] for q, rows in zip(queries, exp_idx, strict=True)]
+            for chunk_rows in (1, 2, 4, 7, 16):
+                got_idx, got_sc = sim.batch_top_k_cosine(queries, unit, k, chunk_rows=chunk_rows)
+                self.assertEqual(
+                    got_idx.tolist(),
+                    exp_idx,
+                    f"tie-break mismatch for k={k}, chunk_rows={chunk_rows}",
+                )
+                self.assertTrue(np.allclose(got_sc, np.asarray(exp_sc, dtype=np.float32), atol=1e-6))
+
+    def test_batch_top_k_cosine_single_empty_edge_cases_and_errors(self):
+        np = self.np
+        # Single-query batch
+        q1 = self.X[3:4]
+        idx1, sc1 = sim.batch_top_k_cosine(q1, self.U, 5, chunk_rows=11)
+        ref_sc = sim.cosine_scores(self.X[3], self.U)
+        ref_idx = sim.top_k_indices(ref_sc, 5)
+        self.assertEqual(idx1.shape, (1, 5))
+        self.assertEqual(idx1[0].tolist(), ref_idx)
+        self.assertTrue(np.allclose(sc1[0], ref_sc[ref_idx], atol=1e-6))
+
+        # k == 0, k < 0, empty library, empty queries
+        idx0, sc0 = sim.batch_top_k_cosine(self.X[:3], self.U, 0)
+        self.assertEqual(idx0.shape, (3, 0))
+        self.assertEqual(sc0.shape, (3, 0))
+
+        idx_neg, sc_neg = sim.batch_top_k_cosine(self.X[:3], self.U, -5)
+        self.assertEqual(idx_neg.shape, (3, 0))
+        self.assertEqual(sc_neg.shape, (3, 0))
+
+        empty_u = np.zeros((0, 32), dtype=np.float32)
+        idx_eu, sc_eu = sim.batch_top_k_cosine(self.X[:2], empty_u, 5)
+        self.assertEqual(idx_eu.shape, (2, 0))
+        self.assertEqual(sc_eu.shape, (2, 0))
+
+        empty_q = np.zeros((0, 32), dtype=np.float32)
+        idx_eq, sc_eq = sim.batch_top_k_cosine(empty_q, self.U, 5)
+        self.assertEqual(idx_eq.shape, (0, 0))
+        self.assertEqual(sc_eq.shape, (0, 0))
+
+        # Zero-norm query rejected (single and mixed batch, even when k == 0)
+        with self.assertRaises(sim.LibraryError):
+            sim.batch_top_k_cosine(np.zeros((1, 32), dtype=np.float32), self.U, 5)
+        mixed_zero = np.vstack([self.X[:2], np.zeros((1, 32), dtype=np.float32)])
+        with self.assertRaises(sim.LibraryError):
+            sim.batch_top_k_cosine(mixed_zero, self.U, 5)
+        with self.assertRaises(sim.LibraryError):
+            sim.batch_top_k_cosine(mixed_zero, self.U, 0)
+
+        # Shape and dimension errors
+        with self.assertRaises(sim.LibraryError):
+            sim.batch_top_k_cosine(self.X[0], self.U, 5)
+        with self.assertRaises(sim.LibraryError):
+            sim.batch_top_k_cosine(self.X[:2], self.U[0], 5)
+        with self.assertRaises(sim.LibraryError):
+            sim.batch_top_k_cosine(np.ones((2, 16), dtype=np.float32), self.U, 5)
+
+    def test_batch_top_k_cosine_on_chunk_progress_and_cancellation(self):
+        progress: list[tuple[int, int]] = []
+        sim.batch_top_k_cosine(
+            self.X[:4],
+            self.U,
+            5,
+            chunk_rows=25,
+            on_chunk=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(25, 60), (50, 60), (60, 60)])
+
+        seen: list[int] = []
+
+        def cancel_after_first(done: int, total: int) -> None:
+            seen.append(done)
+            raise RuntimeError("cancelled-mid-scan")
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled-mid-scan"):
+            sim.batch_top_k_cosine(self.X[:4], self.U, 5, chunk_rows=20, on_chunk=cancel_after_first)
+        self.assertEqual(seen, [20])
+
     def test_kmeans_recovers_blobs(self):
         labels, centers, inertia = sim.kmeans(self.U, 3, seed=0)
         # Each true blob maps to exactly one predicted cluster.

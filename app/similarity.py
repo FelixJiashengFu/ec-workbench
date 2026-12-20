@@ -23,7 +23,7 @@ import re
 import struct
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -719,6 +719,107 @@ def cosine_scores(query, unit_mat):
     if norm <= 1e-12:
         raise LibraryError("查询向量为零向量，无法计算余弦相似度")
     return np.clip(unit_mat @ (q / norm), -1.0, 1.0)
+
+
+def batch_top_k_cosine(
+    queries,
+    unit_mat,
+    k: int,
+    chunk_rows: int = 16_384,
+    on_chunk: Callable[[int, int], None] | None = None,
+):
+    """Exact top-``k`` cosine retrieval for a batch of queries via chunked SGEMM.
+
+    Normalises each row of ``queries`` (raising :class:`LibraryError` on any
+    zero-norm query vector), scans ``unit_mat`` in row chunks of at most
+    ``chunk_rows`` using level-3 BLAS SGEMM (``Q_unit @ chunk.T``), clips
+    scores to ``[-1.0, 1.0]`` in ``float32``, and merges the running top-``k``
+    candidates per query with exact :func:`top_k_indices` tie-breaking
+    (descending ``float32`` score, ascending library row index).
+
+    Returns ``(indices, scores)`` with shapes ``(n_queries, k_eff)`` and dtypes
+    ``(int64, float32)``, where ``k_eff = min(max(int(k), 0), unit_mat.shape[0])``.
+    If ``on_chunk`` is provided, it is invoked as ``on_chunk(done_rows, total_rows)``
+    after each chunk so callers can check cancellation and advance progress.
+    """
+    import numpy as np
+
+    q_mat = np.asarray(queries, dtype=np.float32)
+    if q_mat.ndim != 2:
+        raise LibraryError(f"查询矩阵必须为二维（shape={q_mat.shape}）")
+    u_mat = np.asarray(unit_mat, dtype=np.float32)
+    if u_mat.ndim != 2:
+        raise LibraryError(f"库矩阵必须为二维（shape={u_mat.shape}）")
+
+    n_queries, q_dim = int(q_mat.shape[0]), int(q_mat.shape[1])
+    n_rows, u_dim = int(u_mat.shape[0]), int(u_mat.shape[1])
+    if q_dim != u_dim:
+        raise LibraryError(f"查询向量维度不匹配（{q_dim} != {u_dim}）")
+
+    if n_queries == 0:
+        return np.empty((0, 0), dtype=np.int64), np.empty((0, 0), dtype=np.float32)
+
+    norms = np.linalg.norm(q_mat, axis=1, keepdims=True)
+    if bool(np.any(norms <= 1e-12)):
+        raise LibraryError("查询向量为零向量，无法计算余弦相似度")
+    q_unit = (q_mat / norms).astype(np.float32, copy=False)
+
+    k_eff = min(max(int(k), 0), n_rows)
+    if k_eff == 0:
+        return np.empty((n_queries, 0), dtype=np.int64), np.empty((n_queries, 0), dtype=np.float32)
+
+    chunk_size = max(int(chunk_rows), 1)
+    best_idx: list[Any] = [None] * n_queries
+    best_scores: list[Any] = [None] * n_queries
+    f32_lo = np.float32(-1.0)
+    f32_hi = np.float32(1.0)
+
+    for start in range(0, n_rows, chunk_size):
+        end = min(start + chunk_size, n_rows)
+        chunk = u_mat[start:end]
+        chunk_len = end - start
+        take = min(k_eff, chunk_len)
+
+        chunk_scores = q_unit @ chunk.T
+        np.clip(chunk_scores, f32_lo, f32_hi, out=chunk_scores)
+
+        for q in range(n_queries):
+            row_scores = chunk_scores[q]
+            if take < chunk_len:
+                neg = -row_scores
+                part = np.argpartition(neg, take - 1)
+                thresh = row_scores[part[take - 1]]
+                if not np.isnan(thresh):
+                    above = np.flatnonzero(row_scores > thresh)
+                    rem = take - int(above.size)
+                    if rem > 0:
+                        eq = np.flatnonzero(row_scores == thresh)[:rem]
+                        cand_local = np.concatenate((above, eq)) if above.size else eq
+                    else:
+                        cand_local = above
+                else:
+                    cand_local = np.argsort(neg, kind="stable")[:take]
+            else:
+                cand_local = np.arange(chunk_len, dtype=np.int64)
+
+            cand_idx = cand_local.astype(np.int64, copy=False) + start
+            cand_sc = row_scores[cand_local]
+
+            if best_idx[q] is None:
+                comb_idx = cand_idx
+                comb_sc = cand_sc
+            else:
+                comb_idx = np.concatenate((best_idx[q], cand_idx))
+                comb_sc = np.concatenate((best_scores[q], cand_sc))
+
+            order = np.lexsort((comb_idx, -comb_sc))[:k_eff]
+            best_idx[q] = comb_idx[order]
+            best_scores[q] = comb_sc[order]
+
+        if on_chunk is not None:
+            on_chunk(end, n_rows)
+
+    return np.vstack(best_idx), np.vstack(best_scores)
 
 
 def top_k_indices(scores, k: int, exclude: set[int] | None = None) -> list[int]:
