@@ -168,6 +168,29 @@ class LiveRegionWiringTests(unittest.TestCase):
         self.assertIn('trainBtn.setAttribute("aria-describedby", "scaffold-train-hint")', app_js)
         self.assertNotIn("trainBtn.disabled = !hasTargets", app_js)
 
+    def test_app_js_clears_announcers_on_language_switch(self) -> None:
+        app_js = APP_JS.read_text(encoding="utf-8")
+        self.assertIn("function clearAnnouncers()", app_js)
+        self.assertIn("clear: clearAnnouncers", app_js)
+        self.assertIn('"a11y-status-announcer", "a11y-alert-announcer"', app_js)
+        rerender_match = re.search(r"function rerenderOnLangChange\(\)\s*\{([\s\S]*?)^\s*\}", app_js, flags=re.M)
+        self.assertIsNotNone(rerender_match, "rerenderOnLangChange missing in app.js")
+        self.assertIn("ZAO_ANNOUNCE.clear()", rerender_match.group(1))
+
+    def test_wavelens_clears_announcers_on_language_switch(self) -> None:
+        wl_ui = (STATIC / "wavelens" / "ui.mjs").read_text(encoding="utf-8")
+        wl_start = (STATIC / "wavelens" / "start.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function clearAnnouncers()", wl_ui)
+        self.assertIn('"wl-status-announcer", "wl-alert-announcer"', wl_ui)
+        translate_match = re.search(r"export function translate\(\)\s*\{([\s\S]*?)^\}", wl_ui, flags=re.M)
+        self.assertIsNotNone(translate_match, "translate() missing in wavelens/ui.mjs")
+        self.assertIn("clearAnnouncers()", translate_match.group(1))
+        set_lang_match = re.search(r"function setLanguage\(lang\)\s*\{([\s\S]*?)^\}", wl_start, flags=re.M)
+        self.assertIsNotNone(set_lang_match, "setLanguage() missing in wavelens/start.mjs")
+        body = set_lang_match.group(1)
+        self.assertIn("translate()", body)
+        self.assertLess(body.index("translate()"), body.index("renderBusy()"))
+
 
 if __name__ == "__main__":
     unittest.main()

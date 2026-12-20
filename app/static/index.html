@@ -56,12 +56,12 @@
         </div>
         <button type="button" class="queue-pill capsule" id="btn-queue-pill" title="查看任务队列与历史" data-i18n-title="queue.pill_title">
           <span class="q-dot" aria-hidden="true"></span>
-          <span id="queue-pill-text">队列空闲</span>
+          <span id="queue-pill-text" data-i18n="queue.idle">队列空闲</span>
           <span class="q-count" id="queue-pill-count">0</span>
         </button>
         <div class="telemetry-group">
-          <span class="telemetry-pill" id="pill-vram" title="GPU 状态" data-i18n-title="gpu.pill_title">GPU 检测中…</span>
-          <span class="telemetry-pill" id="pill-ram" title="系统可用内存" data-i18n-title="ram.pill_title">内存可用: 检测中…</span>
+          <span class="telemetry-pill" id="pill-vram" title="GPU 状态" data-i18n-title="gpu.pill_title" data-i18n="gpu.checking">GPU 检测中…</span>
+          <span class="telemetry-pill" id="pill-ram" title="系统可用内存" data-i18n-title="ram.pill_title" data-i18n="ram.checking">内存可用: 检测中…</span>
         </div>
         <div class="capsule">
           <button type="button" class="lang-toggle" id="btn-lang-toggle" aria-pressed="false" title="切换到英文界面">
@@ -342,7 +342,7 @@
             <div class="card-header-row">
               <h3 data-i18n="encode.log_title">编码执行日志</h3>
               <div class="job-header-actions">
-                <span class="badge badge-running" id="encode-status-badge" role="status" aria-live="polite">运行中</span>
+                <span class="badge badge-running" id="encode-status-badge" role="status" aria-live="polite" data-i18n="common.running">运行中</span>
                 <button type="button" class="btn btn-danger-outline btn-sm hidden" id="btn-cancel-encode" data-i18n="common.cancel_job">取消任务</button>
               </div>
             </div>
@@ -591,7 +591,7 @@
                 <div class="card-header-row">
                   <span class="field-label" data-i18n="train.log_label">训练日志</span>
                   <div class="job-header-actions">
-                    <span class="badge badge-running" id="train-status-badge" role="status" aria-live="polite">训练中</span>
+                    <span class="badge badge-running" id="train-status-badge" role="status" aria-live="polite" data-i18n="train.status_training">训练中</span>
                     <button type="button" class="btn btn-danger-outline btn-sm hidden" id="btn-cancel-train" data-i18n="common.cancel_job">取消任务</button>
                   </div>
                 </div>
@@ -713,7 +713,7 @@
                 <div class="card-header-row">
                   <span class="field-label" data-i18n="predict.log_label">预测日志</span>
                   <div class="job-header-actions">
-                    <span class="badge badge-running" id="pred-status-badge" role="status" aria-live="polite">运行中</span>
+                    <span class="badge badge-running" id="pred-status-badge" role="status" aria-live="polite" data-i18n="common.running">运行中</span>
                     <button type="button" class="btn btn-danger-outline btn-sm hidden" id="btn-cancel-predict" data-i18n="common.cancel_job">取消任务</button>
                   </div>
                 </div>
@@ -996,13 +996,13 @@
           <div class="card">
             <div class="card-header-row">
               <h3 data-i18n="egmof.status_title">独立引擎环境状态（零 Python 依赖冲突）</h3>
-              <span class="muted-text" id="egmof-catalog-pill">内置 248 个 EGMOF 有机单元目录</span>
+              <span class="muted-text" id="egmof-catalog-pill" data-i18n="egmof.catalog_pill_default">内置 248 个 EGMOF 有机单元目录</span>
             </div>
             <div class="status-pills-row" id="egmof-status-pills">
-              <span class="telemetry-pill" id="egmof-pill-bin">egmof-rs: 检测中…</span>
-              <span class="telemetry-pill" id="egmof-pill-models">ONNX 模型: 检测中…</span>
-              <span class="telemetry-pill" id="egmof-pill-selfies">SELFIES 解码: 检测中…</span>
-              <span class="telemetry-pill" id="egmof-pill-cif">CIF 组装环境: 检测中…</span>
+              <span class="telemetry-pill" id="egmof-pill-bin" data-i18n="egmof.bin_checking">egmof-rs: 检测中…</span>
+              <span class="telemetry-pill" id="egmof-pill-models" data-i18n="egmof.models_checking">ONNX 模型: 检测中…</span>
+              <span class="telemetry-pill" id="egmof-pill-selfies" data-i18n="egmof.selfies_checking">SELFIES 解码: 检测中…</span>
+              <span class="telemetry-pill" id="egmof-pill-cif" data-i18n="egmof.cif_checking">CIF 组装环境: 检测中…</span>
             </div>
 
             <details id="egmof-config-details" class="egmof-config-details">
@@ -1114,7 +1114,7 @@
             <div id="egmof-gen-progress-wrap" class="hidden" style="margin-top: 12px;">
               <div class="card-header-row">
                 <span class="field-label" data-i18n="egmof.gen_log_title">egmof-rs 执行日志</span>
-                <span class="badge badge-running" id="egmof-gen-status-badge" role="status" aria-live="polite">运行中</span>
+                <span class="badge badge-running" id="egmof-gen-status-badge" role="status" aria-live="polite" data-i18n="common.running">运行中</span>
               </div>
               <div id="egmof-gen-progress-meta" class="job-progress-wrap hidden">
                 <div class="job-progress-track"><div id="egmof-gen-progress-bar" class="job-progress-fill" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="EG-MOF 生成进度" data-i18n-aria-label="a11y.progress_egmof_gen" style="width: 0%"></div></div>
@@ -1399,7 +1399,7 @@
             <div class="card-header-row">
               <h3 data-i18n="search.log_title">检索日志</h3>
               <div class="job-header-actions">
-                <span class="badge badge-running" id="search-status-badge" role="status" aria-live="polite">运行中</span>
+                <span class="badge badge-running" id="search-status-badge" role="status" aria-live="polite" data-i18n="common.running">运行中</span>
                 <button type="button" class="btn btn-danger-outline btn-sm hidden" id="btn-cancel-search" data-i18n="common.cancel_job">取消任务</button>
               </div>
             </div>
@@ -1550,7 +1550,7 @@
             <div class="card-header-row">
               <h3 data-i18n="cluster.log_title">聚类日志</h3>
               <div class="job-header-actions">
-                <span class="badge badge-running" id="cluster-status-badge" role="status" aria-live="polite">运行中</span>
+                <span class="badge badge-running" id="cluster-status-badge" role="status" aria-live="polite" data-i18n="common.running">运行中</span>
                 <button type="button" class="btn btn-danger-outline btn-sm hidden" id="btn-cancel-cluster" data-i18n="common.cancel_job">取消任务</button>
               </div>
             </div>
@@ -1660,7 +1660,7 @@
           <div class="card">
             <div class="card-header-row">
               <h3 data-i18n="history.queue_title">当前队列</h3>
-              <span class="muted-text" id="queue-meta">空闲</span>
+              <span class="muted-text" id="queue-meta" data-i18n="history.idle">空闲</span>
             </div>
             <div class="queue-board">
               <div class="queue-now" id="queue-now">

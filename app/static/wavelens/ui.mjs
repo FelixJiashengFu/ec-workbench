@@ -250,6 +250,17 @@ function announceTo(id, msg) {
     });
     announceFrames.set(el, handle);
 }
+export function clearAnnouncers() {
+    for (const handle of announceFrames.values()) {
+        cancelAnnounceFrame(handle);
+    }
+    announceFrames.clear();
+    if (typeof document === "undefined") return;
+    for (const id of ["wl-status-announcer", "wl-alert-announcer"]) {
+        const el = $(id);
+        if (el) el.textContent = "";
+    }
+}
 export function announceStatus(text) {
     announceTo("wl-status-announcer", text);
 }
@@ -383,6 +394,7 @@ export function initStatic() {
     $("dismiss").onclick = () => $("dialog").close();
 }
 export function translate() {
+    clearAnnouncers();
     for (const el of all("[data-en]")) {
         el.dataset.zh ||= el.textContent;
         el.textContent = t(el.dataset.zh, el.dataset.en);

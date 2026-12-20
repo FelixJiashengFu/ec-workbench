@@ -238,6 +238,117 @@ class I18nDictionaryTests(unittest.TestCase):
                         f"#{cid} ({lang}): aria-label {aria_text!r} must include visible label {visible_text!r}",
                     )
 
+    def test_status_pills_and_badges_bind_default_i18n_keys(self):
+        expected_keys = {
+            "queue-pill-text": "queue.idle",
+            "pill-vram": "gpu.checking",
+            "pill-ram": "ram.checking",
+            "encode-status-badge": "common.running",
+            "train-status-badge": "train.status_training",
+            "pred-status-badge": "common.running",
+            "egmof-catalog-pill": "egmof.catalog_pill_default",
+            "egmof-pill-bin": "egmof.bin_checking",
+            "egmof-pill-models": "egmof.models_checking",
+            "egmof-pill-selfies": "egmof.selfies_checking",
+            "egmof-pill-cif": "egmof.cif_checking",
+            "egmof-gen-status-badge": "common.running",
+            "search-status-badge": "common.running",
+            "cluster-status-badge": "common.running",
+            "queue-meta": "history.idle",
+        }
+
+        class _StatusElementParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__(convert_charrefs=True)
+                self.by_id: dict[str, dict[str, str]] = {}
+                self.untranslated_status_cjk: list[tuple[str, str]] = []
+                self._stack: list[tuple[dict[str, str], list[str]]] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                attr_map = {k: (v or "") for k, v in attrs}
+                if attr_map.get("id"):
+                    self.by_id[attr_map["id"]] = attr_map
+                self._stack.append((attr_map, []))
+
+            def handle_data(self, data: str) -> None:
+                if self._stack:
+                    self._stack[-1][1].append(data)
+
+            def handle_endtag(self, tag: str) -> None:
+                if not self._stack:
+                    return
+                attr_map, chunks = self._stack.pop()
+                text = "".join(chunks).strip()
+                if not text or not re.search(r"[\u4e00-\u9fff]", text):
+                    return
+                classes = set(attr_map.get("class", "").split())
+                is_status = attr_map.get("role") == "status" or "telemetry-pill" in classes
+                if is_status and "data-i18n" not in attr_map and "data-i18n-html" not in attr_map:
+                    self.untranslated_status_cjk.append((attr_map.get("id", "<no-id>"), text))
+
+        parser = _StatusElementParser()
+        parser.feed(self.index)
+
+        for el_id, expected_key in expected_keys.items():
+            self.assertIn(el_id, parser.by_id, f"Missing #{el_id} in index.html")
+            self.assertEqual(
+                parser.by_id[el_id].get("data-i18n"),
+                expected_key,
+                f"#{el_id} should bind data-i18n={expected_key!r}",
+            )
+            self.assertIn(expected_key, self.dicts["en"])
+            self.assertNotRegex(self.dicts["en"][expected_key], r"[\u4e00-\u9fff]")
+
+        self.assertEqual(
+            parser.untranslated_status_cjk,
+            [],
+            f"Found untranslated Chinese status elements: {parser.untranslated_status_cjk}",
+        )
+
+    def test_apply_dom_skips_dynamic_nodes_and_app_refreshes_on_lang_change(self):
+        i18n_src = I18N_JS.read_text(encoding="utf-8")
+        app_src = APP_JS.read_text(encoding="utf-8")
+        self.assertIn('el.getAttribute("data-i18n-dynamic") === "true"', i18n_src)
+        self.assertIn('el.setAttribute("data-i18n-dynamic", "true")', app_src)
+        self.assertIn('badgeEl.setAttribute("data-i18n-dynamic", "true")', app_src)
+        self.assertIn("renderEgmofStatusPills(state.egmofStatus)", app_src)
+        self.assertIn("refreshPanelStatusBadge(panelId)", app_src)
+
+        result = _node_eval(
+            f"""
+            const staticEl = {{
+              attrs: {{ "data-i18n": "queue.idle" }},
+              textContent: "队列空闲",
+              getAttribute(k) {{ return this.attrs[k] ?? null; }},
+              setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            }};
+            const dynamicEl = {{
+              attrs: {{ "data-i18n": "common.running", "data-i18n-dynamic": "true" }},
+              textContent: "Done",
+              getAttribute(k) {{ return this.attrs[k] ?? null; }},
+              setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            }};
+            global.document = {{
+              documentElement: {{ lang: "zh-CN", setAttribute() {{}} }},
+              title: "",
+              addEventListener() {{}},
+              getElementById() {{ return null; }},
+              querySelectorAll(sel) {{
+                if (sel === "[data-i18n]") return [staticEl, dynamicEl];
+                return [];
+              }},
+            }};
+            const mod = require({json.dumps(str(I18N_JS))});
+            mod.setLang("en", false);
+            console.log(JSON.stringify({{
+              staticText: staticEl.textContent,
+              dynamicText: dynamicEl.textContent,
+            }}));
+            """
+        )
+        self.assertEqual(result["staticText"], self.dicts["en"]["queue.idle"])
+        self.assertEqual(result["dynamicText"], "Done")
+
 
 class TheoryEnglishTests(unittest.TestCase):
     @classmethod
