@@ -17,6 +17,7 @@
   --font-math: "STIX Two Math", "Latin Modern Math", "Cambria Math", "Noto Sans Math", math;
   --radius-control: 12px;
   --target-min: 24px;
+  --table-sticky-clear: 44px;
   --app-background:
     radial-gradient(1200px 700px at 12% -10%, var(--sky-glow), transparent 60%),
     radial-gradient(900px 600px at 110% 110%, var(--sky-glow), transparent 55%),

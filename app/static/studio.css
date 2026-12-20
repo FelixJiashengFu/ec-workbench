@@ -182,7 +182,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio td button:hover, #studio th button:hover {text-decoration:underline;}
 #studio #caption, #studio #context {overflow-wrap:anywhere;}
 #studio #name {min-width:0;}
-#studio .grid-scroll {scroll-padding-top:38px;}
+#studio .grid-scroll {scroll-padding-top:var(--table-sticky-clear);}
 #studio .detail code {white-space:normal;}
 @media (max-width:800px) {
   #studio .detail {scroll-margin-top:5px;}

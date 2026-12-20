@@ -1513,6 +1513,8 @@ class StudioBrowserTests(unittest.TestCase):
             const style = getComputedStyle(th);
             return {
                 overflowX: getComputedStyle(el).overflowX,
+                scrollPaddingTop: parseFloat(getComputedStyle(el).scrollPaddingTop),
+                thHeight: th.getBoundingClientRect().height,
                 clientWidth: el.clientWidth,
                 scrollWidth: el.scrollWidth,
                 thPosition: style.position,
@@ -1520,6 +1522,8 @@ class StudioBrowserTests(unittest.TestCase):
             };
         }""")
         self.assertEqual(metrics["overflowX"], "auto")
+        self.assertEqual(metrics["scrollPaddingTop"], 44.0)
+        self.assertGreaterEqual(metrics["scrollPaddingTop"], metrics["thHeight"])
         self.assertEqual(metrics["thPosition"], "sticky")
         self.assertEqual(metrics["thTop"], "0px")
         self.assertGreaterEqual(metrics["scrollWidth"], metrics["clientWidth"])
