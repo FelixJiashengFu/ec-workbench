@@ -21,6 +21,7 @@ APP_JS = STATIC / "app.js"
 I18N_JS = STATIC / "i18n.js"
 STYLES_CSS = STATIC / "styles.css"
 THEME_CSS = STATIC / "theme.css"
+GLASS_CSS = STATIC / "glass.css"
 
 
 def _parse_rgb(color: str) -> tuple[int, int, int]:
@@ -54,6 +55,7 @@ class StaticErrorRecoveryAndNextStepTests(unittest.TestCase):
         cls.i18n = I18N_JS.read_text(encoding="utf-8")
         cls.css = STYLES_CSS.read_text(encoding="utf-8")
         cls.theme_css = THEME_CSS.read_text(encoding="utf-8")
+        cls.glass_css = GLASS_CSS.read_text(encoding="utf-8")
 
     def test_all_seven_recovery_banners_and_chain_remediation_in_html(self):
         for banner_id in (
@@ -110,6 +112,25 @@ class StaticErrorRecoveryAndNextStepTests(unittest.TestCase):
         self.assertIn("background: var(--accent);", badge_block)
         self.assertIn("color: var(--accent-fg);", badge_block)
         self.assertIn("border: 1px solid transparent;", badge_block)
+
+    def test_error_snippet_is_keyboard_focusable_region_with_focus_visible_styles(self):
+        self.assertIn('"recovery.error_snippet_label": "错误详情"', self.i18n)
+        self.assertIn('"recovery.error_snippet_label": "Error details"', self.i18n)
+        self.assertIn('snippet.setAttribute("tabindex", "0");', self.js)
+        self.assertIn('snippet.setAttribute("role", "region");', self.js)
+        self.assertIn('snippet.setAttribute("aria-label", t("recovery.error_snippet_label"));', self.js)
+        self.assertIn("max-height: 72px;", self.css)
+        self.assertIn("overflow-y: auto;", self.css)
+        self.assertGreaterEqual(
+            self.css.count(".job-recovery-error-snippet:focus-visible"),
+            2,
+            "styles.css must include .job-recovery-error-snippet:focus-visible in both primary and @supports fallback blocks",
+        )
+        self.assertGreaterEqual(
+            self.glass_css.count(".job-recovery-error-snippet:focus-visible"),
+            2,
+            "glass.css must include .job-recovery-error-snippet:focus-visible in both primary and @supports fallback blocks",
+        )
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
@@ -775,6 +796,123 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
                     4.5,
                     f"{expected_theme} .btn-primary contrast {btn_ratio:.2f}:1 < 4.5:1 against {stop}",
                 )
+
+    def test_error_snippet_keyboard_focus_ring_accessible_name_and_scrolling(self):
+        long_error = "\n".join(
+            [
+                "RuntimeError: CUDA out of memory while encoding batch 1 of 4 on RTX 2080 (8.00 GiB total).",
+                "Traceback line 1: File 'app/worker.py', line 142, in run_encode_batch -> model.forward(tokens)",
+                "Traceback line 2: File 'torch/nn/modules/module.py', line 1518, in _wrapped_call_impl",
+                "Traceback line 3: File 'zao/encoder.py', line 289, in encode_conformers -> attn_out = q @ k.T",
+                "Traceback line 4: Tried to allocate 2.40 GiB (GPU 0; 8.00 GiB total capacity; 6.85 GiB already allocated).",
+                "Traceback line 5: Final diagnostic line at the bottom of the scrollable error snippet.",
+            ]
+        )
+        self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        self.job_responses["encode-1"] = [
+            (
+                200,
+                {
+                    "job_id": "encode-1",
+                    "status": "error",
+                    "error": long_error,
+                    "logs": ["[10:00:01] Starting encode...", "[10:00:04] CUDA out of memory"],
+                },
+            )
+        ]
+
+        self.page.click("#btn-run-encode")
+
+        banner = self.page.locator("#encode-recovery-banner")
+        expect(banner).to_be_visible()
+        snippet = banner.locator(".job-recovery-error-snippet")
+        expect(snippet).to_be_visible()
+        expect(snippet).to_have_attribute("tabindex", "0")
+        expect(snippet).to_have_attribute("role", "region")
+        expect(snippet).to_have_attribute("aria-label", "Error details")
+
+        # Verify overflowing compact container (max-height: 72px, overflow-y: auto)
+        metrics = snippet.evaluate(
+            """el => ({
+                tabIndex: el.tabIndex,
+                scrollHeight: el.scrollHeight,
+                clientHeight: el.clientHeight,
+                scrollTop: el.scrollTop,
+                maxHeight: getComputedStyle(el).maxHeight,
+                overflowY: getComputedStyle(el).overflowY,
+            })"""
+        )
+        self.assertEqual(metrics["tabIndex"], 0)
+        self.assertEqual(metrics["maxHeight"], "72px")
+        self.assertEqual(metrics["overflowY"], "auto")
+        self.assertGreater(metrics["scrollHeight"], metrics["clientHeight"])
+        self.assertEqual(metrics["scrollTop"], 0)
+
+        def assert_focus_ring_matches_theme_tokens():
+            banner.locator(".job-recovery-dismiss").focus()
+            self.page.keyboard.press("Tab")
+            expect(snippet).to_be_focused()
+            focus_info = snippet.evaluate(
+                """el => {
+                    const cs = getComputedStyle(el);
+                    const root = getComputedStyle(document.documentElement);
+                    const probe = document.createElement('div');
+                    probe.style.outlineColor = root.getPropertyValue('--focus-color').trim();
+                    probe.style.boxShadow = `0 0 0 2px ${root.getPropertyValue('--focus-halo').trim()}`;
+                    document.body.appendChild(probe);
+                    const probeCs = getComputedStyle(probe);
+                    const expectedOutlineColor = probeCs.outlineColor;
+                    const expectedBoxShadow = probeCs.boxShadow;
+                    probe.remove();
+                    return {
+                        matchesFocusVisible: el.matches(':focus-visible'),
+                        outlineStyle: cs.outlineStyle,
+                        outlineWidth: cs.outlineWidth,
+                        outlineOffset: cs.outlineOffset,
+                        outlineColor: cs.outlineColor,
+                        boxShadow: cs.boxShadow,
+                        expectedOutlineColor,
+                        expectedBoxShadow,
+                    };
+                }"""
+            )
+            self.assertTrue(focus_info["matchesFocusVisible"])
+            self.assertEqual(focus_info["outlineStyle"], "solid")
+            self.assertEqual(focus_info["outlineWidth"], "2px")
+            self.assertEqual(focus_info["outlineOffset"], "2px")
+            self.assertEqual(focus_info["outlineColor"], focus_info["expectedOutlineColor"])
+            self.assertNotEqual(focus_info["boxShadow"], "none")
+            self.assertEqual(focus_info["boxShadow"], focus_info["expectedBoxShadow"])
+
+        # Light theme focus ring check
+        assert_focus_ring_matches_theme_tokens()
+
+        # Keyboard scrolling with ArrowDown and PageDown
+        self.page.keyboard.press("ArrowDown")
+        self.page.wait_for_function(
+            "() => (document.querySelector('#encode-recovery-banner .job-recovery-error-snippet')?.scrollTop || 0) > 0"
+        )
+        after_arrow = snippet.evaluate("el => el.scrollTop")
+        self.assertGreater(after_arrow, 0, "ArrowDown should scroll the focused error snippet")
+
+        self.page.keyboard.press("PageDown")
+        self.page.wait_for_function(
+            "prev => (document.querySelector('#encode-recovery-banner .job-recovery-error-snippet')?.scrollTop || 0) > prev",
+            arg=after_arrow,
+        )
+        after_pagedown = snippet.evaluate("el => el.scrollTop")
+        self.assertGreater(after_pagedown, after_arrow, "PageDown should scroll further down")
+
+        # Dark theme focus ring check
+        self.page.click("#btn-theme-toggle")
+        expect(self.page.locator("html")).to_have_attribute("data-theme", "dark")
+        assert_focus_ring_matches_theme_tokens()
+
+        # Language switch updates aria-label dynamically
+        self.page.click("#btn-lang-toggle")
+        expect(snippet).to_have_attribute("aria-label", "错误详情")
+        self.page.click("#btn-lang-toggle")
+        expect(snippet).to_have_attribute("aria-label", "Error details")
 
 
 if __name__ == "__main__":
