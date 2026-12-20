@@ -31,9 +31,11 @@
   --stage-focus-dark: #f67e6a;
   --stage-accent-dark: #f67e6a;
   --stage-accent-soft-dark: rgba(246, 126, 106, 0.14);
+  --stage-control-border-dark: #7f94b0;
   --stage-focus-light: #b03624;
   --stage-accent-light: #b03624;
   --stage-accent-soft-light: rgba(176, 54, 36, 0.1);
+  --stage-control-border-light: #6f7d8f;
 
   /* day · paper glass */
   --surface-solid: #f4f8fb;
@@ -212,6 +214,8 @@
     --focus-ring: #962c1c;
     --stage-focus-dark: #ff9684;
     --stage-focus-light: #962c1c;
+    --stage-control-border-dark: #a8b7cc;
+    --stage-control-border-light: #374354;
   }
 
   :root[data-theme="dark"] {

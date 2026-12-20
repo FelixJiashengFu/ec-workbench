@@ -358,6 +358,7 @@ main {
   --focus-ring: var(--stage-focus-dark);
   --accent: var(--stage-accent-dark);
   --accent-soft: var(--stage-accent-soft-dark);
+  --stage-control-border: var(--stage-control-border-dark);
   height: clamp(360px, 49vh, 660px);
   overflow: hidden;
 }
@@ -370,6 +371,7 @@ main {
   --focus-ring: var(--stage-focus-light);
   --accent: var(--stage-accent-light);
   --accent-soft: var(--stage-accent-soft-light);
+  --stage-control-border: var(--stage-control-border-light);
 }
 #models,
 .viewport,
@@ -511,7 +513,7 @@ main {
   font-size: 12px;
   color: inherit;
   background: var(--edge);
-  border-color: var(--edge);
+  border-color: var(--stage-control-border);
 }
 #stage-note button:hover:not(:disabled) {
   background: var(--accent-soft);
@@ -546,7 +548,7 @@ main {
   font-size: 12px;
   color: inherit;
   background: var(--edge);
-  border-color: var(--edge);
+  border-color: var(--stage-control-border);
 }
 #busy button:hover:not(:disabled) {
   background: var(--accent-soft);
