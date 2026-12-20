@@ -170,6 +170,10 @@ class WaveLensHandoffBrowserTests(BrowserCase):
             self.submitted.append(payload)
             return route.fulfill(status=202, json={"job_id": f"qm-{len(self.submitted)}"})
         if path.startswith("/api/jobs/qm-"):
+            if self.job_override is not None:
+                override = self.job_override(path, req)
+                if override is not None:
+                    return route.fulfill(**override)
             idx = int(path.rsplit("-", 1)[1]) - 1
             submitted = self.submitted[idx]
             data = json.loads((STATIC / "wavelens/samples/water.json").read_bytes())
@@ -223,6 +227,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         self.submitted = []
         self.encode_result = None
         self.preflight_override = None
+        self.job_override = None
         p = self.page
         p.route("**/api/**", self.serve)
         p.goto(self.base + "?lang=en&theme=light")
@@ -511,4 +516,212 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         p.locator("#studio-parked-opt-resume").click()
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#rows tr")).to_have_count(1)
+
+    def test_batch_live_phases_fractional_progress_and_elapsed_timer(self):
+        p, wl = self.page, self.lens
+        p.locator("#encode-smiles-input").fill("Water,O\nMethane,C")
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#encode-results")).to_be_visible()
+        p.locator("#btn-encode-to-wavelens").click()
+        expect(p.locator("#panel-wavelens")).to_be_visible()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        frame = p.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+
+        # Track live intervals and gate conformers + job phase polls for Water (qm-1).
+        frame.evaluate(
+            """() => {
+                window.__activeIntervals = new Set();
+                const origSet = window.setInterval.bind(window);
+                const origClear = window.clearInterval.bind(window);
+                window.setInterval = (...args) => {
+                    const id = origSet(...args);
+                    window.__activeIntervals.add(id);
+                    return id;
+                };
+                window.clearInterval = (id) => {
+                    window.__activeIntervals.delete(id);
+                    return origClear(id);
+                };
+                window.__statusAnnounces = [];
+                const announcer = document.getElementById("wl-status-announcer");
+                const mo = new MutationObserver(() => {
+                    const txt = (announcer.textContent || "").trim();
+                    if (txt) window.__statusAnnounces.push(txt);
+                });
+                mo.observe(announcer, { childList: true, characterData: true, subtree: true });
+
+                const origFetch = window.fetch.bind(window);
+                let releaseConf;
+                window.__confGate = new Promise((r) => { releaseConf = r; });
+                window.__releaseConf = () => releaseConf();
+                let confCount = 0;
+                window.fetch = async (url, opts) => {
+                    const s = String(url);
+                    if (s.includes("/api/studio/conformers")) {
+                        confCount++;
+                        if (confCount === 1) await window.__confGate;
+                    }
+                    return origFetch(url, opts);
+                };
+            }"""
+        )
+
+        # Feed staged phases for qm-1 across successive 550 ms polls.
+        qm1_stages = [
+            {"status": "running", "progress": {"phase": "starting", "percent": 5}},
+            {"status": "running", "progress": {"phase": "scf", "percent": 25}},
+            {"status": "running", "progress": {"phase": "scf", "percent": 25}},
+            {"status": "running", "progress": {"phase": "population", "percent": 80}},
+            {"status": "running", "progress": {"phase": "molden", "percent": 85}},
+            {"status": "running", "progress": {"phase": "esp", "percent": 90}},
+        ]
+        qm1_poll = {"idx": 0}
+
+        def staged_jobs(path, _req):
+            if path == "/api/jobs/qm-1":
+                i = qm1_poll["idx"]
+                qm1_poll["idx"] += 1
+                if i < len(qm1_stages):
+                    return {"json": qm1_stages[i]}
+            return None
+
+        self.job_override = staged_jobs
+        wl.locator("#start-batch").click()
+
+        # 1. During studio/conformers: #job-text and row 0 show Conformers, progress > 0.
+        expect(wl.locator("#job")).to_be_visible(timeout=15000)
+        expect(wl.locator("#job-text")).to_contain_text("Conformers")
+        wl.locator("#batch-status details summary").click()
+        row0_status = wl.locator("#batch-status tbody tr").nth(0).locator("td").nth(2)
+        expect(row0_status).to_contain_text("Conformers")
+        conf_progress = frame.evaluate("() => document.querySelector('#job progress').value")
+        self.assertGreater(conf_progress, 0)
+        self.assertLessEqual(conf_progress, 5.01)  # <= 10% of 1/2 molecule slice
+
+        # Release conformers and observe backend phases advancing monotonically.
+        frame.evaluate("() => window.__releaseConf()")
+        observed_progress = [conf_progress]
+        for expected_phase in ("Starting", "SCF", "Population", "Molden", "ESP"):
+            expect(wl.locator("#job-text")).to_contain_text(expected_phase, timeout=15000)
+            expect(row0_status).to_contain_text(expected_phase, timeout=15000)
+            val = frame.evaluate("() => document.querySelector('#job progress').value")
+            self.assertGreaterEqual(val, observed_progress[-1])
+            observed_progress.append(val)
+            if expected_phase == "SCF":
+                # Wait >1.1s across two SCF polls so the 1-second elapsed timer ticks.
+                expect(wl.locator("#job-text")).to_have_text(re.compile(r"0:0[1-9]"), timeout=5000)
+                expect(row0_status).to_have_text(re.compile(r"0:0[1-9]"), timeout=5000)
+
+        # Strictly increased from Conformers -> ESP within molecule 1.
+        self.assertGreater(observed_progress[-1], observed_progress[0])
+
+        # Wait for batch completion and verify timer cleanup + no timer-tick announcements.
+        expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=30000)
+        expect(wl.locator("#job")).to_be_hidden()
+        remaining_intervals = frame.evaluate("() => window.__activeIntervals.size")
+        self.assertEqual(remaining_intervals, 0)
+        announces = frame.evaluate("() => window.__statusAnnounces")
+        self.assertFalse(any(re.search(r"\b\d+:\d{2}\b", msg) for msg in announces), announces)
+
+    def test_batch_inplace_retry_preserves_results_and_enforces_capacity(self):
+        p, st, wl = self.page, self.studio, self.lens
+        p.locator("#encode-smiles-input").fill("Water,O\nMethane,C\nEthanol,CCO")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(3)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        # First pass: Water (qm-1) succeeds, Methane (qm-2) errors, Ethanol (qm-3) is cancelled.
+        def fail_two(path, _req):
+            if path == "/api/jobs/qm-2":
+                return {"json": {"status": "error", "error": "SCF convergence failed"}}
+            if path == "/api/jobs/qm-3":
+                return {"json": {"status": "cancelled"}}
+            return None
+
+        self.job_override = fail_two
+        wl.locator("#start-batch").click()
+
+        expect(wl.locator("#retry-batch")).to_be_visible(timeout=30000)
+        expect(wl.locator("#retry-batch")).to_have_text("Retry failed/stopped (2)")
+        expect(wl.locator("#plot-in-studio")).to_be_visible()
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(1)
+        expect(wl.locator("#batch-status .batch-retry")).to_have_count(2)
+        self.assertEqual(len(self.submitted), 3)
+
+        # Per-row retry on Methane only: preserves Water Inspect & results, runs only 1 job.
+        self.job_override = None
+        wl.locator('#batch-status button[aria-label="Retry Methane"]').click()
+        expect(wl.locator("#retry-batch")).to_have_text("Retry failed/stopped (1)", timeout=30000)
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(2)
+        expect(wl.locator("#batch-status .batch-retry")).to_have_count(1)
+        self.assertEqual(len(self.submitted), 4)
+        self.assertEqual(self.submitted[-1]["name"], "Methane")
+
+        # Batch-level retry runs only Ethanol and merges all 3 results for Plot in Studio.
+        wl.locator("#retry-batch").click()
+        expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=30000)
+        expect(wl.locator("#batch-status")).to_contain_text("3 / 3")
+        expect(wl.locator("#retry-batch")).to_have_count(0)
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(3)
+        expect(wl.locator("#batch-status .batch-retry")).to_have_count(0)
+        self.assertEqual(len(self.submitted), 5)
+        self.assertEqual(self.submitted[-1]["name"], "Ethanol")
+
+        wl.locator("#plot-in-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#plot .plot-point[data-index]")).to_have_count(3, timeout=30000)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+
+        # Capacity guard: run a 12-molecule batch (11 succeed, 1 fails), load remaining examples to hit 16,
+        # then verify retry is blocked with warning + Clear inactive, and succeeds after clearing.
+        wl.locator("#clear-inactive").click()
+        expect(wl.locator("#total")).to_have_text("· 1", timeout=15000)
+        p.locator("#tab-btn-encode").click()
+        twelve = "\n".join(f"CapMol_{i + 1},{'C' * (i + 1)}" for i in range(12))
+        p.locator("#encode-smiles-input").fill(twelve)
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#encode-results")).to_be_visible()
+        p.locator("#btn-encode-to-wavelens").click()
+        expect(p.locator("#panel-wavelens")).to_be_visible()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        fail_job_id = f"qm-{len(self.submitted) + 12}"
+
+        def fail_last(path, _req):
+            if path == f"/api/jobs/{fail_job_id}":
+                return {"json": {"status": "error", "error": "Transient error"}}
+            return None
+
+        self.job_override = fail_last
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#retry-batch")).to_have_text("Retry failed/stopped (1)", timeout=60000)
+
+        # Load all 5 examples (4 new + 1 already loaded = 16 total datasets in workspace).
+        wl.locator("#examples").click()
+        wl.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(wl.locator("#total")).to_have_text("· 16", timeout=30000)
+
+        # Attempting retry at 16 loaded + 1 target = 17 > 16 is blocked with inline warning + Clear inactive.
+        submitted_before = len(self.submitted)
+        self.job_override = None
+        wl.locator("#retry-batch").click()
+        expect(wl.locator("#batch-retry-hint")).to_be_visible()
+        expect(wl.locator("#batch-retry-hint")).to_contain_text("16")
+        expect(wl.locator("#clear-inactive-retry")).to_be_visible()
+        self.assertEqual(len(self.submitted), submitted_before)
+
+        # Clear inactive datasets -> warning hides -> retry succeeds!
+        wl.locator("#clear-inactive-retry").click()
+        expect(wl.locator("#batch-retry-hint")).to_be_hidden(timeout=15000)
+        wl.locator("#retry-batch").click()
+        expect(wl.locator("#plot-batch-studio")).to_have_text("Plot batch (12) in Studio", timeout=30000)
+        expect(wl.locator("#plot-in-studio")).to_be_visible()
+        expect(wl.locator("#retry-batch")).to_have_count(0)
+        self.assertEqual(len(self.submitted), submitted_before + 1)
+
 

@@ -123,10 +123,24 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         _stub("starlette.middleware.gzip", GZipMiddleware=_FakeGZipMiddleware)
 
     saved: dict[str, types.ModuleType | None] = {}
-    targets = list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]
+    targets = list(
+        dict.fromkeys(list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"])
+    )
     for name in targets:
         saved[name] = sys.modules.get(name)
+
+    app_pkg = sys.modules.get("app")
+    saved_app_attrs = dict(app_pkg.__dict__) if app_pkg is not None else None
+    before_modules = set(sys.modules)
+
+    for name in targets:
         sys.modules.pop(name, None)
+    if app_pkg is not None:
+        for name in targets:
+            if name.startswith("app.") and "." not in name[4:]:
+                attr = name[4:]
+                if hasattr(app_pkg, attr):
+                    delattr(app_pkg, attr)
 
     for name, mod in installed.items():
         sys.modules[name] = mod
@@ -135,11 +149,21 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         server = importlib.import_module("app.server")
         return server, _FakeGZipMiddleware
     finally:
+        for name in list(sys.modules):
+            if name not in before_modules:
+                sys.modules.pop(name, None)
         for name, orig in saved.items():
             if orig is None:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
+        if app_pkg is not None and saved_app_attrs is not None:
+            for key in list(app_pkg.__dict__):
+                if key not in saved_app_attrs:
+                    delattr(app_pkg, key)
+            for key, val in saved_app_attrs.items():
+                if app_pkg.__dict__.get(key) is not val:
+                    setattr(app_pkg, key, val)
 
 
 class TestPresetsModule(unittest.TestCase):
@@ -364,6 +388,16 @@ class TestServerOptimizations(unittest.TestCase):
             r4 = server.get_ram_info()
             self.assertEqual(r4["avail_gb"], 17.0)
             self.assertEqual(calls["n"], 3)
+
+    def test_import_server_with_stubs_restores_app_package_attrs(self):
+        app_pkg = sys.modules["app"]
+        had_server = hasattr(app_pkg, "server")
+        orig_server = getattr(app_pkg, "server", None)
+
+        stub_server, _ = _import_server_with_stubs(include_starlette_gzip=False)
+        self.assertIsNot(stub_server, orig_server)
+        self.assertEqual(hasattr(app_pkg, "server"), had_server)
+        self.assertIs(getattr(app_pkg, "server", None), orig_server)
 
 
 class TestDoctorStaticAssets(unittest.TestCase):
