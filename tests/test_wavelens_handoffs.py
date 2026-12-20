@@ -406,6 +406,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(st.locator("#qm-notice")).to_contain_text("Mixed QM sources")
 
         # Clear QM columns removes QM axes and hides notice/button
+        p.once("dialog", lambda d: d.accept())
         st.locator("#clear-qm").click()
         expect(st.locator("#clear-qm")).to_be_hidden()
         expect(st.locator("#qm-notice")).to_be_hidden()
