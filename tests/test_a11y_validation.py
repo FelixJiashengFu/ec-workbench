@@ -49,6 +49,9 @@ class HintLinkingMarkupTests(unittest.TestCase):
         self._assert_described_by("cluster-library", "cluster-library-meta")
         self._assert_described_by("btn-run-cluster", "cluster-kmeans-hint")
 
+    def test_asset_action_dialog_linked_to_description(self) -> None:
+        self._assert_described_by("asset-action-dialog", "asset-action-desc")
+
 
 class InlineFieldValidationWiringTests(unittest.TestCase):
     @classmethod
@@ -116,6 +119,20 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
         self.assertIn("check.id =", self.decimer)
         self.assertIn("clearFieldError(file)", self.decimer)
         self.assertIn("clearFieldError(row.input)", self.decimer)
+
+    def test_asset_action_dialog_wires_field_errors_and_focus_management(self) -> None:
+        start = self.app.index("let activeAssetDialogConfig = null;")
+        end = self.app.index("async function afterAssetMutation(", start)
+        block = self.app[start:end]
+        self.assertIn("clearFieldError(input)", block)
+        self.assertIn("setFieldError(input, msg, { errorEl: errEl, announce: false })", block)
+        self.assertIn("ZaoFocus.captureFocusIntent(", block)
+        self.assertIn("ZaoFocus.setControlDisabled(confirmBtn, true,", block)
+        self.assertIn("ZaoFocus.restoreFocusFromIntent(", block)
+        self.assertIn("ZaoFocus.restoreFocusAfterRemoval(", block)
+        self.assertIn('$("asset-action-dialog")?.addEventListener("cancel"', block)
+        self.assertIn('$("asset-action-input")?.addEventListener("input"', block)
+        self.assertNotIn("confirmBtn.disabled = true", block)
 
 
 if __name__ == "__main__":
