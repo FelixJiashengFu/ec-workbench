@@ -1,8 +1,16 @@
 import { MAX_BYTES, check, describe } from "./model.mjs";
 import { parseFile } from "./formats.mjs";
 import { GridCache, evaluateAsync, onGrid, pair, stats, subtract } from "./field.mjs";
-import { isosurface } from "./surface.mjs";
+import { isosurfaces, exportObj } from "./surface.mjs";
 import { writeCube } from "./cube.mjs";
+
+function extractMeshes(g, summary, iso, mapping = null) {
+    const levels = [];
+    if (summary.max >= iso) levels.push(iso);
+    if (summary.min <= -iso) levels.push(-iso);
+    if (!levels.length) return [];
+    return isosurfaces(g, levels, mapping).filter((m) => m.faces.length);
+}
 
 export function collectTransferables(value) {
     if (!Array.isArray(value?.meshes)) return [];
@@ -117,18 +125,11 @@ export function createWorkerHandler({ postMessage, crypto: cryptoImpl, statsFn =
         }
         check(Number.isFinite(iso) && iso > 0, "Invalid isovalue · 等值须为有限正数");
         throwIfCancelled(id);
-        const meshes = fields.map((g, i) => {
-            if (mode === "slice") return [];
-            const s = summaries[i],
-                levels = [];
-            if (s.max >= iso) levels.push(iso);
-            if (s.min <= -iso) levels.push(-iso);
-            return levels
-                .map((level) => isosurface(g, level, mode === "map" ? second : null))
-                .filter((m) => m.faces.length);
-        });
+        const meshes = fields.map((g, i) =>
+            mode === "slice" ? [] : extractMeshes(g, summaries[i], iso, mode === "map" ? second : null),
+        );
         throwIfCancelled(id);
-        result = { id, fields, a, b };
+        result = { id, fields, summaries, iso, mode, a, b };
         // Send voxel values only for slice mode; 3D views need only grid metadata and transferred meshes.
         const grids = fields.map(({ dims, origin, axes, kind, values }, i) => ({
             dims,
@@ -170,6 +171,11 @@ export function createWorkerHandler({ postMessage, crypto: cryptoImpl, statsFn =
         if (req.op === "render") return render(req);
         check(result && result.id === req.renderId, "Wait for the current calculation · 请等待当前计算完成");
         if (req.op === "cube") return new Blob([writeCube(result.fields[0], molecules.get(result.a.id).atoms, req.label)]);
+        if (req.op === "obj") {
+            const surfaces =
+                result.mode === "slice" ? [] : extractMeshes(result.fields[0], result.summaries[0], result.iso);
+            return new Blob([exportObj(surfaces)]);
+        }
         throw new Error("Unsupported operation");
     }
 

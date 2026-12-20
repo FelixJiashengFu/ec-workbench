@@ -172,11 +172,12 @@ function addSurfaces(viewer, surfaces) {
     const hidden = $("style").value === "atoms";
     for (const mesh of surfaces) {
         const { vertices, faces, normals } = mesh;
-        const vertexArr = [],
-            normalArr = [];
-        for (let i = 0; i < vertices.length; i += 3) {
-            vertexArr.push({ x: vertices[i], y: vertices[i + 1], z: vertices[i + 2] });
-            normalArr.push({ x: normals[i], y: normals[i + 1], z: normals[i + 2] });
+        const count = vertices.length / 3;
+        const vertexArr = new Array(count),
+            normalArr = new Array(count);
+        for (let i = 0, j = 0; j < count; i += 3, j++) {
+            vertexArr[j] = { x: vertices[i], y: vertices[i + 1], z: vertices[i + 2] };
+            normalArr[j] = { x: normals[i], y: normals[i + 1], z: normals[i + 2] };
         }
         const shape = viewer.addCustom({
             vertexArr,
