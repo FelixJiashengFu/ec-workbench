@@ -38,7 +38,7 @@ REQUIRED_PACKAGES = (
     "torch", "zao", "numpy", "rdkit", "sklearn", "joblib", "fastapi", "uvicorn", "pydantic", "multipart", "PIL",
 )
 # Only needed for specific advanced workflows; absence is a warning, not an error.
-OPTIONAL_PACKAGES = ("scipy", "optuna", "lightgbm", "selfies")
+OPTIONAL_PACKAGES = ("scipy", "optuna", "lightgbm", "selfies", "molmass", "dimorphite_dl")
 
 RUNTIME_DIRS = ("outputs", "models", "jobs", "logs")
 STATIC_ASSETS = (

@@ -20,6 +20,7 @@
 | `POST` | `/api/studio/analyze` | 描述符、重复、SMARTS 与指纹 | `{rows}` |
 | `POST` | `/api/studio/draw` | 单个分子的 2D 结构 SVG（支持可选 SMARTS 高亮） | `{svg, match, matched_atoms}` |
 | `POST` | `/api/studio/match` | 批量 SMARTS 子结构匹配（不计算描述符、指纹或 SVG） | `{rows}` |
+| `POST` | `/api/studio/inspect` | 天然同位素峰与指定 pH 下的候选质子化状态 | `{formula, ph_min, ph_max, peaks, variants}` |
 | `POST` | `/api/studio/conformers` | ETKDGv3 本机构象 | `{method, energy_unit, seed, canonical, charge, radical_electrons, unspecified_stereo, conformers}` |
 | `GET` | `/api/quantum/status` | 本机 PySCF 解释器与可选参数 | `{configured, methods, bases, max_atoms, max_electrons, timeout}` |
 | `POST` | `/api/quantum/calculate` | 提交固定几何单点 | HTTP 202，`{job_id}` |
@@ -319,6 +320,22 @@ curl -fsS -X POST http://127.0.0.1:8765/api/inspect \
 - `/import` 接收 multipart 的 `file` 字段，扩展名为 `.mol`、`.sd`、`.sdf`、`.inchi` 或 `.selfies`，UTF-8、最大 5 MiB。只取结构和名称。CSV 与 SMI 沿用 `/api/parse-csv`。`/export` 接受与分析相同的 `molecules`。这四项化学操作使用本机独立工作进程，每个服务进程最多并发两个，25 秒超时，忙时 429，超时 408。
 - `/neighbors?library=demo&index=0&limit=30` 的 `index` 是原始库行号，从 0 开始。首行为参照，其后按余弦值降序排列，`limit` 为 1–199。无效参照返回 400。不会提交模型任务。
 - `/lookup` 需遵循主机控制策略，并提供单个 `X-ZAO-Lookup` 请求头，值与 `{"source":"pubchem","query":"aspirin"}` 中的 `source` 一致。来源为 `pubchem` 或 `chembl`，关键词最长 100 字符。只发送单个关键词或 ID，禁止客户端传 URL 或脚本路径。并发或频繁请求返回 429，客户端不可用返回 503。详见[使用条款和来源](../integrations/science-skills/NOTICE.md)。
+
+### 同位素与质子化 / Isotopes and protonation
+
+在工作室选中一个分子，点击 **同位素与 pH**。以下请求使用阿司匹林，两个 pH 字段均可省略。
+
+```http
+POST /api/studio/inspect
+Content-Type: application/json
+
+{"smiles":"CC(=O)Oc1ccccc1C(=O)O","ph_min":6.4,"ph_max":8.4}
+```
+
+- 结构须为一个连通、净电荷为零、未标记同位素的分子。pH 范围满足 `0 ≤ ph_min ≤ ph_max ≤ 14`。无效输入返回 HTTP 422。请求在本地 Studio 工作进程中执行。
+- `formula` 为输入的分子式。`peaks` 来自 [Molmass](https://github.com/cgohlke/molmass)，按质量数 `nominal` 合并同位素组成，`mass` 是该组的质量中心（Da），`intensity` 以最强峰为 100。取相对强度至少 0.01% 的最强 12 个峰，按质量排序。这里计算的是天然丰度下的中性分子分布，不包含电离、加合离子或碎裂。
+- `variants` 来自 [Dimorphite-DL](https://github.com/durrantlab/dimorphite_dl)，每个候选包含规范 `smiles`、`formula` 和形式净电荷 `charge`，上限为 16 个。候选不提供比例、优势状态或实测 pKa。改变 pH 会影响候选，峰表始终对应原始输入。
+- 响应包含实际 `ph_min` 和 `ph_max`。界面可复制单个候选并导出带输入 SMILES 的 JSON。此操作不会替换工作室里的结构。
 
 ### WaveLens 单点计算
 

@@ -74,6 +74,12 @@ class ConformerRequest(BaseModel):
     count: int = Field(default=4, ge=1, le=8, strict=True)
 
 
+class InspectionRequest(BaseModel):
+    smiles: str = Field(min_length=1, max_length=MAX_SMILES)
+    ph_min: float = Field(default=6.4, ge=0, le=14, strict=True)
+    ph_max: float = Field(default=8.4, ge=0, le=14, strict=True)
+
+
 class DrawRequest(BaseModel):
     smiles: str = Field(min_length=1, max_length=MAX_SMILES)
     smarts: str | None = Field(default=None, max_length=256)
@@ -321,6 +327,14 @@ def match(request: MatchRequest) -> Response:
 @router.post("/conformers")
 def conformers(request: ConformerRequest) -> Response:
     return _run("conformers", request.model_dump_json().encode())
+
+
+@router.post("/inspect")
+def inspect_chemistry(request: InspectionRequest) -> Response:
+    """Return neutral isotope peaks and candidate protonation states for one structure."""
+    if request.ph_min > request.ph_max:
+        raise HTTPException(422, "Minimum pH must not exceed maximum pH.")
+    return _run("inspect", request.model_dump_json().encode())
 
 
 @router.post("/preflight")

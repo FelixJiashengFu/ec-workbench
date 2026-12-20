@@ -529,8 +529,8 @@
       }
     }
   }
-  async function request(path, body, headers = {}, binary = false) {
-    const config = {cache:"no-store",signal:sourceTask?.signal};
+  async function request(path, body, headers = {}, binary = false, signal = sourceTask?.signal) {
+    const config = {cache:"no-store",signal};
     if (body != null) {
       config.method = "POST";
       config.body = body instanceof FormData ? body : JSON.stringify(body);
@@ -1058,6 +1058,101 @@
       focusElement(target);
     }
   }
+  // The inspector operates on a snapshot. A late response must never replace
+  // a newer pH range or a result for a different molecule.
+  const inspector = $("chem-inspector");
+  let inspection = null;
+  let inspectedSmiles = "";
+  function resetInspection() {
+    inspection?.abort();
+    inspection = null;
+    $("inspect-run").disabled = false;
+    $("inspect-results").hidden = true;
+    $("inspect-export").onclick = null;
+    $("inspect-status").textContent = "";
+  }
+  inspector.addEventListener("close", () => {
+    if (!inspector.open) resetInspection();
+  });
+  $("inspect-close").onclick = () => inspector.close();
+  $("inspect-form").oninput = resetInspection;
+  $("inspect-form").onsubmit = async event => {
+    event.preventDefault();
+    resetInspection();
+    const info = $("inspect-status");
+    const ph_min = $("ph-min").valueAsNumber, ph_max = $("ph-max").valueAsNumber;
+    if (ph_min > ph_max) {
+      info.textContent = t("最低 pH 不能超过最高 pH。","Min pH must not exceed max pH.");
+      $("ph-min").focus();
+      return;
+    }
+    const controller = new AbortController();
+    inspection = controller;
+    const smiles = inspectedSmiles;
+    $("inspect-run").disabled = true;
+    info.textContent = t("正在本机计算…","Calculating locally…");
+    try {
+      const result = await request("studio/inspect", {smiles, ph_min, ph_max}, {}, false, controller.signal);
+      if (controller.signal.aborted || !inspector.open) return;
+      const peaks = $("inspect-peaks");
+      peaks.replaceChildren();
+      for (const peak of result.peaks) {
+        const row = node("tr");
+        const intensity = node("td");
+        const bar = node("span", null, "peak-bar");
+        bar.style.width = Math.min(100, peak.intensity) + "%";
+        bar.setAttribute("aria-hidden", "true");
+        intensity.append(bar, num(peak.intensity, 2) + "%");
+        row.append(node("td", peak.nominal), node("td", num(peak.mass, 6)), intensity);
+        peaks.append(row);
+      }
+      const variants = $("inspect-variants");
+      variants.replaceChildren();
+      for (const v of result.variants) {
+        const item = node("li");
+        const copy = action(t("复制","Copy"), async () => {
+          try {
+            await navigator.clipboard.writeText(v.smiles);
+            copy.textContent = t("已复制","Copied");
+          } catch {
+            info.textContent = t("请手动选择并复制 SMILES。","Select and copy the SMILES manually.");
+          }
+        });
+        copy.setAttribute("aria-label", t("复制候选结构 ","Copy candidate ") + (variants.children.length + 1));
+        item.append(node("b", v.formula), node("span", t("电荷 ","Charge ") + v.charge), copy, node("code", v.smiles));
+        variants.append(item);
+      }
+      info.textContent = result.formula + " · pH " + ph_min + " – " + ph_max;
+      $("inspect-export").onclick = () => save(
+        new Blob([JSON.stringify({smiles, ...result}, null, 2)], {type:"application/json"}), "inspection.json"
+      );
+      $("inspect-results").hidden = false;
+    } catch (error) {
+      if (!controller.signal.aborted) info.textContent = error.message;
+    } finally {
+      if (inspection === controller) {
+        inspection = null;
+        $("inspect-run").disabled = false;
+      }
+    }
+  };
+  function openInspector(r) {
+    resetInspection();
+    inspectedSmiles = r.canonical;
+    $("inspect-name").textContent = [r.name, r.canonical].filter(Boolean).join(" · ");
+    inspector.showModal();
+    inspector.scrollTop = 0;
+    if (r.charge || r.canonical.includes(".")) {
+      $("inspect-status").textContent = t("请选择单个电中性分子，不支持同位素标记。","Choose a single neutral molecule without isotope labels.");
+      return;
+    }
+    $("inspect-form").requestSubmit();
+  }
+  $("inspect").onclick = () => {
+    const current = state.rows[state.active];
+    if (current?.valid && !state.busy) openInspector(current);
+  };
+
   function renderDetail() {
     closeRenameForm();
     const stringsEl = $("strings");
@@ -1091,6 +1186,10 @@
     }
     setDisabled($("view"), state.busy || !r?.valid, {
       fallbacks: [$("edit"), $("rename"), ...detailBusyFallbacks].filter(Boolean),
+      container: detailTools,
+    });
+    setDisabled($("inspect"), state.busy || !r?.valid, {
+      fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
       container: detailTools,
     });
     setDisabled($("quantum"), state.busy || !r?.valid, {

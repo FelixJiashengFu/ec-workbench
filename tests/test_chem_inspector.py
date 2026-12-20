@@ -1,0 +1,86 @@
+"""Local isotope and protonation checks without model weights or external services."""
+
+import importlib.util
+import json
+import unittest
+
+from app import studio_worker
+
+
+class InspectorInputTests(unittest.TestCase):
+    def test_worker_validates_before_loading_chemistry(self):
+        for changes in (
+            {"ph_min": -0.01}, {"ph_max": 14.01}, {"ph_min": 9, "ph_max": 8},
+            {"ph_min": True}, {"ph_min": "6"}, {"ph_max": None}, {"ph_max": float("nan")},
+            {"smiles": ""}, {"smiles": "C" * (studio_worker.MAX_SMILES + 1)},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(studio_worker.InputError):
+                studio_worker._worker("inspect", json.dumps({"smiles": "CCO", **changes}).encode())
+
+
+@unittest.skipUnless(
+    all(importlib.util.find_spec(p) for p in ("rdkit", "molmass", "dimorphite_dl", "fastapi", "multipart", "httpx")),
+    "needs the installed chemistry and HTTP runtime",
+)
+class InspectorRouteTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        import httpx
+        from fastapi import FastAPI
+        from app import studio
+
+        cls.httpx = httpx
+        cls.app = FastAPI()
+        cls.app.include_router(studio.router)
+        cls.addClassCleanup(studio._POOL.shutdown)
+
+    async def asyncSetUp(self):
+        self.client = await self.enterAsyncContext(self.httpx.AsyncClient(
+            transport=self.httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1/api/studio/"
+        ))
+
+    async def inspect(self, smiles, **params):
+        response = await self.client.post("inspect", json={"smiles": smiles, **params})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        return response.json()
+
+    async def test_chlorine_mass_doublet_and_default_ph(self):
+        result = await self.inspect("CCl")
+        self.assertEqual(result["formula"], "CH3Cl")
+        self.assertEqual((result["ph_min"], result["ph_max"]), (6.4, 8.4))
+        peaks = {peak["nominal"]: peak for peak in result["peaks"]}
+        self.assertEqual(list(peaks), sorted(peaks))
+        self.assertAlmostEqual(peaks[50]["mass"], 49.99233, places=4)
+        self.assertAlmostEqual(peaks[50]["intensity"], 100)
+        self.assertAlmostEqual(peaks[52]["intensity"], 32, delta=1)
+
+    async def test_acid_protonation_changes_without_reassigning_neutral_peaks(self):
+        low = await self.inspect("CC(=O)O", ph_min=0, ph_max=0)
+        high = await self.inspect("CC(=O)O", ph_min=14, ph_max=14)
+        self.assertEqual(low["peaks"], high["peaks"])
+        self.assertEqual(low["formula"], "C2H4O2")
+        self.assertEqual(low["variants"][0]["charge"], 0)
+        self.assertIn({"smiles": "CC(=O)[O-]", "formula": "C2H3O2-", "charge": -1}, high["variants"])
+        both = await self.inspect("CC(=O)O", ph_min=0, ph_max=14)
+        self.assertEqual({v["charge"] for v in both["variants"]}, {-1, 0})
+
+    async def test_large_distributions_and_state_lists_are_bounded(self):
+        brominated = await self.inspect("BrC(Br)(Br)C(Br)(Br)Br")
+        peaks = brominated["peaks"]
+        self.assertEqual(len(peaks), 12)
+        self.assertAlmostEqual(max(p["intensity"] for p in peaks), 100)
+        self.assertEqual([p["mass"] for p in peaks], sorted(p["mass"] for p in peaks))
+        polyamine = await self.inspect("NCCNCCNCCNCCNCCN", ph_min=0, ph_max=14)
+        self.assertEqual(len(polyamine["variants"]), 16)
+
+    async def test_invalid_requests_rejected_without_poisoning_worker(self):
+        for data in (
+            {"smiles": "[13CH3]C"}, {"smiles": "C.C"}, {"smiles": "CC(=O)[O-]"}, {"smiles": "C1"},
+            {"smiles": "[Tc]"}, {"smiles": "O", "ph_min": True}, {"smiles": "O", "ph_min": 9.0, "ph_max": 1.0},
+            {"smiles": "O", "ph_max": 15},
+        ):
+            with self.subTest(data=data):
+                response = await self.client.post("inspect", json=data)
+                self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual((await self.inspect("CCO"))["formula"], "C2H6O")

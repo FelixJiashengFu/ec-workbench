@@ -126,6 +126,42 @@ class StudioBrowserTests(unittest.TestCase):
             dict(zip(("name", "smiles"), line.split(","))) for line in DRAFT.splitlines()
         ])
 
+    def test_inspector_recalculates_exports_and_preserves_the_current_structure(self):
+        import json
+
+        calls = []
+
+        def inspect(route):
+            data = route.request.post_data_json
+            calls.append(data)
+            route.fulfill(json={
+                "formula": "C2H6O", "ph_min": data["ph_min"], "ph_max": data["ph_max"],
+                "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
+                "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
+            })
+
+        self.page.route("**/api/studio/inspect", inspect)
+        st = self.studio
+        st.locator("#inspect").click()
+        expect(st.locator("#inspect-peaks")).to_contain_text("46.041865")
+        self.assertEqual(calls, [{"smiles": "CCO", "ph_min": 6.4, "ph_max": 8.4}])
+        st.locator("#ph-min").fill("10")
+        st.locator("#inspect-run").click()
+        expect(st.locator("#inspect-results")).to_be_hidden()
+        expect(st.locator("#inspect-status")).to_contain_text("must not exceed")
+        st.locator("#ph-max").fill("11")
+        st.locator("#inspect-run").click()
+        expect(st.locator("#inspect-variants code")).to_have_text("CCO")
+        with self.page.expect_download() as download:
+            st.locator("#inspect-export").click()
+        result = json.loads(download.value.path().read_text(encoding="utf-8"))
+        self.assertEqual((result["smiles"], result["ph_min"], result["ph_max"]), ("CCO", 10, 11))
+        self.assertEqual(len(calls), 2)
+        self.page.keyboard.press("Escape")
+        expect(st.locator("#inspect")).to_be_focused()
+        expect(self.rows).to_have_count(5)
+        expect(self.draft).to_have_value(DRAFT)
+
     def tearDown(self):
         self.assertEqual(self.errors, [])
 

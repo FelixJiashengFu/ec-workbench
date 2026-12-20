@@ -1,6 +1,6 @@
 """Standalone chemistry worker for Molecular Studio.
 
-Runs in an isolated subprocess with only Python stdlib and lazy RDKit imports
+Runs in an isolated subprocess with only Python stdlib and lazy chemistry imports
 (no FastAPI or Pydantic) so warm worker processes start quickly and retain the
 compiled PAINS FilterCatalog across requests.
 """
@@ -603,6 +603,64 @@ def _import(data: bytes, suffix: str) -> dict:
     return {"molecules": molecules, "warnings": warnings}
 
 
+def _inspect_chemistry(obj: dict[str, Any]) -> dict:
+    smiles = obj.get("smiles")
+    if not isinstance(smiles, str) or not 1 <= len(smiles) <= MAX_SMILES:
+        raise InputError("Invalid molecule SMILES.")
+    low, high = obj.get("ph_min", 6.4), obj.get("ph_max", 8.4)
+    if any(type(v) not in (int, float) for v in (low, high)) or not 0 <= low <= high <= 14:
+        raise InputError("Expected 0 ≤ minimum pH ≤ maximum pH ≤ 14.")
+
+    try:
+        from dimorphite_dl import protonate_smiles
+        from molmass import Formula
+        from rdkit import Chem
+        from rdkit.Chem.rdMolDescriptors import CalcMolFormula
+    except ImportError as exc:
+        raise InputError("Install the updated requirements.txt and restart the workbench.") from exc
+
+    mol = _parse(smiles)
+    if len(Chem.GetMolFrags(mol)) != 1 or Chem.GetFormalCharge(mol):
+        raise InputError("Choose one neutral molecule without counterions.")
+    if any(atom.GetIsotope() for atom in mol.GetAtoms()):
+        raise InputError("Natural-abundance peaks require a molecule without isotope labels.")
+    # A representative mass for a synthetic element is not a natural distribution.
+    table = Chem.GetPeriodicTable()
+    for number in {atom.GetAtomicNum() for atom in mol.GetAtoms()}:
+        if not table.GetAbundanceForIsotope(number, table.GetMostCommonIsotope(number)):
+            raise InputError("No natural isotopic abundance data for an element in this molecule.")
+
+    # RDKit's formula is already elemental. Interpreting it as peptide or
+    # chemical shorthand would silently change some compositions.
+    formula = CalcMolFormula(mol)
+    try:
+        distribution = Formula(formula, parse_groups=False, parse_oligos=False).spectrum(min_intensity=0.01)
+        strongest = sorted(distribution.values(), key=lambda peak: -peak.intensity)[:12]
+        peaks = [
+            {"nominal": peak.massnumber, "mass": peak.mass, "intensity": min(100.0, peak.intensity)}
+            for peak in sorted(strongest, key=lambda peak: peak.mass)
+        ]
+    except (ValueError, ArithmeticError, LookupError) as exc:
+        raise InputError("Could not calculate natural isotope peaks for this composition.") from exc
+
+    # A bare string can also name a file in Dimorphite-DL. Supply a sequence
+    # of parsed, canonical structures to keep this operation in memory.
+    try:
+        states = protonate_smiles([Chem.MolToSmiles(mol)], ph_min=low, ph_max=high, max_variants=16)
+    except Exception as exc:
+        raise InputError("Could not enumerate protonation states for this structure.") from exc
+    variants = []
+    for state in states:
+        candidate = _parse(state)
+        variants.append({
+            "smiles": Chem.MolToSmiles(candidate), "charge": Chem.GetFormalCharge(candidate),
+            "formula": CalcMolFormula(candidate),
+        })
+    if not variants:
+        raise InputError("No valid protonation candidates were found for this structure.")
+    return {"formula": formula, "ph_min": low, "ph_max": high, "peaks": peaks, "variants": variants}
+
+
 def _worker(operation: str, data: bytes) -> bytes:
     if operation == "analyze":
         result = _analyze(_parse_analysis(data))
@@ -618,6 +676,8 @@ def _worker(operation: str, data: bytes) -> bytes:
         result = _match(_parse_analysis(data))
     elif operation == "conformers":
         result = _conformers(_parse_conformers(data))
+    elif operation == "inspect":
+        result = _inspect_chemistry(_load_json_object(data))
     elif operation == "preflight":
         result = _preflight(_parse_preflight(data))
     elif operation == "export":

@@ -139,6 +139,7 @@
           <button id="rename" data-en="Rename">重命名</button>
           <button id="delete-row" class="quiet-danger" data-en="Delete">删除</button>
           <button id="view" data-en="3D conformers">查看 3D 构象</button>
+          <button id="inspect" aria-haspopup="dialog" data-en="Isotopes &amp; pH">同位素与 pH</button>
           <button id="quantum" data-en="WaveLens">波函数分析</button>
           <button id="reference" data-en="Use as reference">设为参照</button>
         </div>
@@ -176,6 +177,31 @@
         <button id="send" class="btn btn-primary" data-en="Append selected">追加已选分子</button>
       </div>
     </footer>
+    <dialog id="chem-inspector" aria-labelledby="inspect-title" class="pane">
+      <div class="section-title">
+        <h2 id="inspect-title" data-en="Isotopes and protonation">同位素与质子化</h2>
+        <button type="button" id="inspect-close" data-en="Close">关闭</button>
+      </div>
+      <p id="inspect-name"></p>
+      <form id="inspect-form" class="tools">
+        <label><span data-en="Min pH">最低 pH</span> <input type="number" id="ph-min" min="0" max="14" step="any" value="6.4" required></label>
+        <label><span data-en="Max pH">最高 pH</span> <input type="number" id="ph-max" min="0" max="14" step="any" value="8.4" required></label>
+        <button class="btn btn-primary" type="submit" id="inspect-run" data-en="Calculate">计算</button>
+      </form>
+      <p id="inspect-status" role="status"></p>
+      <section id="inspect-results" hidden>
+        <h3 data-en="Natural isotope pattern · Molmass">天然同位素分布 · Molmass</h3>
+        <p data-en="Neutral masses grouped by nominal mass. The strongest peak is 100%.">按质量数分组，显示中性分子的质量。最强峰的相对强度为 100%。</p>
+        <table>
+          <thead><tr><th scope="col" data-en="Nominal">质量数</th><th scope="col" data-en="Mass (Da)">质量 (Da)</th><th scope="col" data-en="Relative intensity">相对强度</th></tr></thead>
+          <tbody id="inspect-peaks"></tbody>
+        </table>
+        <h3 data-en="Protonation candidates · Dimorphite-DL">候选质子化状态 · Dimorphite-DL</h3>
+        <p data-en="Up to 16 candidates. Order does not indicate abundance. Your input stays unchanged.">最多列出 16 个候选结构，顺序不代表丰度。原始结构保持不变。</p>
+        <ul id="inspect-variants"></ul>
+        <button type="button" id="inspect-export" data-en="Save results as JSON">保存结果为 JSON</button>
+      </section>
+    </dialog>
   </main>
   <dialog id="source" aria-labelledby="source-title">
     <div class="section-title"><h2 id="source-title"></h2><button id="dismiss" data-en="Close">关闭</button></div>
