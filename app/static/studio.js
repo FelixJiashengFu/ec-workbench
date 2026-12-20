@@ -1482,10 +1482,7 @@
       runBtn && window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
         ? window.ZaoFocus.captureFocusIntent(runBtn, inspector)
         : null;
-    setDisabled(runBtn, true, {
-      fallbacks: [$("inspect-close"), $("ph-min"), $("ph-max")].filter(Boolean),
-      container: inspector,
-    });
+    setDisabled(runBtn, true, { fallbacks: [$("ph-min"), $("inspect-close")], container: inspector });
     const activeAfterDisable = document.activeElement;
     const handoffEl =
       runBtn &&

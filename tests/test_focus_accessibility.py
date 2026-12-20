@@ -707,7 +707,8 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
         })
         expect(page.locator("#inspect-peaks")).to_contain_text("46.041865")
 
-        # Activate #inspect-run with Enter while request is in flight.
+        # Activate #inspect-run with Enter while an uncached request is in flight.
+        page.locator("#ph-max").fill("8.5")
         run_btn = page.locator("#inspect-run")
         run_btn.focus()
         run_btn.press("Enter")
@@ -729,7 +730,7 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
         held_routes.pop().fulfill(json={
             "formula": "C2H6O",
             "ph_min": 6.4,
-            "ph_max": 8.4,
+            "ph_max": 8.5,
             "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
             "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
         })
@@ -737,6 +738,8 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
         expect(run_btn).to_be_focused()
 
         # If user manually moves focus to #inspect-close while calculating, focus must not be stolen.
+        page.locator("#ph-max").fill("9.0")
+        run_btn.focus()
         run_btn.press("Enter")
         for _ in range(100):
             if held_routes:
@@ -747,7 +750,7 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
         held_routes.pop().fulfill(json={
             "formula": "C2H6O",
             "ph_min": 6.4,
-            "ph_max": 8.4,
+            "ph_max": 9.0,
             "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
             "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
         })
