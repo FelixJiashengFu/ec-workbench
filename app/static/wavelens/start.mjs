@@ -61,7 +61,14 @@ let worker,
     loading = 0,
     studioParked = false,
     shortcutsEnabled = loadShortcutPrefs().enabled,
+    trainHasData = false,
+    bootDone = false,
+    restoringSnapshot = false,
+    snapshotDirty = false,
+    snapshotTimer = null,
+    messageChain = Promise.resolve(),
     lastBatchResults = [];
+const VALID_MODES = new Set(["single", "split", "diff", "slice", "map"]);
 const ISO_DEBOUNCE_MS = 120;
 const pending = new Map(),
     items = new Map();
@@ -260,6 +267,144 @@ function singleStudioPayload(m) {
         qm_gap: gap,
     };
 }
+function datasetRef(m) {
+    if (!m) return null;
+    if (typeof m.jobId === "string" && m.jobId.trim()) return { kind: "job", jobId: m.jobId.trim() };
+    if (typeof m.sample === "string" && Object.hasOwn(samples, m.sample)) return { kind: "sample", sample: m.sample };
+    return null;
+}
+function refKey(ref) {
+    if (!ref) return "";
+    return ref.kind === "job" ? "job:" + ref.jobId : ref.kind === "sample" ? "sample:" + ref.sample : "";
+}
+function normalizeDatasetRef(ref) {
+    if (!ref || typeof ref !== "object") return null;
+    if (ref.kind === "job" && typeof ref.jobId === "string") {
+        const jobId = ref.jobId.trim();
+        if (jobId.length >= 1 && jobId.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(jobId)) {
+            return { kind: "job", jobId };
+        }
+        return null;
+    }
+    if (ref.kind === "sample" && typeof ref.sample === "string" && Object.hasOwn(samples, ref.sample)) {
+        return { kind: "sample", sample: ref.sample };
+    }
+    return null;
+}
+function normalizeBatchRows(rows) {
+    if (!Array.isArray(rows) || !rows.length) return [];
+    const normalized = [];
+    for (let i = 0; i < Math.min(rows.length, 12); i++) {
+        const r = rows[i];
+        if (!r || typeof r !== "object") continue;
+        const smiles = typeof r.smiles === "string" ? r.smiles.trim() : "";
+        const qmSource = typeof r.qm_source === "string" ? r.qm_source.trim() : "";
+        if (
+            !/^[^,\s\x00-\x1f]{1,2048}$/.test(smiles) ||
+            !qmSource ||
+            qmSource.length > 512 ||
+            !Number.isFinite(r.qm_homo) ||
+            !Number.isFinite(r.qm_lumo) ||
+            !Number.isFinite(r.qm_gap)
+        ) {
+            continue;
+        }
+        const rawName = typeof r.name === "string" ? r.name.replace(/[\r\n\0]/g, " ").trim().slice(0, 128) : "";
+        normalized.push({
+            name: rawName || `Mol_${i + 1}`,
+            smiles,
+            qm_source: qmSource,
+            qm_homo: r.qm_homo,
+            qm_lumo: r.qm_lumo,
+            qm_gap: r.qm_gap,
+        });
+    }
+    return normalized;
+}
+function normalizeSnapshot(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const seenKeys = new Set();
+    const datasets = [];
+    if (Array.isArray(raw.datasets)) {
+        for (const item of raw.datasets) {
+            if (datasets.length >= 16) break;
+            const ref = normalizeDatasetRef(item);
+            if (!ref) continue;
+            const k = refKey(ref);
+            if (seenKeys.has(k)) continue;
+            seenKeys.add(k);
+            datasets.push(ref);
+        }
+    }
+    const activeRef = normalizeDatasetRef(raw.activeRef);
+    if (activeRef && !seenKeys.has(refKey(activeRef)) && datasets.length < 16) {
+        seenKeys.add(refKey(activeRef));
+        datasets.push(activeRef);
+    }
+    const otherRef = normalizeDatasetRef(raw.otherRef);
+    if (otherRef && !seenKeys.has(refKey(otherRef)) && datasets.length < 16) {
+        seenKeys.add(refKey(otherRef));
+        datasets.push(otherRef);
+    }
+    const batchRows = normalizeBatchRows(raw.lastBatchResults);
+    if (!datasets.length && !batchRows.length) return null;
+    const snapMode = VALID_MODES.has(raw.mode) ? raw.mode : "single";
+    const fieldA = typeof raw.fieldA === "string" ? raw.fieldA.slice(0, 32) : "";
+    const fieldB = typeof raw.fieldB === "string" ? raw.fieldB.slice(0, 32) : "";
+    const spin = raw.spin === "β" ? "β" : "α";
+    return {
+        datasets,
+        activeRef: activeRef || datasets[0] || null,
+        otherRef,
+        mode: snapMode,
+        fieldA,
+        fieldB,
+        spin,
+        lastBatchResults: batchRows,
+    };
+}
+function buildSnapshot() {
+    const datasets = [];
+    const seenKeys = new Set();
+    for (const item of entries()) {
+        if (datasets.length >= 16) break;
+        const ref = datasetRef(item);
+        if (!ref) continue;
+        const k = refKey(ref);
+        if (seenKeys.has(k)) continue;
+        seenKeys.add(k);
+        datasets.push(ref);
+    }
+    const batchRows = normalizeBatchRows(lastBatchResults);
+    if (!datasets.length && !batchRows.length) return null;
+    return {
+        datasets,
+        activeRef: datasetRef(active()),
+        otherRef: datasetRef(other()),
+        mode: VALID_MODES.has(mode) ? mode : "single",
+        fieldA: String($("field-a")?.value || "").slice(0, 32),
+        fieldB: String($("field-b")?.value || "").slice(0, 32),
+        spin: $("spin")?.value === "β" ? "β" : "α",
+        lastBatchResults: batchRows,
+    };
+}
+function publishSnapshot(immediate = false) {
+    if (!embedded || !local || restoringSnapshot || !snapshotDirty) return;
+    clearTimeout(snapshotTimer);
+    const send = () => {
+        snapshotTimer = null;
+        if (restoringSnapshot || !snapshotDirty) return;
+        const snapshot = buildSnapshot();
+        emit({ kind: "wl-snapshot", snapshot });
+    };
+    if (immediate) send();
+    else snapshotTimer = setTimeout(send, 120);
+}
+function markSnapshotDirty(immediate = false) {
+    if (restoringSnapshot) return;
+    snapshotDirty = true;
+    publishSnapshot(immediate);
+}
 function syncStudioPlot() {
     const singleBtn = $("plot-single-studio");
     if (singleBtn) {
@@ -430,6 +575,7 @@ function selectOrbital(mo, where) {
         $("field-a").value = String(mo.index);
         nextKind = fieldKind(active(), $("field-a").value);
     }
+    markSnapshotDirty();
     schedulePreservingIso(prevKind, nextKind);
 }
 function refreshLedger(m = active()) {
@@ -473,6 +619,7 @@ function compareDataset(target, spin = "α") {
     mode = "split";
     const kindA = fieldKind(cur, $("field-a").value);
     const kindB = fieldKind(target, $("field-b").value);
+    markSnapshotDirty();
     schedulePreservingIso(kindA, kindB);
 }
 async function removeDataset(id) {
@@ -499,6 +646,7 @@ async function removeDataset(id) {
         refreshLedger(cur);
         if (wasOther && multi()) schedule(true);
     }
+    markSnapshotDirty();
     return true;
 }
 async function clearInactive() {
@@ -520,6 +668,7 @@ async function clearInactive() {
     setControls();
     refreshLedger(cur);
     if (wasOtherRemoved && multi()) schedule(true);
+    markSnapshotDirty();
     return toRemove.length;
 }
 function activate(m, spin = null, keepMode = true, { silent = false } = {}) {
@@ -546,16 +695,17 @@ function activate(m, spin = null, keepMode = true, { silent = false } = {}) {
     const nextKind = fieldKind(m, $("field-a").value);
     schedule(!(prev && shouldKeepIso(prevKind, nextKind)), { silent });
 }
-async function load(blob, name, sample = null, select = true) {
+async function load(blob, name, sample = null, select = true, jobId = null) {
     loading++;
     setStageBusy({ kind: "loading" });
     const key = "m" + ++seq;
     try {
         const info = await rpc("load", { blob, name, key });
-        const m = { ...info, id: key, blob, sample };
+        const m = { ...info, id: key, blob, sample, jobId: typeof jobId === "string" && jobId ? jobId : null };
         items.set(key, m);
         if (select) activate(m);
         else if (active()) syncDatasetLists();
+        if (m.jobId) markSnapshotDirty();
         return m;
     } finally {
         if (!--loading && !rendering) setStageBusy(null);
@@ -615,6 +765,7 @@ function examples() {
                 notice();
                 try {
                     await sample(key);
+                    markSnapshotDirty();
                 } catch (e) {
                     notice(e.message);
                 }
@@ -632,6 +783,7 @@ function examples() {
                 try {
                     for (const k of Object.keys(samples)) await sample(k, false);
                     if (!active() && entries().length) activate(entries()[0]);
+                    markSnapshotDirty();
                 } catch (e) {
                     notice(e.message);
                 }
@@ -944,6 +1096,7 @@ function schedule(auto = false, { silent = false } = {}) {
     clearStageNote();
     setBusy($("export"), true);
     setBusy($("snapshot"), true);
+    publishSnapshot();
     render();
 }
 function cancelRender() {
@@ -970,7 +1123,6 @@ async function renderFile(type, fieldIndex = 0) {
     const label = title(m) + " " + captionText;
     return rpc(type, { renderId: frame.id, label, fieldIndex });
 }
-let calcRef = null;
 function setLanguage(lang) {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
     translate();
@@ -1005,6 +1157,7 @@ function bind() {
         onShortcutsToggle: (enabled) => {
             shortcutsEnabled = Boolean(enabled);
         },
+        trainHasData: () => trainHasData,
     });
     $("export").onclick = () => {
         if (isBusy($("export"))) return;
@@ -1033,6 +1186,7 @@ function bind() {
     $("system").onchange = () => {
         calcRef?.markUserDatasetSwitch?.();
         activate(active());
+        markSnapshotDirty();
     };
     $("system-b").onchange = () => {
         const cur = active(),
@@ -1044,6 +1198,7 @@ function bind() {
         choose($("field-b"), fieldOptions(target), bKey);
         const kindA = fieldKind(cur, $("field-a").value);
         const kindB = fieldKind(target, $("field-b").value);
+        markSnapshotDirty();
         schedulePreservingIso(kindA, kindB);
     };
     $("remove").onclick = async () => {
@@ -1066,6 +1221,7 @@ function bind() {
         inspect(b, selectOrbital, true);
         if (b.unrestricted && b.mos?.[+kb]?.spin) $("spin").value = b.mos[+kb].spin;
         refreshLedger(b);
+        markSnapshotDirty();
         schedulePreservingIso(prevKind, nextKind);
     };
     for (const el of all("[data-mode]"))
@@ -1125,11 +1281,18 @@ function bind() {
                     ["spin", "rho", "esp"].includes($("field-b").value)
                         ? "raw"
                         : "squared";
+            markSnapshotDirty();
             schedule(autoIso);
         };
     initTablist(document.querySelector(".tabs"), (tab) => panel(tab.dataset.panel));
-    $("field-a").onchange = () => schedulePreservingIso(lastKindA, fieldKind(active(), $("field-a").value));
-    $("field-b").onchange = () => schedulePreservingIso(lastKindB, fieldKind(other(), $("field-b").value));
+    $("field-a").onchange = () => {
+        markSnapshotDirty();
+        schedulePreservingIso(lastKindA, fieldKind(active(), $("field-a").value));
+    };
+    $("field-b").onchange = () => {
+        markSnapshotDirty();
+        schedulePreservingIso(lastKindB, fieldKind(other(), $("field-b").value));
+    };
     for (const id of ["operation", "interpolate", "align", "resolution"])
         $(id).onchange = () => schedule(id !== "resolution");
     for (const id of ["assign", "sigma"]) $(id).onchange = () => inspect(active(), selectOrbital);
@@ -1141,6 +1304,7 @@ function bind() {
             $("field-a").value = String(defaultKey(m, 0, spin));
             if (other() === m) $("field-b").value = String(defaultKey(m, 1, spin));
         }
+        markSnapshotDirty();
         schedulePreservingIso(prevKind, fieldKind(m, $("field-a").value));
     };
     $("cancel-render").onclick = cancelRender;
@@ -1190,15 +1354,103 @@ function bind() {
         active,
         load,
         entries,
-        onResult: () => syncStudioPlot(),
+        onResult: () => {
+            syncStudioPlot();
+            markSnapshotDirty(true);
+        },
         onBatchResults: (results) => {
             lastBatchResults = Array.isArray(results) ? results.map((r) => ({ ...r })) : [];
             syncStudioPlot();
+            if (lastBatchResults.length || snapshotDirty) markSnapshotDirty(true);
         },
         clearInactive,
         activate,
     });
     calcRef = calc;
+    function loadDefaultSample() {
+        if (bootDone || active() || entries().length > 0) return;
+        bootDone = true;
+        sample("butadiene", false)
+            .then((m) => {
+                if (!active()) activate(m);
+                else {
+                    fillFields();
+                    refreshLedger();
+                }
+            })
+            .catch((e) => {
+                notice(e.message);
+                setStageBusy(null);
+            });
+    }
+    async function restoreFromSnapshot(rawSnapshot) {
+        const snap = normalizeSnapshot(rawSnapshot);
+        if (!snap) {
+            loadDefaultSample();
+            return;
+        }
+        bootDone = true;
+        restoringSnapshot = true;
+        try {
+            lastBatchResults = snap.lastBatchResults.map((r) => ({ ...r }));
+            syncStudioPlot();
+            const refMap = new Map();
+            for (const ref of snap.datasets) {
+                try {
+                    let loaded = null;
+                    if (ref.kind === "job") {
+                        loaded = await calc.restoreByJobId(ref.jobId, { select: false });
+                    } else if (ref.kind === "sample") {
+                        loaded = await sample(ref.sample, false);
+                    }
+                    if (loaded) refMap.set(refKey(ref), loaded);
+                } catch {
+                    // Skip unavailable historical jobs during snapshot recovery.
+                }
+            }
+            const activeItem =
+                (snap.activeRef && refMap.get(refKey(snap.activeRef))) ||
+                [...refMap.values()][0] ||
+                entries()[0] ||
+                null;
+            if (!activeItem) {
+                bootDone = false;
+                restoringSnapshot = false;
+                loadDefaultSample();
+                return;
+            }
+            activate(activeItem, snap.spin, true);
+            const otherItem = snap.otherRef ? refMap.get(refKey(snap.otherRef)) : null;
+            if (otherItem && available(otherItem)) {
+                const availableOpts = entries()
+                    .filter(available)
+                    .map((x) => [x.id, title(x)]);
+                choose($("system-b"), availableOpts, otherItem.id);
+                choose($("field-b"), fieldOptions(otherItem), defaultKey(otherItem, otherItem === activeItem ? 1 : 0, snap.spin));
+            }
+            if (activeItem.unrestricted && (snap.spin === "α" || snap.spin === "β")) {
+                $("spin").value = snap.spin;
+            }
+            if (snap.fieldA && [...$("field-a").options].some((o) => o.value === snap.fieldA)) {
+                $("field-a").value = snap.fieldA;
+            }
+            if (snap.fieldB && [...$("field-b").options].some((o) => o.value === snap.fieldB)) {
+                $("field-b").value = snap.fieldB;
+            }
+            const canMulti = available(activeItem) && other() && available(other());
+            if (snap.mode === "single") mode = "single";
+            else if (snap.mode === "slice" && available(activeItem)) mode = "slice";
+            else if (["split", "diff", "map"].includes(snap.mode) && canMulti) mode = snap.mode;
+            else mode = "single";
+            setControls();
+            refreshLedger(activeItem);
+            schedule(true);
+            snapshotDirty = true;
+        } finally {
+            restoringSnapshot = false;
+            syncStudioPlot();
+        }
+    }
     $("compute").onclick = () => calc.open();
     $("map-compute-esp").onclick = () => calc.open(null, { esp: true, preferDataset: true });
     if (embedded && local) {
@@ -1212,55 +1464,73 @@ function bind() {
             if (!lastBatchResults.length) return;
             emit({ kind: "wl-properties", rows: lastBatchResults.map((r) => ({ ...r })) });
         };
-        window.addEventListener("message", async (e) => {
+        window.addEventListener("message", (e) => {
             if (e.origin !== location.origin || e.source !== parent) return;
             const msg = e.data;
-            try {
-                if (msg?.kind === "wl-settings") {
-                    studioParked = Boolean(msg.studioParked);
-                    hideWithFallback($("back-studio"), !studioParked, [$("system"), $("open")]);
-                    syncStudioPlot();
-                    if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
+            if (!msg || typeof msg !== "object") return;
+            if (msg.kind === "wl-settings") {
+                studioParked = Boolean(msg.studioParked);
+                if (typeof msg.trainHasData === "boolean") trainHasData = msg.trainHasData;
+                hideWithFallback($("back-studio"), !studioParked, [$("system"), $("open")]);
+                syncStudioPlot();
+                if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
+                if (!bootDone && !restoringSnapshot && !msg.hasSnapshot) {
+                    loadDefaultSample();
                 }
-                if (msg?.kind === "wl-geometry") {
-                    const outcome = await calc.open(msg);
-                    if (msg.batch) {
+                return;
+            }
+            messageChain = messageChain
+                .then(async () => {
+                    if (msg.kind === "wl-snapshot") {
+                        await restoreFromSnapshot(msg.snapshot);
+                    } else if (msg.kind === "wl-geometry") {
+                        const outcome = await calc.open(msg);
+                        if (msg.batch) {
+                            emit({
+                                kind: "wl-geometry-ack",
+                                requestId: msg.requestId ?? null,
+                                status: outcome?.status || "opened",
+                                count: Array.isArray(msg.batch) ? msg.batch.length : 0,
+                                replaced: Boolean(outcome?.replaced),
+                            });
+                        }
+                    } else if (msg.kind === "wl-replay") {
+                        await calc.replay(msg.replay, { autoRun: Boolean(msg.autoRun) });
+                    } else if (msg.kind === "wl-result") {
+                        bootDone = true;
+                        try {
+                            await calc.restore(msg.result, msg.job);
+                            if (msg.requestId) emit({ kind: "wl-result-ack", requestId: msg.requestId, ok: true });
+                            markSnapshotDirty(true);
+                        } catch (restoreErr) {
+                            const errMsg = restoreErr?.message || String(restoreErr);
+                            if (msg.requestId) {
+                                emit({ kind: "wl-result-ack", requestId: msg.requestId, ok: false, error: errMsg });
+                            }
+                            notice(errMsg);
+                        }
+                    } else if (msg.kind === "wl-job") {
+                        calc.watch(msg.job, { showLogs: Boolean(msg.showLogs) });
+                    }
+                })
+                .catch((err) => {
+                    if (msg?.kind === "wl-geometry" && msg.batch) {
                         emit({
                             kind: "wl-geometry-ack",
                             requestId: msg.requestId ?? null,
-                            status: outcome?.status || "opened",
-                            count: Array.isArray(msg.batch) ? msg.batch.length : 0,
-                            replaced: Boolean(outcome?.replaced),
+                            status: "error",
+                            error: err.message,
                         });
                     }
-                }
-                if (msg?.kind === "wl-replay") await calc.replay(msg.replay, { autoRun: Boolean(msg.autoRun) });
-                if (msg?.kind === "wl-result") {
-                    try {
-                        await calc.restore(msg.result, msg.job);
-                        if (msg.requestId) emit({ kind: "wl-result-ack", requestId: msg.requestId, ok: true });
-                    } catch (restoreErr) {
-                        const errMsg = restoreErr?.message || String(restoreErr);
-                        if (msg.requestId) {
-                            emit({ kind: "wl-result-ack", requestId: msg.requestId, ok: false, error: errMsg });
-                        }
-                        notice(errMsg);
-                    }
-                }
-                if (msg?.kind === "wl-job") calc.watch(msg.job, { showLogs: Boolean(msg.showLogs) });
-            } catch (err) {
-                if (msg?.kind === "wl-geometry" && msg.batch) {
-                    emit({
-                        kind: "wl-geometry-ack",
-                        requestId: msg.requestId ?? null,
-                        status: "error",
-                        error: err.message,
-                    });
-                }
-                notice(err.message);
-            }
+                    notice(err.message);
+                });
         });
         emit({ kind: "wl-ready" });
+        setTimeout(() => {
+            if (!bootDone && !restoringSnapshot) loadDefaultSample();
+        }, 1500);
+    } else {
+        loadDefaultSample();
     }
     const MODE_KEYS = { 1: "single", 2: "split", 3: "diff", 4: "slice", 5: "map" };
     window.addEventListener("keydown", (e) => {
@@ -1357,15 +1627,3 @@ function bind() {
     });
 }
 bind();
-sample("butadiene", false)
-    .then((m) => {
-        if (!active()) activate(m);
-        else {
-            fillFields();
-            refreshLedger();
-        }
-    })
-    .catch((e) => {
-        notice(e.message);
-        setStageBusy(null);
-    });

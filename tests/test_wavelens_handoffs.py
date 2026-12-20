@@ -31,6 +31,7 @@ class WaveLensHandoffStaticTests(unittest.TestCase):
         cls.wl_html = (STATIC / "wavelens.html").read_text(encoding="utf-8")
         cls.wl_start = (STATIC / "wavelens" / "start.mjs").read_text(encoding="utf-8")
         cls.wl_calc = (STATIC / "wavelens" / "calculate.mjs").read_text(encoding="utf-8")
+        cls.wl_dialogs = (STATIC / "wavelens" / "dialogs.mjs").read_text(encoding="utf-8")
 
     def test_bridge_bar_wavelens_buttons_exist_and_are_wired(self):
         button_ids = (
@@ -78,6 +79,22 @@ class WaveLensHandoffStaticTests(unittest.TestCase):
         ):
             self.assertIn(f'id="{el_id}"', self.index)
             self.assertIn(el_id, self.app)
+
+    def test_wavelens_snapshot_inline_confirm_and_origin_panel_wiring(self):
+        self.assertIn('"panel-wavelens": ["wavelensState"]', self.app)
+        self.assertIn("normalizeWaveLensSnapshot", self.app)
+        self.assertIn('msg?.kind === "wl-snapshot"', self.app)
+        self.assertIn("trainHasData: hasTrainData()", self.app)
+        self.assertIn("wavelensOriginPanel", self.app)
+        self.assertNotIn('confirm(t("wavelens.replace"))', self.app)
+
+        self.assertIn("restoreFromSnapshot", self.wl_start)
+        self.assertIn('msg.kind === "wl-snapshot"', self.wl_start)
+        self.assertIn("trainHasData", self.wl_start)
+        self.assertIn("restoreByJobId", self.wl_calc)
+        self.assertIn("targets-overwrite-confirm", self.wl_dialogs)
+        self.assertIn("targets-confirm-replace", self.wl_dialogs)
+        self.assertIn("targets-cancel-replace", self.wl_dialogs)
 
 
 def _water_molblock():
@@ -815,4 +832,331 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#rows tr")).to_have_count(1)
         expect(st.locator("#rows tr").first).to_contain_text("Water")
+
+    def test_wavelens_snapshot_restores_active_job_mode_orbital_and_batch_after_reload(self):
+        p, wl = self.page, self.lens
+
+        # 1. First-time open with no saved snapshot still loads default butadiene sample
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("Butadiene", re.I), timeout=30000)
+
+        # 2. Run a 2-molecule batch from Encode so both PySCF jobs and lastBatchResults are populated
+        p.locator("#tab-btn-encode").click()
+        p.locator("#encode-smiles-input").fill("AlphaMol,O\nBetaMol,C")
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#btn-encode-to-wavelens")).to_be_visible()
+        p.locator("#btn-encode-to-wavelens").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#plot-batch-studio")).to_have_text("Plot batch (2) in Studio", timeout=60000)
+
+        # Select BetaMol as the active calculation, switch display mode to slice, and pick a specific orbital
+        wl.locator("#system").select_option(label="BetaMol")
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("BetaMol"), timeout=30000)
+        wl.locator('[data-mode="slice"]').click()
+        expect(wl.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true")
+        field_options = wl.locator("#field-a option").evaluate_all("els => els.map(e => e.value)")
+        chosen_field = next((v for v in field_options if v not in ("", "rho", "esp", "spin")), field_options[0])
+        wl.locator("#field-a").select_option(chosen_field)
+
+        # Wait until parent localStorage has persisted the WaveLens snapshot
+        p.wait_for_function(
+            """() => {
+                const raw = localStorage.getItem('zao-workbench-state');
+                if (!raw) return false;
+                const parsed = JSON.parse(raw);
+                return Boolean(
+                    parsed?.wavelens?.mode === 'slice' &&
+                    parsed?.wavelens?.activeRef?.kind === 'job' &&
+                    Array.isArray(parsed?.wavelens?.lastBatchResults) &&
+                    parsed.wavelens.lastBatchResults.length === 2
+                );
+            }""",
+            timeout=15000,
+        )
+
+        # 3. Reload the page -> WaveLens restores BetaMol, slice mode, chosen orbital, and #plot-batch-studio
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("BetaMol"), timeout=30000)
+        expect(wl.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true")
+        expect(wl.locator("#field-a")).to_have_value(chosen_field)
+        expect(wl.locator("#plot-batch-studio")).to_be_visible()
+        expect(wl.locator("#plot-batch-studio")).to_have_text("Plot batch (2) in Studio")
+
+    def test_targets_dialog_uses_inline_overwrite_confirmation_without_native_confirm(self):
+        p, wl = self.page, self.lens
+        native_dialogs = []
+        p.on("dialog", lambda d: (native_dialogs.append(d.message), d.dismiss()))
+
+        # Open WaveLens, load examples so >=2 molecules are available for regression targets
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("Butadiene", re.I), timeout=30000)
+        wl.locator("#examples").click()
+        wl.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(wl.locator("#total")).to_have_text("· 5", timeout=30000)
+
+        # First handoff when Train has NO dataset: loads directly without confirmation
+        wl.locator("#batch-send").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        wl.locator("#dialog-body button").filter(has_text="Load regression data").click()
+        expect(wl.locator("#dialog")).to_be_hidden()
+        expect(p.locator("#panel-train")).to_be_visible()
+        expect(p.locator("#train-dataset-status")).to_contain_text("WaveLens", timeout=15000)
+        self.assertEqual(native_dialogs, [])
+
+        # Return to WaveLens, open regression targets dialog, and choose HOMO_eV
+        p.locator("#tab-btn-wavelens").click()
+        wl.locator("#batch-send").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        target_sel = wl.locator('#dialog select[aria-label="Target"]')
+        method_sel = wl.locator('#dialog select[aria-label="Method"]')
+        target_sel.select_option("HOMO_eV")
+        chosen_method = method_sel.input_value()
+
+        # Click Load regression data -> inline overwrite confirmation appears, no native confirm()
+        wl.locator("#dialog-body button").filter(has_text="Load regression data").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator("#targets-overwrite-confirm")).to_be_visible()
+        self.assertEqual(native_dialogs, [])
+
+        # Cancel keeps dialog open with Target and Method selections intact
+        wl.locator("#targets-cancel-replace").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator("#targets-overwrite-confirm")).to_be_hidden()
+        expect(target_sel).to_have_value("HOMO_eV")
+        expect(method_sel).to_have_value(chosen_method)
+
+        # Confirm replaces Train dataset and closes dialog
+        wl.locator("#dialog-body button").filter(has_text="Load regression data").click()
+        expect(wl.locator("#targets-overwrite-confirm")).to_be_visible()
+        wl.locator("#targets-confirm-replace").click()
+        expect(wl.locator("#dialog")).to_be_hidden()
+        expect(p.locator("#panel-train")).to_be_visible()
+        expect(p.locator("#train-dataset-status")).to_contain_text("HOMO_eV", timeout=15000)
+        self.assertEqual(native_dialogs, [])
+
+    def test_unparked_studio_handoff_tracks_originating_panel_and_fallbacks(self):
+        p, st, wl = self.page, self.studio, self.lens
+
+        # Seed a single-point PySCF result so #plot-single-studio is available
+        p.locator("#encode-smiles-input").fill("OriginMol,O")
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#btn-encode-to-wavelens")).to_be_visible()
+        p.locator("#btn-encode-to-wavelens").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=60000)
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        wl.get_by_role("button", name="Run PySCF").click()
+        expect(wl.locator("#plot-single-studio")).to_be_visible(timeout=60000)
+
+        p.route(
+            "**/api/scaffold",
+            lambda r: r.fulfill(
+                json={
+                    "total_molecules": 2,
+                    "unique_scaffolds": 1,
+                    "max_cluster_count": 2,
+                    "max_cluster_pct": 100.0,
+                    "output_csv_name": "scaf.csv",
+                    "top_scaffolds": [],
+                    "rows": [
+                        {
+                            "index": 0,
+                            "name": "ScafMolA",
+                            "smiles": "O",
+                            "scaffold": "O",
+                            "split": "train",
+                            "group_size": 2,
+                        },
+                        {
+                            "index": 1,
+                            "name": "ScafMolB",
+                            "smiles": "C",
+                            "scaffold": "O",
+                            "split": "test",
+                            "group_size": 2,
+                        },
+                    ],
+                }
+            ),
+        )
+
+        # 1. Scaffold -> WaveLens -> Plot in Studio -> Studio returns to Scaffold
+        p.locator("#tab-btn-scaffold").click()
+        p.locator("#scaffold-smiles-input").fill("ScafMolA,O\nScafMolB,C")
+        p.locator("#btn-run-scaffold").click()
+        expect(p.locator("#scaffold-result-tbody input[type=checkbox]").first).to_be_visible(timeout=15000)
+        p.locator("#btn-scaffold-to-wavelens").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=30000)
+        wl.locator("#dismiss").click()
+        wl.locator("#plot-single-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#target")).to_have_value("scaffold", timeout=15000)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+
+        # 2. Predict -> WaveLens -> Plot in Studio -> Studio returns to Predict
+        p.locator("#tab-btn-train").click()
+        p.route("**/api/predict", lambda r: r.fulfill(status=202, json={"job_id": "pred-1"}))
+        p.route(
+            "**/api/jobs/pred-1",
+            lambda r: r.fulfill(
+                json={
+                    "status": "done",
+                    "result": {
+                        "model_name": "m1",
+                        "task_type": "regression",
+                        "output_csv_name": "pred.csv",
+                        "rows": [
+                            {
+                                "index": 0,
+                                "name": "PredMol",
+                                "smiles": "O",
+                                "prediction": 1.2,
+                                "uncertainty": 0.1,
+                                "applicability": "in_domain",
+                            }
+                        ],
+                    },
+                }
+            ),
+        )
+        p.evaluate(
+            """() => {
+                const sel = document.getElementById('pred-model-select');
+                if (sel && !sel.querySelector('option[value="m1"]')) {
+                    const opt = document.createElement('option');
+                    opt.value = 'm1';
+                    opt.textContent = 'm1';
+                    sel.appendChild(opt);
+                }
+                if (sel) sel.value = 'm1';
+            }"""
+        )
+        p.locator("#pred-smiles-input").fill("PredMol,O")
+        p.locator("#btn-run-predict").click()
+        expect(p.locator("#pred-result-tbody input[type=checkbox]").first).to_be_visible(timeout=15000)
+        p.locator("#btn-pred-to-wavelens").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=30000)
+        wl.locator("#dismiss").click()
+        wl.locator("#plot-single-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#target")).to_have_value("pred", timeout=15000)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+
+        # 3. Search -> WaveLens -> Plot in Studio -> Studio returns to Search
+        p.route(
+            "**/api/libraries",
+            lambda r: r.fulfill(
+                json={
+                    "libraries": [
+                        {
+                            "stem": "lib1",
+                            "name": "lib1.npy",
+                            "usable": True,
+                            "n_molecules": 2,
+                            "dim": 768,
+                        }
+                    ]
+                }
+            ),
+        )
+        p.route(
+            "**/api/libraries/lib1/molecules*",
+            lambda r: r.fulfill(json={"molecules": [], "total": 0}),
+        )
+        p.route("**/api/search", lambda r: r.fulfill(status=202, json={"job_id": "search-1"}))
+        p.route(
+            "**/api/jobs/search-1",
+            lambda r: r.fulfill(
+                json={
+                    "status": "done",
+                    "result": {
+                        "batch": False,
+                        "library": "lib1",
+                        "library_size": 1,
+                        "query_smiles": "O",
+                        "query_name": "Water",
+                        "top_score": 1.0,
+                        "returned": 1,
+                        "hits": [{"rank": 1, "index": 0, "name": "HitMol", "smiles": "O", "score": 1.0}],
+                    },
+                }
+            ),
+        )
+        p.locator("#tab-btn-search").click()
+        expect(p.locator('#search-library option[value="lib1"]')).to_be_attached(timeout=15000)
+        p.locator("#search-library").select_option("lib1")
+        p.locator("#search-mode-new").click()
+        p.locator("#search-query-smiles").fill("Water,O")
+        p.locator("#btn-run-search").click()
+        expect(p.locator("#btn-search-to-wavelens")).to_be_visible(timeout=15000)
+        p.locator("#btn-search-to-wavelens").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=30000)
+        wl.locator("#dismiss").click()
+        wl.locator("#plot-single-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#target")).to_have_value("search", timeout=15000)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+
+        # 4. Cluster -> WaveLens -> Plot in Studio falls back to Encode (cluster not in studioPanels)
+        p.route("**/api/cluster", lambda r: r.fulfill(status=202, json={"job_id": "cluster-1"}))
+        p.route(
+            "**/api/jobs/cluster-1",
+            lambda r: r.fulfill(
+                json={
+                    "status": "done",
+                    "result": {
+                        "library": "lib1",
+                        "library_size": 2,
+                        "n_molecules": 2,
+                        "output_csv_name": "cluster.csv",
+                        "silhouette": 0.5,
+                        "n_picked": 1,
+                        "clusters": [
+                            {
+                                "id": 0,
+                                "size": 2,
+                                "share": 1.0,
+                                "mean_similarity": 0.9,
+                                "representative": {"index": 0, "name": "ClustMol", "smiles": "O"},
+                            }
+                        ],
+                        "picked": [{"index": 0, "name": "ClustMol", "smiles": "O", "cluster": 0}],
+                        "pca": {
+                            "explained_variance_ratio": [0.6, 0.4],
+                            "points": [
+                                {"index": 0, "name": "ClustMol", "cluster": 0, "x": 0.1, "y": 0.2},
+                                {"index": 1, "name": "ClustMol2", "cluster": 0, "x": 0.2, "y": 0.3},
+                            ],
+                        },
+                    },
+                }
+            ),
+        )
+        p.locator("#tab-btn-cluster").click()
+        expect(p.locator('#cluster-library option[value="lib1"]')).to_be_attached(timeout=15000)
+        p.locator("#cluster-library").select_option("lib1")
+        p.locator("#btn-run-cluster").click()
+        expect(p.locator("#btn-cluster-to-wavelens")).to_be_visible(timeout=15000)
+        p.locator("#btn-cluster-to-wavelens").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=30000)
+        wl.locator("#dismiss").click()
+        wl.locator("#plot-single-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#target")).to_have_value("encode", timeout=15000)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+
+        # 5. Direct WaveLens tab open (no panel handoff) falls back to Encode
+        p.locator("#tab-btn-scaffold").click()
+        p.locator("#tab-btn-wavelens").click()
+        wl.locator("#plot-single-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#target")).to_have_value("encode", timeout=15000)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+
 

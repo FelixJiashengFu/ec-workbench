@@ -188,23 +188,44 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         }
     };
     async function restore(result, job, { select = true } = {}) {
-        if (job && seen.has(job) && document.querySelector('#system option[value="' + seen.get(job) + '"]')) {
-            const existingId = seen.get(job);
+        const jobKey = typeof job === "string" && job.trim() ? job.trim() : null;
+        if (jobKey && seen.has(jobKey) && document.querySelector('#system option[value="' + seen.get(jobKey) + '"]')) {
+            const existingId = seen.get(jobKey);
+            const existing = entries().find((x) => x.id === existingId);
+            if (existing && !existing.jobId) existing.jobId = jobKey;
             if (select) {
                 $("system").value = existingId;
                 $("system").dispatchEvent(new Event("change"));
                 return active();
             }
-            return entries().find((x) => x.id === existingId) || active();
+            return existing || active();
         }
         const m = await load(
             new Blob([JSON.stringify(result)], { type: "application/json" }),
             "WaveLens.json",
             null,
             select,
+            jobKey,
         );
-        if (job) seen.set(job, m.id);
+        if (jobKey) {
+            m.jobId = jobKey;
+            seen.set(jobKey, m.id);
+        }
         return m;
+    }
+    async function restoreByJobId(jobId, { select = false } = {}) {
+        const jobKey = typeof jobId === "string" && jobId.trim() ? jobId.trim() : null;
+        if (!jobKey) return null;
+        if (seen.has(jobKey) && document.querySelector('#system option[value="' + seen.get(jobKey) + '"]')) {
+            const existingId = seen.get(jobKey);
+            const existing = entries().find((x) => x.id === existingId);
+            if (existing && !existing.jobId) existing.jobId = jobKey;
+            if (select && existing) activate(existing);
+            return existing || null;
+        }
+        const status = await api("jobs/" + encodeURIComponent(jobKey));
+        if (status?.status !== "done" || !status.result) return null;
+        return restore(status.result, jobKey, { select });
     }
     const batch = batches({
         entries,
@@ -952,6 +973,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         open,
         watch,
         restore,
+        restoreByJobId,
         replay,
         markUserDatasetSwitch: batch.markUserDatasetSwitch,
         refreshLanguage: () => {
