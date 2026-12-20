@@ -5899,7 +5899,26 @@
     const q = (state.systemOutputsQuery || "").trim();
     if (q) params.set("q", q);
     setSystemInlineError("sys-outputs-error", "");
+    const prevBtn = $("sys-outputs-prev");
+    const nextBtn = $("sys-outputs-next");
+    const pagerEl = $("sys-outputs-pager");
+    const pagerOrigin =
+      document.activeElement === prevBtn || document.activeElement === nextBtn
+        ? document.activeElement
+        : null;
+    const pagerFocusIntent = pagerOrigin
+      ? ZaoFocus.captureFocusIntent(pagerOrigin, pagerEl?.closest(".card") || $("panel-system"))
+      : null;
     setSystemOutputsLoading(true);
+    const activeAfterLoading = document.activeElement;
+    const pagerHandoffEl =
+      pagerOrigin &&
+      activeAfterLoading &&
+      activeAfterLoading !== pagerOrigin &&
+      activeAfterLoading !== document.body &&
+      activeAfterLoading !== document.documentElement
+        ? activeAfterLoading
+        : null;
     let outcome;
     try {
       outcome = await systemOutputsRunner.run(({ signal }) =>
@@ -5926,6 +5945,27 @@
         : requestedOffset;
       state.systemOutputsPage = res;
       renderSystemOutputsTable(true);
+      if (pagerFocusIntent && pagerFocusIntent.hadFocus && pagerOrigin) {
+        const activeNow = document.activeElement;
+        const stillOnHandoff = Boolean(pagerHandoffEl && activeNow === pagerHandoffEl);
+        const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
+        if (activeIsBody || stillOnHandoff) {
+          const sibling = pagerOrigin === prevBtn ? nextBtn : prevBtn;
+          const target = !pagerOrigin.disabled && pagerOrigin.isConnected
+            ? pagerOrigin
+            : sibling && !sibling.disabled && sibling.isConnected
+              ? sibling
+              : null;
+          if (target) {
+            ZaoFocus.restoreFocusFromIntent(pagerFocusIntent, {
+              preferredEl: target,
+              container: pagerEl?.closest(".card") || $("panel-system"),
+              fallbackEl: $("sys-outputs-search") || $("panel-system"),
+              force: true,
+            });
+          }
+        }
+      }
       return true;
     }
     return false;
@@ -9748,14 +9788,17 @@
     const panelEl = card?.closest(".tab-panel") || $("panel-train");
     const focusIntent = ZaoFocus.captureFocusIntent(triggerBtn, card || panelEl);
     const stem = suggestion.library;
-    await ensureLibrariesLoaded({ loadMolecules: false });
     if (!Array.from(sel.options).some((o) => o.value === stem)) {
-      await loadLibraries(undefined, { loadMolecules: false });
+      await ensureLibrariesLoaded({ loadMolecules: false });
+      if (!Array.from(sel.options).some((o) => o.value === stem)) {
+        await loadLibraries(undefined, { loadMolecules: false });
+      }
     }
     if (!Array.from(sel.options).some((o) => o.value === stem)) return;
     const inputs = isTrain ? state.trainDataset?.smiles : parseSmilesLines($("pred-smiles-input").value).smiles;
+    const currentSuggestion = isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion;
     if (sel.value || suggestion.inputSig !== computeSmilesInputSig(inputs) ||
-        suggestion !== (isTrain ? state.trainLibrarySuggestion : state.predictLibrarySuggestion)) return;
+        !currentSuggestion || currentSuggestion.library !== stem || currentSuggestion.inputSig !== suggestion.inputSig) return;
     sel.value = stem;
     saveWorkbenchState();
     ZaoFocus.restoreFocusFromIntent(focusIntent, {
@@ -10337,12 +10380,15 @@
     state.trainCsvFileName = "esol_demo_24.csv";
     state.trainTargetProfile = null;
     state.trainPreflight = null;
+    cancelTrainAutoMatch();
+    state.trainLibrarySuggestion = null;
     clearCleanUndo("train");
     state.trainDataset = {
       smiles: rows.map((r) => r.smiles),
       y: rows.map((r) => r.logS),
       names: rows.map((r) => r.name),
     };
+    renderTrainRecommendations();
     $("tr-task-type").value = "regression";
     $("tr-scoring").value = "auto";
     syncTrainScoringOptions({ notify: false, persist: false });

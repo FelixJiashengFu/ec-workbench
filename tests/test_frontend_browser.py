@@ -235,8 +235,11 @@ class FrontendBrowserTests(unittest.TestCase):
         draft.fill("New draft,CC")
         self.page.reload()
         expect(draft).to_have_value("New draft,CC")
-        draft.fill("é" * (100 * 1024 + 1))
-        expect(self.page.locator("#session-save-text")).to_contain_text("200 KiB")
+        large_draft = "é" * (100 * 1024 + 1)
+        draft.fill(large_draft)
+        expect(self.page.locator("#session-save-text")).to_have_text("Draft autosave on")
+        self.page.reload()
+        expect(draft).to_have_value(large_draft)
 
     def _mock_decimer(self):
         # The browser only contacts the workbench. Even a stray external image URL must stay offline.
@@ -3426,7 +3429,13 @@ class FrontendBrowserTests(unittest.TestCase):
                 {"name": "Toluene", "smiles": "Cc1ccccc1", "logS": -2.5},
             ]
         }
-        self.page.evaluate("localStorage.removeItem('zao-workbench-state')")
+        self.page.evaluate("""async () => {
+            localStorage.removeItem('zao-workbench-state');
+            await new Promise((resolve) => {
+                const req = indexedDB.deleteDatabase('zao-workbench-snapshots');
+                req.onsuccess = req.onerror = req.onblocked = () => resolve();
+            });
+        }""")
         with self.page.expect_response("**/api/presets"):
             self.page.reload()
         self.page.locator("#tab-btn-train").click()
@@ -3602,6 +3611,8 @@ class FrontendBrowserTests(unittest.TestCase):
         # Clean the dataset -> now trainDataset MUST be persisted directly
         expect(self.page.locator("#btn-clean-train-dataset")).to_be_visible()
         self.page.locator("#btn-clean-train-dataset").click()
+        expect(self.page.locator("#clean-preview-confirm")).to_be_visible()
+        self.page.locator("#clean-preview-confirm").click()
         expect(self.page.locator("#train-dataset-status")).to_contain_text("2")
         raw_cleaned = self._wait_for_snapshot_record(
             "trainDataset",

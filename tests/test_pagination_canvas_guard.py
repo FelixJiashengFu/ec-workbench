@@ -701,7 +701,7 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         self.page.locator("#btn-run-cluster").click()
         expect(self.page.locator("#cluster-results")).to_be_visible()
         expect(self.page.locator("#cluster-pick-pagination")).to_be_visible()
-        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 1 / 3 (60 items)")
+        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 1 / 3 · 60 rows")
         expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(24)
         expect(self.page.locator("#cluster-bridge-meta")).to_have_text("60 of 60 MaxMin pick(s) selected")
 
@@ -709,7 +709,7 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         self.page.locator('#cluster-pick-grid .cluster-pick-check[data-sel-idx="0"]').uncheck()
         expect(self.page.locator("#cluster-bridge-meta")).to_have_text("59 of 60 MaxMin pick(s) selected")
         self.page.locator("#btn-cluster-pick-next").click()
-        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 2 / 3 (60 items)")
+        expect(self.page.locator("#cluster-pick-page-info")).to_have_text("Page 2 / 3 · 60 rows")
         expect(self.page.locator("#cluster-pick-grid .hit-card")).to_have_count(24)
         self.page.locator('#cluster-pick-grid .cluster-pick-check[data-sel-idx="24"]').uncheck()
         expect(self.page.locator("#cluster-bridge-meta")).to_have_text("58 of 60 MaxMin pick(s) selected")
