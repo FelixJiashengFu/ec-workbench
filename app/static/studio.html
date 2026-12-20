@@ -187,6 +187,12 @@
         <label><span data-en="Min pH">最低 pH</span> <input type="number" id="ph-min" min="0" max="14" step="any" value="6.4" required></label>
         <label><span data-en="Max pH">最高 pH</span> <input type="number" id="ph-max" min="0" max="14" step="any" value="8.4" required></label>
         <button class="btn btn-primary" type="submit" id="inspect-run" data-en="Calculate">计算</button>
+        <div class="inspect-presets" role="group" aria-label="pH 预设" data-aria-en="pH presets">
+          <span class="presets-label" data-en="pH presets">pH 预设</span>
+          <button type="button" class="filter-chip inspect-ph-preset" data-ph-min="1" data-ph-max="3" aria-pressed="false" data-en="Acidic 1.0–3.0">酸性 1.0–3.0</button>
+          <button type="button" class="filter-chip inspect-ph-preset" data-ph-min="6.4" data-ph-max="8.4" aria-pressed="true" data-en="Physiological 6.4–8.4">生理 6.4–8.4</button>
+          <button type="button" class="filter-chip inspect-ph-preset" data-ph-min="9" data-ph-max="11" aria-pressed="false" data-en="Basic 9.0–11.0">碱性 9.0–11.0</button>
+        </div>
       </form>
       <p id="inspect-status" role="status"></p>
       <section id="inspect-results" hidden>
