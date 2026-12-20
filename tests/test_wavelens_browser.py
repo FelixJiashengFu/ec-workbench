@@ -1894,6 +1894,120 @@ class WaveLensBrowserTests(BrowserCase):
         expect(stage_note).to_be_hidden()
         expect(p.locator("#reads")).to_contain_text("Positive")
 
+    def test_mode_snapshots_system_b_role_map_auto_and_unified_exports(self):
+        p = self.page
+        p.locator("#resolution").select_option("40")
+        self.ready()
+
+        # Load Water and Formaldehyde so we can switch #system-b across molecules
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Water").click()
+        self.ready()
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Formaldehyde").click()
+        self.ready()
+
+        # Enter Split mode on Formaldehyde, select LUMO on Field A, and lock isovalue at 0.03
+        self.mode("split")
+        lumo_a = p.evaluate(
+            """() => [...document.getElementById("field-a").options].find(o => o.textContent.startsWith("LUMO"))?.value"""
+        )
+        self.assertIsNotNone(lumo_a)
+        p.locator("#field-a").select_option(lumo_a)
+        self.ready()
+        p.locator("#iso-value").fill("0.03")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Requirement 1: Switching #system-b to Water matches Field A's LUMO role and keeps locked 0.03 isovalue
+        water_id = p.evaluate(
+            """() => [...document.getElementById("system-b").options].find(o => o.textContent === "Water")?.value"""
+        )
+        self.assertIsNotNone(water_id)
+        p.locator("#system-b").select_option(water_id)
+        self.ready()
+        expect(p.locator("#field-b option:checked")).to_contain_text("LUMO")
+        expect(p.locator("#iso-value")).to_have_value("0.03")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        saved_field_a = p.locator("#field-a").input_value()
+        saved_system_b = p.locator("#system-b").input_value()
+        saved_field_b = p.locator("#field-b").input_value()
+
+        # Requirement 2 & 3: Enter Map mode, click Auto beside #map-limit, and verify symmetric scale fit
+        self.mode("map")
+        expect(p.locator("#field-a")).to_have_value("rho")
+        expect(p.locator("#field-b")).to_have_value("esp")
+        expect(p.locator("#map-auto")).to_be_visible()
+        expect(p.locator("#map-auto")).to_have_text("Auto")
+        p.locator("#map-auto").click()
+        fitted_limit = float(p.locator("#map-limit").input_value())
+        self.assertGreater(fitted_limit, 0)
+        self.assertNotAlmostEqual(fitted_limit, 0.04, places=4)
+        expect(p.locator("#legend")).to_contain_text(f"+{p.locator('#map-limit').input_value()}")
+
+        # Leaving Map mode back to Split restores field-a, system-b, field-b, iso, and iso-lock
+        self.mode("split")
+        expect(p.locator("#field-a")).to_have_value(saved_field_a)
+        expect(p.locator("#system-b")).to_have_value(saved_system_b)
+        expect(p.locator("#field-b")).to_have_value(saved_field_b)
+        expect(p.locator("#iso-value")).to_have_value("0.03")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Requirement 5: Split mode Export menu exposes Field A and Field B CUBE and OBJ downloads
+        p.locator("#export").click()
+        expect(p.locator("#dialog-body button").filter(has_text="Field A")).to_have_count(1)
+        expect(p.locator("#dialog-body button").filter(has_text="Field B")).to_have_count(1)
+        expect(p.locator("#dialog-body button").filter(has_text="Surface A")).to_have_count(1)
+        expect(p.locator("#dialog-body button").filter(has_text="Surface B")).to_have_count(1)
+        with p.expect_download() as saving_a:
+            p.locator("#dialog-body button").filter(has_text="Field A").click()
+        cube_a = saving_a.value.path().read_text(encoding="utf-8")
+        p.locator("#export").click()
+        with p.expect_download() as saving_b:
+            p.locator("#dialog-body button").filter(has_text="Field B").click()
+        cube_b = saving_b.value.path().read_text(encoding="utf-8")
+        self.assertIn("OUTER LOOP", cube_a[:260])
+        self.assertIn("OUTER LOOP", cube_b[:260])
+        self.assertNotEqual(cube_a, cube_b)
+
+        p.locator("#export").click()
+        with p.expect_download() as saving_obj_b:
+            p.locator("#dialog-body button").filter(has_text="Surface B").click()
+        obj_b = saving_obj_b.value.path().read_text(encoding="utf-8")
+        self.assertIn("\nf ", obj_b)
+
+        # Requirement 6: Saved Split PNG includes both panel headings (bold 15px) and legend/grid-info footer
+        with p.expect_download() as saving_split_png:
+            p.locator("#snapshot").click()
+        split_png = saving_split_png.value.path().read_bytes()
+        self.assertTrue(split_png.startswith(b"\x89PNG"))
+        split_w = int.from_bytes(split_png[16:20], "big")
+        split_h = int.from_bytes(split_png[20:24], "big")
+        self.assertGreater(split_w, 400)
+        self.assertGreater(split_h, 200)
+
+        # Requirement 6: Saved Slice PNG is composited with header caption and footer scale (taller than raw #slice)
+        self.mode("slice")
+        raw_slice_h = p.evaluate("() => document.getElementById('slice').height")
+        with p.expect_download() as saving_slice_png:
+            p.locator("#snapshot").click()
+        slice_png = saving_slice_png.value.path().read_bytes()
+        self.assertTrue(slice_png.startswith(b"\x89PNG"))
+        slice_h = int.from_bytes(slice_png[20:24], "big")
+        self.assertEqual(slice_h, raw_slice_h + 56 + 38)
+
+        # Guardrail: Removing snapshotted System B while in Map mode falls back safely on Map exit
+        self.mode("split")
+        self.mode("map")
+        water_row = p.locator("#ledger tbody tr").filter(has_text="Water")
+        water_row.locator(".row-remove").click()
+        self.ready()
+        self.mode("split")
+        expect(p.locator("#field-a")).not_to_have_value("")
+        expect(p.locator("#field-b")).not_to_have_value("")
+
 
 
 class WaveLensStudioTests(BrowserCase):
@@ -2781,10 +2895,12 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#field-a")).to_have_value(before_a)
         expect(wl.locator("#field-b")).to_have_value(before_b)
 
-        # Clicking Compute with ESP opens dialog with active molecule pre-filled and ESP checked
+        # Clicking Compute with ESP opens dialog with active molecule pre-filled, ESP checked, and dataset method/basis
         wl.locator("#map-compute-esp").click()
         expect(wl.locator("#dialog")).to_be_visible()
         expect(wl.locator('#dialog select[aria-label="Engine"]')).to_have_value("local")
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value("HF")
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value("sto-3g")
         expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
         expect(wl.locator("#dialog textarea")).to_have_value(re.compile(r"O\s+"))
         wl.locator("#dismiss").click()
