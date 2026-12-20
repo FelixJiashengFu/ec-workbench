@@ -1773,8 +1773,73 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#dialog-body")).to_contain_text("Keyboard shortcuts")
         p.keyboard.press("2")
         expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+
+        # Disable single-character shortcuts via Help dialog toggle
+        shortcut_toggle = p.locator("#shortcuts-enabled")
+        expect(shortcut_toggle).to_be_visible()
+        expect(shortcut_toggle).to_be_checked()
+        shortcut_toggle.uncheck()
+        expect(shortcut_toggle).not_to_be_checked()
+        expect(p.locator("#wl-dialog-status-announcer")).to_contain_text("Single-character shortcuts disabled.")
         p.locator("#dismiss").click()
         expect(p.locator("#dialog")).not_to_be_visible()
+
+        # Lock isovalue so we can verify 'a' does not auto-fit when shortcuts are disabled
+        p.locator("#iso-value").fill("0.02")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_visible()
+        locked_orbital = p.locator("#field-a").input_value()
+
+        # Pressing [, ], h, l, 1-5, and a must neither fire shortcuts nor call preventDefault()
+        p.locator("#help").focus()
+        prevented = p.evaluate(
+            """() => {
+                const results = {};
+                const target = document.getElementById("help");
+                for (const key of ["[", "]", "h", "l", "1", "2", "3", "4", "5", "a"]) {
+                    const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+                    target.dispatchEvent(ev);
+                    results[key] = ev.defaultPrevented;
+                }
+                return results;
+            }"""
+        )
+        self.assertTrue(all(not flag for flag in prevented.values()), prevented)
+        for key in ("[", "]", "h", "l", "2", "3", "4", "5", "a"):
+            p.keyboard.press(key)
+        expect(p.locator("#field-a")).to_have_value(locked_orbital)
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Disabled preference persists across page reload
+        p.reload()
+        expect(p.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        self.ready()
+        p.locator("#resolution").select_option("40")
+        self.ready()
+        initial_after_reload = p.locator("#field-a").input_value()
+        p.locator("#help").focus()
+        for key in ("[", "]", "h", "l", "2", "4", "a"):
+            p.keyboard.press(key)
+        expect(p.locator("#field-a")).to_have_value(initial_after_reload)
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+
+        # Re-enable in Help dialog -> toggle reflects persisted state and restores shortcuts
+        p.locator("#help").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        shortcut_toggle = p.locator("#shortcuts-enabled")
+        expect(shortcut_toggle).not_to_be_checked()
+        shortcut_toggle.check()
+        expect(shortcut_toggle).to_be_checked()
+        expect(p.locator("#wl-dialog-status-announcer")).to_contain_text("Single-character shortcuts enabled.")
+        p.locator("#dismiss").click()
+        expect(p.locator("#dialog")).not_to_be_visible()
+
+        p.locator("#canvas-a").focus()
+        p.keyboard.press("l")
+        self.ready()
+        expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
 
         # 3. Empty-isosurface inline Auto-fit isovalue recovery button in #analysis-note
         p.locator("#iso-value").fill("5")

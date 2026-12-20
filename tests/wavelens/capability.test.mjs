@@ -9,7 +9,14 @@ import {
     fetchQuantumStatus,
     resetQuantumStatusCache,
 } from "../../app/static/wavelens/capability.mjs";
-import { CALC_PREFS_KEY, loadCalcPrefs, saveCalcPrefs } from "../../app/static/wavelens/ui.mjs";
+import {
+    CALC_PREFS_KEY,
+    loadCalcPrefs,
+    saveCalcPrefs,
+    SHORTCUT_PREFS_KEY,
+    loadShortcutPrefs,
+    saveShortcutPrefs,
+} from "../../app/static/wavelens/ui.mjs";
 
 const makeAtoms = (zs) => zs.map((z, i) => ({ z, r: [i * 3.0, 0, 0] }));
 
@@ -435,4 +442,48 @@ test("loadCalcPrefs and saveCalcPrefs validate values and survive unavailable or
         engine: "local",
         esp: false,
     });
+});
+
+test("loadShortcutPrefs and saveShortcutPrefs default to enabled and survive unavailable or corrupted storage", () => {
+    const store = new Map();
+    const memoryStorage = {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+    };
+
+    // Defaults to enabled when empty or storage is unavailable
+    assert.deepEqual(loadShortcutPrefs(memoryStorage), { enabled: true });
+    assert.deepEqual(loadShortcutPrefs(null), { enabled: true });
+
+    // Save and reload boolean values
+    saveShortcutPrefs({ enabled: false }, memoryStorage);
+    assert.deepEqual(loadShortcutPrefs(memoryStorage), { enabled: false });
+    saveShortcutPrefs({ enabled: true }, memoryStorage);
+    assert.deepEqual(loadShortcutPrefs(memoryStorage), { enabled: true });
+
+    // Non-boolean values are ignored on save and fall back to enabled on load
+    saveShortcutPrefs({ enabled: false }, memoryStorage);
+    saveShortcutPrefs({ enabled: "no" }, memoryStorage);
+    assert.deepEqual(loadShortcutPrefs(memoryStorage), { enabled: false });
+
+    store.set(SHORTCUT_PREFS_KEY, JSON.stringify({ enabled: "false" }));
+    assert.deepEqual(loadShortcutPrefs(memoryStorage), { enabled: true });
+
+    // Corrupted or non-object JSON falls back cleanly to enabled
+    store.set(SHORTCUT_PREFS_KEY, "{not-valid-json");
+    assert.deepEqual(loadShortcutPrefs(memoryStorage), { enabled: true });
+    store.set(SHORTCUT_PREFS_KEY, "[]");
+    assert.deepEqual(loadShortcutPrefs(memoryStorage), { enabled: true });
+
+    // Throwing storage never throws and falls back to enabled
+    const brokenStorage = {
+        getItem() {
+            throw new Error("blocked");
+        },
+        setItem() {
+            throw new Error("quota");
+        },
+    };
+    assert.doesNotThrow(() => saveShortcutPrefs({ enabled: false }, brokenStorage));
+    assert.deepEqual(loadShortcutPrefs(brokenStorage), { enabled: true });
 });

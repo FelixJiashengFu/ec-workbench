@@ -23,6 +23,7 @@ import {
     announceAlert,
     setBusy,
     isBusy,
+    loadShortcutPrefs,
 } from "./ui.mjs";
 import { frontier, EV, check, fieldKind, fieldRole, defaultFieldKey, resolveFieldKey } from "./model.mjs";
 import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
@@ -55,6 +56,7 @@ let worker,
     suppressBusyComplete = false,
     loading = 0,
     studioParked = false,
+    shortcutsEnabled = loadShortcutPrefs().enabled,
     lastBatchResults = [];
 const ISO_DEBOUNCE_MS = 120;
 const pending = new Map(),
@@ -972,7 +974,19 @@ function setLanguage(lang) {
 function bind() {
     initSlice();
     initViewer();
-    const ui = dialogs({ active, other, entries, renderFile, label, nameStem, frame: () => frame });
+    const ui = dialogs({
+        active,
+        other,
+        entries,
+        renderFile,
+        label,
+        nameStem,
+        frame: () => frame,
+        shortcutsEnabled: () => shortcutsEnabled,
+        onShortcutsToggle: (enabled) => {
+            shortcutsEnabled = Boolean(enabled);
+        },
+    });
     $("export").onclick = () => {
         if (isBusy($("export"))) return;
         ui.exportMenu();
@@ -1172,6 +1186,7 @@ function bind() {
             }
         }
         if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (!shortcutsEnabled) return;
         const m = active();
         if (e.key === "[" || e.key === "]") {
             if (!m?.hasBasis || !m.mos?.length) return;
