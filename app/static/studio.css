@@ -103,26 +103,26 @@ body { background: var(--app-background); background-attachment: fixed; }
   background:var(--accent-soft); color:var(--accent); border-color:var(--accent-border); font-weight:600;
 }
 #studio input[type=checkbox] {width:16px; height:16px; margin:0;cursor:pointer; accent-color:var(--accent);}
-#studio button.quiet,#studio th button,#studio td button {color:inherit;background:none;border:0;padding:2px;text-align:left;}
-#studio th button[aria-pressed=true] {color:var(--accent);}
+#studio button.quiet,#studio .grid-scroll th button,#studio .grid-scroll td button {color:inherit;background:none;border:0;padding:2px;text-align:left;}
+#studio .grid-scroll th button[aria-pressed=true] {color:var(--accent);}
 #studio #clear {margin-left:auto;}
 .caption-bar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px 12px; margin:12px 0 6px; }
 #caption { margin:0; }
 .batch-actions { display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; }
 #studio .batch-actions button { padding:3px 9px; font-size:var(--text-xs); border-radius:var(--radius-pill); background:var(--glass-inset); }
 .grid-scroll {overflow:auto;max-height:clamp(290px,43vh,650px);border:1px solid var(--border-default);border-radius:var(--radius-control);}
-#studio table { border-collapse:separate; border-spacing:0; width:100%;font-variant-numeric:tabular-nums;font-size:var(--text-sm); }
-#studio :is(td,th) { padding:6px 8px; text-align:right;white-space:nowrap;border-bottom:1px solid var(--border-default);}
-#studio th { background:var(--sky-0); position:sticky;top:0;z-index:1;font-weight:600; }
-#studio td:nth-child(2),#studio th:nth-child(2) {text-align:left;}
-#studio td button { max-width:190px; text-overflow:ellipsis; overflow:hidden;white-space:nowrap;display:block; width:100%;font-weight:600;}
-#studio td:last-child { color:var(--warn); font-size:var(--text-xs); }
-#studio tr.active { background:var(--accent-soft); }
-#studio tr.active td:first-child {box-shadow:inset 3px 0 var(--accent);}
-#studio tbody tr:hover { background:var(--glass-inset); }
+#studio .grid-scroll table { border-collapse:separate; border-spacing:0; width:100%;font-variant-numeric:tabular-nums;font-size:var(--text-sm); }
+#studio .grid-scroll :is(td,th) { padding:6px 8px; text-align:right;white-space:nowrap;border-bottom:1px solid var(--border-default);}
+#studio .grid-scroll th { background:var(--sky-0); position:sticky;top:0;z-index:1;font-weight:600; }
+#studio .grid-scroll td:nth-child(2),#studio .grid-scroll th:nth-child(2) {text-align:left;}
+#studio .grid-scroll td button { max-width:190px; text-overflow:ellipsis; overflow:hidden;white-space:nowrap;display:block; width:100%;font-weight:600;}
+#studio .grid-scroll td:last-child { color:var(--warn); font-size:var(--text-xs); }
+#studio .grid-scroll tr.active { background:var(--accent-soft); }
+#studio .grid-scroll tr.active td:first-child {box-shadow:inset 3px 0 var(--accent);}
+#studio .grid-scroll tbody tr:hover { background:var(--glass-inset); }
 #studio:not(.comparing) .zcol {display:none;}
 #studio:not(.has-qm) .qcol {display:none;}
-#studio td.qm-gap { color:var(--accent); font-weight:600; }
+#studio .grid-scroll td.qm-gap { color:var(--accent); font-weight:600; }
 #studio .quantum-hint {
   display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; padding:3px 9px; border-radius:8px;
   font-size:var(--text-xs); font-weight:600; background:var(--amber-soft); color:var(--warn);
@@ -194,13 +194,13 @@ body { background: var(--app-background); background-attachment: fixed; }
   .axes {gap:5px;}
   .grid-scroll {max-height:300px;}
 }
-#studio th button::after { content:attr(data-arrow); }
+#studio .grid-scroll th button::after { content:attr(data-arrow); }
 #studio[aria-busy="true"] #plot {opacity:.6;}
 #studio[aria-busy="true"] #status::before {content:"◷ "; }
 
 #studio #plot .plot-point.chosen.ref { stroke:var(--accent);stroke-width:4px; }
-#studio tbody tr {cursor:pointer;}
-#studio td button:hover, #studio th button:hover {text-decoration:underline;}
+#studio .grid-scroll tbody tr {cursor:pointer;}
+#studio .grid-scroll td button:hover, #studio .grid-scroll th button:hover {text-decoration:underline;}
 #studio #caption, #studio #context {overflow-wrap:anywhere;}
 #studio #name {min-width:0;}
 #studio .grid-scroll {scroll-padding-top:var(--table-sticky-clear);}
@@ -209,14 +209,10 @@ body { background: var(--app-background); background-attachment: fixed; }
   #studio .detail {scroll-margin-top:5px;}
   #studio .explore {scroll-margin-top:5px;}
 }
-@media (forced-colors: active) {
-  .library-picker-list { border:1px solid CanvasText; }
-  .library-picker-list:focus-visible { outline:2px solid Highlight; outline-offset:2px; }
-  #library-molecules-status { border:1px solid CanvasText; }
-}
 
 #chem-inspector {
   width:min(570px,94vw); max-height:90vh; background:var(--dialog-background);
+  scroll-padding-top:var(--table-sticky-clear);
   font-size:var(--text-sm); font-variant-numeric:tabular-nums;
 }
 #chem-inspector::backdrop {background:var(--modal-backdrop,rgba(10,22,40,.45));}
@@ -228,10 +224,11 @@ body { background: var(--app-background); background-attachment: fixed; }
 #chem-inspector input {width:78px;}
 #chem-inspector table {width:100%;min-width:0;border-collapse:collapse;}
 #chem-inspector :is(th,td) {text-align:right;padding:6px 8px;border-bottom:1px solid var(--border-default);}
-#chem-inspector td:last-child {position:relative;width:48%;isolation:isolate;}
+#chem-inspector th {font-weight:600;}
+#chem-inspector td:last-child {position:relative;width:48%;isolation:isolate;color:var(--text-primary);}
 #chem-inspector .peak-bar {
   position:absolute;left:0;top:16%;height:68%;z-index:-1;border-radius:3px;
-  background:var(--accent-soft);border-left:2px solid var(--accent);box-sizing:border-box;
+  background:var(--accent-soft);border:1px solid var(--control-border);border-left:2px solid var(--accent);box-sizing:border-box;
 }
 #inspect-variants {list-style:none;margin:0 0 14px;padding:0;}
 #inspect-variants li {
@@ -239,3 +236,9 @@ body { background: var(--app-background); background-attachment: fixed; }
   padding:8px 0;border-top:1px solid var(--border-default);
 }
 #inspect-variants code {grid-column:1/-1;}
+@media (forced-colors: active) {
+  .library-picker-list { border:1px solid CanvasText; }
+  .library-picker-list:focus-visible { outline:2px solid Highlight; outline-offset:2px; }
+  #library-molecules-status { border:1px solid CanvasText; }
+  #chem-inspector .peak-bar { border:1px solid CanvasText; }
+}

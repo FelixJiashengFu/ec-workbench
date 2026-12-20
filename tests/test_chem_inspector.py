@@ -2,9 +2,47 @@
 
 import importlib.util
 import json
+from pathlib import Path
+import re
 import unittest
 
 from app import studio_worker
+
+STUDIO_CSS = Path(__file__).resolve().parents[1] / "app" / "static" / "studio.css"
+
+
+class InspectorStyleContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.studio_css = STUDIO_CSS.read_text(encoding="utf-8")
+
+    def test_studio_table_rules_are_scoped_away_from_chem_inspector(self):
+        self.assertNotRegex(self.studio_css, r"(?m)^#studio\s+(?:table|th|td|tbody|tr|:is\(td,th\))\b")
+        self.assertIn("#studio .grid-scroll th {", self.studio_css)
+        self.assertIn("#studio .grid-scroll td:last-child {", self.studio_css)
+
+    def test_chem_inspector_scroll_padding_typography_and_peak_bar_outline(self):
+        self.assertRegex(
+            self.studio_css,
+            r"#chem-inspector\s*\{[^}]*scroll-padding-top:\s*var\(--table-sticky-clear\)\s*;",
+        )
+        self.assertRegex(
+            self.studio_css,
+            r"#chem-inspector\s+th\s*\{[^}]*font-weight:\s*600\s*;",
+        )
+        self.assertRegex(
+            self.studio_css,
+            r"#chem-inspector\s+td:last-child\s*\{[^}]*color:\s*var\(--text-primary\)\s*;",
+        )
+        self.assertRegex(
+            self.studio_css,
+            r"#chem-inspector\s+\.peak-bar\s*\{[^}]*border:\s*1px\s+solid\s+var\(--control-border\)\s*;[^}]*border-left:\s*2px\s+solid\s+var\(--accent\)\s*;",
+        )
+        forced_start = self.studio_css.index("@media (forced-colors: active)")
+        self.assertRegex(
+            self.studio_css[forced_start:],
+            r"#chem-inspector\s+\.peak-bar\s*\{\s*border:\s*1px\s+solid\s+CanvasText\s*;\s*\}",
+        )
 
 
 class InspectorInputTests(unittest.TestCase):
