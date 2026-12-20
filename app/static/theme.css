@@ -73,6 +73,7 @@
   --text-counter: var(--text-muted);
 
   --accent: #b03624;
+  --accent-fg: #ffffff;
   --accent-hover: #962c1c;
   --accent-soft: rgba(176, 54, 36, 0.1);
   --bridge-accent-bg: #f9efed;
@@ -156,6 +157,7 @@
   --text-counter: var(--text-muted);
 
   --accent: #f67e6a;
+  --accent-fg: #0a1526;
   --accent-hover: #ff9684;
   --accent-soft: rgba(246, 126, 106, 0.14);
   --accent-grad: linear-gradient(135deg, #c23f2b 0%, #b13623 55%, #9d2c1b 100%);

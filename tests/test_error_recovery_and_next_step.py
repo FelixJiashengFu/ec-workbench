@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import unittest
 from pathlib import Path
@@ -19,6 +20,28 @@ INDEX_HTML = STATIC / "index.html"
 APP_JS = STATIC / "app.js"
 I18N_JS = STATIC / "i18n.js"
 STYLES_CSS = STATIC / "styles.css"
+THEME_CSS = STATIC / "theme.css"
+
+
+def _parse_rgb(color: str) -> tuple[int, int, int]:
+    match = re.match(r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", color.strip())
+    if not match:
+        raise AssertionError(f"Unexpected CSS color format: {color!r}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _relative_luminance(rgb: tuple[int, int, int]) -> float:
+    channels = []
+    for c in rgb:
+        s = c / 255.0
+        channels.append(s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _contrast_ratio(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float:
+    l1, l2 = _relative_luminance(fg), _relative_luminance(bg)
+    lighter, darker = max(l1, l2), min(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
 
 
 class StaticErrorRecoveryAndNextStepTests(unittest.TestCase):
@@ -30,6 +53,7 @@ class StaticErrorRecoveryAndNextStepTests(unittest.TestCase):
         cls.js = APP_JS.read_text(encoding="utf-8")
         cls.i18n = I18N_JS.read_text(encoding="utf-8")
         cls.css = STYLES_CSS.read_text(encoding="utf-8")
+        cls.theme_css = THEME_CSS.read_text(encoding="utf-8")
 
     def test_all_seven_recovery_banners_and_chain_remediation_in_html(self):
         for banner_id in (
@@ -71,6 +95,21 @@ class StaticErrorRecoveryAndNextStepTests(unittest.TestCase):
             self.assertIn(f'"{category}"', self.js)
         for selector in (".job-recovery-banner", ".next-step-banner", ".is-recommended-next-step"):
             self.assertIn(selector, self.css)
+
+    def test_accent_fg_token_and_next_step_badge_styles(self):
+        light_block = self.theme_css.split(":root {", 1)[1].split("}", 1)[0]
+        dark_block = self.theme_css.split(':root[data-theme="dark"] {', 1)[1].split("}", 1)[0]
+
+        self.assertIn("--accent-fg: #ffffff;", light_block)
+        self.assertIn("--text-on-accent: #ffffff;", light_block)
+        self.assertIn("--accent-fg: #0a1526;", dark_block)
+        self.assertIn("--text-on-accent: #ffffff;", dark_block)
+        self.assertIn("--accent: #f67e6a;", dark_block)
+
+        badge_block = self.css.split(".next-step-badge {", 1)[1].split("}", 1)[0]
+        self.assertIn("background: var(--accent);", badge_block)
+        self.assertIn("color: var(--accent-fg);", badge_block)
+        self.assertIn("border: 1px solid transparent;", badge_block)
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
@@ -652,6 +691,90 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         cluster_btn.click()
         expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
         expect(self.page.locator("#cluster-library")).to_have_value("demo_lib")
+
+    def test_next_step_badge_contrast_in_light_and_dark_themes(self):
+        rows = [
+            {"index": i, "name": f"Mol_{i + 1}", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "valid": True, "norm": 1.0, "preview": [0.1, 0.2, 0.3, 0.4]}
+            for i in range(14)
+        ]
+        self.page.fill("#encode-smiles-input", "\n".join(f"Mol_{i + 1},CC(=O)Oc1ccccc1C(=O)O" for i in range(14)))
+        self.job_responses["encode-1"] = [
+            (
+                200,
+                {
+                    "job_id": "encode-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "valid_count": 14,
+                        "total_count": 14,
+                        "dim": 2048,
+                        "elapsed_sec": 1.4,
+                        "peak_vram_mib": 1200,
+                        "engine": "windows",
+                        "conformer_backend": "rdkit",
+                        "output_npy_name": "demo_lib.npy",
+                        "output_csv_name": "demo_lib.csv",
+                        "cosine": {"names": ["Mol_1", "Mol_2"], "matrix": [[1.0, 0.8], [0.8, 1.0]]},
+                        "pca": {"points": [{"name": "Mol_1", "x": 0.1, "y": 0.2}], "explained_ratio": [0.7, 0.3]},
+                        "rows": rows,
+                    },
+                },
+            )
+        ]
+
+        self.page.click("#btn-run-encode")
+        expect(self.page.locator("#encode-results")).to_be_visible()
+
+        badge = self.page.locator("#encode-next-step-hint .next-step-badge")
+        primary_btn = self.page.locator("#btn-encode-to-cluster")
+        expect(badge).to_be_visible()
+        expect(primary_btn).to_be_visible()
+
+        for expected_theme in ("light", "dark"):
+            current_theme = self.page.evaluate("() => document.documentElement.dataset.theme")
+            if current_theme != expected_theme:
+                self.page.click("[data-theme-toggle]")
+                expect(self.page.locator("html")).to_have_attribute("data-theme", expected_theme)
+
+            styles = self.page.evaluate(
+                """() => {
+                    const badge = document.querySelector('#encode-next-step-hint .next-step-badge');
+                    const btn = document.querySelector('#btn-encode-to-cluster');
+                    const bs = getComputedStyle(badge);
+                    const ps = getComputedStyle(btn);
+                    return {
+                        badgeColor: bs.color,
+                        badgeBg: bs.backgroundColor,
+                        badgeBorderStyle: bs.borderTopStyle,
+                        badgeBorderWidth: bs.borderTopWidth,
+                        btnColor: ps.color,
+                        btnBgImage: ps.backgroundImage,
+                    };
+                }"""
+            )
+
+            ratio = _contrast_ratio(_parse_rgb(styles["badgeColor"]), _parse_rgb(styles["badgeBg"]))
+            self.assertGreaterEqual(
+                ratio,
+                4.5,
+                f"{expected_theme} .next-step-badge contrast {ratio:.2f}:1 < 4.5:1 "
+                f"(color={styles['badgeColor']}, bg={styles['badgeBg']})",
+            )
+            self.assertEqual(styles["badgeBorderStyle"], "solid")
+            self.assertEqual(styles["badgeBorderWidth"], "1px")
+
+            # Primary buttons keep white text over dark --accent-grad with >= 4.5:1 contrast
+            self.assertEqual(_parse_rgb(styles["btnColor"]), (255, 255, 255))
+            stops = re.findall(r"rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*[\d.]+)?\s*\)", styles["btnBgImage"])
+            self.assertTrue(stops, f"{expected_theme} .btn-primary missing gradient stops: {styles['btnBgImage']}")
+            for stop in stops:
+                btn_ratio = _contrast_ratio((255, 255, 255), _parse_rgb(stop))
+                self.assertGreaterEqual(
+                    btn_ratio,
+                    4.5,
+                    f"{expected_theme} .btn-primary contrast {btn_ratio:.2f}:1 < 4.5:1 against {stop}",
+                )
 
 
 if __name__ == "__main__":
