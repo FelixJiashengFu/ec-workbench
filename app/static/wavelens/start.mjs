@@ -42,6 +42,8 @@ let worker,
     isoLocked = false,
     lastKindA = null,
     lastKindB = null,
+    preMapSnapshot = null,
+    mapRange = null,
     lastStageError = null,
     currentMolecule = null,
     rendering = false,
@@ -462,6 +464,7 @@ function compareDataset(target, spin = "α") {
         .map((x) => [x.id, title(x)]);
     choose($("system-b"), availableOpts, target.id);
     choose($("field-b"), fieldOptions(target), bKey);
+    preMapSnapshot = null;
     mode = "split";
     const kindA = fieldKind(cur, $("field-a").value);
     const kindB = fieldKind(target, $("field-b").value);
@@ -522,7 +525,10 @@ function activate(m, spin = null, keepMode = true) {
         entries().map((x) => [x.id, title(x)]),
         m.id,
     );
-    if (!keepMode) mode = "single";
+    if (!keepMode) {
+        mode = "single";
+        preMapSnapshot = null;
+    }
     if (m.grid) $("operation").value = "raw";
     syncFieldsForSwitch(m, prev, spin);
     currentMolecule = m;
@@ -696,6 +702,7 @@ function readings() {
     if (s) {
         const kind = frame.grids[0].kind;
         if (mode === "diff") {
+            mapRange = null;
             read("∫ Δ dV", short(s.integral));
             read(t("正区积分", "Positive"), short(s.positive));
             read(t("负区积分", "Negative"), short(s.negative));
@@ -723,6 +730,7 @@ function readings() {
                     min = Math.min(v, min);
                     max = Math.max(v, max);
                 }
+            mapRange = Number.isFinite(min) && Number.isFinite(max) ? { min, max } : null;
             const esp = $("field-b").value === "esp";
             const unit = esp ? " / a.u." : "";
             read("min B" + unit, short(min));
@@ -732,6 +740,7 @@ function readings() {
                 read("max / kcal·mol⁻¹", fmt(max * 627.509474, 2));
             }
         } else if (mode === "split") {
+            mapRange = null;
             read("∫ A² dV", short(s.norm2));
             read("∫ B² dV", short(frame.summaries[1].norm2));
             if (pair) {
@@ -742,6 +751,7 @@ function readings() {
                 read("max B", short(frame.summaries[1].max));
             }
         } else {
+            mapRange = null;
             if (kind === "mo") read("∫ |ψ|² dV", short(s.norm2));
             else read(kind === "rho" ? "∫ ρ dV" : "∫ f dV", short(s.integral));
             if (mode === "slice") {
@@ -885,6 +895,7 @@ async function render() {
     } catch (e) {
         if (e?.cancelled || ticket !== turn) return;
         frame = null;
+        mapRange = null;
         clearModels();
         $("reads").replaceChildren();
         $("legend").replaceChildren();
@@ -946,10 +957,12 @@ function cancelRender() {
     }
 }
 
-async function renderFile(type) {
+async function renderFile(type, fieldIndex = 0) {
     check(frame && !rendering, t("等待计算完成", "Wait for calculation"));
-    const label = title(active()) + " " + $("caption-a").textContent;
-    return rpc(type, { renderId: frame.id, label });
+    const m = fieldIndex === 1 ? other() : active();
+    const captionText = $(fieldIndex === 1 ? "caption-b" : "caption-a").textContent;
+    const label = title(m) + " " + captionText;
+    return rpc(type, { renderId: frame.id, label, fieldIndex });
 }
 function setLanguage(lang) {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
@@ -999,8 +1012,16 @@ function bind() {
     $("examples").onclick = examples;
     $("system").onchange = () => activate(active());
     $("system-b").onchange = () => {
-        choose($("field-b"), fieldOptions(other()), defaultKey(other(), active() === other() ? 1 : 0));
-        schedule(true);
+        const cur = active(),
+            target = other();
+        if (!cur || !target) return;
+        const roleA = fieldRole(cur, $("field-a").value);
+        const effectiveSpin = target.unrestricted ? roleA?.spin || "α" : "α";
+        const bKey = resolveFieldKey(target, roleA, effectiveSpin, target.id === cur.id ? 1 : 0);
+        choose($("field-b"), fieldOptions(target), bKey);
+        const kindA = fieldKind(cur, $("field-a").value);
+        const kindB = fieldKind(target, $("field-b").value);
+        schedulePreservingIso(kindA, kindB);
     };
     $("remove").onclick = async () => {
         if (active()) await removeDataset(active().id);
@@ -1027,11 +1048,52 @@ function bind() {
         el.onclick = () => {
             const was = mode;
             mode = el.dataset.mode;
-            if (mode === "map" && was !== "map" && active().hasEsp) {
-                $("field-a").value = "rho";
-                $("system-b").value = active().id;
-                choose($("field-b"), fieldOptions(active()), "esp");
-            } else if (was === "map" && mode !== "map" && $("field-b").value === "esp") fillFields(true);
+            let autoIso = ["diff", "map"].includes(mode) || ["diff", "map"].includes(was);
+            if (mode === "map" && was !== "map") {
+                const cur = active();
+                preMapSnapshot = {
+                    systemA: cur?.id ?? null,
+                    fieldA: $("field-a").value,
+                    systemB: $("system-b").value,
+                    fieldB: $("field-b").value,
+                    iso,
+                    isoLocked,
+                };
+                if (cur?.hasEsp) {
+                    $("field-a").value = "rho";
+                    $("system-b").value = cur.id;
+                    choose($("field-b"), fieldOptions(cur), "esp");
+                }
+            } else if (was === "map" && mode !== "map") {
+                const snap = preMapSnapshot;
+                preMapSnapshot = null;
+                const cur = active();
+                const optsA = cur ? fieldOptions(cur) : [];
+                const targetB = snap?.systemB ? items.get(snap.systemB) : null;
+                const optsB = targetB && available(targetB) ? fieldOptions(targetB) : [];
+                const validSnap =
+                    Boolean(snap && cur && snap.systemA === cur.id) &&
+                    optsA.some(([v]) => String(v) === String(snap.fieldA)) &&
+                    Boolean(targetB && available(targetB)) &&
+                    optsB.some(([v]) => String(v) === String(snap.fieldB));
+                if (validSnap) {
+                    const availableOpts = entries()
+                        .filter(available)
+                        .map((x) => [x.id, title(x)]);
+                    choose($("system-b"), availableOpts, snap.systemB);
+                    choose($("field-a"), optsA, snap.fieldA);
+                    choose($("field-b"), optsB, snap.fieldB);
+                    if (mode !== "diff" && snap.isoLocked && snap.iso != null) {
+                        iso = snap.iso;
+                        isoLocked = true;
+                        $("iso-value").value = iso;
+                        $("iso").value = Math.log10(iso);
+                        autoIso = false;
+                    }
+                } else if ($("field-b").value === "esp" || snap) {
+                    fillFields(true);
+                }
+            }
             if (mode === "diff" && was !== "diff")
                 $("operation").value =
                     active().grid ||
@@ -1039,7 +1101,7 @@ function bind() {
                     ["spin", "rho", "esp"].includes($("field-b").value)
                         ? "raw"
                         : "squared";
-            schedule(["diff", "map"].includes(mode) || ["diff", "map"].includes(was));
+            schedule(autoIso);
         };
     initTablist(document.querySelector(".tabs"), (tab) => panel(tab.dataset.panel));
     $("field-a").onchange = () => schedulePreservingIso(lastKindA, fieldKind(active(), $("field-a").value));
@@ -1059,6 +1121,16 @@ function bind() {
     };
     $("cancel-render").onclick = cancelRender;
     $("iso-auto").onclick = resetIsoAuto;
+    $("map-auto").onclick = () => {
+        if (!mapRange || !frame || rendering) return;
+        const extremum = Math.max(Math.abs(mapRange.min), Math.abs(mapRange.max));
+        if (!Number.isFinite(extremum) || extremum <= 0) return;
+        const limit = Number(extremum.toPrecision(3));
+        $("map-limit").value = String(limit);
+        caption();
+        updateAppearance({ recolor: true });
+        announceStatus(t(`色标已自动适配为 ±${limit}。`, `Map scale fitted to ±${limit}.`));
+    };
     $("iso").oninput = () => {
         iso = Number((10 ** Number($("iso").value)).toPrecision(3));
         isoLocked = true;
@@ -1103,7 +1175,7 @@ function bind() {
         activate,
     });
     $("compute").onclick = () => calc.open();
-    $("map-compute-esp").onclick = () => calc.open(null, { esp: true });
+    $("map-compute-esp").onclick = () => calc.open(null, { esp: true, preferDataset: true });
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
         $("plot-single-studio").onclick = () => {

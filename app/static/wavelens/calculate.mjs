@@ -264,8 +264,24 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 arr.map((x) => [x, x]),
                 v,
             );
-        const method = choice(["HF", "PBE0", "B3LYP"], prefs.method);
-        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], prefs.basis);
+        const supportedMethods = ["HF", "PBE0", "B3LYP"];
+        const supportedBases = ["sto-3g", "6-31g*", "def2-svp"];
+        const matchChoice = (value, supported) => {
+            if (typeof value !== "string" || !value.trim()) return null;
+            const raw = value.trim().toLowerCase();
+            const exact = supported.find((opt) => opt.toLowerCase() === raw);
+            if (exact) return exact;
+            if (supported === supportedMethods && (raw === "rhf" || raw === "uhf")) return "HF";
+            if (supported === supportedBases && raw === "6-31g(d)") return "6-31g*";
+            return null;
+        };
+        const useDatasetMeta = Boolean(options?.preferDataset || options?.method || options?.basis);
+        const initialMethod =
+            (useDatasetMeta ? matchChoice(options?.method ?? m?.meta?.method, supportedMethods) : null) || prefs.method;
+        const initialBasis =
+            (useDatasetMeta ? matchChoice(options?.basis ?? m?.meta?.basis, supportedBases) : null) || prefs.basis;
+        const method = choice(supportedMethods, initialMethod);
+        const basis = choice(supportedBases, initialBasis);
         const charge = choice(
             [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5],
             fromHandoff ? 0 : (m?.meta.charge ?? 0),
@@ -299,8 +315,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         let initialEngine = forceEsp && local && pyscfState !== "unavailable" ? "local" : prefs.engine;
         if (initialEngine === "local" && (!local || pyscfState === "unavailable")) initialEngine = "browser";
         const engine = control("select", modes, initialEngine);
-        let lastLocalMethod = prefs.method,
-            lastLocalBasis = prefs.basis;
+        let lastLocalMethod = initialMethod,
+            lastLocalBasis = initialBasis;
         const state = node("p");
         const advisor = node("div", null, "advisor");
         advisor.id = "calc-advisor";

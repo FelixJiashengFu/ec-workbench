@@ -34,13 +34,34 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
         };
         if (current) action(t("当前视图", "Current view"), "PNG", () => savePicture(name));
         if (current?.grids.length) {
-            action(t("当前场 · 双窗时为 A", "Current field · A in split view"), "Gaussian CUBE", async () =>
-                download(name + ".cube", await renderFile("cube")),
-            );
-            if (current.meshes[0].length)
-                action(t("等值面 · 双窗时为 A", "Surface · A in split view"), "OBJ / Å", () =>
-                    download(name + ".obj", exportObj(current.meshes[0])),
+            const splitPair = current.req?.mode === "split" && current.grids.length > 1;
+            if (splitPair) {
+                const b = other();
+                const fieldBName = $("field-b").selectedOptions[0]?.textContent || "B";
+                const nameB = "ZAO-" + title(b) + "-split-" + fieldBName;
+                action(t("场 A", "Field A"), "Gaussian CUBE", async () =>
+                    download(name + ".cube", await renderFile("cube", 0)),
                 );
+                if (current.meshes[0]?.length)
+                    action(t("等值面 A", "Surface A"), "OBJ / Å", () =>
+                        download(name + ".obj", exportObj(current.meshes[0])),
+                    );
+                action(t("场 B", "Field B"), "Gaussian CUBE", async () =>
+                    download(nameB + ".cube", await renderFile("cube", 1)),
+                );
+                if (current.meshes[1]?.length)
+                    action(t("等值面 B", "Surface B"), "OBJ / Å", () =>
+                        download(nameB + ".obj", exportObj(current.meshes[1])),
+                    );
+            } else {
+                action(t("当前场", "Current field"), "Gaussian CUBE", async () =>
+                    download(name + ".cube", await renderFile("cube", 0)),
+                );
+                if (current.meshes[0]?.length)
+                    action(t("等值面", "Surface"), "OBJ / Å", () =>
+                        download(name + ".obj", exportObj(current.meshes[0])),
+                    );
+            }
         }
         if (m.format === "WaveLens") {
             action(t("波函数 · 可用 Multiwfn 读取", "Wavefunction for Multiwfn"), "Molden", async () => {

@@ -410,9 +410,112 @@ export function initViewer() {
         if (!$("stage").contains(e.target)) focusControl($("expand"));
     });
 }
+function drawHeader(ctx, captionEl, x, maxWidth, fg) {
+    const mainText = captionEl?.firstChild?.textContent || "";
+    const subText = captionEl?.querySelector("small")?.textContent || "";
+    ctx.fillStyle = fg;
+    ctx.textBaseline = "alphabetic";
+    ctx.textAlign = "left";
+    ctx.font = "bold 15px system-ui";
+    ctx.fillText(mainText, x + 16, 23, maxWidth);
+    ctx.font = "13px monospace";
+    ctx.fillText(subText, x + 16, 43, maxWidth);
+}
+function drawFooter(ctx, width, y, footerH, fg, rightText = "") {
+    ctx.save();
+    ctx.strokeStyle = fg;
+    ctx.globalAlpha = 0.14;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(16, y + 0.5);
+    ctx.lineTo(width - 16, y + 0.5);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    const midY = y + footerH / 2;
+    let lx = 16;
+    ctx.font = "12px monospace";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    const legend = $("legend");
+    const scaleBar = legend?.querySelector(".scale");
+    if (scaleBar) {
+        const leftLabel = legend.children[0]?.textContent || "";
+        const rightLabel = legend.children[2]?.textContent || "";
+        ctx.fillStyle = fg;
+        if (leftLabel) {
+            ctx.fillText(leftLabel, lx, midY);
+            lx += ctx.measureText(leftLabel).width + 8;
+        }
+        const barW = 96,
+            barH = 10,
+            barY = Math.round(midY - barH / 2);
+        const grad = ctx.createLinearGradient(lx, 0, lx + barW, 0);
+        grad.addColorStop(0, "#2b5ed6");
+        grad.addColorStop(0.5, "#ffffff");
+        grad.addColorStop(1, "#dd3720");
+        ctx.fillStyle = grad;
+        ctx.fillRect(lx, barY, barW, barH);
+        ctx.strokeStyle = "rgba(128, 128, 128, 0.4)";
+        ctx.strokeRect(lx + 0.5, barY + 0.5, barW - 1, barH - 1);
+        lx += barW + 8;
+        if (rightLabel) {
+            ctx.fillStyle = fg;
+            ctx.fillText(rightLabel, lx, midY);
+            lx += ctx.measureText(rightLabel).width + 12;
+        }
+    } else if (legend) {
+        for (const span of legend.children) {
+            const dot = span.querySelector("b");
+            if (dot) {
+                ctx.fillStyle = dot.style.background || dot.style.backgroundColor || PLUS;
+                ctx.beginPath();
+                ctx.arc(lx + 4.5, midY, 4.5, 0, 2 * Math.PI);
+                ctx.fill();
+                lx += 14;
+            }
+            const text = span.textContent?.trim() || "";
+            if (text) {
+                ctx.fillStyle = fg;
+                ctx.fillText(text, lx, midY);
+                lx += ctx.measureText(text).width + 14;
+            }
+        }
+    }
+    const info = rightText || $("grid-info")?.textContent?.trim() || "";
+    if (info) {
+        ctx.fillStyle = fg;
+        ctx.textAlign = "right";
+        ctx.fillText(info, width - 16, midY, Math.max(80, width - lx - 24));
+    }
+    ctx.restore();
+}
+function canvasToBlob(canvas) {
+    return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob)));
+}
 export async function savePicture(name) {
+    const bg = stageColor();
+    const fg = getComputedStyle($("stage")).color;
+    const headerH = 56,
+        footerH = 38;
     if (!$("slice-view").hidden) {
-        $("slice").toBlob((blob) => blob && download(name + ".png", blob));
+        const src = $("slice");
+        const padX = 16;
+        const canvas = node("canvas");
+        canvas.width = Math.max(src.width + 2 * padX, 480);
+        canvas.height = headerH + src.height + footerH;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        drawHeader(ctx, $("caption-a"), 0, canvas.width - 32, fg);
+        ctx.drawImage(src, Math.floor((canvas.width - src.width) / 2), headerH);
+        const plane = $("plane")?.value || "";
+        const layer = $("layer-value")?.textContent?.trim() || "";
+        const gridInfo = $("grid-info")?.textContent?.trim() || "";
+        const sliceRight = [plane && layer ? `${plane} ${layer}` : plane || layer, gridInfo].filter(Boolean).join("   ·   ");
+        drawFooter(ctx, canvas.width, headerH + src.height, footerH, fg, sliceRight);
+        const blob = await canvasToBlob(canvas);
+        if (blob) download(name + ".png", blob);
         return;
     }
     if (!models.length) return notice(t("三维图尚不可用。", "3D view unavailable."));
@@ -428,23 +531,32 @@ export async function savePicture(name) {
         ),
     );
     const canvas = node("canvas");
-    const pad = 28,
-        width = images.reduce((w, img) => w + img.width, 0);
+    const width = images.reduce((w, img) => w + img.width, 0);
+    const bodyH = Math.max(...images.map((img) => img.height));
+    const hasFooter = Boolean($("legend")?.childElementCount || $("grid-info")?.textContent?.trim());
+    const foot = hasFooter ? footerH : 0;
     canvas.width = width;
-    canvas.height = Math.max(...images.map((img) => img.height)) + 2 * pad;
+    canvas.height = headerH + bodyH + foot;
     const ctx = canvas.getContext("2d");
-    ctx.fillStyle = stageColor();
+    ctx.fillStyle = bg;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = getComputedStyle($("stage")).color;
-    ctx.font = "bold 15px system-ui";
     let x = 0;
     images.forEach((img, i) => {
-        ctx.drawImage(img, x, 2 * pad);
-        const caption = $(i ? "caption-b" : "caption-a");
-        ctx.fillText(caption.firstChild?.textContent || "", x + 16, 23, img.width - 32);
-        ctx.font = "13px monospace";
-        ctx.fillText(caption.querySelector("small")?.textContent || "", x + 16, 43, img.width - 32);
+        ctx.drawImage(img, x, headerH);
+        drawHeader(ctx, $(i ? "caption-b" : "caption-a"), x, img.width - 32, fg);
+        if (i > 0) {
+            ctx.save();
+            ctx.strokeStyle = fg;
+            ctx.globalAlpha = 0.14;
+            ctx.beginPath();
+            ctx.moveTo(x + 0.5, 12);
+            ctx.lineTo(x + 0.5, headerH + bodyH - 12);
+            ctx.stroke();
+            ctx.restore();
+        }
         x += img.width;
     });
-    canvas.toBlob((blob) => blob && download(name + ".png", blob));
+    if (hasFooter) drawFooter(ctx, canvas.width, headerH + bodyH, foot, fg);
+    const blob = await canvasToBlob(canvas);
+    if (blob) download(name + ".png", blob);
 }

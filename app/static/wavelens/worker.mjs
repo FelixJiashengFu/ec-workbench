@@ -170,10 +170,20 @@ export function createWorkerHandler({ postMessage, crypto: cryptoImpl, statsFn =
         }
         if (req.op === "render") return render(req);
         check(result && result.id === req.renderId, "Wait for the current calculation · 请等待当前计算完成");
-        if (req.op === "cube") return new Blob([writeCube(result.fields[0], molecules.get(result.a.id).atoms, req.label)]);
+        const idx = req.fieldIndex ?? 0;
+        check(
+            Number.isInteger(idx) && idx >= 0 && idx < result.fields.length,
+            "Requested field is not available · 请求的场不可用",
+        );
+        if (req.op === "cube") {
+            const molId = idx === 1 ? result.b?.id : result.a.id;
+            const mol = molecules.get(molId);
+            check(mol, "Select a molecule · 请先选择分子");
+            return new Blob([writeCube(result.fields[idx], mol.atoms, req.label)]);
+        }
         if (req.op === "obj") {
             const surfaces =
-                result.mode === "slice" ? [] : extractMeshes(result.fields[0], result.summaries[0], result.iso);
+                result.mode === "slice" ? [] : extractMeshes(result.fields[idx], result.summaries[idx], result.iso);
             return new Blob([exportObj(surfaces)]);
         }
         throw new Error("Unsupported operation");

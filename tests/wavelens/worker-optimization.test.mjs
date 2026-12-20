@@ -239,3 +239,63 @@ test("worker caches stats and ordered pairs, omits 3D values, transfers mesh buf
     const fallback = await harness.call("obj", { renderId: finalRender.id });
     assert.equal(await fallback.value.text(), objText);
 });
+
+test("worker cube and obj operations accept fieldIndex 0 and 1 in split mode with distinct molecules", async () => {
+    const formaldehydeText = readFileSync(
+        new URL("../../app/static/wavelens/samples/formaldehyde.json", import.meta.url),
+        "utf8",
+    );
+    const harness = makeHarness();
+    const infoA = (
+        await harness.call("load", {
+            blob: new Blob([waterText], { type: "application/json" }),
+            name: "water.json",
+            key: "m1",
+        })
+    ).value;
+    const infoB = (
+        await harness.call("load", {
+            blob: new Blob([formaldehydeText], { type: "application/json" }),
+            name: "formaldehyde.json",
+            key: "m2",
+        })
+    ).value;
+    const homoA = infoA.mos.findLastIndex((o) => o.occ > 0);
+    const lumoB = infoB.mos.findLastIndex((o) => o.occ > 0) + 1;
+
+    const split = await harness.call("render", {
+        a: { id: "m1", key: String(homoA) },
+        b: { id: "m2", key: String(lumoB) },
+        mode: "split",
+        iso: 0.045,
+        resolution: 40,
+    });
+    assert.equal(split.value.grids.length, 2);
+    assert.equal(split.value.meshes.length, 2);
+
+    const cubeA = await (
+        await harness.call("cube", { renderId: split.id, label: "water HOMO", fieldIndex: 0 })
+    ).value.text();
+    const cubeB = await (
+        await harness.call("cube", { renderId: split.id, label: "formaldehyde LUMO", fieldIndex: 1 })
+    ).value.text();
+    const objA = await (await harness.call("obj", { renderId: split.id, fieldIndex: 0 })).value.text();
+    const objB = await (await harness.call("obj", { renderId: split.id, fieldIndex: 1 })).value.text();
+
+    const molA = parseFile(waterText, "water.json");
+    const molB = parseFile(formaldehydeText, "formaldehyde.json");
+    const gridA = evaluate(molA, String(homoA), 40);
+    const gridB = evaluate(molB, String(lumoB), 40);
+
+    assert.equal(cubeA, writeCube(gridA, molA.atoms, "water HOMO"));
+    assert.equal(cubeB, writeCube(gridB, molB.atoms, "formaldehyde LUMO"));
+    assert.notEqual(cubeA, cubeB);
+    assert.equal(objA, exportObj(split.value.meshes[0]));
+    assert.equal(objB, exportObj(split.value.meshes[1]));
+    assert.notEqual(objA, objB);
+
+    await assert.rejects(
+        () => harness.call("cube", { renderId: split.id, label: "invalid", fieldIndex: 2 }),
+        /not available/,
+    );
+});
