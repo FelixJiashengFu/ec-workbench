@@ -18,6 +18,56 @@ export const emit = (data) => {
     if (embedded && local) parent.postMessage(data, location.origin);
 };
 
+export const CALC_PREFS_KEY = "zao-wavelens-calc-prefs-v1";
+const ALLOWED_METHODS = new Set(["HF", "PBE0", "B3LYP"]);
+const ALLOWED_BASES = new Set(["sto-3g", "6-31g*", "def2-svp"]);
+const ALLOWED_ENGINES = new Set(["local", "browser", "deck"]);
+
+function defaultStorage() {
+    try {
+        return typeof localStorage !== "undefined" ? localStorage : null;
+    } catch {
+        return null;
+    }
+}
+
+function readRawCalcPrefs(storage) {
+    if (!storage || typeof storage.getItem !== "function") return null;
+    try {
+        const raw = storage.getItem(CALC_PREFS_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+export function loadCalcPrefs({ local: isLocal = local } = {}, storage = defaultStorage()) {
+    const raw = readRawCalcPrefs(storage);
+    const method = raw && ALLOWED_METHODS.has(raw.method) ? raw.method : isLocal ? "PBE0" : "HF";
+    const basis = raw && ALLOWED_BASES.has(raw.basis) ? raw.basis : isLocal ? "6-31g*" : "sto-3g";
+    let engine = raw && ALLOWED_ENGINES.has(raw.engine) ? raw.engine : isLocal ? "local" : "browser";
+    if (!isLocal && engine === "local") engine = "browser";
+    const esp = raw && typeof raw.esp === "boolean" ? raw.esp : false;
+    return { method, basis, engine, esp };
+}
+
+export function saveCalcPrefs(patch, storage = defaultStorage()) {
+    if (!patch || typeof patch !== "object") return;
+    if (!storage || typeof storage.setItem !== "function") return;
+    const next = { ...(readRawCalcPrefs(storage) || {}) };
+    if ("method" in patch && ALLOWED_METHODS.has(patch.method)) next.method = patch.method;
+    if ("basis" in patch && ALLOWED_BASES.has(patch.basis)) next.basis = patch.basis;
+    if ("engine" in patch && ALLOWED_ENGINES.has(patch.engine)) next.engine = patch.engine;
+    if ("esp" in patch && typeof patch.esp === "boolean") next.esp = patch.esp;
+    try {
+        storage.setItem(CALC_PREFS_KEY, JSON.stringify(next));
+    } catch {
+        // Storage unavailable or quota exceeded; stay in-memory only.
+    }
+}
+
 export function node(tag, text, cls) {
     const el = document.createElement(tag);
     if (text != null) el.textContent = text;

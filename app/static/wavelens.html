@@ -206,6 +206,10 @@
               <span data-en="Map B onto surface A · scale ±">把 B 映射到 A 表面 · 色标 ±</span>
               <input id="map-limit" type="number" step="any" value="0.04" min="0" aria-label="色标" data-i18n-aria-label="Scale" />
             </div>
+            <div id="map-esp-notice" class="note map-esp-notice" hidden>
+              <span data-en="This dataset has no ESP grid. Recompute with ESP to map electrostatic potential onto electron density.">当前数据不含静电势（ESP）网格；如需把静电势映射到电子密度表面，请勾选 ESP 重新计算。</span>
+              <button type="button" id="map-compute-esp" data-en="Compute with ESP">勾选 ESP 计算</button>
+            </div>
             <div class="inline" id="iso-options">
               <label class="grow"
                 ><span data-en="Isovalue">等值</span

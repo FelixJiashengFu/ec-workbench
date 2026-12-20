@@ -9,6 +9,7 @@ import {
     fetchQuantumStatus,
     resetQuantumStatusCache,
 } from "../../app/static/wavelens/capability.mjs";
+import { CALC_PREFS_KEY, loadCalcPrefs, saveCalcPrefs } from "../../app/static/wavelens/ui.mjs";
 
 const makeAtoms = (zs) => zs.map((z, i) => ({ z, r: [i * 3.0, 0, 0] }));
 
@@ -289,4 +290,149 @@ test("quantum/status cache deduplicates requests and retries after transient err
     assert.equal(attempts, 2);
     assert.equal(recovered.configured, false);
     resetQuantumStatusCache();
+});
+
+test("evaluateCapability computes suggestedMultiplicity and largerBasisSuggestion and suppresses deck when fixable", () => {
+    // Odd-electron radical (OH: 9 e-) with M=1 on local PySCF -> suggests M=2 and suppresses deck recommendation
+    const ohRadical = evaluateCapability({
+        atoms: makeAtoms([8, 1]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "6-31g*",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(ohRadical.canSubmit, false);
+    assert.ok(ohRadical.blockers.some((b) => b.code === "spin_mismatch"));
+    assert.equal(ohRadical.suggestedMultiplicity, 2);
+    assert.equal(ohRadical.recommendedEngine, null);
+
+    // Even-electron water (10 e-) with M=2 on browser RHF -> suggests M=1 and suppresses deck recommendation
+    const waterBrowser = evaluateCapability({
+        atoms: makeAtoms([8, 1, 1]),
+        charge: 0,
+        multiplicity: 2,
+        basis: "sto-3g",
+        engine: "browser",
+        localAvailable: false,
+        pyscfState: "unavailable",
+    });
+    assert.equal(waterBrowser.canSubmit, false);
+    assert.equal(waterBrowser.suggestedMultiplicity, 1);
+    assert.equal(waterBrowser.recommendedEngine, null);
+
+    // Minimal-basis He (2 e-, 1 AO in sto-3g) on local PySCF -> suggests 6-31g* and suppresses deck recommendation
+    const heliumLocal = evaluateCapability({
+        atoms: makeAtoms([2]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "sto-3g",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(heliumLocal.canSubmit, false);
+    assert.ok(heliumLocal.blockers.some((b) => b.code === "no_virtual_orbitals"));
+    assert.equal(heliumLocal.largerBasisSuggestion, "6-31g*");
+    assert.equal(heliumLocal.recommendedEngine, null);
+
+    // AO limit fixable by smaller basis also suppresses deck recommendation
+    const overAO = evaluateCapability({
+        atoms: makeAtoms([...Array(20).fill(6), ...Array(26).fill(1)]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "def2-svp",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(overAO.smallerBasisSuggestion, "6-31g*");
+    assert.equal(overAO.recommendedEngine, null);
+
+    // Non-fixable blocker alongside spin_mismatch still recommends deck on local PySCF
+    const brRadical = evaluateCapability({
+        atoms: makeAtoms([35]),
+        charge: 0,
+        multiplicity: 1,
+        basis: "6-31g*",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(brRadical.suggestedMultiplicity, 2);
+    assert.equal(brRadical.recommendedEngine, "deck");
+});
+
+test("loadCalcPrefs and saveCalcPrefs validate values and survive unavailable or corrupted storage", () => {
+    const store = new Map();
+    const memoryStorage = {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+    };
+
+    // Defaults when empty
+    assert.deepEqual(loadCalcPrefs({ local: true }, memoryStorage), {
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "local",
+        esp: false,
+    });
+    assert.deepEqual(loadCalcPrefs({ local: false }, memoryStorage), {
+        method: "HF",
+        basis: "sto-3g",
+        engine: "browser",
+        esp: false,
+    });
+
+    // Save and reload valid values
+    saveCalcPrefs({ method: "B3LYP", basis: "def2-svp", engine: "local", esp: true }, memoryStorage);
+    assert.deepEqual(loadCalcPrefs({ local: true }, memoryStorage), {
+        method: "B3LYP",
+        basis: "def2-svp",
+        engine: "local",
+        esp: true,
+    });
+    // Fallback to browser when local is unavailable
+    assert.deepEqual(loadCalcPrefs({ local: false }, memoryStorage), {
+        method: "B3LYP",
+        basis: "def2-svp",
+        engine: "browser",
+        esp: true,
+    });
+
+    // Invalid values are ignored on save and load
+    saveCalcPrefs({ method: "CCSD", basis: "cc-pvtz", engine: "invalid", esp: "yes" }, memoryStorage);
+    assert.deepEqual(loadCalcPrefs({ local: true }, memoryStorage), {
+        method: "B3LYP",
+        basis: "def2-svp",
+        engine: "local",
+        esp: true,
+    });
+
+    // Corrupted JSON falls back cleanly to defaults
+    store.set(CALC_PREFS_KEY, "{not-valid-json");
+    assert.deepEqual(loadCalcPrefs({ local: true }, memoryStorage), {
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "local",
+        esp: false,
+    });
+
+    // Throwing storage never throws
+    const brokenStorage = {
+        getItem() {
+            throw new Error("blocked");
+        },
+        setItem() {
+            throw new Error("quota");
+        },
+    };
+    assert.doesNotThrow(() => saveCalcPrefs({ method: "B3LYP" }, brokenStorage));
+    assert.deepEqual(loadCalcPrefs({ local: true }, brokenStorage), {
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "local",
+        esp: false,
+    });
 });

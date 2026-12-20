@@ -281,6 +281,49 @@ export function evaluateCapability({
         }
     }
 
+    // Check if a larger basis adds virtual orbitals when no_virtual_orbitals is the only blocker
+    let largerBasisSuggestion = null;
+    if (
+        localBlockers.length === 1 &&
+        localBlockers[0].code === "no_virtual_orbitals" &&
+        spinValid
+    ) {
+        const basisIdx = BASES.indexOf(basis);
+        const largerCandidates = basisIdx >= 0 ? BASES.slice(basisIdx + 1) : ["6-31g*", "def2-svp"];
+        for (const candidate of largerCandidates) {
+            const cAO = aoByBasis[candidate];
+            if (cAO != null && cAO <= LIMITS.local.maxAO && cAO > nAlpha) {
+                largerBasisSuggestion = candidate;
+                break;
+            }
+        }
+    }
+
+    // Lowest valid spin multiplicity (1 for even e-, 2 for odd e-) when spin_mismatch occurs
+    let suggestedMultiplicity = null;
+    const canFixSpin =
+        atomCount > 0 &&
+        chargeInt &&
+        electrons >= 1 &&
+        !spinValid &&
+        (engine !== "local" || electrons <= LIMITS.local.maxElectrons);
+    if (canFixSpin) {
+        suggestedMultiplicity = electrons % 2 === 0 ? 1 : 2;
+    }
+
+    const suggestedNAlpha = suggestedMultiplicity != null ? (electrons + suggestedMultiplicity - 1) / 2 : null;
+    const multFixesLocal =
+        suggestedMultiplicity != null &&
+        localBlockers.length > 0 &&
+        localBlockers.every((b) => b.code === "spin_mismatch" || b.code === "multiplicity_range") &&
+        (localAO == null || localAO > suggestedNAlpha);
+    const multFixesBrowser =
+        suggestedMultiplicity === 1 &&
+        browserBlockers.length > 0 &&
+        browserBlockers.every((b) => b.code === "spin_mismatch" || b.code === "multiplicity") &&
+        (sto3gAO == null || sto3gAO > electrons / 2);
+    const hasLocalInDialogFix = Boolean(smallerBasisSuggestion || largerBasisSuggestion || multFixesLocal);
+
     let blockers = [];
     let warnings = [];
     let canSubmit = false;
@@ -290,7 +333,7 @@ export function evaluateCapability({
         blockers = browser.blockers;
         warnings = browser.warnings;
         canSubmit = browser.ok;
-        if (!browser.ok && atomCount > 0) {
+        if (!browser.ok && atomCount > 0 && !multFixesBrowser) {
             if (pyscfReady && local.ok) recommendedEngine = "local";
             else recommendedEngine = "deck";
         }
@@ -300,7 +343,7 @@ export function evaluateCapability({
         canSubmit = pyscfReady && local.ok;
         if (pyscfState === "unavailable" && atomCount > 0) {
             recommendedEngine = browser.ok ? "browser" : "deck";
-        } else if (!local.ok && atomCount > 0) {
+        } else if (!local.ok && atomCount > 0 && !hasLocalInDialogFix) {
             recommendedEngine = "deck";
         }
     } else {
@@ -339,6 +382,8 @@ export function evaluateCapability({
         canSubmit,
         recommendedEngine,
         smallerBasisSuggestion,
+        largerBasisSuggestion,
+        suggestedMultiplicity,
     };
 }
 
