@@ -67,6 +67,26 @@ def match_fixture(request):
     return {"rows": rows}
 
 
+def largest_fragment_fixture(request):
+    rows = []
+    for i, item in enumerate(request["molecules"]):
+        smiles = item["smiles"]
+        if smiles == "BAD":
+            rows.append({"index": i, "name": item.get("name", ""), "smiles": smiles, "valid": False, "changed": False, "error": "Invalid structure."})
+            continue
+        parts = [p for p in smiles.split(".") if p]
+        largest = max(parts, key=len) if len(parts) > 1 else smiles
+        rows.append({
+            "index": i,
+            "name": item.get("name", ""),
+            "smiles": largest,
+            "canonical": largest,
+            "valid": True,
+            "changed": largest != smiles,
+        })
+    return {"rows": rows}
+
+
 @unittest.skipUnless(sync_playwright, "install Playwright to run Studio interactions")
 class StudioBrowserTests(unittest.TestCase):
     @classmethod
@@ -85,6 +105,7 @@ class StudioBrowserTests(unittest.TestCase):
         self.batches = []
         self.draws = []
         self.matches = []
+        self.largest_fragments = []
         self.lookups = []
         self.neighbors_calls = []
         self.library_mol_calls = []
@@ -98,6 +119,7 @@ class StudioBrowserTests(unittest.TestCase):
         self.analyze_route_hook = None
         self.draw_hook = None
         self.match_hook = None
+        self.largest_fragment_hook = None
         self.lookup_hook = None
         self.presets_hook = None
         self.neighbors_override = None
@@ -208,6 +230,12 @@ class StudioBrowserTests(unittest.TestCase):
             if self.match_hook is not None:
                 return self.match_hook(route, payload)
             return route.fulfill(json=match_fixture(payload))
+        if path == "/api/studio/largest-fragment":
+            payload = req.post_data_json
+            self.largest_fragments.append(payload)
+            if self.largest_fragment_hook is not None:
+                return self.largest_fragment_hook(route, payload)
+            return route.fulfill(json=largest_fragment_fixture(payload))
         if path == "/api/studio/lookup":
             payload = req.post_data_json
             self.lookups.append((req.method, req.headers.get("x-zao-lookup"), payload))
@@ -2727,3 +2755,152 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows.filter(has_text="Seed").locator("td.qm-gap")).to_have_text("9.40")
         expect(self.rows.filter(has_text="Near").locator("td.qm-gap")).to_have_text("8.60")
         expect(self.rows.filter(has_text="Ring").locator("td.qm-gap")).to_have_text("—")
+
+    def test_wavelens_blockers_named_and_undoable_counterion_strip(self):
+        props_by_smiles = {
+            "CC(=O)Oc1ccccc1C(=O)O": {"formula": "C9H8O4", "charge": 0, "unspecified_stereo": 0},
+            "CCN.Cl": {"formula": "C2H8ClN", "charge": 0, "unspecified_stereo": 0},
+            "CCN": {"formula": "C2H7N", "charge": 0, "unspecified_stereo": 0},
+            "CCO.[Na+].[Cl-]": {"formula": "C2H6ClNaO", "charge": 0, "unspecified_stereo": 0},
+            "CCO": {"formula": "C2H6O", "charge": 0, "unspecified_stereo": 0},
+            "[NH4+]": {"formula": "H4N+", "charge": 1, "unspecified_stereo": 0},
+            "CC(C)Cc1ccc(C(C)C(=O)O)cc1": {"formula": "C13H18O2", "charge": 0, "unspecified_stereo": 1},
+            "Brc1ccncc1": {"formula": "C5H4BrN", "charge": 0, "unspecified_stereo": 0},
+            "CCCCCCCCCCCCCCCC": {"formula": "C16H34", "charge": 0, "unspecified_stereo": 0},
+        }
+
+        def mixed_analysis(payload):
+            rows = []
+            for i, item in enumerate(payload["molecules"]):
+                smi = item["smiles"]
+                meta = props_by_smiles.get(smi, {"formula": "C2H6O", "charge": 0, "unspecified_stereo": 0})
+                rows.append({
+                    "index": i,
+                    "name": item["name"],
+                    "smiles": smi,
+                    "valid": True,
+                    "canonical": smi,
+                    "formula": meta["formula"],
+                    "inchi": "",
+                    "inchikey": f"KEY{i}",
+                    "charge": meta["charge"],
+                    "mw": 100.0 + i,
+                    "exact_mass": 100.0 + i,
+                    "logp": 1.0,
+                    "tpsa": 20.0,
+                    "hbd": 1,
+                    "hba": 1,
+                    "rotors": 1,
+                    "fsp3": 0.5,
+                    "heavy_atoms": 6,
+                    "scaffold": "",
+                    "unspecified_stereo": meta["unspecified_stereo"],
+                    "alerts": [],
+                    "lipinski_violations": 0,
+                    "qed": 0.7,
+                    "similarity": None,
+                    "bits": [i + 1],
+                    "duplicate_of": None,
+                    "match": None,
+                    "matched_atoms": [],
+                    "svg": "",
+                })
+            return {"rows": rows}
+
+        self.analyze_hook = mixed_analysis
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Aspirin", smiles: "CC(=O)Oc1ccccc1C(=O)O" },
+                    { name: "AmineHCl", smiles: "CCN.Cl" },
+                    { name: "EthanolSalt", smiles: "CCO.[Na+].[Cl-]" },
+                    { name: "Ammonium", smiles: "[NH4+]" },
+                    { name: "Ibuprofen", smiles: "CC(C)Cc1ccc(C(C)C(=O)O)cc1" },
+                    { name: "Bromide", smiles: "Brc1ccncc1" },
+                    { name: "BigAlkane", smiles: "CCCCCCCCCCCCCCCC" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(7)
+
+        # 1. Table QM? tags expose exact human-readable blocker tooltips.
+        expect(self.rows.filter(has_text="Aspirin").locator(".qm-tag")).to_have_count(0)
+        expect(self.rows.filter(has_text="AmineHCl").locator(".qm-tag")).to_have_attribute(
+            "title", re.compile(r"Disconnected salt")
+        )
+        expect(self.rows.filter(has_text="Ammonium").locator(".qm-tag")).to_have_attribute(
+            "title", re.compile(r"Non-neutral charge")
+        )
+        expect(self.rows.filter(has_text="Ibuprofen").locator(".qm-tag")).to_have_attribute(
+            "title", re.compile(r"Unspecified stereocenter")
+        )
+        expect(self.rows.filter(has_text="Bromide").locator(".qm-tag")).to_have_attribute(
+            "title", re.compile(r"Element outside H-Ar")
+        )
+        expect(self.rows.filter(has_text="BigAlkane").locator(".qm-tag")).to_have_attribute(
+            "title", re.compile(r"Over 48 atoms")
+        )
+
+        # 2. Detail pane #notice and #quantum show named blockers and warning state (button stays enabled).
+        self.rows.filter(has_text="BigAlkane").click()
+        expect(self.studio.locator("#notice")).to_contain_text("Over 48 atoms")
+        expect(self.studio.locator("#keep-largest-fragment")).to_have_count(0)
+        expect(self.studio.locator("#quantum")).to_be_enabled()
+        expect(self.studio.locator("#quantum")).to_have_class(re.compile(r"\bhas-warning\b"))
+        expect(self.studio.locator("#quantum")).to_contain_text("⚠ WaveLens")
+        expect(self.studio.locator("#quantum")).to_have_attribute("title", re.compile(r"Over 48 atoms"))
+
+        # 3. Salt row preserves counterion on import and surfaces Keep largest fragment in #notice.
+        self.rows.filter(has_text="AmineHCl").click()
+        expect(self.studio.locator("#strings")).to_contain_text("CCN.Cl")
+        expect(self.studio.locator("#notice")).to_contain_text("Disconnected salt")
+        strip_detail = self.studio.locator("#keep-largest-fragment")
+        expect(strip_detail).to_be_visible()
+        expect(self.studio.locator("#quantum")).to_have_attribute("title", re.compile(r"Disconnected salt"))
+
+        # 4. #quantum-hint summarizes selected failures by blocker category and offers batch strip.
+        for name in ("Aspirin", "AmineHCl", "EthanolSalt", "Ammonium", "BigAlkane"):
+            self.rows.filter(has_text=name).get_by_role("checkbox").check()
+        hint = self.studio.locator("#quantum-hint")
+        expect(hint).to_be_visible()
+        expect(hint).to_contain_text("4 rows may fail WaveLens preflight")
+        expect(hint).to_contain_text("2 salts, 1 non-neutral, 1 over 48 atoms")
+        expect(self.studio.locator("#keep-largest-fragment-batch")).to_be_visible()
+        expect(self.studio.locator("#deselect-ineligible")).to_be_visible()
+
+        # 5. Keyboard-activating Keep largest fragment in detail pane strips AmineHCl, restores focus via ZaoFocus, and is undoable.
+        strip_detail.focus()
+        strip_detail.press("Enter")
+        expect(self.studio.locator("#strings")).not_to_contain_text("CCN.Cl")
+        expect(self.studio.locator("#strings")).to_contain_text("CCN")
+        expect(self.studio.locator("#keep-largest-fragment")).to_have_count(0)
+        expect(self.studio.locator("#quantum")).not_to_have_class(re.compile(r"\bhas-warning\b"))
+        expect(self.studio.locator("#quantum")).to_be_focused()
+        expect(self.studio.locator("#status")).to_contain_text("Kept largest fragment for 1 row")
+        expect(hint).to_contain_text("3 rows may fail WaveLens preflight")
+        expect(hint).to_contain_text("1 salt, 1 non-neutral, 1 over 48 atoms")
+
+        # Undo restores the original salt.
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#strings")).to_contain_text("CCN.Cl")
+        expect(self.studio.locator("#keep-largest-fragment")).to_be_visible()
+        expect(hint).to_contain_text("2 salts, 1 non-neutral, 1 over 48 atoms")
+
+        # 6. Batch Keep largest fragment strips both selected salts at once, preserves focus, and is undoable.
+        strip_batch = self.studio.locator("#keep-largest-fragment-batch")
+        strip_batch.focus()
+        strip_batch.press("Enter")
+        expect(self.studio.locator("#status")).to_contain_text("Kept largest fragment for 2 rows")
+        expect(self.studio.locator("#keep-largest-fragment-batch")).to_have_count(0)
+        expect(hint).to_contain_text("2 rows may fail WaveLens preflight")
+        expect(hint).to_contain_text("1 non-neutral, 1 over 48 atoms")
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+        self.assertEqual(len(self.largest_fragments[-1]["molecules"]), 2)
+
+        # Undo restores both original salts.
+        self.studio.locator("#undo").click()
+        expect(hint).to_contain_text("2 salts, 1 non-neutral, 1 over 48 atoms")
+        expect(self.studio.locator("#keep-largest-fragment-batch")).to_be_visible()

@@ -44,7 +44,18 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio .rename-form button { padding:4px 9px; font-size:var(--text-sm); }
 #studio #delete-row:enabled:hover,#studio .batch-actions button.quiet-danger:enabled:hover { color:var(--danger); border-color:var(--danger); }
 #counter,#caption,#notice,summary,#studio details p,#context,.legend,#source p,#source small {font-size:var(--text-sm);color:var(--text-secondary);}
-#studio #notice:not(:empty) { color:var(--warn); padding:9px 12px; margin:10px 0; background:var(--amber-soft); border-radius:10px; }
+#studio #notice:not(:empty) {
+  color:var(--warn); padding:9px 12px; margin:10px 0; background:var(--amber-soft); border-radius:10px;
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; line-height:1.45;
+}
+#studio #notice .notice-text { flex:1 1 180px; }
+#studio #notice .notice-action-btn {
+  padding:3px 10px; font-size:var(--text-xs); font-weight:600; border-radius:var(--radius-pill);
+  background:var(--glass-strong); color:var(--text-primary); border:1px solid var(--control-border); box-shadow:none;
+}
+#studio #notice .notice-action-btn:enabled:hover { color:var(--accent); border-color:var(--accent); }
+#studio #quantum.has-warning { color:var(--warn); border-color:var(--warn); background:var(--amber-soft); }
+#studio #quantum.has-warning:enabled:hover { color:var(--accent); border-color:var(--accent); }
 #studio .qm-notice { font-size:var(--text-sm); color:var(--warn); padding:8px 12px; margin:8px 0 0; background:var(--amber-soft); border-radius:10px; line-height:1.45; }
 #studio #clear-qm { font-size:var(--text-xs); color:var(--text-secondary); padding:4px 8px; border:1px solid var(--control-border); border-radius:8px; background:var(--glass-inset); }
 #studio #clear-qm:enabled:hover { color:var(--danger); border-color:var(--danger); }
@@ -117,6 +128,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio td:nth-child(2),#studio th:nth-child(2) {text-align:left;}
 #studio td button { max-width:190px; text-overflow:ellipsis; overflow:hidden;white-space:nowrap;display:block; width:100%;font-weight:600;}
 #studio td:last-child { color:var(--warn); font-size:var(--text-xs); }
+#studio .qm-tag { text-decoration:underline dotted; text-underline-offset:2px; cursor:help; }
 #studio tr.active { background:var(--accent-soft); }
 #studio tr.active td:first-child {box-shadow:inset 3px 0 var(--accent);}
 #studio tbody tr:hover { background:var(--glass-inset); }
