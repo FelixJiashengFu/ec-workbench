@@ -772,6 +772,10 @@
                     <label for="pred-filter-top-n" class="inline-label" data-i18n="predict.filter_top_n">Top N</label>
                     <input id="pred-filter-top-n" type="number" min="1" step="1" class="input-text input-xs" placeholder="全部" data-i18n-placeholder="predict.filter_all_ph" aria-label="Top N（仅保留前 N 条）" data-i18n-aria-label="predict.filter_top_n_aria" />
                   </div>
+                  <div class="toolbar-group pred-filter-reset-group">
+                    <span class="badge badge-info hidden" id="pred-active-filter-count"></span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-pred-reset-filters" data-i18n="predict.reset_filters" disabled>重置筛选</button>
+                  </div>
                 </div>
                 <div class="bridge-bar bridge-bar-accent" id="pred-bridge-bar">
                   <div class="bridge-bar-left">

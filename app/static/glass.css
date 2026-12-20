@@ -3185,6 +3185,23 @@ input[type="range"].slider::-moz-range-thumb {
   width: 72px;
 }
 
+.pred-filter-reset-group {
+  margin-left: auto;
+}
+
+.pred-empty-filtered-cell {
+  text-align: center;
+  padding: 16px;
+}
+
+.pred-empty-filtered-wrap {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
 .bridge-bar.bridge-bar-accent {
   background: #f9efed;
   background: var(--bridge-accent-bg, color-mix(in srgb, var(--accent) 8%, #ffffff));
