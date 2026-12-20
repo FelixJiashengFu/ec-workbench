@@ -5713,6 +5713,7 @@
       renderModelsDropdown(data.models || [], preferredModelName);
       renderEncodeRecommendations();
       renderTrainRecommendations();
+      refreshAllSmartNextSteps();
     } catch (err) {
       const wasDisconnected = state.lastSystemOk === false;
       state.lastSystemOk = false;
@@ -8093,8 +8094,9 @@
     const hasModels = hasSavedModelsAvailable();
 
     if (panel === "encode") {
-      const stem = (res.output_npy_name || "").replace(/\.npy$/i, "") || "library";
+      const stem = (res.output_npy_name || "").replace(/\.npy$/i, "");
       const valid = Number(res.valid_count) || 0;
+      if (!stem || valid <= 0) return null;
       if (valid >= 12) {
         return {
           buttonId: "btn-encode-to-cluster",
@@ -8102,14 +8104,11 @@
           reasonVars: { valid, stem },
         };
       }
-      if (valid >= 1) {
-        return {
-          buttonId: "btn-encode-to-search",
-          reasonKey: "next_step.encode_search",
-          reasonVars: { valid, stem },
-        };
-      }
-      return null;
+      return {
+        buttonId: "btn-encode-to-search",
+        reasonKey: "next_step.encode_search",
+        reasonVars: { valid, stem },
+      };
     }
 
     if (panel === "train") {
@@ -8121,8 +8120,8 @@
     }
 
     if (panel === "predict") {
-      const count = Array.isArray(res.rows) ? res.rows.length : Number(res.count) || 0;
-      if (count >= 8) {
+      const count = getVisiblePredictRows().filter((r) => state.predictSelected.has(r.index)).length;
+      if (count >= 8 && evaluateRecipeReadiness("predict_encode_cluster").ready) {
         return {
           buttonId: "btn-pred-to-cluster",
           reasonKey: "next_step.predict_cluster",
@@ -8142,39 +8141,41 @@
     if (panel === "scaffold") {
       const rows = Array.isArray(res.rows) ? res.rows : [];
       const total = Number(res.total_molecules) || rows.length;
-      const hasTargets = Boolean(res.has_targets) || rows.some((r) => r.target !== null && r.target !== undefined && r.target !== "");
-      const hasTrain = rows.some((r) => String(r.split || "").toLowerCase() === "train");
-      const hasTest = rows.some((r) => String(r.split || "").toLowerCase() === "test");
-      if (hasTargets && hasTrain && hasTest) {
+      if (evaluateRecipeReadiness("scaffold_train_holdout").ready) {
         return {
           buttonId: "btn-scaffold-train-holdout",
           reasonKey: "next_step.scaffold_holdout",
           reasonVars: { total },
         };
       }
-      if (hasTargets) {
+      const visibleRows = getVisibleScaffoldRows();
+      const selectedRows = visibleRows.filter((r) => state.scaffoldSelected.has(r.index));
+      const selectedCount = selectedRows.length;
+      if (selectedCount <= 0) return null;
+      const selectedHasTargets = selectedRows.some((r) => hasNonEmptyTarget(r.target));
+      if (selectedHasTargets) {
         return {
           buttonId: "btn-scaffold-to-train",
           reasonKey: "next_step.scaffold_train",
-          reasonVars: { total },
+          reasonVars: { total: selectedCount },
         };
       }
-      if (total > 0) {
-        return {
-          buttonId: "btn-scaffold-to-encode",
-          reasonKey: "next_step.scaffold_encode",
-          reasonVars: { total },
-        };
-      }
-      return null;
+      return {
+        buttonId: "btn-scaffold-to-encode",
+        reasonKey: "next_step.scaffold_encode",
+        reasonVars: { total: selectedCount },
+      };
     }
 
     if (panel === "egmof") {
-      const sum = res.summary || {};
       const linkers = Array.isArray(res.linkers) ? res.linkers : [];
-      const total = Number(sum.unique_linkers) || linkers.length;
-      const eligible = Number(sum.zao_eligible_count ?? linkers.filter((l) => l.eligible).length) || 0;
-      if (eligible > 0 && hasModels) {
+      const onlyEligible = Boolean($("egmof-only-eligible")?.checked);
+      const pool = onlyEligible ? linkers.filter((item) => item.inspection?.eligible) : linkers;
+      const selectedInPool = pool.filter((item) => state.egmofLinkerSelected.has(item.index));
+      const selectedTotal = selectedInPool.length;
+      if (selectedTotal <= 0) return null;
+      const eligible = selectedInPool.filter((item) => item.inspection?.eligible).length;
+      if (eligible > 0 && hasModels && evaluateRecipeReadiness("egmof_encode_predict").ready) {
         return {
           buttonId: "btn-send-zao-encode-predict",
           reasonKey: "next_step.egmof_chain",
@@ -8188,53 +8189,45 @@
           reasonVars: { eligible },
         };
       }
-      if (total > 0) {
-        return {
-          buttonId: "btn-send-zao-scaffold",
-          reasonKey: "next_step.egmof_scaffold",
-          reasonVars: { total },
-        };
-      }
-      return null;
+      return {
+        buttonId: "btn-send-zao-scaffold",
+        reasonKey: "next_step.egmof_scaffold",
+        reasonVars: { total: selectedTotal },
+      };
     }
 
     if (panel === "search") {
-      const returned = Number(res.returned ?? state.searchValidCount ?? (res.hits || []).length) || 0;
-      if (returned <= 0) return null;
+      const selectedCount = state.searchSelected.size;
+      if (selectedCount <= 0) return null;
       if (hasModels) {
         return {
           buttonId: "btn-search-to-predict",
           reasonKey: "next_step.search_predict",
-          reasonVars: { returned },
+          reasonVars: { returned: selectedCount },
         };
       }
       return {
         buttonId: "btn-search-to-scaffold",
         reasonKey: "next_step.search_scaffold",
-        reasonVars: { returned },
+        reasonVars: { returned: selectedCount },
       };
     }
 
     if (panel === "cluster") {
-      const picked = Number(res.n_picked ?? (res.picked || []).length) || 0;
-      if (picked > 0 && hasModels) {
+      const src = state.clusterBridgeSource || "picked";
+      const selCount = src === "reps" ? state.clusterRepsSelected.size : state.clusterPickedSelected.size;
+      if (selCount <= 0) return null;
+      if (hasModels) {
         return {
           buttonId: "btn-cluster-to-predict",
           reasonKey: "next_step.cluster_predict",
-          reasonVars: { picked },
-        };
-      }
-      if (picked > 0) {
-        return {
-          buttonId: "btn-cluster-to-scaffold",
-          reasonKey: "next_step.cluster_scaffold",
-          reasonVars: { picked },
+          reasonVars: { picked: selCount },
         };
       }
       return {
-        buttonId: "btn-cluster-to-encode",
-        reasonKey: "next_step.cluster_encode",
-        reasonVars: {},
+        buttonId: "btn-cluster-to-scaffold",
+        reasonKey: "next_step.cluster_scaffold",
+        reasonVars: { picked: selCount },
       };
     }
 
@@ -8281,6 +8274,37 @@
     hintEl.appendChild(badge);
     hintEl.appendChild(text);
     hintEl.classList.remove("hidden");
+  }
+
+  function getLoadedNextStepResult(panel) {
+    if (panel === "encode") {
+      const res = state.lastEncodeResult;
+      if (!res) return null;
+      const stem = (res.output_npy_name || "").replace(/\.npy$/i, "");
+      return stem && Number(res.valid_count) > 0 ? res : null;
+    }
+    if (panel === "train") return state.lastTrainResult || null;
+    if (panel === "predict") return state.lastPredictResult || null;
+    if (panel === "scaffold") return state.lastScaffoldResult || null;
+    if (panel === "egmof") {
+      const res = state.egmofExtracted;
+      return res && Array.isArray(res.linkers) && res.linkers.length > 0 ? res : null;
+    }
+    if (panel === "search") return state.lastSearchResult || null;
+    if (panel === "cluster") return state.lastClusterResult || null;
+    return null;
+  }
+
+  function refreshAllSmartNextSteps() {
+    Object.keys(SMART_NEXT_STEP_PANELS).forEach((panel) => {
+      const res = getLoadedNextStepResult(panel);
+      if (res) {
+        renderSmartNextStepBar(panel, res);
+      } else if (state.nextStepHints[panel]) {
+        renderSmartNextStepBar(panel, null);
+      }
+    });
+    syncRecipeButtons();
   }
 
   // ---------------------------------------------------------------------------
@@ -9016,6 +9040,7 @@
       headerCb.checked = rows.length > 0 && selCount === rows.length;
       headerCb.indeterminate = selCount > 0 && selCount < rows.length;
     }
+    refreshAllSmartNextSteps();
   }
 
   const encodePager = createPaginationController({
@@ -11217,7 +11242,7 @@
       headerCb.checked = rows.length > 0 && selCount === rows.length;
       headerCb.indeterminate = selCount > 0 && selCount < rows.length;
     }
-    syncRecipeButtons();
+    refreshAllSmartNextSteps();
   }
 
   function renderPredictHoldoutBadge() {
@@ -13293,7 +13318,7 @@
         trainBtn.removeAttribute("title");
       }
     }
-    syncRecipeButtons();
+    refreshAllSmartNextSteps();
   }
 
   const scaffoldPager = createPaginationController({
@@ -14069,7 +14094,7 @@
       headerCb.checked = pool.length > 0 && selInPool === pool.length;
       headerCb.indeterminate = selInPool > 0 && selInPool < pool.length;
     }
-    syncRecipeButtons();
+    refreshAllSmartNextSteps();
   }
 
   function syncEgmofLinkerCheckboxes({ announce = true } = {}) {
@@ -14166,6 +14191,7 @@
 
     if (!linkers.length) {
       $("egmof-linker-preview-note")?.classList.add("hidden");
+      renderSmartNextStepBar("egmof", null);
       syncRecipeButtons();
       if ((data.errors || []).length) {
         showToast(t("egmof.toast_extract_err", { n: data.errors.length, err: tx(data.errors[0].error) }), "error");
@@ -14664,7 +14690,7 @@
       if (retryBtn) retryBtn.classList.add("hidden");
       if (dismissBtn) dismissBtn.classList.add("hidden");
       if (cancelBtn) cancelBtn.classList.remove("hidden");
-      syncRecipeButtons();
+      refreshAllSmartNextSteps();
       return;
     }
     const { steps, currentIndex, status, stepResults } = state.workflowChain;
@@ -14881,7 +14907,7 @@
             active,
           });
     }
-    syncRecipeButtons();
+    refreshAllSmartNextSteps();
   }
 
   function clearWorkflowChain({ notify = false, toastKey = "chain.toast_cancelled" } = {}) {
@@ -15394,6 +15420,12 @@
       buttonId: "btn-scaffold-train-holdout",
       hintId: "scaffold-train-holdout-hint",
       defaultHintKey: "scaffold.train_holdout_disabled",
+    },
+    {
+      recipeId: "predict_encode_cluster",
+      buttonId: "btn-pred-to-cluster",
+      hintId: "predict-encode-cluster-hint",
+      defaultHintKey: "chain.recipe_need_predict_selection",
     },
   ];
 
@@ -17239,6 +17271,7 @@
         announce,
       });
     }
+    refreshAllSmartNextSteps();
   }
 
   const SEARCH_DEFAULT_PAGE_SIZE = 24;
@@ -19032,6 +19065,7 @@
         ? t("cluster.bridge_meta_reps_sel", { sel: selCount, total: totalCount })
         : t("cluster.bridge_meta_picked_sel", { sel: selCount, total: totalCount });
     updateBridgeStatus($("cluster-bridge-meta"), statusText, { announce });
+    refreshAllSmartNextSteps();
   }
 
   $("cluster-bridge-src-picked").addEventListener("click", () => {
@@ -23545,6 +23579,7 @@
       prefetchedPanelId: initialPanelId,
       prefetchedPromise: initialSnapshotRead,
     });
+    refreshAllSmartNextSteps();
     const currentPanelId = activePanelId();
     if ($("pred-smiles-input")?.value.trim() && !state.predictPreflightLoading && !state.predictPreflight) {
       if (currentPanelId === "panel-train") {

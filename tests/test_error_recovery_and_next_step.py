@@ -94,9 +94,12 @@ class StaticErrorRecoveryAndNextStepTests(unittest.TestCase):
             "function clearJobRecoveryBanner(",
             "function evaluateSmartNextStep(",
             "function renderSmartNextStepBar(",
+            "function refreshAllSmartNextSteps(",
         ):
             self.assertIn(symbol, self.js)
         self.assertIn('"recovery.applied_smiles"', self.i18n)
+        self.assertIn('recipeId: "predict_encode_cluster"', self.js)
+        self.assertIn('id="predict-encode-cluster-hint"', self.html)
         for category in ("memory_oom", "wsl2_engine", "invalid_smiles", "cv_folds", "missing_model", "unknown"):
             self.assertIn(f'"{category}"', self.js)
         for selector in (".job-recovery-banner", ".next-step-banner", ".is-recommended-next-step"):
@@ -164,6 +167,10 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         self.history_records: list[dict] = []
         self.history_logs: dict[str, list[str]] = {}
         self.post_counts: dict[str, int] = {}
+        self.scaffold_response: dict | None = None
+        self.egmof_extract_response: dict | None = None
+        self.hold_system_requests = False
+        self.held_system_routes: list = []
         self.saved_models: list[dict] = [
             {
                 "name": "esol_model",
@@ -216,23 +223,10 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
             return
 
         if path == "/api/system":
-            route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps(
-                    {
-                        "workbench_version": "0.10.0",
-                        "gpu": {"available": True, "name": "RTX 2080", "vram_used_mib": 1024, "vram_total_mib": 8192, "temp_c": 52},
-                        "ram": {"avail_gb": 24.0, "total_gb": 32.0},
-                        "wsl2": {"available": True, "gpu_name": "RTX 2080"},
-                        "hardware_profile": self.hardware_profile,
-                        "models": self.saved_models,
-                        "outputs": [{"name": "demo_lib.npy", "size_kb": 12.0, "modified": "2026-12-18 10:00"}],
-                        "platform": "Windows",
-                        "hf_cached": True,
-                    }
-                ),
-            )
+            if self.hold_system_requests:
+                self.held_system_routes.append(route)
+                return
+            self._fulfill_system(route)
             return
 
         if path == "/api/presets":
@@ -411,6 +405,22 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
             )
             return
 
+        if path == "/api/scaffold" and self.scaffold_response is not None:
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(self.scaffold_response),
+            )
+            return
+
+        if path == "/api/egmof/extract-linkers" and self.egmof_extract_response is not None:
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(self.egmof_extract_response),
+            )
+            return
+
         if path in ("/api/encode", "/api/train", "/api/predict", "/api/egmof/generate", "/api/egmof/build-cif", "/api/search", "/api/cluster"):
             if path in self.submit_errors:
                 status_code, err_payload = self.submit_errors[path]
@@ -429,6 +439,30 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
             return
 
         route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
+
+    def _fulfill_system(self, route):
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "workbench_version": "0.10.0",
+                    "gpu": {"available": True, "name": "RTX 2080", "vram_used_mib": 1024, "vram_total_mib": 8192, "temp_c": 52},
+                    "ram": {"avail_gb": 24.0, "total_gb": 32.0},
+                    "wsl2": {"available": True, "gpu_name": "RTX 2080"},
+                    "hardware_profile": self.hardware_profile,
+                    "models": self.saved_models,
+                    "outputs": [{"name": "demo_lib.npy", "size_kb": 12.0, "modified": "2026-12-18 10:00"}],
+                    "platform": "Windows",
+                    "hf_cached": True,
+                }
+            ),
+        )
+
+    def _release_held_system_requests(self):
+        self.hold_system_requests = False
+        while self.held_system_routes:
+            self._fulfill_system(self.held_system_routes.pop(0))
 
     def test_encode_oom_recovery_applies_hardware_profile_and_allows_manual_retry(self):
         self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O\nCaffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C")
@@ -1206,6 +1240,404 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         expect(target_item.locator('[data-logs-panel="encode-1"]')).to_be_visible()
         expect(target_item.locator(".history-log-pre")).to_contain_text("Crash trace line")
         self.page.screenshot(path="/tmp/history-highlighted-job.png", full_page=False)
+
+    def test_reload_with_delayed_system_and_model_deletion_syncs_next_step_bars(self):
+        # 1. Produce Search, Cluster, and EGMOF results so they persist to snapshots
+        self.page.click("#tab-btn-search")
+        self.page.click("#search-mode-new")
+        self.page.fill("#search-query-smiles", "CC(=O)Oc1ccccc1C(=O)O")
+        self.job_responses["search-1"] = [
+            (
+                200,
+                {
+                    "job_id": "search-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "library": "demo_lib",
+                        "library_size": 16,
+                        "query_label": "Aspirin",
+                        "query_is_new": True,
+                        "query_svg": "<svg></svg>",
+                        "returned": 2,
+                        "top_score": 0.98,
+                        "hits": [
+                            {"index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "score": 0.98},
+                            {"index": 1, "name": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "score": 0.72},
+                        ],
+                    },
+                },
+            )
+        ]
+        self.page.click("#btn-run-search")
+        expect(self.page.locator("#search-results")).to_be_visible()
+        expect(self.page.locator("#btn-search-to-predict")).to_have_attribute("data-recommended-next-step", "true")
+
+        self.page.click("#tab-btn-cluster")
+        self.job_responses["cluster-1"] = [
+            (
+                200,
+                {
+                    "job_id": "cluster-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "library": "demo_lib",
+                        "library_size": 16,
+                        "n_molecules": 16,
+                        "silhouette": 0.45,
+                        "pick_spread": {"min_distance": 0.25},
+                        "n_picked": 2,
+                        "picked": [
+                            {"rank": 1, "index": 0, "cluster": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"},
+                            {"rank": 2, "index": 1, "cluster": 1, "name": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"},
+                        ],
+                        "clusters": [
+                            {"id": 0, "size": 8, "share": 0.5, "mean_similarity": 0.85, "representative": {"index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"}},
+                            {"id": 1, "size": 8, "share": 0.5, "mean_similarity": 0.81, "representative": {"index": 1, "name": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"}},
+                        ],
+                        "pca": {"points": [], "explained_ratio": [0.5, 0.5]},
+                    },
+                },
+            )
+        ]
+        self.page.click("#btn-run-cluster")
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#btn-cluster-to-predict")).to_have_attribute("data-recommended-next-step", "true")
+
+        self.page.click("#tab-btn-egmof")
+        self.job_responses["egmof_generate-1"] = [
+            (
+                200,
+                {
+                    "job_id": "egmof_generate-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "mofs": [
+                            {"index": 0, "filename": "pcu+N1+E1", "topology": "pcu", "node": "N1", "edge": "E1", "wmse": 0.1, "pred_value": 25.0}
+                        ],
+                        "total_gen_sec": 0.5,
+                        "passed": 1,
+                        "total": 1,
+                    },
+                },
+            )
+        ]
+        self.page.click("#btn-run-egmof-gen")
+        expect(self.page.locator("#egmof-mof-results")).to_be_visible()
+
+        self.egmof_extract_response = {
+            "mofs": [{"index": 0, "filename": "pcu+N1+E1", "topology": "pcu", "node": "N1", "edge": "E1", "wmse": 0.1, "pred_value": 25.0}],
+            "summary": {"total_mofs": 1, "unique_linkers": 2, "known_linkers": 1, "novel_linkers": 1, "zao_eligible_count": 1},
+            "linkers": [
+                {
+                    "index": 0,
+                    "linker_id": "E1",
+                    "is_novel": False,
+                    "cn": 2,
+                    "caps_applied": "H",
+                    "capped_smiles": "c1ccccc1",
+                    "mof_count": 1,
+                    "source_mofs": [{"filename": "pcu+N1+E1", "wmse": 0.1, "pred_value": 25.0}],
+                    "inspection": {"eligible": True, "mw": 78.11},
+                },
+                {
+                    "index": 1,
+                    "linker_id": "E2",
+                    "is_novel": True,
+                    "cn": 2,
+                    "caps_applied": "H",
+                    "capped_smiles": "[Fe]",
+                    "mof_count": 1,
+                    "source_mofs": [{"filename": "pcu+N1+E1", "wmse": 0.1, "pred_value": 25.0}],
+                    "inspection": {"eligible": False, "reason": "metal"},
+                },
+            ],
+        }
+        self.page.click("#btn-extract-linkers")
+        expect(self.page.locator("#egmof-linker-results")).to_be_visible()
+        expect(self.page.locator("#btn-send-zao-encode-predict")).to_have_attribute("data-recommended-next-step", "true")
+
+        # 2. Reload on EGMOF with /api/system held so snapshot hydrates before models arrive
+        self.hold_system_requests = True
+        self.page.reload()
+        expect(self.page.locator("#egmof-linker-results")).to_be_visible()
+        # Before /api/system resolves, fallback action (Encode) is promoted without blocking hydration
+        expect(self.page.locator("#btn-send-zao-encode")).to_have_attribute("data-recommended-next-step", "true")
+        self.assertGreaterEqual(len(self.held_system_routes), 1)
+
+        # Hydrate Search and Cluster tabs while /api/system is still pending
+        self.page.click("#tab-btn-search")
+        expect(self.page.locator("#search-results")).to_be_visible()
+        expect(self.page.locator("#btn-search-to-scaffold")).to_have_attribute("data-recommended-next-step", "true")
+
+        self.page.click("#tab-btn-cluster")
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#btn-cluster-to-scaffold")).to_have_attribute("data-recommended-next-step", "true")
+
+        # 3. Release /api/system with saved models -> all three panels immediately switch to Predict recommendations
+        self._release_held_system_requests()
+        expect(self.page.locator("#btn-cluster-to-predict")).to_have_attribute("data-recommended-next-step", "true")
+        self.page.locator("#cluster-bridge-bar").scroll_into_view_if_needed()
+        self.page.screenshot(path="/tmp/next-step-model-sync.png", full_page=False)
+
+        self.page.click("#tab-btn-search")
+        expect(self.page.locator("#btn-search-to-predict")).to_have_attribute("data-recommended-next-step", "true")
+
+        self.page.click("#tab-btn-egmof")
+        expect(self.page.locator("#btn-send-zao-encode-predict")).to_have_attribute("data-recommended-next-step", "true")
+
+        # 4. Simulate deleting the last saved model and refreshing system -> panels revert to fallbacks immediately
+        self.saved_models = []
+        self.page.click("#tab-btn-train")
+        self.page.click("#btn-refresh-models")
+        self.page.click("#tab-btn-egmof")
+        expect(self.page.locator("#btn-send-zao-encode")).to_have_attribute("data-recommended-next-step", "true")
+        self.page.click("#tab-btn-search")
+        expect(self.page.locator("#btn-search-to-scaffold")).to_have_attribute("data-recommended-next-step", "true")
+        self.page.click("#tab-btn-cluster")
+        expect(self.page.locator("#btn-cluster-to-scaffold")).to_have_attribute("data-recommended-next-step", "true")
+
+    def test_scaffold_collapsed_train_and_egmof_selection_align_with_recipe_readiness(self):
+        # 1. Scaffold with collapsed train partition (single class in train) -> holdout recipe is aria-disabled
+        self.page.click("#tab-btn-scaffold")
+        self.page.fill("#scaffold-smiles-input", "M1,c1ccccc1\nM2,c1ccncc1\nM3,CCO\nM4,CCC")
+        self.scaffold_response = {
+            "total_molecules": 4,
+            "unique_scaffolds": 2,
+            "target_col": "active",
+            "has_targets": True,
+            "target_profile": {"inferred_task": "classification", "classes": ["0", "1"]},
+            "split_stats": [
+                {"split": "train", "total_count": 2, "labeled_count": 2, "present_class_count": 1, "class_collapse": True, "missing_classes": ["1"]},
+                {"split": "test", "total_count": 2, "labeled_count": 2, "present_class_count": 1, "class_collapse": True, "missing_classes": ["0"]},
+            ],
+            "rows": [
+                {"index": 0, "name": "M1", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "split": "train", "target": "0"},
+                {"index": 1, "name": "M2", "smiles": "c1ccncc1", "scaffold": "c1ccccc1", "split": "train", "target": "0"},
+                {"index": 2, "name": "M3", "smiles": "CCO", "scaffold": "none", "split": "test", "target": "1"},
+                {"index": 3, "name": "M4", "smiles": "CCC", "scaffold": "none", "split": "test", "target": "1"},
+            ],
+        }
+        self.page.click("#btn-run-scaffold")
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        holdout_btn = self.page.locator("#btn-scaffold-train-holdout")
+        train_btn = self.page.locator("#btn-scaffold-to-train")
+        expect(holdout_btn).to_have_attribute("aria-disabled", "true")
+        self.assertIsNone(holdout_btn.get_attribute("data-recommended-next-step"))
+        expect(holdout_btn).not_to_have_class("btn btn-primary btn-sm is-recommended-next-step")
+        expect(train_btn).to_have_attribute("data-recommended-next-step", "true")
+        self.page.locator("#scaffold-bridge-bar").scroll_into_view_if_needed()
+        self.page.screenshot(path="/tmp/next-step-scaffold-fallback.png", full_page=False)
+
+        # Unchecking all Scaffold rows disables btn-scaffold-to-train and hides the next-step recommendation
+        self.page.click("#btn-scaffold-clear")
+        expect(train_btn).to_have_attribute("aria-disabled", "true")
+        expect(self.page.locator("#scaffold-next-step-hint")).to_be_hidden()
+        self.assertEqual(self.page.locator("#scaffold-bridge-bar .is-recommended-next-step").count(), 0)
+        self.assertEqual(self.page.locator("#scaffold-bridge-bar .btn-primary").count(), 0)
+
+        # 2. EGMOF clearing selection disables recipe button and hides next-step bar
+        self.page.click("#tab-btn-egmof")
+        self.job_responses["egmof_generate-1"] = [
+            (
+                200,
+                {
+                    "job_id": "egmof_generate-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "mofs": [{"index": 0, "filename": "pcu+N1+E1", "topology": "pcu", "node": "N1", "edge": "E1", "wmse": 0.1, "pred_value": 25.0}],
+                        "total_gen_sec": 0.5,
+                        "passed": 1,
+                        "total": 1,
+                    },
+                },
+            )
+        ]
+        self.page.click("#btn-run-egmof-gen")
+        expect(self.page.locator("#egmof-mof-results")).to_be_visible()
+        self.egmof_extract_response = {
+            "mofs": [{"index": 0, "filename": "pcu+N1+E1", "topology": "pcu", "node": "N1", "edge": "E1", "wmse": 0.1, "pred_value": 25.0}],
+            "summary": {"total_mofs": 1, "unique_linkers": 1, "known_linkers": 1, "novel_linkers": 0},
+            "linkers": [
+                {
+                    "index": 0,
+                    "linker_id": "E1",
+                    "is_novel": False,
+                    "cn": 2,
+                    "caps_applied": "H",
+                    "capped_smiles": "c1ccccc1",
+                    "mof_count": 1,
+                    "source_mofs": [{"filename": "pcu+N1+E1", "wmse": 0.1, "pred_value": 25.0}],
+                    "inspection": {"eligible": True, "mw": 78.11},
+                }
+            ],
+        }
+        self.page.click("#btn-extract-linkers")
+        expect(self.page.locator("#egmof-linker-results")).to_be_visible()
+
+        egmof_recipe_btn = self.page.locator("#btn-send-zao-encode-predict")
+        expect(egmof_recipe_btn).to_have_attribute("data-recommended-next-step", "true")
+        self.assertIsNone(egmof_recipe_btn.get_attribute("aria-disabled"))
+
+        self.page.click("#btn-egmof-linker-clear")
+        expect(egmof_recipe_btn).to_have_attribute("aria-disabled", "true")
+        expect(self.page.locator("#egmof-next-step-hint")).to_be_hidden()
+        self.assertEqual(self.page.locator("#egmof-linker-bridge-bar .is-recommended-next-step").count(), 0)
+        self.assertEqual(self.page.locator("#egmof-linker-bridge-bar .btn-primary").count(), 0)
+
+    def test_predict_filter_selection_active_chain_and_cluster_source_reactivity(self):
+        # 1. Predict with 10 rows promotes btn-pred-to-cluster
+        self.page.click("#tab-btn-train")
+        rows = [
+            {"index": i, "name": f"Mol_{i + 1}", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "prediction": round(-0.5 - i * 0.2, 2)}
+            for i in range(10)
+        ]
+        self.page.fill("#pred-smiles-input", "\n".join(f"Mol_{i + 1},CC(=O)Oc1ccccc1C(=O)O" for i in range(10)))
+        self.job_responses["predict-1"] = [
+            (
+                200,
+                {
+                    "job_id": "predict-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "model_name": "esol_model",
+                        "count": 10,
+                        "output_csv_name": "pred_10.csv",
+                        "rows": rows,
+                    },
+                },
+            )
+        ]
+        self.page.click("#btn-run-predict")
+        expect(self.page.locator("#pred-results")).to_be_visible()
+
+        cluster_btn = self.page.locator("#btn-pred-to-cluster")
+        encode_btn = self.page.locator("#btn-pred-to-encode")
+        expect(cluster_btn).to_have_attribute("data-recommended-next-step", "true")
+        self.assertIsNone(cluster_btn.get_attribute("aria-disabled"))
+
+        # Filter down to Top 5 (< 8 visible selected rows) -> demotes btn-pred-to-cluster to btn-pred-to-encode
+        self.page.fill("#pred-filter-top-n", "5")
+        expect(encode_btn).to_have_attribute("data-recommended-next-step", "true")
+        self.assertIsNone(cluster_btn.get_attribute("data-recommended-next-step"))
+        self.page.locator("#pred-bridge-bar").scroll_into_view_if_needed()
+        self.page.screenshot(path="/tmp/next-step-predict-reactive.png", full_page=False)
+
+        # Clear selection -> btn-pred-to-cluster gets aria-disabled="true" + hint, next-step bar hides
+        self.page.click("#btn-pred-clear")
+        expect(cluster_btn).to_have_attribute("aria-disabled", "true")
+        expect(cluster_btn).to_have_attribute("aria-describedby", "predict-encode-cluster-hint")
+        expect(self.page.locator("#predict-next-step-hint")).to_be_hidden()
+        self.assertEqual(self.page.locator("#pred-bridge-bar .is-recommended-next-step").count(), 0)
+        self.assertEqual(self.page.locator("#pred-bridge-bar .btn-primary").count(), 0)
+
+        # Restore all 10 rows and start a paused chain -> active chain blocks recipe and demotes btn-pred-to-cluster
+        self.page.fill("#pred-filter-top-n", "")
+        self.page.click("#btn-pred-select-all")
+        expect(cluster_btn).to_have_attribute("data-recommended-next-step", "true")
+
+        self.page.click("#tab-btn-encode")
+        self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        self.job_responses["encode-1"] = [
+            (200, {"job_id": "encode-1", "status": "error", "error": "CUDA out of memory", "logs": ["OOM"]})
+        ]
+        self.page.keyboard.press("Control+k")
+        self.page.fill("#command-palette-input", "Encode -> Similarity Search")
+        self.page.locator("#command-palette-list [role='option']", has_text="Encode -> Similarity Search").first.click()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+
+        self.page.click("#tab-btn-train")
+        expect(cluster_btn).to_have_attribute("aria-disabled", "true")
+        expect(encode_btn).to_have_attribute("data-recommended-next-step", "true")
+        self.assertIsNone(cluster_btn.get_attribute("data-recommended-next-step"))
+
+        # Dismissing chain restores recipe readiness and re-promotes btn-pred-to-cluster
+        self.page.click("#btn-dismiss-chain")
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        self.assertIsNone(cluster_btn.get_attribute("aria-disabled"))
+        expect(cluster_btn).to_have_attribute("data-recommended-next-step", "true")
+
+        # 2. Cluster selection & source-mode switch reactivity
+        self.page.click("#tab-btn-cluster")
+        self.job_responses["cluster-1"] = [
+            (
+                200,
+                {
+                    "job_id": "cluster-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "library": "demo_lib",
+                        "library_size": 16,
+                        "n_molecules": 16,
+                        "silhouette": 0.45,
+                        "pick_spread": {"min_distance": 0.25},
+                        "n_picked": 2,
+                        "picked": [
+                            {"rank": 1, "index": 0, "cluster": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"},
+                            {"rank": 2, "index": 1, "cluster": 1, "name": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"},
+                        ],
+                        "clusters": [
+                            {"id": 0, "size": 8, "share": 0.5, "mean_similarity": 0.85, "representative": {"index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"}},
+                        ],
+                        "pca": {"points": [], "explained_ratio": [0.5, 0.5]},
+                    },
+                },
+            )
+        ]
+        self.page.click("#btn-run-cluster")
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#btn-cluster-to-predict")).to_have_attribute("data-recommended-next-step", "true")
+
+        # Clear picked selection -> next-step hides; switch to reps (still selected) -> next-step returns!
+        self.page.click("#btn-cluster-clear")
+        expect(self.page.locator("#cluster-next-step-hint")).to_be_hidden()
+        self.assertEqual(self.page.locator("#cluster-bridge-bar .is-recommended-next-step").count(), 0)
+
+        self.page.click("#cluster-bridge-src-reps")
+        expect(self.page.locator("#cluster-next-step-hint")).to_be_visible()
+        expect(self.page.locator("#btn-cluster-to-predict")).to_have_attribute("data-recommended-next-step", "true")
+
+        # 3. Search selection reactivity
+        self.page.click("#tab-btn-search")
+        self.page.click("#search-mode-new")
+        self.page.fill("#search-query-smiles", "CC(=O)Oc1ccccc1C(=O)O")
+        self.job_responses["search-1"] = [
+            (
+                200,
+                {
+                    "job_id": "search-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "library": "demo_lib",
+                        "library_size": 16,
+                        "query_label": "Aspirin",
+                        "query_is_new": True,
+                        "query_svg": "<svg></svg>",
+                        "returned": 1,
+                        "top_score": 0.98,
+                        "hits": [{"index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "score": 0.98}],
+                    },
+                },
+            )
+        ]
+        self.page.click("#btn-run-search")
+        expect(self.page.locator("#search-results")).to_be_visible()
+        expect(self.page.locator("#btn-search-to-predict")).to_have_attribute("data-recommended-next-step", "true")
+
+        self.page.click("#btn-search-clear")
+        expect(self.page.locator("#search-next-step-hint")).to_be_hidden()
+        self.assertEqual(self.page.locator("#search-bridge-bar .is-recommended-next-step").count(), 0)
+
+        self.page.click("#btn-search-select-all")
+        expect(self.page.locator("#search-next-step-hint")).to_be_visible()
+        expect(self.page.locator("#btn-search-to-predict")).to_have_attribute("data-recommended-next-step", "true")
 
 
 if __name__ == "__main__":
