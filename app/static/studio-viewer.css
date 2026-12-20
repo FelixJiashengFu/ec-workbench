@@ -21,8 +21,9 @@
 .sv-bar.sv-footer { border: 0; border-top: 1px solid var(--border-default); flex-wrap: wrap; }
 .sv-footer:empty { display: none; }
 .sv-body { padding: 16px 20px; display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
-.sv-status { color: var(--warn); overflow-wrap: anywhere; }
+.sv-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--warn); overflow-wrap: anywhere; }
 .sv-status:empty { display: none; }
+.sv-status-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .sv-note { color: var(--text-muted); font-size: var(--text-sm); }
 .sv-controls { flex-wrap: wrap; }
 .sv-controls .input-text { flex: 1; min-width: 0; font: var(--text-md) var(--font-mono); }
