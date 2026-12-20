@@ -14,6 +14,8 @@ APP_JS = STATIC / "app.js"
 DECIMER_JS = STATIC / "decimer.js"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
+STUDIO_JS = STATIC / "studio.js"
+STUDIO_CSS = STATIC / "studio.css"
 
 
 class _AttrCollector(HTMLParser):
@@ -60,6 +62,8 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
         cls.decimer = DECIMER_JS.read_text(encoding="utf-8")
         cls.styles = STYLES_CSS.read_text(encoding="utf-8")
         cls.glass = GLASS_CSS.read_text(encoding="utf-8")
+        cls.studio_js = STUDIO_JS.read_text(encoding="utf-8")
+        cls.studio_css = STUDIO_CSS.read_text(encoding="utf-8")
 
     def test_shared_field_validation_helpers_exist(self) -> None:
         self.assertIn("function setFieldError(", self.app)
@@ -133,6 +137,44 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
         self.assertIn('$("asset-action-dialog")?.addEventListener("cancel"', block)
         self.assertIn('$("asset-action-input")?.addEventListener("input"', block)
         self.assertNotIn("confirmBtn.disabled = true", block)
+
+    def test_studio_inspector_wires_ph_validation_and_alert_error_styling(self) -> None:
+        start = self.studio_js.index('const inspector = $("chem-inspector");')
+        end = self.studio_js.index("function renderDetail()", start)
+        block = self.studio_js[start:end]
+
+        self.assertIn("function setInspectorStatus(", block)
+        self.assertIn("function setInspectorPhInvalid(", block)
+        self.assertIn('info.classList.toggle("error", isError)', block)
+        self.assertIn('info.setAttribute("role", isError ? "alert" : "status")', block)
+        self.assertIn('["ph-min", "ph-max"]', block)
+        self.assertIn('input.setAttribute("aria-invalid", "true")', block)
+        self.assertIn('input.setAttribute("aria-describedby", "inspect-status")', block)
+        self.assertIn('input.removeAttribute("aria-invalid")', block)
+        self.assertIn('input.removeAttribute("aria-describedby")', block)
+        self.assertIn("setInspectorPhInvalid(false);", block)
+        self.assertIn('setInspectorStatus("");', block)
+        self.assertIn("setInspectorPhInvalid(true);", block)
+        self.assertIn("setInspectorStatus(error.message, true);", block)
+        self.assertRegex(
+            block,
+            r'if \(ph_min > ph_max\) \{[\s\S]*?setInspectorPhInvalid\(true\);[\s\S]*?setInspectorStatus\([^\n]+,\s*true\);[\s\S]*?\$\("ph-min"\)\.focus\(\);',
+        )
+        self.assertRegex(
+            block,
+            r'if \(r\.charge \|\| r\.canonical\.includes\("\."\)\) \{[\s\S]*?setInspectorStatus\([^\n]+,\s*true\);',
+        )
+
+        self.assertIn("#chem-inspector #inspect-status.error", self.studio_css)
+        self.assertIn('#chem-inspector input[aria-invalid="true"]', self.studio_css)
+        self.assertRegex(
+            self.studio_css,
+            r"#chem-inspector #inspect-status\.error\s*\{[^}]*color:\s*var\(--danger\)",
+        )
+        self.assertRegex(
+            self.studio_css,
+            r'#chem-inspector input\[aria-invalid="true"\]\s*\{[^}]*border-color:\s*var\(--danger\)',
+        )
 
 
 if __name__ == "__main__":
