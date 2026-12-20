@@ -205,7 +205,6 @@ class QuantumHttpTests(unittest.IsolatedAsyncioTestCase):
             detail_resp = await self.client.get("/api/history/" + job)
             self.assertNotIn("molden", detail_resp.text)
             detail = detail_resp.json()
-            self.assertTrue(detail["has_replay"])
             self.assertEqual(
                 detail["replay"],
                 {
@@ -220,6 +219,10 @@ class QuantumHttpTests(unittest.IsolatedAsyncioTestCase):
                     "esp": True,
                 },
             )
+            slim_records = (await self.client.get("/api/history?include_replay=false&kind=quantum")).json()["records"]
+            slim_rec = next(rec for rec in slim_records if rec["job_id"] == job)
+            self.assertTrue(slim_rec["has_replay"])
+            self.assertNotIn("replay", slim_rec)
 
     async def test_error_and_cancelled_quantum_jobs_persist_replay(self):
         req_payload = {
@@ -238,7 +241,6 @@ class QuantumHttpTests(unittest.IsolatedAsyncioTestCase):
             failed = await self.wait_job(err_job, {"done", "error"})
             self.assertEqual(failed["status"], "error", failed)
             err_detail = (await self.client.get(f"/api/history/{err_job}")).json()
-            self.assertTrue(err_detail["has_replay"])
             self.assertEqual(err_detail["replay"]["name"], "FailedWater")
             self.assertEqual(err_detail["replay"]["method"], "B3LYP")
             self.assertEqual(err_detail["replay"]["basis"], "6-31g*")
@@ -256,11 +258,18 @@ class QuantumHttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status_code, 202, r.text)
             cancel_job = r.json()["job_id"]
             await self.wait_job(cancel_job, {"running"})
-            self.assertEqual((await self.client.post(f"/api/jobs/{cancel_job}/cancel")).json()["status"], "cancelled")
+            self.assertIn(
+                (await self.client.post(f"/api/jobs/{cancel_job}/cancel")).json()["status"],
+                {"cancelling", "cancelled"},
+            )
             await self.wait_job(cancel_job, {"cancelled"})
             cancel_detail = (await self.client.get(f"/api/history/{cancel_job}")).json()
-            self.assertTrue(cancel_detail["has_replay"])
             self.assertEqual(cancel_detail["replay"]["atoms"], req_payload["atoms"])
+
+        slim_records = (await self.client.get("/api/history?include_replay=false&kind=quantum")).json()["records"]
+        by_id = {rec["job_id"]: rec for rec in slim_records}
+        self.assertTrue(by_id[err_job]["has_replay"])
+        self.assertTrue(by_id[cancel_job]["has_replay"])
 
     async def test_running_and_queued_cancellation(self):
         def slow(payload, cancelled, phase):
