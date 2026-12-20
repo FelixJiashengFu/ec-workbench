@@ -432,19 +432,19 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(wl.locator("#batch-use-basis")).to_have_text("Use sto-3g")
 
         # Switch to def2-svp: 0 ready -> error advisor offers Use 6-31g* and disables #start-batch
-        wl.locator("#dialog").get_by_label("Basis", exact=True).select_option("def2-svp")
+        wl.locator("#dialog").get_by_role("combobox", name="Basis", exact=True).select_option("def2-svp")
         expect(wl.locator("#start-batch")).to_be_disabled()
         expect(wl.locator("#batch-use-basis")).to_have_text("Use 6-31g*")
 
         # One-click Use 6-31g* unlocks MedMol and enables #start-batch, then offers Use sto-3g for BigMol
         wl.locator("#batch-use-basis").click()
-        expect(wl.locator("#dialog").get_by_label("Basis", exact=True)).to_have_value("6-31g*")
+        expect(wl.locator("#dialog").get_by_role("combobox", name="Basis", exact=True)).to_have_value("6-31g*")
         expect(wl.locator("#start-batch")).to_be_enabled()
         expect(wl.locator("#batch-use-basis")).to_have_text("Use sto-3g")
 
         # One-click Use sto-3g unlocks both rows and clears the advisor
         wl.locator("#batch-use-basis").click()
-        expect(wl.locator("#dialog").get_by_label("Basis", exact=True)).to_have_value("sto-3g")
+        expect(wl.locator("#dialog").get_by_role("combobox", name="Basis", exact=True)).to_have_value("sto-3g")
         expect(wl.locator("#batch-hint")).to_be_hidden()
         expect(wl.locator("#start-batch")).to_be_enabled()
         expect(wl.locator("#start-batch")).to_have_text("Start batch")

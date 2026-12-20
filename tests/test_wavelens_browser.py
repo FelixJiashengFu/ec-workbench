@@ -2183,6 +2183,10 @@ class WaveLensStudioTests(BrowserCase):
         expect(st.locator("#rows tr")).to_have_count(2)
         st.locator("#all").check()
         st.locator("#quantum-batch").click()
+        # The previous advisor action saved sto-3g. Choose the larger basis to exercise the AO warning.
+        batch_basis = wl.locator("#dialog").get_by_role("combobox", name="Basis", exact=True)
+        expect(batch_basis).to_have_value("sto-3g")
+        batch_basis.select_option("6-31g*")
         use_basis_btn = wl.locator("#batch-use-basis")
         expect(use_basis_btn).to_be_visible(timeout=60000)
         expect(wl.locator("#start-batch")).to_be_enabled()
@@ -2446,7 +2450,7 @@ class WaveLensStudioTests(BrowserCase):
             "() => document.activeElement?.getAttribute('aria-label')"
         )
         self.assertEqual(active_basis, "Basis")
-        expect(wl.locator("#wl-status-announcer")).to_contain_text("6-31g*")
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("6-31g*")
         wl.locator("#dismiss").click()
 
         # 5. Batch review restores persisted method, basis, esp and sends esp in quantum/calculate payload
