@@ -35,6 +35,7 @@ import { calculation } from "./calculate.mjs";
 initStatic();
 translate();
 let worker,
+    calcRef = null,
     seq = 0,
     mode = "single",
     frame = null,
@@ -56,6 +57,7 @@ let worker,
     lastBusyKind = null,
     lastBusyQuartile = -1,
     suppressBusyComplete = false,
+    suppressBusyAnnouncements = false,
     loading = 0,
     studioParked = false,
     shortcutsEnabled = loadShortcutPrefs().enabled,
@@ -150,7 +152,7 @@ function renderBusy() {
         bar.hidden = true;
         cancelBtn.hidden = true;
         setBusy(cancelBtn, false);
-        if (lastBusyKind && !suppressBusyComplete) {
+        if (lastBusyKind && !suppressBusyComplete && !suppressBusyAnnouncements) {
             if (lastBusyKind === "cancelling") announceStatus(t("已取消渲染。", "Render cancelled."));
             else if (lastBusyKind === "evaluating") announceStatus(t("渲染完成。", "Render complete."));
             else if (lastBusyKind === "loading") announceStatus(t("载入完成。", "Loading complete."));
@@ -158,6 +160,7 @@ function renderBusy() {
         lastBusyKind = null;
         lastBusyQuartile = -1;
         suppressBusyComplete = false;
+        suppressBusyAnnouncements = false;
         return;
     }
     suppressBusyComplete = false;
@@ -189,7 +192,7 @@ function renderBusy() {
         setBusy(cancelBtn, false);
         const quartile = Math.floor(pct / 25);
         if (lastBusyKind !== "evaluating" || quartile > lastBusyQuartile) {
-            announceStatus(text.textContent);
+            if (!suppressBusyAnnouncements) announceStatus(text.textContent);
             lastBusyKind = "evaluating";
             lastBusyQuartile = quartile;
         }
@@ -519,7 +522,7 @@ async function clearInactive() {
     if (wasOtherRemoved && multi()) schedule(true);
     return toRemove.length;
 }
-function activate(m, spin = null, keepMode = true) {
+function activate(m, spin = null, keepMode = true, { silent = false } = {}) {
     const prev = currentMolecule;
     const prevKind = prev ? fieldKind(prev, $("field-a").value) : null;
     choose(
@@ -541,7 +544,7 @@ function activate(m, spin = null, keepMode = true) {
     }
     refreshLedger(m);
     const nextKind = fieldKind(m, $("field-a").value);
-    schedule(!(prev && shouldKeepIso(prevKind, nextKind)));
+    schedule(!(prev && shouldKeepIso(prevKind, nextKind)), { silent });
 }
 async function load(blob, name, sample = null, select = true) {
     loading++;
@@ -926,7 +929,7 @@ async function render() {
         }
     }
 }
-function schedule(auto = false) {
+function schedule(auto = false, { silent = false } = {}) {
     cancelIsoDebounce();
     if (auto) {
         iso = null;
@@ -935,6 +938,7 @@ function schedule(auto = false) {
     turn++;
     cancelling = false;
     if (rendering) cancelWorkerRender();
+    suppressBusyAnnouncements = Boolean(silent);
     setControls();
     if (!loading) setStageBusy({ kind: "evaluating", ratio: 0 });
     clearStageNote();
@@ -1026,7 +1030,10 @@ function bind() {
             if (type === "drop") openFiles([...e.dataTransfer.files]);
         });
     $("examples").onclick = examples;
-    $("system").onchange = () => activate(active());
+    $("system").onchange = () => {
+        calcRef?.markUserDatasetSwitch?.();
+        activate(active());
+    };
     $("system-b").onchange = () => {
         const cur = active(),
             target = other();
@@ -1044,6 +1051,7 @@ function bind() {
     };
     $("clear-inactive").onclick = () => clearInactive();
     $("swap").onclick = () => {
+        calcRef?.markUserDatasetSwitch?.();
         const a = active(),
             b = other(),
             ka = $("field-a").value,
@@ -1214,7 +1222,18 @@ function bind() {
                     syncStudioPlot();
                     if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
                 }
-                if (msg?.kind === "wl-geometry") await calc.open(msg);
+                if (msg?.kind === "wl-geometry") {
+                    const outcome = await calc.open(msg);
+                    if (msg.batch) {
+                        emit({
+                            kind: "wl-geometry-ack",
+                            requestId: msg.requestId ?? null,
+                            status: outcome?.status || "opened",
+                            count: Array.isArray(msg.batch) ? msg.batch.length : 0,
+                            replaced: Boolean(outcome?.replaced),
+                        });
+                    }
+                }
                 if (msg?.kind === "wl-replay") await calc.replay(msg.replay, { autoRun: Boolean(msg.autoRun) });
                 if (msg?.kind === "wl-result") {
                     try {
@@ -1230,6 +1249,14 @@ function bind() {
                 }
                 if (msg?.kind === "wl-job") calc.watch(msg.job, { showLogs: Boolean(msg.showLogs) });
             } catch (err) {
+                if (msg?.kind === "wl-geometry" && msg.batch) {
+                    emit({
+                        kind: "wl-geometry-ack",
+                        requestId: msg.requestId ?? null,
+                        status: "error",
+                        error: err.message,
+                    });
+                }
                 notice(err.message);
             }
         });

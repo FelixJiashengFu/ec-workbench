@@ -8,6 +8,10 @@ import {
     computeBatchProgress,
     getRetryableRows,
     checkRetryCapacity,
+    summarizePreflightSelection,
+    trimSelectionToFit,
+    shouldAutoFocusBatchResult,
+    queuePendingBatch,
 } from "../../app/static/wavelens/batch.mjs";
 
 test("formatElapsed renders m:ss and h:mm:ss cleanly", () => {
@@ -101,4 +105,88 @@ test("checkRetryCapacity enforces the 16-dataset workspace limit", () => {
     assert.deepEqual(checkRetryCapacity(15, 2), { ok: false, loaded: 15, needed: 2, limit: 16 });
     assert.deepEqual(checkRetryCapacity(16, 1), { ok: false, loaded: 16, needed: 1, limit: 16 });
     assert.deepEqual(checkRetryCapacity(1, 12), { ok: true, loaded: 1, needed: 12, limit: 16 });
+});
+
+test("summarizePreflightSelection counts eligible, selected, excluded, and skipped rows", () => {
+    const evaluated = [
+        { eligible: true, included: true },
+        { eligible: true, included: false },
+        { eligible: true, included: true },
+        { eligible: false, included: false },
+        { eligible: null, included: true },
+    ];
+    assert.deepEqual(summarizePreflightSelection(evaluated), {
+        eligibleCount: 3,
+        readyCount: 2,
+        excludedCount: 1,
+        skipCount: 1,
+    });
+});
+
+test("trimSelectionToFit keeps only as many checked eligible rows as fit within 16 datasets", () => {
+    const evaluated = [
+        { eligible: true, included: true },
+        { eligible: false, included: false },
+        { eligible: true, included: false },
+        { eligible: true, included: true },
+        { eligible: true, included: true },
+        { eligible: true, included: true },
+    ];
+    // 14 loaded -> 2 slots available; keeps index 0 and 3, unchecks 4 and 5, preserves unchecked index 2.
+    assert.deepEqual(trimSelectionToFit(evaluated, 14, 16), [true, false, false, true, false, false]);
+    // 16 loaded -> 0 slots available; unchecks all eligible rows.
+    assert.deepEqual(trimSelectionToFit(evaluated, 16, 16), [false, false, false, false, false, false]);
+});
+
+test("shouldAutoFocusBatchResult activates only when a dataset completed and user did not switch", () => {
+    assert.equal(
+        shouldAutoFocusBatchResult({
+            firstCompletedId: "m2",
+            userSwitched: false,
+            initialActiveId: "m1",
+            currentActiveId: "m1",
+        }),
+        true,
+    );
+    assert.equal(
+        shouldAutoFocusBatchResult({
+            firstCompletedId: null,
+            userSwitched: false,
+            initialActiveId: "m1",
+            currentActiveId: "m1",
+        }),
+        false,
+    );
+    assert.equal(
+        shouldAutoFocusBatchResult({
+            firstCompletedId: "m2",
+            userSwitched: true,
+            initialActiveId: "m1",
+            currentActiveId: "m1",
+        }),
+        false,
+    );
+    assert.equal(
+        shouldAutoFocusBatchResult({
+            firstCompletedId: "m2",
+            userSwitched: false,
+            initialActiveId: "m1",
+            currentActiveId: "m3",
+        }),
+        false,
+    );
+});
+
+test("queuePendingBatch buffers incoming batches and flags single-slot replacement", () => {
+    const first = queuePendingBatch(null, [{ name: "Water", smiles: "O" }]);
+    assert.equal(first.replaced, false);
+    assert.deepEqual(first.pending, [{ name: "Water", smiles: "O" }]);
+
+    const second = queuePendingBatch(first.pending, [
+        { name: "Methane", smiles: "C" },
+        { name: "Ethane", smiles: "CC" },
+    ]);
+    assert.equal(second.replaced, true);
+    assert.equal(second.pending.length, 2);
+    assert.equal(second.pending[0].name, "Methane");
 });

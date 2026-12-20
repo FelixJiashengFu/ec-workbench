@@ -157,6 +157,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         };
     }
     const setJob = (job) => {
+        const wasBusy = Boolean(jobID);
         jobID = job;
         const isPyscfJob = Boolean(job) && job !== "browser" && job !== "batch";
         setBusy($("cancel-job"), false);
@@ -178,6 +179,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             lastJobAnnouncement = "";
         }
         if (job !== "browser") emit({ kind: "wl-queue" });
+        if (wasBusy && !job) batch.onIdle?.();
     };
     const refreshLanguage = () => {
         if (jobID && jobID !== "browser" && jobID !== "batch") {
@@ -206,6 +208,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
     }
     const batch = batches({
         entries,
+        active,
         restore,
         fromMolblock,
         setJob,
@@ -213,6 +216,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         clearInactive,
         onBatchResults,
         activate,
+        openCalc: (...args) => open(...args),
     });
     async function watch(id, { showLogs = false } = {}) {
         if (jobID === id) {
@@ -348,6 +352,12 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         const fromHandoff = Boolean(source && (source.smiles != null || source.conformers != null));
         const forceEsp = Boolean(source?.esp || options?.esp);
         const prefs = loadCalcPrefs({ local });
+        const initialEsp = typeof source?.esp === "boolean" ? source.esp : forceEsp ? true : prefs.esp;
+        const preferLocal = Boolean(
+            forceEsp ||
+                ["HF", "PBE0", "B3LYP"].includes(source?.method) ||
+                ["sto-3g", "6-31g*", "def2-svp"].includes(source?.basis),
+        );
         const m = active();
         const body = modal(t("分子单点计算", "Molecular single point"));
         const name = control("input", null, replaySource?.name || source?.name || title(m) || "Molecule");
@@ -387,10 +397,12 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         const useDatasetMeta = Boolean(options?.preferDataset || options?.method || options?.basis);
         const initialMethod =
             (replaySource && ALLOWED_METHODS.has(replaySource.method) ? replaySource.method : null) ||
+            (ALLOWED_METHODS.has(source?.method) ? source.method : null) ||
             (useDatasetMeta ? matchChoice(options?.method ?? m?.meta?.method, supportedMethods) : null) ||
             prefs.method;
         const initialBasis =
             (replaySource && ALLOWED_BASES.has(replaySource.basis) ? replaySource.basis : null) ||
+            (ALLOWED_BASES.has(source?.basis) ? source.basis : null) ||
             (useDatasetMeta ? matchChoice(options?.basis ?? m?.meta?.basis, supportedBases) : null) ||
             prefs.basis;
         const method = choice(supportedMethods, initialMethod);
@@ -429,7 +441,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         if (local) modes.unshift(["local", t("本机 PySCF", "Desktop PySCF")]);
         const cachedStatus = local ? peekQuantumStatus() : null;
         let pyscfState = !local ? "unavailable" : cachedStatus ? (cachedStatus.configured ? "ready" : "unavailable") : "checking";
-        let initialEngine = (replaySource || forceEsp) && local && pyscfState !== "unavailable" ? "local" : prefs.engine;
+        let initialEngine = (replaySource || preferLocal) && local && pyscfState !== "unavailable" ? "local" : prefs.engine;
         if (initialEngine === "local" && (!local || pyscfState === "unavailable")) initialEngine = "browser";
         const engine = control("select", modes, initialEngine);
         let lastLocalMethod = initialMethod,
@@ -441,7 +453,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         let lastAdvisorAnnouncement = "";
         const esp = node("input");
         esp.type = "checkbox";
-        esp.checked = replaySource ? Boolean(replaySource.esp) : forceEsp ? true : prefs.esp;
+        esp.checked = replaySource ? Boolean(replaySource.esp) : initialEsp;
         esp.onchange = () => saveCalcPrefs({ esp: esp.checked });
         const espChoice = add(
             node("label"),
@@ -936,5 +948,15 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         const { job_id } = await api("quantum/calculate", reqPayload);
         watch(job_id);
     }
-    return { open, watch, restore, replay, refreshLanguage };
+    return {
+        open,
+        watch,
+        restore,
+        replay,
+        markUserDatasetSwitch: batch.markUserDatasetSwitch,
+        refreshLanguage: () => {
+            refreshLanguage();
+            batch.refreshLanguage?.();
+        },
+    };
 }

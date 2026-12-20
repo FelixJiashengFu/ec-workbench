@@ -19,6 +19,7 @@ import {
     disableWithFallback,
     hideWithFallback,
     focusControl,
+    preserveFocus,
     announceStatus,
     announceAlert,
     loadCalcPrefs,
@@ -135,12 +136,209 @@ export function checkRetryCapacity(loadedCount, targetCount, limit = BATCH_WORKS
     };
 }
 
-export function batches({ entries, restore, fromMolblock, setJob, busy, clearInactive, onBatchResults, activate }) {
+export function summarizePreflightSelection(evaluated) {
+    const items = Array.isArray(evaluated) ? evaluated : [];
+    let eligibleCount = 0;
+    let readyCount = 0;
+    let excludedCount = 0;
+    let skipCount = 0;
+    for (const item of items) {
+        if (item?.eligible === true) {
+            eligibleCount++;
+            if (item.included !== false) readyCount++;
+            else excludedCount++;
+        } else if (item?.eligible === false) {
+            skipCount++;
+        }
+    }
+    return { eligibleCount, readyCount, excludedCount, skipCount };
+}
+
+export function trimSelectionToFit(evaluated, loadedCount, limit = BATCH_WORKSPACE_LIMIT) {
+    const items = Array.isArray(evaluated) ? evaluated : [];
+    const available = Math.max(0, limit - Math.max(0, Number(loadedCount) || 0));
+    let kept = 0;
+    return items.map((item) => {
+        if (item?.eligible !== true) return item?.included !== false;
+        if (item.included === false) return false;
+        if (kept < available) {
+            kept++;
+            return true;
+        }
+        return false;
+    });
+}
+
+export function shouldAutoFocusBatchResult({
+    firstCompletedId = null,
+    userSwitched = false,
+    initialActiveId = null,
+    currentActiveId = null,
+} = {}) {
+    if (!firstCompletedId) return false;
+    if (userSwitched) return false;
+    if (initialActiveId !== currentActiveId) return false;
+    return true;
+}
+
+export function queuePendingBatch(currentPending, incomingBatch) {
+    const rows = Array.isArray(incomingBatch) ? incomingBatch.map((r) => ({ ...r })) : [];
+    const replaced = Boolean(Array.isArray(currentPending) && currentPending.length > 0);
+    return { pending: rows, replaced };
+}
+
+const ALLOWED_METHODS = ["HF", "PBE0", "B3LYP"];
+const ALLOWED_BASES = ["sto-3g", "6-31g*", "def2-svp"];
+
+export function batches({
+    entries,
+    active,
+    restore,
+    fromMolblock,
+    setJob,
+    busy,
+    clearInactive,
+    onBatchResults,
+    activate,
+    openCalc,
+}) {
     let state = null,
+        lastRun = null,
         statusView = null,
+        statusDismissed = false,
+        userSwitchedDuringRun = false,
+        pendingBatch = null,
         lastBatchAnnouncement = "",
         lastBatchWorking = false;
     const area = $("batch-status");
+    const toggleBtn = $("batch-status-toggle");
+    const pendingArea = $("batch-pending");
+
+    function syncStatusToggle() {
+        if (!toggleBtn) return;
+        const hasRun = Boolean(lastRun);
+        if (!hasRun) {
+            hideWithFallback(toggleBtn, true, [$("system"), $("open")]);
+            toggleBtn.setAttribute("aria-expanded", "false");
+            return;
+        }
+        toggleBtn.hidden = false;
+        const expanded = !area.hidden;
+        toggleBtn.setAttribute("aria-expanded", String(expanded));
+        const eligibleTotal = lastRun.rows.filter((r) => !r.skipped).length;
+        const badge = toggleBtn.querySelector(".batch-toggle-badge");
+        if (badge) {
+            badge.textContent = ` · ${lastRun.results.length}/${eligibleTotal}`;
+        }
+        const label = t(
+            `批量状态（${lastRun.results.length}/${eligibleTotal}）`,
+            `Batch status (${lastRun.results.length}/${eligibleTotal})`,
+        );
+        toggleBtn.setAttribute("aria-label", label);
+        toggleBtn.title = label;
+    }
+
+    function dismissStatus(fallback = [$("system"), $("open")]) {
+        statusDismissed = true;
+        hideWithFallback(area, true, fallback);
+        syncStatusToggle();
+    }
+
+    function openStatus() {
+        if (!lastRun) return;
+        statusDismissed = false;
+        area.hidden = false;
+        describe(lastRun, Boolean(state));
+        syncStatusToggle();
+    }
+
+    if (toggleBtn) {
+        toggleBtn.onclick = () => {
+            if (!lastRun) return;
+            if (area.hidden) openStatus();
+            else dismissStatus([toggleBtn, $("system")]);
+        };
+    }
+
+    function clearPendingBatch(fallback = [$("system"), $("open")]) {
+        pendingBatch = null;
+        if (pendingArea) {
+            hideWithFallback(pendingArea, true, fallback);
+            pendingArea.replaceChildren();
+        }
+    }
+
+    function renderPendingBanner({ replaced = false, announce = false } = {}) {
+        if (!pendingArea) return;
+        if (!pendingBatch || !pendingBatch.length) {
+            clearPendingBatch();
+            return;
+        }
+        const count = pendingBatch.length;
+        const isBusy = Boolean(busy());
+        const msg = isBusy
+            ? replaced
+                ? t(
+                      `已替换暂存的批量请求：最新 ${count} 个分子将在当前计算完成后等待预检。`,
+                      `Replaced queued batch: ${count} molecule(s) waiting for the active calculation to finish.`,
+                  )
+                : t(
+                      `当前有计算正在运行，已暂存 ${count} 个分子的批量请求，空闲后可一键预检。`,
+                      `Calculation active — queued ${count} molecule(s) for batch review once idle.`,
+                  )
+            : t(
+                  `当前已空闲：已暂存 ${count} 个分子等待批量预检。`,
+                  `Ready to review queued batch (${count} molecule(s)).`,
+              );
+        const text = node("span", msg, "pending-batch-text");
+        const actions = node("div", null, "actions");
+        if (!isBusy) {
+            const reviewBtn = button(
+                t("预检暂存批次", "Review queued batch"),
+                () => {
+                    const queued = pendingBatch;
+                    clearPendingBatch([$("system"), $("open")]);
+                    if (queued?.length) review(queued).catch((e) => notice(e.message));
+                },
+                "primary",
+            );
+            reviewBtn.id = "review-pending-batch";
+            actions.append(reviewBtn);
+        }
+        const clearBtn = button(t("清除暂存", "Clear queued"), () => {
+            clearPendingBatch([$("system"), $("open")]);
+            announceStatus(t("已清除暂存的批量请求。", "Cleared queued batch."));
+        });
+        clearBtn.id = "clear-pending-batch";
+        actions.append(clearBtn);
+        pendingArea.replaceChildren(text, actions);
+        pendingArea.hidden = false;
+        if (announce) announceStatus(msg);
+    }
+
+    function onIdle() {
+        if (pendingBatch?.length) {
+            renderPendingBanner({ announce: true });
+        }
+    }
+
+    function markUserDatasetSwitch() {
+        if (state) userSwitchedDuringRun = true;
+    }
+
+    function refreshLanguage() {
+        if (lastRun) {
+            const wasOpen = area.querySelector("details")?.open ?? false;
+            statusView = null;
+            describe(lastRun, Boolean(state));
+            if (statusView?.detail) statusView.detail.open = wasOpen;
+        } else {
+            syncStatusToggle();
+        }
+        if (pendingBatch?.length) {
+            renderPendingBanner({ announce: false });
+        }
+    }
 
     function clearRetryHint(fallback = null) {
         if (!statusView?.retryHint) return;
@@ -191,10 +389,11 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
     }
 
     function describe(run, working = false) {
+        lastRun = run;
         const wasOpen = area.querySelector("details")?.open ?? false;
-        area.hidden = false;
+        area.hidden = statusDismissed;
         const eligibleTotal = run.rows.filter((r) => !r.skipped).length;
-        const summaryStr =
+        const formatSummary = () =>
             "PySCF · " +
             run.method +
             " / " +
@@ -206,6 +405,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             (eligibleTotal < run.rows.length
                 ? t(`（跳过 ${run.rows.length - eligibleTotal}）`, ` (${run.rows.length - eligibleTotal} skipped)`)
                 : "");
+        const summaryStr = formatSummary();
 
         if (statusView?.run !== run || !statusView.summaryText.isConnected) {
             const summaryText = node("strong", summaryStr);
@@ -214,6 +414,44 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             const retryHint = node("div", null, "advisor warn");
             retryHint.id = "batch-retry-hint";
             retryHint.hidden = true;
+            const retryMethod = node("select");
+            retryMethod.id = "batch-retry-method";
+            retryMethod.setAttribute("aria-label", t("重试方法", "Retry method"));
+            choose(
+                retryMethod,
+                ALLOWED_METHODS.map((s) => [s, s]),
+                run.method,
+            );
+            const retryBasis = node("select");
+            retryBasis.id = "batch-retry-basis";
+            retryBasis.setAttribute("aria-label", t("重试基组", "Retry basis"));
+            choose(
+                retryBasis,
+                ALLOWED_BASES.map((s) => [s, s]),
+                run.basis,
+            );
+            const retryEsp = node("input");
+            retryEsp.type = "checkbox";
+            retryEsp.id = "batch-retry-esp";
+            retryEsp.checked = Boolean(run.esp);
+            retryEsp.setAttribute("aria-label", t("重试时计算静电势", "Compute ESP on retry"));
+            const syncRetrySettings = () => {
+                run.method = retryMethod.value;
+                run.basis = retryBasis.value;
+                run.esp = retryEsp.checked;
+                summaryText.textContent = formatSummary();
+            };
+            retryMethod.onchange = syncRetrySettings;
+            retryBasis.onchange = syncRetrySettings;
+            retryEsp.onchange = syncRetrySettings;
+            const retrySettings = add(
+                node("div", null, "inline batch-retry-settings"),
+                add(node("label", null, "batch-retry-field"), node("span", t("重试方法", "Retry method")), retryMethod),
+                add(node("label", null, "batch-retry-field"), node("span", t("基组", "Basis")), retryBasis),
+                add(node("label", null, "batch-retry-esp"), retryEsp, document.createTextNode("ESP")),
+            );
+            retrySettings.id = "batch-retry-settings";
+            retrySettings.hidden = true;
             const detail = add(node("details"), node("summary", t("查看各行结果", "Review rows")));
             const rowsTable = table(
                 [t("名称", "Name"), "SMILES", t("状态或能隙", "Status or gap"), t("操作", "Action")],
@@ -225,12 +463,16 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             const actionCells = bodyRows.map((tr) => tr.children[3]);
             detail.append(scrollBox(rowsTable, t("批量计算各行结果", "Batch calculation rows")));
             detail.open = wasOpen;
-            area.replaceChildren(summary, retryHint, detail);
+            area.replaceChildren(summary, retryHint, retrySettings, detail);
             statusView = {
                 run,
                 summaryText,
                 actions,
                 retryHint,
+                retrySettings,
+                retryMethod,
+                retryBasis,
+                retryEsp,
                 detail,
                 statusCells,
                 actionCells,
@@ -240,6 +482,9 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             lastBatchWorking = false;
         } else {
             statusView.summaryText.textContent = summaryStr;
+            if (statusView.retryMethod.value !== run.method) statusView.retryMethod.value = run.method;
+            if (statusView.retryBasis.value !== run.basis) statusView.retryBasis.value = run.basis;
+            if (statusView.retryEsp.checked !== Boolean(run.esp)) statusView.retryEsp.checked = Boolean(run.esp);
             for (let i = 0; i < run.rows.length; i++) {
                 statusView.statusCells[i].textContent = run.rows[i].status || "—";
             }
@@ -261,14 +506,17 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     t("查看", "Inspect"),
                     () => {
                         const current = entries().find((x) => x.id === r.datasetId);
-                        if (current) activate(current);
+                        if (current) {
+                            markUserDatasetSwitch();
+                            activate(current);
+                        }
                     },
                     "batch-inspect",
                 );
                 inspectBtn.setAttribute("aria-label", t("查看 ", "Inspect ") + r.name);
                 cell.replaceChildren(inspectBtn);
             } else if (canRetry) {
-                if (cell.firstElementChild?.classList?.contains("batch-retry")) return;
+                if (cell.querySelector(".batch-retry")) return;
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl(summaryEl) || focusControl($("system"));
                 }
@@ -278,7 +526,29 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     "batch-retry",
                 );
                 retryBtn.setAttribute("aria-label", t("重试 ", "Retry ") + r.name);
-                cell.replaceChildren(retryBtn);
+                const rowActions = node("div", null, "batch-row-actions");
+                rowActions.append(retryBtn);
+                if (openCalc) {
+                    const calcBtn = button(
+                        t("在计算器打开", "Open in Calculate"),
+                        () => {
+                            openCalc({
+                                name: r.name,
+                                smiles: r.smiles,
+                                method: run.method,
+                                basis: run.basis,
+                                esp: Boolean(run.esp),
+                            });
+                        },
+                        "batch-open-calc",
+                    );
+                    calcBtn.setAttribute(
+                        "aria-label",
+                        t("在计算器中打开 ", "Open ") + r.name + t("", " in Calculate"),
+                    );
+                    rowActions.append(calcBtn);
+                }
+                cell.replaceChildren(rowActions);
             } else if (cell.childElementCount) {
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl($("cancel-job")) || focusControl(summaryEl) || focusControl($("system"));
@@ -287,9 +557,10 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             }
         });
 
-        const { actions, detail } = statusView;
+        const { actions, detail, retrySettings } = statusView;
         if (working) {
             clearRetryHint($("cancel-job"));
+            hideWithFallback(retrySettings, true, [$("cancel-job"), summaryEl, $("system")]);
             if (actions.childElementCount) {
                 if (typeof document !== "undefined" && actions.contains(document.activeElement)) {
                     focusControl($("cancel-job")) || focusControl(summaryEl) || focusControl($("system"));
@@ -300,6 +571,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         } else {
             if (run.results.length < run.rows.length || run.results.length > 0) detail.open = true;
             const retryable = getRetryableRows(run.rows);
+            hideWithFallback(retrySettings, retryable.length === 0, [summaryEl, $("system")]);
             const showPlot = Boolean(run.results.length && embedded && local);
             const actionsKey = `done:${retryable.length}:${showPlot ? 1 : 0}:${t("zh", "en")}`;
             if (statusView.lastActionsKey !== actionsKey || !actions.childElementCount) {
@@ -324,7 +596,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                         t("写回工作室散点图", "Plot in Studio"),
                         () => {
                             emit({ kind: "wl-properties", rows: run.results });
-                            hideWithFallback(area, true, [$("system"), $("open")]);
+                            dismissStatus([$("system"), $("open")]);
                         },
                         "primary",
                     );
@@ -333,13 +605,14 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 }
                 actions.append(
                     button(t("收起", "Dismiss"), () => {
-                        hideWithFallback(area, true, [$("system"), $("open")]);
+                        dismissStatus([$("system"), $("open")]);
                     }),
                 );
                 statusView.lastActionsKey = actionsKey;
             }
         }
 
+        syncStatusToggle();
         const announceMsg =
             !working && lastBatchWorking ? summaryStr + " · " + t("批量计算已完成", "Batch complete") : summaryStr;
         if (announceMsg !== lastBatchAnnouncement) {
@@ -443,6 +716,11 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         run.stop = false;
         run.job = null;
         state = run;
+        lastRun = run;
+        statusDismissed = false;
+        userSwitchedDuringRun = false;
+        const initialActiveId = active?.()?.id ?? null;
+        let firstCompletedDatasetId = null;
         if (!isRetry) onBatchResults?.([]);
         setJob("batch");
         const jobEl = $("job");
@@ -520,6 +798,9 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                         }
                         renderLiveStatus({ announce: activePhase !== prevPhase });
                     });
+                    if (row.datasetId && !firstCompletedDatasetId) {
+                        firstCompletedDatasetId = row.datasetId;
+                    }
                 } catch (e) {
                     row.status = e.message;
                 }
@@ -536,21 +817,40 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             state = null;
             setJob(null);
             onBatchResults?.(run.results.map((r) => ({ ...r })));
+            const currentActiveId = active?.()?.id ?? null;
+            if (
+                activate &&
+                shouldAutoFocusBatchResult({
+                    firstCompletedId: firstCompletedDatasetId,
+                    userSwitched: userSwitchedDuringRun,
+                    initialActiveId,
+                    currentActiveId,
+                })
+            ) {
+                const firstEntry = entries().find((x) => x.id === firstCompletedDatasetId);
+                if (firstEntry) activate(firstEntry, null, true, { silent: true });
+            }
             describe(run, false);
         }
     }
 
     async function start(rows, method, basis, esp = false) {
         if (busy()) return;
-        const runnable = rows.filter((r) => !r.skipped);
+        const filteredRows = rows.filter((r) => r.included !== false);
+        const runnable = filteredRows.filter((r) => !r.skipped);
         if (!runnable.length) return;
         $("dialog").close();
-        const run = { rows, method, basis, esp: Boolean(esp), results: [], stop: false, job: null };
+        const run = { rows: filteredRows, method, basis, esp: Boolean(esp), results: [], stop: false, job: null };
         await executeRun(run, runnable, { isRetry: false });
     }
 
-    async function retry(run, targets) {
+    async function retry(run, targets, overrides = null) {
         if (busy()) return;
+        if (overrides) {
+            if (ALLOWED_METHODS.includes(overrides.method)) run.method = overrides.method;
+            if (ALLOWED_BASES.includes(overrides.basis)) run.basis = overrides.basis;
+            if (typeof overrides.esp === "boolean") run.esp = overrides.esp;
+        }
         const retryTargets = getRetryableRows(targets);
         if (!retryTargets.length) return;
         const cap = checkRetryCapacity(entries().length, retryTargets.length);
@@ -562,23 +862,37 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         await executeRun(run, retryTargets, { isRetry: true });
     }
     async function review(batch) {
-        check(!busy(), t("请先等待当前计算完成。", "Another calculation is active."));
         check(Array.isArray(batch) && batch.length > 0 && batch.length <= 12, "Select 1–12 rows");
+        if (busy()) {
+            const queued = queuePendingBatch(pendingBatch, batch);
+            pendingBatch = queued.pending;
+            renderPendingBanner({ replaced: queued.replaced, announce: true });
+            if (queued.replaced) {
+                notice(
+                    t(
+                        `已替换此前暂存的批量请求，当前暂存 ${pendingBatch.length} 个分子。`,
+                        `Replaced the previous queued batch with ${pendingBatch.length} molecule(s).`,
+                    ),
+                );
+            }
+            return { status: "queued", replaced: queued.replaced };
+        }
         const rows = batch
             .filter((r, i) => batch.findIndex((a) => a.smiles === r.smiles) === i)
             .map((r) => ({ ...r }));
+        const included = rows.map(() => true);
         const body = modal(t("批量单点计算", "Batch single points"));
         const prefs = loadCalcPrefs({ local: true });
         const method = node("select"),
             basis = node("select");
         choose(
             method,
-            ["HF", "PBE0", "B3LYP"].map((s) => [s, s]),
+            ALLOWED_METHODS.map((s) => [s, s]),
             prefs.method,
         );
         choose(
             basis,
-            ["sto-3g", "6-31g*", "def2-svp"].map((s) => [s, s]),
+            ALLOWED_BASES.map((s) => [s, s]),
             prefs.basis,
         );
         const esp = node("input");
@@ -596,19 +910,44 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             "strong",
             batch.length + t(" 条输入，去重后 ", " selected, ") + rows.length + t(" 个体系", " unique systems"),
         );
+        const triageBar = node("div", null, "actions batch-triage-actions");
+        const selectAllBtn = button(t("全选可用项", "Select all"), () => {
+            for (let i = 0; i < included.length; i++) included[i] = true;
+            renderReview();
+            focusControl(launch) || focusControl(basis);
+        });
+        selectAllBtn.id = "batch-select-all";
+        selectAllBtn.disabled = true;
+        const trimFitBtn = button(t("裁剪至容量上限", "Trim to fit"), () => {
+            const evaluated = evaluateRows();
+            const nextIncluded = trimSelectionToFit(evaluated, entries().length, BATCH_WORKSPACE_LIMIT);
+            for (let i = 0; i < nextIncluded.length; i++) included[i] = nextIncluded[i];
+            renderReview();
+            focusControl(launch) || focusControl(selectAllBtn) || focusControl(basis);
+        });
+        trimFitBtn.id = "batch-trim-fit";
+        trimFitBtn.disabled = true;
+        triageBar.append(selectAllBtn, trimFitBtn);
         const tableWrap = scrollBox(null, t("批量预检状态表", "Batch preflight status table"));
         const hint = node("div", null, "advisor");
         hint.id = "batch-hint";
         hint.hidden = true;
         let lastHintAnnouncement = "";
         const launch = button(t("按顺序计算", "Start batch"), () => {
-            const prepared = rows.map((r, i) => {
+            const prepared = [];
+            rows.forEach((r, i) => {
                 const info = preflightRows?.[i];
-                if (!info) return { ...r, skipped: false };
+                if (!info) {
+                    if (included[i]) prepared.push({ ...r, skipped: false, included: true });
+                    return;
+                }
                 const ev = evaluatePreflightRow(info, basis.value);
-                if (ev.eligible) return { ...r, skipped: false };
+                if (ev.eligible) {
+                    if (included[i]) prepared.push({ ...r, skipped: false, included: true });
+                    return;
+                }
                 const reason = ev.reasons.map((code) => preflightReasonText(info, code, ev.ao)).join("; ");
-                return { ...r, skipped: true, status: t("预检跳过 · ", "Skipped · ") + reason };
+                prepared.push({ ...r, skipped: true, included: true, status: t("预检跳过 · ", "Skipped · ") + reason });
             });
             start(prepared, method.value, basis.value, esp.checked);
         }, "primary");
@@ -621,37 +960,91 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
         let preflightRows = null;
         let preflightError = "";
 
-        function renderReview() {
-            const evaluated = rows.map((r, i) => {
+        function evaluateRows() {
+            return rows.map((r, i) => {
                 const info = preflightRows?.[i];
-                if (!info) return { row: r, status: t("预检中…", "Checking…"), cls: "pf-pending", eligible: null };
+                if (!info) {
+                    return {
+                        row: r,
+                        index: i,
+                        included: included[i],
+                        status: t("预检中…", "Checking…"),
+                        cls: "pf-pending",
+                        eligible: null,
+                    };
+                }
                 const ev = evaluatePreflightRow(info, basis.value);
                 if (ev.eligible) {
                     const detail =
                         info.atoms && ev.ao != null
-                            ? t("就绪", "Ready") + " · " + info.atoms + " / " + ev.ao + " AO"
-                            : t("就绪", "Ready");
-                    return { row: r, status: detail, cls: "pf-ready", eligible: true };
+                            ? info.atoms + " / " + ev.ao + " AO"
+                            : "";
+                    if (!included[i]) {
+                        return {
+                            row: r,
+                            index: i,
+                            included: false,
+                            status: detail ? t("已取消选择 · ", "Excluded · ") + detail : t("已取消选择", "Excluded"),
+                            cls: "pf-pending",
+                            eligible: true,
+                        };
+                    }
+                    return {
+                        row: r,
+                        index: i,
+                        included: true,
+                        status: detail ? t("就绪 · ", "Ready · ") + detail : t("就绪", "Ready"),
+                        cls: "pf-ready",
+                        eligible: true,
+                    };
                 }
                 const reason = ev.reasons.map((code) => preflightReasonText(info, code, ev.ao)).join("; ");
                 return {
                     row: r,
+                    index: i,
+                    included: false,
                     status: t("跳过 · ", "Skip · ") + reason,
                     cls: "pf-skip",
                     eligible: false,
                 };
             });
+        }
 
-            tableWrap.replaceChildren(
-                table(
-                    [t("分子", "Molecule"), "SMILES", t("预检状态", "Preflight")],
-                    evaluated.map(({ row, status, cls }) => [row.name, row.smiles, node("span", status, cls)]),
-                    { caption: t("批量预检状态", "Batch preflight status") },
-                ),
+        function renderReview() {
+            const evaluated = evaluateRows();
+
+            preserveFocus(
+                tableWrap,
+                () => {
+                    tableWrap.replaceChildren(
+                        table(
+                            [t("选择", "Include"), t("分子", "Molecule"), "SMILES", t("预检状态", "Preflight")],
+                            evaluated.map(({ row, index, included: isIncluded, status, cls, eligible }) => {
+                                const cb = node("input", null, "pf-check");
+                                cb.type = "checkbox";
+                                cb.dataset.focusKey = "pf-row-" + index;
+                                cb.checked = eligible === false ? false : Boolean(isIncluded);
+                                cb.disabled = eligible !== true;
+                                cb.setAttribute(
+                                    "aria-label",
+                                    eligible === false
+                                        ? t("已跳过 ", "Skipped ") + row.name
+                                        : t("包含 ", "Include ") + row.name,
+                                );
+                                cb.onchange = () => {
+                                    included[index] = cb.checked;
+                                    renderReview();
+                                };
+                                return [cb, row.name, row.smiles, node("span", status, cls)];
+                            }),
+                            { caption: t("批量预检状态", "Batch preflight status") },
+                        ),
+                    );
+                },
+                () => launch,
             );
 
-            const readyCount = evaluated.filter((e) => e.eligible === true).length;
-            const skipCount = evaluated.filter((e) => e.eligible === false).length;
+            const { eligibleCount, readyCount, excludedCount, skipCount } = summarizePreflightSelection(evaluated);
             if (preflightState === "done") {
                 heading.textContent =
                     batch.length +
@@ -660,6 +1053,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     t(" 个体系 · ", " unique · ") +
                     readyCount +
                     t(" 项就绪", " ready") +
+                    (excludedCount ? t(`，${excludedCount} 项未选`, `, ${excludedCount} excluded`) : "") +
                     (skipCount ? t(`，${skipCount} 项跳过`, `, ${skipCount} skipped`) : "");
             }
 
@@ -680,9 +1074,21 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             hint.replaceChildren();
             hint.className = "advisor";
             hideWithFallback(hint, true, [launch, basis]);
-            const needed = preflightState === "done" ? readyCount : rows.length;
+            const needed = preflightState === "done" ? readyCount : rows.filter((_, i) => included[i]).length;
             const loaded = entries().length;
-            const overCapacity = loaded + needed > 16;
+            const availableSlots = Math.max(0, BATCH_WORKSPACE_LIMIT - loaded);
+            const overCapacity = loaded + needed > BATCH_WORKSPACE_LIMIT;
+
+            disableWithFallback(
+                selectAllBtn,
+                preflightState !== "done" || eligibleCount === 0 || readyCount === eligibleCount,
+                [launch, basis],
+            );
+            disableWithFallback(
+                trimFitBtn,
+                preflightState !== "done" || !overCapacity || availableSlots <= 0,
+                [launch, selectAllBtn, basis],
+            );
 
             if (pyscfState === "checking" || preflightState === "checking") {
                 showHint(
@@ -706,7 +1112,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
             }
             const basisSuggestion =
                 preflightState === "done" ? suggestBatchBasis(preflightRows, basis.value) : null;
-            if (readyCount === 0) {
+            if (eligibleCount === 0) {
                 if (basisSuggestion) {
                     showHint(
                         "advisor error",
@@ -733,12 +1139,24 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 launch.disabled = true;
                 return;
             }
+            if (readyCount === 0) {
+                showHint(
+                    "advisor warn",
+                    t(
+                        "未勾选任何可运行体系。请勾选至少 1 项或点击「全选可用项」。",
+                        "No eligible rows selected. Check at least one row or click Select all.",
+                    ),
+                );
+                launch.textContent = t("按顺序计算", "Start batch");
+                launch.disabled = true;
+                return;
+            }
             if (overCapacity) {
                 showHint(
                     "advisor warn",
                     t(
-                        `对照表最多 16 个体系（当前已载入 ${loaded} 个，本批将运行 ${readyCount} 个）。请清除非当前数据后再启动。`,
-                        `Workspace holds 16 datasets (${loaded} loaded, ${readyCount} eligible in batch). Clear inactive datasets to continue.`,
+                        `对照表最多 ${BATCH_WORKSPACE_LIMIT} 个体系（当前已载入 ${loaded} 个，本批已勾选 ${readyCount} 个）。请取消勾选部分行、点击「裁剪至容量上限」或清除非当前数据。`,
+                        `Workspace holds ${BATCH_WORKSPACE_LIMIT} datasets (${loaded} loaded, ${readyCount} selected in batch). Uncheck rows, click Trim to fit, or clear inactive datasets to continue.`,
                     ),
                 );
                 if (clearInactive && loaded > 1) {
@@ -781,7 +1199,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                 hint.append(add(node("div", null, "actions"), useBtn));
             }
             launch.textContent =
-                skipCount > 0
+                readyCount < rows.length
                     ? t(`开始计算（${readyCount}/${rows.length}）`, `Start batch (${readyCount}/${rows.length})`)
                     : t("按顺序计算", "Start batch");
             launch.disabled = false;
@@ -809,6 +1227,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
                     "Neutral closed shells only. Up to eight conformers each, using the lowest converged force-field energy. Preflight flags unspecified stereo, radicals, and oversized structures upfront.",
                 ),
             ),
+            triageBar,
             tableWrap,
             add(
                 node("div", null, "inline"),
@@ -855,6 +1274,7 @@ export function batches({ entries, restore, fromMolblock, setJob, busy, clearIna
 
         await Promise.all([statusPromise, preflightPromise]);
         if (launch.isConnected) renderReview();
+        return { status: "opened", replaced: false };
     }
-    return { review, cancel };
+    return { review, cancel, onIdle, markUserDatasetSwitch, refreshLanguage };
 }

@@ -2500,7 +2500,7 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#dialog-body .scroll")).to_have_attribute("tabindex", "0")
         expect(wl.locator("#dialog-body .scroll")).to_have_attribute("role", "region")
         expect(wl.locator("#dialog-body table caption.sr-only")).to_have_text("Batch preflight status")
-        expect(wl.locator('#dialog-body table th[scope="col"]')).to_have_count(3)
+        expect(wl.locator('#dialog-body table th[scope="col"]')).to_have_count(4)
         # Launch runs only the 1 eligible row
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").wait_for(state="visible", timeout=60000)
@@ -2799,18 +2799,19 @@ class WaveLensStudioTests(BrowserCase):
         wl.locator("#start-batch").click()
         expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=60000)
 
-        # Active molecule stayed on 1,3-Butadiene with zero intermediate 3D grid renders
-        expect(wl.locator("#system option:checked")).to_have_text("1,3-Butadiene")
-        self.assertEqual(frame.evaluate("() => window.__batchRenderCount"), 0)
+        # Batch ingestion does zero intermediate 3D renders, then auto-focuses the first finished dataset once complete
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#system option:checked")).to_have_text("Water")
+        self.assertEqual(frame.evaluate("() => window.__batchRenderCount"), 1)
         # Comparison table and system selector gained both batch molecules immediately
         expect(wl.locator("#total")).to_have_text("· 3")
         expect(wl.locator("#batch-status .batch-inspect")).to_have_count(2)
 
-        # Clicking Inspect in #batch-status jumps to the finished batch molecule on demand
-        wl.locator("#batch-status .batch-inspect").first.click()
+        # Clicking Inspect in #batch-status jumps to a finished batch molecule on demand
+        wl.locator("#batch-status .batch-inspect").last.click()
         expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
         expect(wl.locator("#system option:checked")).to_have_text("Water")
-        self.assertGreaterEqual(frame.evaluate("() => window.__batchRenderCount"), 1)
+        self.assertGreaterEqual(frame.evaluate("() => window.__batchRenderCount"), 2)
 
     def test_calc_prefs_smiles_ux_advisor_fixes_batch_esp_and_map_guidance(self):
         p, st, wl = self.page, self.studio, self.lens
@@ -3120,3 +3121,146 @@ class WaveLensStudioTests(BrowserCase):
         expect(p.locator("#global-toast")).to_contain_text("Workspace limit: 16 files", timeout=15000)
         expect(p.locator("#global-toast")).to_have_class(re.compile(r"\btoast-error\b|\berror\b"))
 
+    def test_batch_preflight_triage_editable_retry_toggle_and_pending_queue(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # 1. Load 5 examples into WaveLens (5 loaded) and send a 12-row batch (5 + 12 = 17 > 16)
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        wl.locator("#examples").click()
+        wl.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(wl.locator("#total")).to_have_text("· 5", timeout=30000)
+        frame = p.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+
+        p.locator("#tab-btn-encode").click()
+        twelve = "\n".join(f"M{i},{'C' * (i + 1)}" for i in range(12))
+        self.draft.fill(twelve)
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(12)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#batch-trim-fit")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#start-batch")).to_be_disabled()
+
+        # Clicking Trim to fit unchecks 1 row (11 checked + 5 loaded = 16 <= 16) and unblocks Start batch
+        wl.locator("#batch-trim-fit").click()
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        expect(wl.locator("#dialog-body")).to_contain_text("11 ready, 1 excluded")
+        expect(wl.locator("#batch-select-all")).to_be_enabled()
+
+        # Clicking Select all re-checks all 12 and restores the over-capacity block
+        wl.locator("#batch-select-all").click()
+        expect(wl.locator("#start-batch")).to_be_disabled()
+        wl.locator("#dismiss").click()
+
+        # 2. Send a 3-molecule batch, uncheck 1 row, fail 1 row on first attempt, then test Dismiss/reopen,
+        #    Open in Calculate prefill, and editable retry settings
+        wl.locator("#clear-inactive").click()
+        expect(wl.locator("#total")).to_have_text("· 1", timeout=30000)
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("WaterA,O\nMethaneB,C\nEthaneC,CC")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(3)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        # Uncheck EthaneC so only WaterA and MethaneB launch
+        wl.locator('#dialog-body input[aria-label="Include EthaneC"]').uncheck()
+        expect(wl.locator("#dialog-body")).to_contain_text("2 ready, 1 excluded")
+        expect(wl.locator("#start-batch")).to_contain_text("2/3")
+
+        # Intercept /api/quantum/calculate so MethaneB fails on first attempt
+        frame.evaluate(
+            """() => {
+                const orig = window.fetch.bind(window);
+                window.__failMethaneOnce = true;
+                window.__gateNextJobPoll = false;
+                window.__releaseGatedPoll = null;
+                window.fetch = async (url, opts) => {
+                    const s = String(url);
+                    if (s.includes("/api/quantum/calculate") && opts?.body && window.__failMethaneOnce) {
+                        const body = JSON.parse(opts.body);
+                        if (body.name === "MethaneB") {
+                            window.__failMethaneOnce = false;
+                            return new Response(JSON.stringify({ detail: "Simulated SCF failure" }), {
+                                status: 500,
+                                headers: { "Content-Type": "application/json" },
+                            });
+                        }
+                    }
+                    if (s.includes("/api/jobs/") && window.__gateNextJobPoll) {
+                        window.__gateNextJobPoll = false;
+                        await new Promise((resolve) => { window.__releaseGatedPoll = resolve; });
+                    }
+                    return orig(url, opts);
+                };
+            }"""
+        )
+
+        self.submitted.clear()
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#retry-batch")).to_be_visible(timeout=60000)
+        # Only WaterA and MethaneB were attempted; EthaneC was omitted
+        self.assertEqual([r["name"] for r in self.submitted], ["WaterA"])
+        expect(wl.locator("#batch-status")).to_contain_text("Simulated SCF failure")
+        expect(wl.locator("#batch-status")).not_to_contain_text("EthaneC")
+
+        # Dismiss #batch-status and reopen it via the header #batch-status-toggle pill
+        toggle = wl.locator("#batch-status-toggle")
+        expect(toggle).to_be_visible()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        wl.locator("#batch-status button").filter(has_text="Dismiss").click()
+        expect(wl.locator("#batch-status")).to_be_hidden()
+        expect(toggle).to_be_visible()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        toggle.click()
+        expect(wl.locator("#batch-status")).to_be_visible()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+
+        # Edit method, basis, and ESP in #batch-status, verify Open in Calculate prefill
+        wl.locator("#batch-retry-method").select_option("B3LYP")
+        wl.locator("#batch-retry-basis").select_option("sto-3g")
+        wl.locator("#batch-retry-esp").check()
+        wl.locator("#batch-status .batch-open-calc").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("MethaneB")
+        expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("C")
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value("B3LYP")
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value("sto-3g")
+        expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
+        wl.locator("#dismiss").click()
+
+        # 3. Retry MethaneB with edited settings while gating its poll, then send another batch while busy
+        frame.evaluate("() => { window.__gateNextJobPoll = true; }")
+        wl.locator("#batch-status .batch-retry").click()
+        expect(wl.locator("#job")).to_be_visible(timeout=15000)
+
+        # Send a second batch from Studio while WaveLens is busy -> parent toasts queued & WaveLens buffers it
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#quantum-batch").click()
+        expect(p.locator(".toast")).to_contain_text("queued", timeout=15000)
+        expect(wl.locator("#batch-pending")).to_be_visible(timeout=15000)
+        expect(wl.locator("#clear-pending-batch")).to_be_visible()
+
+        # Release the active retry job -> retry completes with edited settings and Review queued batch appears
+        frame.evaluate("() => window.__releaseGatedPoll && window.__releaseGatedPoll()")
+        expect(wl.locator("#review-pending-batch")).to_be_visible(timeout=60000)
+        self.assertEqual(self.submitted[-1]["name"], "MethaneB")
+        self.assertEqual(self.submitted[-1]["method"], "B3LYP")
+        self.assertEqual(self.submitted[-1]["basis"], "sto-3g")
+        self.assertIs(self.submitted[-1]["esp"], True)
+
+        # Clicking Review queued batch opens the preflight modal for the buffered batch
+        wl.locator("#review-pending-batch").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator("#batch-pending")).to_be_hidden()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        wl.locator("#dismiss").click()

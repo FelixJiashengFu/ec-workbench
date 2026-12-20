@@ -1098,8 +1098,72 @@ dialog h2 {
   color: var(--amber);
   font-weight: 600;
 }
+#batch-status .batch-open-calc {
+  color: var(--accent);
+  font-weight: 500;
+}
+#batch-status .batch-row-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#batch-status .batch-retry-settings {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 6px 0 4px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-solid);
+  color: var(--text-primary);
+}
+#batch-status .batch-retry-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+#batch-status .batch-retry-field select {
+  min-height: 28px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+#batch-status .batch-retry-esp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
 #batch-status .advisor {
   margin: 8px 0 4px;
+}
+#batch-pending {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: 0 0 10px;
+}
+#batch-pending .pending-batch-text {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+#batch-pending .actions {
+  flex: none;
+}
+.batch-toggle-badge {
+  font: 600 12px var(--font-mono);
+  color: var(--text-secondary);
+}
+.batch-triage-actions {
+  justify-content: flex-start;
+  margin-bottom: 2px;
+}
+.pf-check {
+  display: block;
+  margin: 0 auto;
 }
 #dialog-body .scroll {
   max-height: 220px;
