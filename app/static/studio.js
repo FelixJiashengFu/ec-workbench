@@ -1109,16 +1109,18 @@
       const variants = $("inspect-variants");
       variants.replaceChildren();
       for (const v of result.variants) {
+        const idx = variants.children.length + 1;
         const item = node("li");
         const copy = action(t("复制","Copy"), async () => {
           try {
             await navigator.clipboard.writeText(v.smiles);
-            copy.textContent = t("已复制","Copied");
+            const msg = t("已复制候选结构 ","Copied candidate ") + idx;
+            info.textContent = info.textContent === msg ? msg + "\u00a0" : msg;
           } catch {
             info.textContent = t("请手动选择并复制 SMILES。","Select and copy the SMILES manually.");
           }
         });
-        copy.setAttribute("aria-label", t("复制候选结构 ","Copy candidate ") + (variants.children.length + 1));
+        copy.setAttribute("aria-label", t("复制候选结构 ","Copy candidate ") + idx);
         item.append(node("b", v.formula), node("span", t("电荷 ","Charge ") + v.charge), copy, node("code", v.smiles));
         variants.append(item);
       }
