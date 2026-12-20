@@ -772,17 +772,19 @@ def _compute_training_domain_meta(
     """Compute chemical-space bounds for a trained model's .meta.json."""
     mws: list[float] = []
     max_atoms: int | None = None
+    seen_smiles: set[str] = set()
     for raw in smiles:
-        smi = (raw or "").strip()
-        if not smi:
+        smi = (raw or "").strip() if isinstance(raw, str) else ""
+        if not smi or smi in seen_smiles:
             continue
+        seen_smiles.add(smi)
         try:
             mol = Chem.MolFromSmiles(smi)
             if mol is None:
                 continue
             mw = float(Descriptors.MolWt(mol))
             mws.append(mw)
-            atoms_h = int(Chem.AddHs(mol).GetNumAtoms())
+            atoms_h = int(mol.GetNumAtoms() + sum(atom.GetTotalNumHs() for atom in mol.GetAtoms()))
             if max_atoms is None or atoms_h > max_atoms:
                 max_atoms = atoms_h
         except Exception:

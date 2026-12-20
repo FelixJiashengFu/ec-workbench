@@ -816,6 +816,199 @@ class PredictApplicabilityTests(unittest.TestCase):
             ],
         )
 
+    def test_evaluate_predict_applicability_dedups_custom_callbacks_and_patches(self):
+        from app import advisor
+
+        meta = {
+            "training_scaffolds": ["S_KNOWN"],
+            "mw_min": 100.0,
+            "mw_max": 400.0,
+        }
+        batch = ["A", " B ", "A", "", "B", "C", "A"]
+
+        mw_calls: list[str] = []
+        scaf_calls: list[tuple[list[str], str]] = []
+
+        def fake_mw(smi: str) -> float | None:
+            mw_calls.append(smi)
+            return {"A": 200.0, "B": 500.0, "C": 250.0}.get(smi)
+
+        def fake_scaf(smis, kind: str):
+            scaf_calls.append((list(smis), kind))
+            return [{"A": "S_KNOWN", "B": "S_KNOWN", "C": "S_NEW"}.get(s, "") for s in smis]
+
+        rows = advisor.evaluate_predict_applicability(batch, meta, mw_fn=fake_mw, scaffold_fn=fake_scaf)
+        self.assertEqual(mw_calls, ["A", "B", "C"])
+        self.assertEqual(scaf_calls, [(["A", "B", "C"], "generic")])
+        expected = [
+            {"applicability": "in_domain", "novel_scaffold": False},
+            {"applicability": "mw_out_of_range", "novel_scaffold": False},
+            {"applicability": "in_domain", "novel_scaffold": False},
+            {"applicability": "unknown", "novel_scaffold": False},
+            {"applicability": "mw_out_of_range", "novel_scaffold": False},
+            {"applicability": "novel_scaffold", "novel_scaffold": True},
+            {"applicability": "in_domain", "novel_scaffold": False},
+        ]
+        self.assertEqual(rows, expected)
+
+        # Monkeypatching _default_mol_wt and _default_scaffold_groups must also use the callback path.
+        mw_calls.clear()
+        scaf_calls.clear()
+        with (
+            mock.patch.object(advisor, "_default_mol_wt", side_effect=fake_mw),
+            mock.patch.object(advisor, "_default_scaffold_groups", side_effect=fake_scaf),
+        ):
+            patched_rows = advisor.evaluate_predict_applicability(batch, meta)
+        self.assertEqual(mw_calls, ["A", "B", "C"])
+        self.assertEqual(scaf_calls, [(["A", "B", "C"], "generic")])
+        self.assertEqual(patched_rows, expected)
+
+    def test_compute_applicability_features_falls_back_on_unexpected_scaffold_error(self):
+        from app import advisor
+
+        fake_chem = mock.MagicMock()
+        fake_chem.MolFromSmiles.return_value = object()
+        fake_desc = mock.MagicMock()
+        fake_desc.MolWt.return_value = 180.0
+        fake_murcko = mock.MagicMock()
+
+        with (
+            mock.patch.object(
+                advisor,
+                "_get_rdkit_applicability_deps",
+                return_value=(fake_chem, fake_desc, fake_murcko),
+            ),
+            mock.patch.object(
+                advisor,
+                "_generic_scaffold_from_mol",
+                side_effect=RuntimeError("unexpected rdkit error"),
+            ),
+            mock.patch.object(
+                advisor,
+                "_default_scaffold_groups",
+                return_value=["C1CCCCC1"],
+            ) as fallback_scaf,
+        ):
+            mws, scafs = advisor._compute_applicability_features(
+                ["c1ccccc1"],
+                need_mw=True,
+                need_scaffold=True,
+            )
+
+        self.assertEqual(mws, {"c1ccccc1": 180.0})
+        self.assertEqual(scafs, {"c1ccccc1": "C1CCCCC1"})
+        fallback_scaf.assert_called_once_with(["c1ccccc1"], "generic")
+
+    def test_evaluate_predict_applicability_single_pass_parse_and_import_counts(self):
+        import builtins
+        from app import advisor
+
+        try:
+            from rdkit import Chem
+        except ImportError:
+            self.skipTest("RDKit not installed")
+
+        meta = {
+            "training_scaffolds": ["C1CCCCC1"],
+            "mw_min": 50.0,
+            "mw_max": 300.0,
+        }
+        unique_20 = [f"{'C' * (i + 1)}c1ccccc1" for i in range(20)]
+        dup_50_pct = unique_20[:10] * 2
+
+        advisor._get_rdkit_applicability_deps.cache_clear()
+        advisor._get_rdkit_standardize_deps.cache_clear()
+
+        orig_mol_from_smiles = Chem.MolFromSmiles
+        orig_import = builtins.__import__
+        mol_calls = 0
+        rdkit_imports = 0
+
+        def counting_mol(*args, **kwargs):
+            nonlocal mol_calls
+            mol_calls += 1
+            return orig_mol_from_smiles(*args, **kwargs)
+
+        def counting_import(name, *args, **kwargs):
+            nonlocal rdkit_imports
+            if name == "rdkit" or name.startswith("rdkit."):
+                rdkit_imports += 1
+            return orig_import(name, *args, **kwargs)
+
+        with (
+            mock.patch.object(Chem, "MolFromSmiles", side_effect=counting_mol),
+            mock.patch.object(builtins, "__import__", side_effect=counting_import),
+        ):
+            rows_0 = advisor.evaluate_predict_applicability(unique_20, meta)
+            self.assertEqual(len(rows_0), 20)
+            self.assertEqual(mol_calls, 20)
+            self.assertEqual(rdkit_imports, 3)
+
+            mol_calls = 0
+            rdkit_imports = 0
+            rows_50 = advisor.evaluate_predict_applicability(dup_50_pct, meta)
+            self.assertEqual(len(rows_50), 20)
+            self.assertEqual(mol_calls, 10)
+            self.assertEqual(rdkit_imports, 0)
+            self.assertEqual(rows_50[:10], rows_50[10:])
+
+    def test_evaluate_predict_applicability_generic_scaffold_parity_with_zao(self):
+        from app import advisor
+
+        try:
+            import zao
+            from rdkit import Chem  # noqa: F401
+        except ImportError:
+            self.skipTest("RDKit/zao not installed")
+
+        valid_smiles = [
+            "c1ccccc1",
+            "Cc1ccccc1",
+            "c1ccncc1",
+            "CCO",
+            "CCCC(=O)O",
+            "CC(=O)Oc1ccccc1C(=O)O",
+            "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+            "O=C1CCCCC1",
+            "c1ccccc1.O",
+            "c1ccccc1.[Na+].[Cl-]",
+            "c1cc[nH+]cc1.[Cl-]",
+            "CC(=O)[O-].[Na+]",
+            "[NH3+]c1ccccc1C(=O)[O-]",
+            "[13c]1ccccc1",
+            "C[C@H](O)c1ccccc1",
+            "c1ccccc1.c1ccncc1C",
+            "[Na]c1ccccc1",
+        ]
+        all_smiles = [*valid_smiles, "NOT_A_VALID_SMILES"]
+
+        mws, scafs = advisor._compute_applicability_features(
+            all_smiles,
+            need_mw=True,
+            need_scaffold=True,
+        )
+        expected_zao = [str(x).strip() for x in zao.scaffold_groups(valid_smiles, scaffold="generic")]
+        for smi, exp_scaf in zip(valid_smiles, expected_zao, strict=True):
+            self.assertEqual(scafs[smi], exp_scaf, f"generic scaffold mismatch for {smi!r}")
+            self.assertIsNotNone(mws[smi])
+
+        self.assertIsNone(mws["NOT_A_VALID_SMILES"])
+        self.assertEqual(scafs["NOT_A_VALID_SMILES"], "")
+
+        meta = {
+            "training_scaffolds": ["C1CCCCC1"],
+            "mw_min": 80.0,
+            "mw_max": 250.0,
+        }
+        single_pass_rows = advisor.evaluate_predict_applicability(valid_smiles, meta)
+        callback_rows = advisor.evaluate_predict_applicability(
+            valid_smiles,
+            meta,
+            mw_fn=advisor._default_mol_wt,
+            scaffold_fn=advisor._default_scaffold_groups,
+        )
+        self.assertEqual(single_pass_rows, callback_rows)
+
     def test_legacy_model_meta_without_domain_fields_degrades_gracefully(self):
         preflight = {
             "evaluated_rows": 5,

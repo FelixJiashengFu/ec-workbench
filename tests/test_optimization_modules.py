@@ -90,7 +90,7 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
     )
     _stub("app.decimer", router=object())
     _stub("app.studio", router=object())
-    _stub("fastapi.responses", FileResponse=object, HTMLResponse=object, JSONResponse=object)
+    _stub("fastapi.responses", FileResponse=object, HTMLResponse=object, JSONResponse=object, StreamingResponse=object)
     _stub("fastapi.staticfiles", StaticFiles=lambda *a, **k: object())
     _stub("pydantic", BaseModel=_FakeBaseModel, Field=lambda *a, **k: k.get("default"))
     _stub("rdkit", Chem=types.SimpleNamespace(MolFromSmiles=lambda s: None))
@@ -123,17 +123,24 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         _stub("starlette.middleware.gzip", GZipMiddleware=_FakeGZipMiddleware)
 
     saved: dict[str, types.ModuleType | None] = {}
-    saved_attrs: list[tuple[types.ModuleType, str, object]] = []
-    missing_attr = object()
-    targets = list(dict.fromkeys(list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"]))
+    targets = list(
+        dict.fromkeys(list(installed.keys()) + ["app.server", "app.schemas", "app.decimer", "app.studio"])
+    )
     for name in targets:
         saved[name] = sys.modules.get(name)
+
+    app_pkg = sys.modules.get("app")
+    saved_app_attrs = dict(app_pkg.__dict__) if app_pkg is not None else None
+    before_modules = set(sys.modules)
+
+    for name in targets:
         sys.modules.pop(name, None)
-        parent_name, _, child_name = name.rpartition(".")
-        if parent_name and parent_name not in installed:
-            parent_mod = sys.modules.get(parent_name)
-            if parent_mod is not None:
-                saved_attrs.append((parent_mod, child_name, getattr(parent_mod, child_name, missing_attr)))
+    if app_pkg is not None:
+        for name in targets:
+            if name.startswith("app.") and "." not in name[4:]:
+                attr = name[4:]
+                if hasattr(app_pkg, attr):
+                    delattr(app_pkg, attr)
 
     for name, mod in installed.items():
         sys.modules[name] = mod
@@ -142,17 +149,21 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         server = importlib.import_module("app.server")
         return server, _FakeGZipMiddleware
     finally:
+        for name in list(sys.modules):
+            if name not in before_modules:
+                sys.modules.pop(name, None)
         for name, orig in saved.items():
             if orig is None:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = orig
-        for parent_mod, child_name, orig_attr in saved_attrs:
-            if orig_attr is missing_attr:
-                if hasattr(parent_mod, child_name):
-                    delattr(parent_mod, child_name)
-            else:
-                setattr(parent_mod, child_name, orig_attr)
+        if app_pkg is not None and saved_app_attrs is not None:
+            for key in list(app_pkg.__dict__):
+                if key not in saved_app_attrs:
+                    delattr(app_pkg, key)
+            for key, val in saved_app_attrs.items():
+                if app_pkg.__dict__.get(key) is not val:
+                    setattr(app_pkg, key, val)
 
 
 class TestPresetsModule(unittest.TestCase):

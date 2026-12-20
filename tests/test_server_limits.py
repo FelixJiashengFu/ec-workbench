@@ -882,6 +882,63 @@ class ServerLimitsTests(unittest.TestCase):
         )
         self.assertEqual(srv.validate_train_scoring("classification", "f1_macro"), "f1_macro")
 
+    def test_compute_training_domain_meta_no_add_hs_dedup_and_parity(self):
+        srv = self.server
+        Chem = srv.Chem
+        Descriptors = srv.Descriptors
+
+        batch = [
+            "CCO",
+            " c1ccccc1 ",
+            "CCO",
+            "CC(=O)Oc1ccccc1C(=O)O",
+            "[H]C([H])([H])O",
+            "c1cc[nH+]cc1.[Cl-]",
+            "c1ccccc1",
+            "",
+            "NOT_A_VALID_SMILES",
+            "NOT_A_VALID_SMILES",
+        ]
+        groups = ["", "C1CCCCC1", "", "C1CCCCC1", "", "C1CCCCC1", "C1CCCCC1", "", "", ""]
+
+        # Compute baseline reference with Chem.AddHs before patching.
+        ref_mws = []
+        ref_max_atoms = None
+        for raw in batch:
+            smi = raw.strip()
+            if not smi:
+                continue
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                continue
+            ref_mws.append(float(Descriptors.MolWt(mol)))
+            n_atoms = int(Chem.AddHs(mol).GetNumAtoms())
+            if ref_max_atoms is None or n_atoms > ref_max_atoms:
+                ref_max_atoms = n_atoms
+
+        orig_mol_from_smiles = Chem.MolFromSmiles
+        mol_calls = 0
+
+        def counting_mol(*args, **kwargs):
+            nonlocal mol_calls
+            mol_calls += 1
+            return orig_mol_from_smiles(*args, **kwargs)
+
+        with (
+            mock.patch.object(Chem, "MolFromSmiles", side_effect=counting_mol),
+            mock.patch.object(Chem, "AddHs", side_effect=AssertionError("Chem.AddHs must not be called")),
+        ):
+            meta = srv._compute_training_domain_meta(batch, groups, scoring="r2")
+
+        # 6 unique non-empty SMILES (including the single invalid SMILES parsed once).
+        self.assertEqual(mol_calls, 6)
+        self.assertEqual(meta["atom_count_max"], ref_max_atoms)
+        self.assertEqual(meta["mw_min"], round(min(ref_mws), 1))
+        self.assertEqual(meta["mw_max"], round(max(ref_mws), 1))
+        self.assertEqual(meta["scoring"], "r2")
+        self.assertEqual(meta["generic_scaffold_count"], 1)
+        self.assertEqual(meta["training_scaffolds"], ["C1CCCCC1"])
+
 
 if __name__ == "__main__":
     unittest.main()
