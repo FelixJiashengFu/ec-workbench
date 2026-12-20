@@ -9345,7 +9345,7 @@
       <div class="clf-summary-wrap" data-clf-summary="true">
         <div>
           <div class="clf-section-title">${escapeHtml(t("train.clf_matrix_title"))}</div>
-          <div class="clf-table-scroll">
+          <div class="clf-table-scroll" tabindex="0" role="region" aria-label="${escapeHtml(t("train.clf_matrix_title"))}">
             <table class="clf-matrix-table">
               <caption class="sr-only">${escapeHtml(t("train.clf_matrix_caption"))}</caption>
               <thead>
@@ -9361,7 +9361,7 @@
         </div>
         <div>
           <div class="clf-section-title">${escapeHtml(t("train.clf_per_class_title"))}</div>
-          <div class="clf-table-scroll">
+          <div class="clf-table-scroll" tabindex="0" role="region" aria-label="${escapeHtml(t("train.clf_per_class_title"))}">
             <table class="clf-metrics-table">
               <caption class="sr-only">${escapeHtml(t("train.clf_per_class_caption"))}</caption>
               <thead>

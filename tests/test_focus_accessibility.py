@@ -144,6 +144,7 @@ class FocusTokenAndRuleTests(unittest.TestCase):
         for name, css in (("styles.css", self.styles), ("glass.css", self.glass)):
             for sel in (
                 ".table-wrap:focus-visible",
+                ".clf-table-scroll:focus-visible",
                 ".sym-table:focus-visible",
                 ".eq-math:focus-visible",
                 ".log-box:focus-visible",
@@ -202,6 +203,13 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             r'<pre id="queue-running-log-box"[^>]*tabindex="0"',
             "dynamic #queue-running-log-box must include tabindex='0'",
         )
+
+        clf_scroll_wraps = re.findall(r'<div\b[^>]*class="[^"]*\bclf-table-scroll\b[^"]*"[^>]*>', self.app_js)
+        self.assertEqual(len(clf_scroll_wraps), 2, "expected two .clf-table-scroll wrappers in app.js")
+        for tag in clf_scroll_wraps:
+            self.assertIn('tabindex="0"', tag, f".clf-table-scroll missing tabindex=0: {tag}")
+            self.assertIn('role="region"', tag, f".clf-table-scroll missing role=region: {tag}")
+            self.assertIn('aria-label="', tag, f".clf-table-scroll missing aria-label: {tag}")
 
     def test_zao_focus_helpers_and_wiring_exist(self) -> None:
         focus_js = (STATIC / "focus.js").read_text(encoding="utf-8")
