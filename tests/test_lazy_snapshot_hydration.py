@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import unittest
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -232,16 +233,17 @@ class LazySnapshotHydrationBrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._pw = sync_playwright().start()
-        cls._browser = cls._pw.chromium.launch(
-            executable_path="/usr/bin/google-chrome",
-            headless=True,
-            args=["--no-sandbox"],
-        )
+        cls.addClassCleanup(cls._pw.stop)
+        exe = shutil.which("google-chrome") or shutil.which("chromium")
+        kwargs = {"headless": True, "args": ["--no-sandbox"]}
+        if exe:
+            kwargs["executable_path"] = exe
+        cls._browser = cls._pw.chromium.launch(**kwargs)
+        cls.addClassCleanup(cls._browser.close)
 
     @classmethod
     def tearDownClass(cls):
-        cls._browser.close()
-        cls._pw.stop()
+        pass
 
     def _new_page(self, extra_routes=None):
         context = self._browser.new_context(viewport={"width": 1440, "height": 900})
