@@ -118,8 +118,10 @@
   function setElementHidden(el, hidden, opts = {}) {
     if (!el) return false;
     const shouldHide = Boolean(hidden);
+    const useAttribute = Boolean(opts.useAttribute);
     if (!shouldHide) {
-      el.classList.remove("hidden");
+      if (useAttribute) el.hidden = false;
+      else el.classList.remove("hidden");
       return false;
     }
 
@@ -165,7 +167,8 @@
       }
     }
 
-    el.classList.add("hidden");
+    if (useAttribute) el.hidden = true;
+    else el.classList.add("hidden");
     return movedFocus;
   }
 
