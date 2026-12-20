@@ -754,6 +754,138 @@ class WaveLensBrowserTests(BrowserCase):
                             )
                 p.emulate_media(contrast="no-preference")
 
+    def test_stage_overlay_button_contrast(self):
+        p = self.page
+
+        def parse_color(value: str) -> tuple[float, float, float, float]:
+            s = value.strip().lower()
+            if s.startswith("#"):
+                h = s[1:]
+                if len(h) == 3:
+                    h = "".join(c * 2 for c in h)
+                r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+                a = int(h[6:8], 16) / 255.0 if len(h) == 8 else 1.0
+                return (float(r), float(g), float(b), a)
+            m = re.match(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)", s)
+            self.assertIsNotNone(m, f"Unsupported CSS color: {value!r}")
+            return (
+                float(m.group(1)),
+                float(m.group(2)),
+                float(m.group(3)),
+                float(m.group(4)) if m.group(4) is not None else 1.0,
+            )
+
+        def composite(fg: tuple[float, float, float, float], bg: tuple[float, float, float]) -> tuple[float, float, float]:
+            r, g, b, a = fg
+            return (r * a + bg[0] * (1.0 - a), g * a + bg[1] * (1.0 - a), b * a + bg[2] * (1.0 - a))
+
+        def rel_luminance(rgb: tuple[float, float, float]) -> float:
+            def ch(v: float) -> float:
+                s = v / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+            return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2])
+
+        def contrast(fg: tuple[float, float, float], bg: tuple[float, float, float]) -> float:
+            l1, l2 = rel_luminance(fg), rel_luminance(bg)
+            hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+            return (hi + 0.05) / (lo + 0.05)
+
+        read_buttons = """(selector) => {
+            const stage = document.getElementById("stage");
+            const stageCs = getComputedStyle(stage);
+            const panel = document.querySelector(selector)?.closest(".stage-message");
+            const panelCs = panel ? getComputedStyle(panel) : null;
+            return [...document.querySelectorAll(selector)].map((btn) => {
+                const cs = getComputedStyle(btn);
+                return {
+                    text: btn.textContent.trim(),
+                    paper: stage.classList.contains("paper"),
+                    stageBg: stageCs.getPropertyValue("--stage-bg").trim(),
+                    panelBg: panelCs ? panelCs.backgroundColor : stageCs.getPropertyValue("--panel").trim(),
+                    borderColor: cs.borderTopColor,
+                    bgColor: cs.backgroundColor,
+                    textColor: cs.color,
+                };
+            });
+        }"""
+
+        def assert_overlay_buttons_contrast(selector: str, expected_count: int):
+            for contrast_mode in ("no-preference", "more"):
+                p.emulate_media(contrast=contrast_mode)
+                samples = p.evaluate(read_buttons, selector)
+                self.assertEqual(len(samples), expected_count, (selector, contrast_mode, samples))
+                for sample in samples:
+                    stage_bg = parse_color(sample["stageBg"])[:3]
+                    panel_bg = composite(parse_color(sample["panelBg"]), stage_bg)
+                    border_rgb = composite(parse_color(sample["borderColor"]), panel_bg)
+                    btn_bg = composite(parse_color(sample["bgColor"]), panel_bg)
+                    text_rgb = composite(parse_color(sample["textColor"]), btn_bg)
+
+                    border_ratio = contrast(border_rgb, panel_bg)
+                    text_ratio = contrast(text_rgb, btn_bg)
+                    self.assertGreaterEqual(
+                        border_ratio,
+                        3.0,
+                        f"{selector} ({sample['text']}) paper={sample['paper']} {contrast_mode=} border contrast {border_ratio:.2f}:1 < 3.0 ({sample})",
+                    )
+                    self.assertGreaterEqual(
+                        text_ratio,
+                        4.5,
+                        f"{selector} ({sample['text']}) paper={sample['paper']} {contrast_mode=} text contrast {text_ratio:.2f}:1 < 4.5 ({sample})",
+                    )
+            p.emulate_media(contrast="no-preference")
+
+        # 1. #stage-note recovery buttons in both .stage.paper (light) and .stage (dark).
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Water").click()
+        self.ready()
+        butadiene_id = p.evaluate(
+            """() => [...document.getElementById("system-b").options].find(o => o.textContent === "1,3-Butadiene")?.value"""
+        )
+        self.assertIsNotNone(butadiene_id)
+        self.mode("split")
+        p.locator("#system-b").select_option(butadiene_id)
+        self.ready()
+        p.locator('[data-mode="diff"]').click()
+        expect(p.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(p.locator("#stage-note")).to_be_visible()
+        expect(p.locator("#stage-note button")).to_have_count(2)
+
+        expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+        assert_overlay_buttons_contrast("#stage-note button", 2)
+
+        p.locator("#background").click()
+        expect(p.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+        assert_overlay_buttons_contrast("#stage-note button", 2)
+
+        # Resolve #stage-note before testing #busy #cancel-render.
+        p.locator("#stage-note").get_by_role("button", name="Switch to Compare").click()
+        self.ready()
+        self.mode("single")
+
+        # 2. #busy #cancel-render button in both .stage (dark) and .stage.paper (light).
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Pyridine").click()
+        self.ready()
+        p.locator("#field-a").select_option("rho")
+        self.ready()
+
+        for expected_paper in (False, True):
+            if expected_paper:
+                p.locator("#background").click()
+                expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
+            else:
+                expect(p.locator("#stage")).not_to_have_class(re.compile(r"\bpaper\b"))
+            p.locator("#resolution").select_option("128")
+            expect(p.locator("#busy")).to_be_visible(timeout=10000)
+            expect(p.locator("#cancel-render")).to_be_visible()
+            assert_overlay_buttons_contrast("#busy #cancel-render", 1)
+            p.locator("#cancel-render").click()
+            expect(p.locator("#busy")).to_be_hidden(timeout=10000)
+            p.locator("#resolution").select_option("40")
+            self.ready()
+
     def test_advisor_limits_and_bulk_cleanup_controls(self):
         p = self.page
         # Load all 5 examples -> toolbar Clear inactive and per-row remove become active

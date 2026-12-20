@@ -55,13 +55,17 @@ class ThemeTests(unittest.TestCase):
         root_tokens = tokens(common, ":root")
         self.assertEqual(root_tokens["--stage-focus-dark"], "#f67e6a")
         self.assertEqual(root_tokens["--stage-accent-dark"], "#f67e6a")
+        self.assertEqual(root_tokens["--stage-control-border-dark"], "#7f94b0")
         self.assertEqual(root_tokens["--stage-focus-light"], "#b03624")
         self.assertEqual(root_tokens["--stage-accent-light"], "#b03624")
+        self.assertEqual(root_tokens["--stage-control-border-light"], "#6f7d8f")
 
         more_contrast = common.split("@media (prefers-contrast: more) {", 1)[1]
         more_root = tokens(more_contrast, ":root")
         self.assertEqual(more_root["--stage-focus-dark"], "#ff9684")
         self.assertEqual(more_root["--stage-focus-light"], "#962c1c")
+        self.assertEqual(more_root["--stage-control-border-dark"], "#a8b7cc")
+        self.assertEqual(more_root["--stage-control-border-light"], "#374354")
 
         def rule_vars(css: str, selector: str) -> dict[str, str]:
             body = css.split(selector + " {", 1)[1].split("}", 1)[0]
@@ -71,8 +75,10 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(dark_stage.get("--focus-ring"), "var(--stage-focus-dark)")
         self.assertEqual(dark_stage.get("--accent"), "var(--stage-accent-dark)")
         self.assertEqual(dark_stage.get("--accent-soft"), "var(--stage-accent-soft-dark)")
+        self.assertEqual(dark_stage.get("--stage-control-border"), "var(--stage-control-border-dark)")
 
         light_stage = rule_vars(workbench, ".stage.paper")
         self.assertEqual(light_stage.get("--focus-ring"), "var(--stage-focus-light)")
         self.assertEqual(light_stage.get("--accent"), "var(--stage-accent-light)")
         self.assertEqual(light_stage.get("--accent-soft"), "var(--stage-accent-soft-light)")
+        self.assertEqual(light_stage.get("--stage-control-border"), "var(--stage-control-border-light)")
