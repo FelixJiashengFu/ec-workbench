@@ -223,9 +223,12 @@ body { background: var(--app-background); background-attachment: fixed; }
 #chem-inspector :is(p,code) {overflow-wrap:anywhere;color:var(--text-secondary);line-height:1.5;}
 #chem-inspector #inspect-name {font-family:var(--font-mono); margin:14px 0;}
 #chem-inspector #inspect-status {color:var(--accent);font-weight:600;}
+#chem-inspector #inspect-status.error {color:var(--danger);}
 #chem-inspector h3 {margin:18px 0 6px;font-size:var(--text-base);}
 #chem-inspector h3 + p {margin:0 0 10px;}
 #chem-inspector input {width:78px;}
+#chem-inspector input[aria-invalid="true"] {border-color:var(--danger);background:var(--danger-soft);box-shadow:inset 0 0 0 1px var(--danger);}
+#chem-inspector input[aria-invalid="true"]:focus-visible {outline:2px solid var(--danger);outline-offset:2px;}
 #chem-inspector table {width:100%;min-width:0;border-collapse:collapse;}
 #chem-inspector :is(th,td) {text-align:right;padding:6px 8px;border-bottom:1px solid var(--border-default);}
 #chem-inspector td:last-child {position:relative;width:48%;isolation:isolate;}

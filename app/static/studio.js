@@ -1063,13 +1063,36 @@
   const inspector = $("chem-inspector");
   let inspection = null;
   let inspectedSmiles = "";
+  function setInspectorStatus(text = "", error = false) {
+    const info = $("inspect-status");
+    if (!info) return;
+    const isError = Boolean(error);
+    info.textContent = "";
+    info.classList.toggle("error", isError);
+    info.setAttribute("role", isError ? "alert" : "status");
+    info.textContent = text;
+  }
+  function setInspectorPhInvalid(invalid) {
+    for (const id of ["ph-min", "ph-max"]) {
+      const input = $(id);
+      if (!input) continue;
+      if (invalid) {
+        input.setAttribute("aria-invalid", "true");
+        input.setAttribute("aria-describedby", "inspect-status");
+      } else {
+        input.removeAttribute("aria-invalid");
+        input.removeAttribute("aria-describedby");
+      }
+    }
+  }
   function resetInspection() {
     inspection?.abort();
     inspection = null;
     $("inspect-run").disabled = false;
     $("inspect-results").hidden = true;
     $("inspect-export").onclick = null;
-    $("inspect-status").textContent = "";
+    setInspectorPhInvalid(false);
+    setInspectorStatus("");
   }
   inspector.addEventListener("close", () => {
     if (!inspector.open) resetInspection();
@@ -1079,10 +1102,10 @@
   $("inspect-form").onsubmit = async event => {
     event.preventDefault();
     resetInspection();
-    const info = $("inspect-status");
     const ph_min = $("ph-min").valueAsNumber, ph_max = $("ph-max").valueAsNumber;
     if (ph_min > ph_max) {
-      info.textContent = t("最低 pH 不能超过最高 pH。","Min pH must not exceed max pH.");
+      setInspectorPhInvalid(true);
+      setInspectorStatus(t("最低 pH 不能超过最高 pH。","Min pH must not exceed max pH."), true);
       $("ph-min").focus();
       return;
     }
@@ -1090,7 +1113,7 @@
     inspection = controller;
     const smiles = inspectedSmiles;
     $("inspect-run").disabled = true;
-    info.textContent = t("正在本机计算…","Calculating locally…");
+    setInspectorStatus(t("正在本机计算…","Calculating locally…"));
     try {
       const result = await request("studio/inspect", {smiles, ph_min, ph_max}, {}, false, controller.signal);
       if (controller.signal.aborted || !inspector.open) return;
@@ -1115,20 +1138,20 @@
             await navigator.clipboard.writeText(v.smiles);
             copy.textContent = t("已复制","Copied");
           } catch {
-            info.textContent = t("请手动选择并复制 SMILES。","Select and copy the SMILES manually.");
+            setInspectorStatus(t("请手动选择并复制 SMILES。","Select and copy the SMILES manually."));
           }
         });
         copy.setAttribute("aria-label", t("复制候选结构 ","Copy candidate ") + (variants.children.length + 1));
         item.append(node("b", v.formula), node("span", t("电荷 ","Charge ") + v.charge), copy, node("code", v.smiles));
         variants.append(item);
       }
-      info.textContent = result.formula + " · pH " + ph_min + " – " + ph_max;
+      setInspectorStatus(result.formula + " · pH " + ph_min + " – " + ph_max);
       $("inspect-export").onclick = () => save(
         new Blob([JSON.stringify({smiles, ...result}, null, 2)], {type:"application/json"}), "inspection.json"
       );
       $("inspect-results").hidden = false;
     } catch (error) {
-      if (!controller.signal.aborted) info.textContent = error.message;
+      if (!controller.signal.aborted) setInspectorStatus(error.message, true);
     } finally {
       if (inspection === controller) {
         inspection = null;
@@ -1143,7 +1166,7 @@
     inspector.showModal();
     inspector.scrollTop = 0;
     if (r.charge || r.canonical.includes(".")) {
-      $("inspect-status").textContent = t("请选择单个电中性分子，不支持同位素标记。","Choose a single neutral molecule without isotope labels.");
+      setInspectorStatus(t("请选择单个电中性分子，不支持同位素标记。","Choose a single neutral molecule without isotope labels."), true);
       return;
     }
     $("inspect-form").requestSubmit();
