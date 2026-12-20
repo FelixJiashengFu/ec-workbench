@@ -3114,12 +3114,67 @@ math {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
+}
+
+.command-palette-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.command-palette-item-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.command-palette-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.command-palette-badge.is-ready {
+  color: var(--success);
+  background: var(--success-soft);
+  border: 1px solid color-mix(in srgb, var(--success) 32%, transparent);
+}
+
+.command-palette-badge.is-missing {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+}
+
+.command-palette-badge.is-blocked {
+  color: var(--info);
+  background: var(--info-soft);
+  border: 1px solid color-mix(in srgb, var(--info) 32%, transparent);
+}
+
+.command-palette-item-subhint {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .command-palette-item-hint {
   font-size: 11.5px;
   color: var(--text-muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .command-palette-empty {
@@ -3166,6 +3221,10 @@ math {
   }
   .command-palette-item.is-active {
     outline: 2px solid Highlight;
+  }
+  .command-palette-badge,
+  .workflow-chain-step-chip {
+    border: 1px solid ButtonText;
   }
 }
 
@@ -3259,6 +3318,51 @@ math {
 .workflow-chain-step-link:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+.workflow-chain-step-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  max-width: 100%;
+}
+.workflow-chain-step-chip.is-current {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+.workflow-chain-step-chip.is-current.is-paused {
+  border-color: color-mix(in srgb, var(--warn) 48%, transparent);
+}
+.workflow-chain-step-chip.is-current.is-checkpoint {
+  border-color: color-mix(in srgb, var(--info) 48%, transparent);
+}
+.workflow-chain-step-chip.is-pending,
+.workflow-chain-step-chip.is-muted {
+  color: var(--text-muted);
+  border-style: dashed;
+}
+.workflow-chain-step-state {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.workflow-chain-step-chip.is-current.is-running .workflow-chain-step-state {
+  color: var(--accent);
+}
+.workflow-chain-step-chip.is-current.is-checkpoint .workflow-chain-step-state {
+  color: var(--info);
+}
+.workflow-chain-step-chip.is-current.is-paused .workflow-chain-step-state {
+  color: var(--warn);
 }
 .workflow-chain-step-sep {
   font-size: 12px;
