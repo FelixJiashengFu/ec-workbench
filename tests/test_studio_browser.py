@@ -213,7 +213,7 @@ class StudioBrowserTests(unittest.TestCase):
 
                 st = self.studio
                 st.locator("#inspect").click()
-                buttons = st.locator("#inspect-variants button")
+                buttons = st.locator('#inspect-variants button[data-inspect-action="copy"]')
                 expect(buttons).to_have_count(2)
 
                 # Install clipboard spy inside the Studio iframe.
