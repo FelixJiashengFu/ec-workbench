@@ -50,6 +50,8 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
     def test_latest_runner_scopes_are_wired(self):
         for scope in (
             '"system"',
+            '"system-models"',
+            '"system-outputs"',
             '"inspect"',
             '"extract-linkers"',
             '"libraries"',
@@ -65,6 +67,8 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
             '"predict-library-match"',
         ):
             self.assertIn(f"createLatestRunner({scope})", self.app_js)
+        self.assertIn("systemModelsRunner.run(", self.app_js)
+        self.assertIn("systemOutputsRunner.run(", self.app_js)
 
     def test_job_polling_visibility_and_log_reflow_guards(self):
         for legacy_seq in (
@@ -90,6 +94,7 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
             "btn-open-models-dir",
             "btn-refresh-system",
             "btn-refresh-models",
+            "btn-refresh-sys-libraries",
             "btn-run-scaffold",
             "btn-egmof-refresh",
             "btn-save-egmof-config",
@@ -109,6 +114,15 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
         self.assertRegex(self.app_js, r"refreshEgmofStatus\(\{\s*silent\s*=\s*true\s*\}\s*=\s*\{\}\)")
         self.assertIn("refreshEgmofStatus({ silent: false })", self.app_js)
         self.assertIn("manualSystemRefreshPending", self.app_js)
+        self.assertNotIn("history-search-input", self.app_js)
+        self.assertRegex(
+            self.app_js,
+            r'\$\("btn-refresh-sys-libraries"\)\?\.addEventListener\(\s*"click",\s*\(\)\s*=>\s*runPendingAction\(',
+        )
+        self.assertRegex(
+            self.app_js,
+            r'\$\("sys-models-orphans"\)\?\.addEventListener\([\s\S]{0,400}runPendingAction\([\s\S]{0,500}busyKey:\s*"pending\.deleting",\s*idleKey:\s*"system\.clean_orphan_btn"',
+        )
 
     def test_preview_loading_markup_and_styles_exist(self):
         self.assertIn('id="inspect-loading"', self.index_html)
