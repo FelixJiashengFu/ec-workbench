@@ -966,10 +966,12 @@ async function renderFile(type, fieldIndex = 0) {
     const label = title(m) + " " + captionText;
     return rpc(type, { renderId: frame.id, label, fieldIndex });
 }
+let calcRef = null;
 function setLanguage(lang) {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
     translate();
     if (busyState) renderBusy();
+    calcRef?.refreshLanguage?.();
     if (!active()) return;
     choose(
         $("system"),
@@ -1188,6 +1190,7 @@ function bind() {
         clearInactive,
         activate,
     });
+    calcRef = calc;
     $("compute").onclick = () => calc.open();
     $("map-compute-esp").onclick = () => calc.open(null, { esp: true, preferDataset: true });
     if (embedded && local) {
@@ -1212,8 +1215,20 @@ function bind() {
                     if (msg.lang && (msg.lang === "en") !== en()) setLanguage(msg.lang);
                 }
                 if (msg?.kind === "wl-geometry") await calc.open(msg);
-                if (msg?.kind === "wl-result") await calc.restore(msg.result, msg.job);
-                if (msg?.kind === "wl-job") calc.watch(msg.job);
+                if (msg?.kind === "wl-replay") await calc.replay(msg.replay, { autoRun: Boolean(msg.autoRun) });
+                if (msg?.kind === "wl-result") {
+                    try {
+                        await calc.restore(msg.result, msg.job);
+                        if (msg.requestId) emit({ kind: "wl-result-ack", requestId: msg.requestId, ok: true });
+                    } catch (restoreErr) {
+                        const errMsg = restoreErr?.message || String(restoreErr);
+                        if (msg.requestId) {
+                            emit({ kind: "wl-result-ack", requestId: msg.requestId, ok: false, error: errMsg });
+                        }
+                        notice(errMsg);
+                    }
+                }
+                if (msg?.kind === "wl-job") calc.watch(msg.job, { showLogs: Boolean(msg.showLogs) });
             } catch (err) {
                 notice(err.message);
             }

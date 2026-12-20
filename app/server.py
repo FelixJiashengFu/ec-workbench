@@ -5149,8 +5149,19 @@ def quantum_calculate(req: QuantumRequest, request: Request):
         raise HTTPException(status_code=503, detail="PySCF is not configured. See docs/WAVELENS.md.")
     params = {"method": req.method, "basis": req.basis, "atoms": len(req.atoms), "electrons": electrons,
               "charge": req.charge, "multiplicity": req.multiplicity, "esp": req.esp}
+    replay = {
+        "name": req.name,
+        "smiles": req.smiles,
+        "geometry": req.geometry,
+        "atoms": [list(atom) for atom in req.atoms],
+        "charge": req.charge,
+        "multiplicity": req.multiplicity,
+        "method": req.method,
+        "basis": req.basis,
+        "esp": req.esp,
+    }
     job_id, cancel, ticket = _register_cancellable_job(
-        "quantum", label=f"WaveLens · {req.method}/{req.basis} · {electrons} e⁻", engine="PySCF", params=params,
+        "quantum", label=f"WaveLens · {req.method}/{req.basis} · {electrons} e⁻", engine="PySCF", params=params, replay=replay,
     )
 
     def phase(step: str, percent: int) -> None:
@@ -5170,7 +5181,7 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                         raise quantum.Cancelled
                     # Commit point. No cancellation can race the history write.
                     _cancel_events.pop(job_id, None)
-                record_history(job_id, "quantum", "done", engine="PySCF", params=params, result=result, started_at=started)
+                record_history(job_id, "quantum", "done", engine="PySCF", params=params, result=result, replay=replay, started_at=started)
                 _set_job_progress(job_id, "done", percent=100)
                 _finish_job(job_id, "done", result=result)
             except quantum.Cancelled:
@@ -5180,7 +5191,7 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                     _finish_cancelled_job(job_id, started_at=started)
                     return
                 error = str(exc) if isinstance(exc, quantum.QuantumError) else "Could not run the PySCF worker."
-                record_history(job_id, "quantum", "error", engine="PySCF", params=params, error=error, started_at=started)
+                record_history(job_id, "quantum", "error", engine="PySCF", params=params, replay=replay, error=error, started_at=started)
                 _finish_job(job_id, "error", error=error)
 
     _start_job_worker(job_id, worker)

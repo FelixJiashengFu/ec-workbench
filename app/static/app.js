@@ -11611,6 +11611,9 @@
   const lens = $("wavelens-frame");
   let lensReady = false;
   const lensMessages = [];
+  let lensRequestSeq = 0;
+  const pendingLensResultAcks = new Map();
+  const LENS_RESULT_ACK_TIMEOUT_MS = 10000;
   function sendLens(message) {
     if (!lensReady) {
       if (message) lensMessages.push(message);
@@ -11621,6 +11624,24 @@
       return;
     }
     if (message) lens.contentWindow.postMessage(message, location.origin);
+  }
+  function sendLensResultWithAck(payload, timeoutMs = LENS_RESULT_ACK_TIMEOUT_MS) {
+    const requestId = `wl-res-${++lensRequestSeq}-${Date.now()}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (!pendingLensResultAcks.has(requestId)) return;
+        pendingLensResultAcks.delete(requestId);
+        resolve({ ok: false, timeout: true, error: t("history.reopen_timeout") });
+      }, timeoutMs);
+      pendingLensResultAcks.set(requestId, {
+        resolve: (ack) => {
+          clearTimeout(timer);
+          pendingLensResultAcks.delete(requestId);
+          resolve(ack);
+        },
+      });
+      sendLens({ ...payload, requestId });
+    });
   }
   function syncLens() {
     if (lensReady) sendLens({kind:"wl-settings", lang:currentLang(), studioParked});
@@ -11692,6 +11713,14 @@
       lensMessages.splice(0).forEach(sendLens);
     } else if (msg?.kind === "wl-queue") {
       refreshQueue();
+    } else if (msg?.kind === "wl-result-ack" && typeof msg.requestId === "string") {
+      const pending = pendingLensResultAcks.get(msg.requestId);
+      if (pending) {
+        pending.resolve({
+          ok: Boolean(msg.ok),
+          error: typeof msg.error === "string" ? msg.error : "",
+        });
+      }
     } else if (state.activeTab === "tab-btn-wavelens" && !studio.open) {
       if (msg?.kind === "wl-back") return resumeStudio();
       if (msg?.kind === "wl-properties") {
@@ -19362,9 +19391,9 @@
     return m < 60 ? `${m}m ${s}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
   }
 
-  function attachJobByKind(kind, jobId, initialJob = null) {
+  function attachJobByKind(kind, jobId, initialJob = null, opts = {}) {
     const slot = normalizeJobSlot(kind);
-    if (slot === "quantum") return sendLens({kind:"wl-job",job:jobId});
+    if (slot === "quantum") return sendLens({ kind: "wl-job", job: jobId, showLogs: Boolean(opts.showLogs) });
     if (slot === "encode") return attachEncodeJob(jobId, initialJob);
     if (slot === "train") return attachTrainJob(jobId, initialJob);
     if (slot === "predict") return attachPredictJob(jobId, initialJob);
@@ -19392,6 +19421,10 @@
     const tabBtnId = jobKindToTabBtnId(kind);
     activateTab(tabBtnId, { focusTarget: "panel" });
     const slot = normalizeJobSlot(kind);
+    if (slot === "quantum") {
+      sendLens({ kind: "wl-job", job: jobId, showLogs: true });
+      return;
+    }
     if (!activePollers[slot] || activePollers[slot].jobId !== jobId) {
       const { wrapEl, logEl } = jobKindToLogElements(kind);
       if (wrapEl) wrapEl.classList.remove("hidden");
@@ -19837,7 +19870,14 @@
       }
     }
     if (kind === "quantum") {
-      sendLens({kind:"wl-result",job:rec.job_id,result:res});
+      const ack = await sendLensResultWithAck({ kind: "wl-result", job: rec.job_id, result: res });
+      if (!ack.ok) {
+        const errMsg = ack.error || t("common.job_failed");
+        const toastMsg = t("history.toast_reopen_failed", { msg: errMsg });
+        showToast(toastMsg, "error");
+        ZAO_ANNOUNCE.alert(toastMsg);
+        return;
+      }
     } else if (kind === "encode") {
       renderEncodeResults(res, { resetPage: true, refreshLibraries: false });
     } else if (kind === "train") {
@@ -20276,6 +20316,26 @@
 
     if (replay.engine === "windows" || (replay.engine === "wsl2" && !$("eng-btn-wsl2").disabled)) {
       setEngine(replay.engine);
+    }
+
+    if (kind === "quantum") {
+      showLens({
+        kind: "wl-replay",
+        replay: {
+          name: replay.name,
+          smiles: replay.smiles,
+          geometry: replay.geometry,
+          atoms: replay.atoms,
+          charge: replay.charge,
+          multiplicity: replay.multiplicity,
+          method: replay.method,
+          basis: replay.basis,
+          esp: Boolean(replay.esp),
+        },
+        autoRun,
+      });
+      showToast(t(autoRun ? "history.toast_rerun" : "history.toast_loaded", { panel: panelName }));
+      return;
     }
 
     if (kind === "encode") {

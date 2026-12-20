@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2023,7 +2024,11 @@ class WaveLensStudioTests(BrowserCase):
                 json={"workbench_version": "test", "windows": {}, "ram": {"avail_gb": 8, "total_gb": 16}}
             )
         if path == "/api/queue":
-            return route.fulfill(json={"running": None, "queued": [], "background": [], "total": 0, "active_total": 0})
+            return route.fulfill(
+                json=self.queue_payload
+                if self.queue_payload is not None
+                else {"running": None, "queued": [], "background": [], "total": 0, "active_total": 0}
+            )
         if path == "/api/studio/analyze":
             return route.fulfill(json=analysis_fixture(req.post_data_json))
         if path == "/api/studio/draw":
@@ -2130,7 +2135,14 @@ class WaveLensStudioTests(BrowserCase):
             return route.fulfill(json={"status": "cancelled"})
         if path.startswith("/api/jobs/water-"):
             if self.job_status == "running":
-                return route.fulfill(json={"status": "running", "progress": {"phase": "SCF", "percent": 40}})
+                return route.fulfill(
+                    json={
+                        "status": "running",
+                        "progress": {"phase": self.job_phase, "percent": 40},
+                        "logs": list(self.job_logs),
+                        "started_at": self.job_started_at,
+                    }
+                )
             if self.job_status == "cancelled":
                 return route.fulfill(json={"status": "cancelled"})
             data = json.loads((STATIC / "wavelens/samples/water.json").read_bytes())
@@ -2138,7 +2150,35 @@ class WaveLensStudioTests(BrowserCase):
         if path == "/api/inspect":
             return route.fulfill(json={"items": [], "inspected": 0, "total_received": 0})
         if path == "/api/history":
-            return route.fulfill(json={"records": [], "total": 0, "offset": 0, "limit": 50})
+            records = list(self.history_records)
+            by_status = {}
+            by_kind = {}
+            for rec in records:
+                by_status[rec.get("status", "done")] = by_status.get(rec.get("status", "done"), 0) + 1
+                by_kind[rec.get("kind", "quantum")] = by_kind.get(rec.get("kind", "quantum"), 0) + 1
+            return route.fulfill(
+                json={
+                    "records": records,
+                    "total": len(records),
+                    "offset": 0,
+                    "limit": 50,
+                    "stats": {
+                        "total": len(records),
+                        "by_status": by_status,
+                        "by_kind": by_kind,
+                        "total_runtime_sec": sum(rec.get("duration_sec", 0) for rec in records),
+                    },
+                }
+            )
+        if path.startswith("/api/history/") and path.endswith("/result"):
+            job_id = path.split("/")[3]
+            if job_id in self.history_results:
+                return route.fulfill(json=self.history_results[job_id])
+        if path.startswith("/api/history/"):
+            job_id = path.split("/")[3]
+            for rec in self.history_records:
+                if rec.get("job_id") == job_id:
+                    return route.fulfill(json=rec)
         if path in {"/api/libraries", "/api/presets", "/api/preflight"}:
             return route.fulfill(json={})
         self.issues.append(path)
@@ -2149,6 +2189,12 @@ class WaveLensStudioTests(BrowserCase):
         self.submitted = []
         self.cancelled = []
         self.job_status = "done"
+        self.job_phase = "scf"
+        self.job_logs = []
+        self.job_started_at = None
+        self.queue_payload = None
+        self.history_records = []
+        self.history_results = {}
         self.status_calls = 0
         p = self.page
         p.route("**/api/**", self.serve)
@@ -2904,3 +2950,173 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
         expect(wl.locator("#dialog textarea")).to_have_value(re.compile(r"O\s+"))
         wl.locator("#dismiss").click()
+
+    def test_quantum_history_replay_live_logs_and_acknowledged_reopen(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Close Studio modal opened in setUp so we can interact with History and Queue directly.
+        st.locator("#close").click()
+        expect(p.locator("#studio-dialog")).to_be_hidden()
+
+        water_result = json.loads((STATIC / "wavelens/samples/water.json").read_bytes())
+        saved_atoms = [
+            ["O", 0.0, 0.0, 0.1173],
+            ["H", 0.0, 0.7572, -0.4692],
+            ["H", 0.0, -0.7572, -0.4692],
+        ]
+        replay_payload = {
+            "name": "SavedWater",
+            "smiles": "O",
+            "geometry": "Saved XYZ · Å",
+            "atoms": saved_atoms,
+            "charge": 0,
+            "multiplicity": 1,
+            "method": "B3LYP",
+            "basis": "def2-svp",
+            "esp": True,
+        }
+        self.history_records = [
+            {
+                "job_id": "q-saved-1",
+                "kind": "quantum",
+                "status": "done",
+                "engine": "PySCF",
+                "finished_text": "2026-12-19 10:00:00",
+                "duration_sec": 3.4,
+                "params": {"method": "B3LYP", "basis": "def2-svp", "charge": 0, "multiplicity": 1, "esp": True},
+                "summary": {"method": "B3LYP/def2-svp"},
+                "outputs": [],
+                "has_replay": True,
+                "replay": replay_payload,
+            },
+            {
+                "job_id": "q-legacy-1",
+                "kind": "quantum",
+                "status": "done",
+                "engine": "PySCF",
+                "finished_text": "2026-12-18 09:00:00",
+                "duration_sec": 1.2,
+                "params": {"method": "HF", "basis": "sto-3g"},
+                "summary": {"method": "HF/sto-3g"},
+                "outputs": [],
+                "has_replay": False,
+            },
+        ]
+        self.history_results = {
+            "q-saved-1": {"kind": "quantum", "result": water_result, "missing_files": []},
+            "q-legacy-1": {"kind": "quantum", "result": water_result, "missing_files": []},
+        }
+
+        # 1. History renders Load parameters & Re-run only for records with has_replay: true.
+        p.locator("#tab-btn-history").click()
+        saved_item = p.locator('.history-item[data-id="q-saved-1"]')
+        legacy_item = p.locator('.history-item[data-id="q-legacy-1"]')
+        expect(saved_item).to_be_visible()
+        expect(legacy_item).to_be_visible()
+        saved_item.locator("summary").click()
+        legacy_item.locator("summary").click()
+        expect(saved_item.locator('[data-replay-load="q-saved-1"]')).to_be_visible()
+        expect(saved_item.locator('[data-replay-run="q-saved-1"]')).to_be_visible()
+        expect(legacy_item.locator('[data-replay-load="q-legacy-1"]')).to_have_count(0)
+        expect(legacy_item.locator('[data-replay-run="q-legacy-1"]')).to_have_count(0)
+
+        # 2. Load parameters opens WaveLens Calculate modal with exact saved coordinates and parameters.
+        saved_item.locator('[data-replay-load="q-saved-1"]').click()
+        expect(p.locator("#panel-wavelens")).to_have_class(re.compile(r"\bactive\b"))
+        expect(wl.locator("#dialog")).to_be_visible(timeout=30000)
+        expect(wl.locator('#dialog select[aria-label="Engine"]')).to_have_value("local")
+        expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("SavedWater")
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value("B3LYP")
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value("def2-svp")
+        expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("0")
+        expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("1")
+        expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
+        expect(wl.locator("#dialog textarea")).to_have_value(re.compile(r"0\.1173"))
+        expect(wl.locator("#dialog textarea")).to_have_value(re.compile(r"-0\.4692"))
+        wl.locator("#dismiss").click()
+
+        # 3. Re-run submits directly and tracks live PySCF job with localized phase, elapsed timer, and log drawer.
+        self.job_status = "running"
+        self.job_phase = "scf"
+        self.job_logs = ["PySCF · starting", "PySCF · scf · cycle 1 E=-75.1234"]
+        self.job_started_at = time.time() - 5
+        p.locator("#tab-btn-history").click()
+        expect(saved_item).to_be_visible()
+        saved_item.locator("summary").click()
+        saved_item.locator('[data-replay-run="q-saved-1"]').click()
+        expect(p.locator("#panel-wavelens")).to_have_class(re.compile(r"\bactive\b"))
+        expect(wl.locator("#job")).to_be_visible(timeout=15000)
+        expect(wl.locator("#job-text")).to_contain_text("SCF")
+        expect(wl.locator("#job-elapsed")).to_be_visible()
+        expect(wl.locator("#job-elapsed")).to_have_text(re.compile(r"^\d+:\d{2}$"))
+        expect(wl.locator("#toggle-job-logs")).to_be_visible()
+        expect(wl.locator("#job-logs")).to_be_hidden()
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(self.submitted[0]["name"], "SavedWater")
+        self.assertEqual(self.submitted[0]["method"], "B3LYP")
+        self.assertEqual(self.submitted[0]["basis"], "def2-svp")
+        self.assertIs(self.submitted[0]["esp"], True)
+        self.assertEqual(self.submitted[0]["atoms"], saved_atoms)
+
+        # 4. Clicking Logs in Queue expands and focuses #job-logs even when WaveLens is already tracking water-1.
+        self.queue_payload = {
+            "running": None,
+            "queued": [],
+            "background": [
+                {
+                    "job_id": "water-1",
+                    "kind": "quantum",
+                    "label": "WaveLens · B3LYP/def2-svp · 10 e⁻",
+                    "job_status": "running",
+                    "progress": {"phase": "scf", "percent": 40},
+                }
+            ],
+            "total": 1,
+            "active_total": 1,
+        }
+        p.evaluate("window.dispatchEvent(new MessageEvent('message', { origin: location.origin, data: { kind: 'wl-queue' } }))")
+        # Open Queue panel via pill (which also refreshes /api/queue) and click Logs on the running quantum job.
+        p.locator("#btn-queue-pill").click()
+        queue_log_btn = p.locator('[data-queue-inspect="water-1"]')
+        expect(queue_log_btn).to_be_visible(timeout=10000)
+        queue_log_btn.click()
+        expect(p.locator("#panel-wavelens")).to_have_class(re.compile(r"\bactive\b"))
+        expect(wl.locator("#job-logs")).to_be_visible(timeout=10000)
+        expect(wl.locator("#job-logs")).to_contain_text("PySCF · scf · cycle 1 E=-75.1234")
+        expect(wl.locator("#toggle-job-logs")).to_have_attribute("aria-expanded", "true")
+
+        # Complete the job so WaveLens is idle for the reopen ack tests.
+        self.job_status = "done"
+        expect(wl.locator("#job")).to_be_hidden(timeout=15000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        # 5. Reopen History result shows success toast only after WaveLens acknowledges load.
+        p.locator("#tab-btn-history").click()
+        expect(saved_item).to_be_visible()
+        saved_item.locator("summary").click()
+        saved_item.locator('[data-view-result="q-saved-1"]').click()
+        expect(p.locator("#global-toast")).to_contain_text("Reopened saved results", timeout=15000)
+        expect(p.locator("#global-toast")).not_to_have_class(re.compile(r"\berror\b"))
+
+        # 6. Fill WaveLens to the 16-file workspace limit and verify View results shows an error toast (not false success).
+        current_count = wl.locator("#system option").count()
+        needed = max(0, 16 - current_count)
+        if needed > 0:
+            files = [
+                {
+                    "name": f"fill_{i}.xyz",
+                    "mimeType": "text/plain",
+                    "buffer": b"3\nWater\nO 0 0 0\nH -.75695 .58588 0\nH .75695 .58588 0\n",
+                }
+                for i in range(needed)
+            ]
+            wl.locator("#files").set_input_files(files)
+            expect(wl.locator("#system option")).to_have_count(16, timeout=30000)
+            expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        p.locator("#tab-btn-history").click()
+        expect(legacy_item).to_be_visible()
+        legacy_item.locator("summary").click()
+        legacy_item.locator('[data-view-result="q-legacy-1"]').click()
+        expect(p.locator("#global-toast")).to_contain_text("Workspace limit: 16 files", timeout=15000)
+        expect(p.locator("#global-toast")).to_have_class(re.compile(r"\btoast-error\b|\berror\b"))
+

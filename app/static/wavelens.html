@@ -56,8 +56,14 @@
     <div id="wl-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
     <div id="notice" hidden><span></span><button data-en="Dismiss">知道了</button></div>
     <div id="job" hidden>
-      <i data-icon="cpu"></i><span id="job-text">计算进度</span><progress max="100" value="0" aria-labelledby="job-text"></progress
-      ><button id="cancel-job" data-en="Cancel job">取消计算</button>
+      <div class="job-bar">
+        <i data-icon="cpu"></i><span id="job-text">计算进度</span><span id="job-elapsed" class="job-elapsed" hidden>0:00</span><progress max="100" value="0" aria-labelledby="job-text"></progress>
+        <div class="job-actions">
+          <button id="toggle-job-logs" type="button" hidden aria-expanded="false" aria-controls="job-logs" data-en="Logs">日志</button>
+          <button id="cancel-job" data-en="Cancel job">取消计算</button>
+        </div>
+      </div>
+      <pre id="job-logs" class="job-logs" hidden tabindex="0"></pre>
     </div>
     <div id="batch-status" class="note" hidden></div>
     <main>
