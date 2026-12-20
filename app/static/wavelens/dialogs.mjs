@@ -2,6 +2,7 @@ import { $, t, node, field, button, add, scrollBox, choose, notice, modal, emit,
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
+import { exportObj } from "./surface.mjs";
 
 export function dialogs({ active, other, entries, renderFile, nameStem, frame }) {
     function exportMenu() {
@@ -37,8 +38,8 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                 download(name + ".cube", await renderFile("cube")),
             );
             if (current.meshes[0].length)
-                action(t("等值面 · 双窗时为 A", "Surface · A in split view"), "OBJ / Å", async () =>
-                    download(name + ".obj", await renderFile("obj")),
+                action(t("等值面 · 双窗时为 A", "Surface · A in split view"), "OBJ / Å", () =>
+                    download(name + ".obj", exportObj(current.meshes[0])),
                 );
         }
         if (m.format === "WaveLens") {
