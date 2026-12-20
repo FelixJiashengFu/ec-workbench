@@ -414,6 +414,7 @@ class ReducedMotionRegressionTests(unittest.TestCase):
             r"\.queue-pill\.busy\s+\.q-dot",
             r"\.job-progress-fill\.indeterminate",
             r"\.queue-now\s+\.qn-dot",
+            r"\.nav-item\s+\.tab-status-badge\.is-running",
         ):
             self.assertRegex(
                 block,
@@ -455,6 +456,7 @@ class ContrastComputedStyleTests(unittest.TestCase):
         route_path: str = "/",
         contrast: str = "no-preference",
         forced_colors: str = "none",
+        reduced_motion: str = "no-preference",
     ):
         context = self.browser.new_context(viewport={"width": 1280, "height": 900})
         self.addCleanup(context.close)
@@ -463,8 +465,12 @@ class ContrastComputedStyleTests(unittest.TestCase):
         )
         page = context.new_page()
         page.set_default_timeout(5000)
-        if contrast != "no-preference" or forced_colors != "none":
-            page.emulate_media(contrast=contrast, forced_colors=forced_colors)
+        if contrast != "no-preference" or forced_colors != "none" or reduced_motion != "no-preference":
+            page.emulate_media(
+                contrast=contrast,
+                forced_colors=forced_colors,
+                reduced_motion=reduced_motion,
+            )
 
         def route(req_route):
             path = urlsplit(req_route.request.url).path
@@ -997,6 +1003,32 @@ class ContrastComputedStyleTests(unittest.TestCase):
                 self.assertNotEqual(picker_info["borderWidth"], "0px")
                 self.assertNotEqual(picker_info["outlineStyle"], "none")
                 self.assertNotEqual(picker_info["outlineWidth"], "0px")
+
+    def test_running_tab_badge_disables_pulse_under_reduced_motion(self):
+        reduced_page = self._open_page("light", reduced_motion="reduce")
+        reduced_styles = reduced_page.evaluate("""() => {
+            const badge = document.getElementById('tab-badge-encode');
+            badge.classList.remove('hidden');
+            badge.classList.add('is-running');
+            const cs = getComputedStyle(badge);
+            return {
+                animationName: cs.animationName,
+                opacity: cs.opacity,
+                transform: cs.transform,
+            };
+        }""")
+        self.assertEqual(reduced_styles["animationName"], "none")
+        self.assertEqual(reduced_styles["opacity"], "1")
+        self.assertEqual(reduced_styles["transform"], "none")
+
+        default_page = self._open_page("light", reduced_motion="no-preference")
+        default_anim = default_page.evaluate("""() => {
+            const badge = document.getElementById('tab-badge-encode');
+            badge.classList.remove('hidden');
+            badge.classList.add('is-running');
+            return getComputedStyle(badge).animationName;
+        }""")
+        self.assertEqual(default_anim, "tab-badge-pulse")
 
 
 if __name__ == "__main__":

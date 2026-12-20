@@ -2919,7 +2919,8 @@ input[type="range"].slider::-moz-range-thumb {
   .queue-progress.active::after,
   .queue-pill.busy .q-dot,
   .job-progress-fill.indeterminate,
-  .queue-now .qn-dot {
+  .queue-now .qn-dot,
+  .nav-item .tab-status-badge.is-running {
     animation: none;
   }
 }
