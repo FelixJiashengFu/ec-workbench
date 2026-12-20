@@ -2817,3 +2817,217 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows.filter(has_text="Seed").locator("td.qm-gap")).to_have_text("9.40")
         expect(self.rows.filter(has_text="Near").locator("td.qm-gap")).to_have_text("8.60")
         expect(self.rows.filter(has_text="Ring").locator("td.qm-gap")).to_have_text("—")
+
+    def test_inspector_handoffs_add_replace_undo_3d_wavelens_and_copy_reset(self):
+        inspect_calls = []
+        conformer_calls = []
+
+        def handle_inspect(route):
+            data = route.request.post_data_json
+            inspect_calls.append(data)
+            route.fulfill(json={
+                "formula": "C2H6O", "ph_min": data["ph_min"], "ph_max": data["ph_max"],
+                "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
+                "variants": [
+                    {"smiles": "CC[O-]", "formula": "C2H5O-", "charge": -1},
+                    {"smiles": "CC[OH2+]", "formula": "C2H7O+", "charge": 1},
+                ],
+            })
+
+        def handle_conformers(route):
+            data = route.request.post_data_json
+            conformer_calls.append(data)
+            route.fulfill(json={
+                "unspecified_stereo": False,
+                "conformers": [
+                    {"sdf": "mock\n\n\n  0  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n", "energy": -1.2, "relative_energy": 0.0, "converged": True}
+                ],
+            })
+
+        self.page.route("**/api/studio/inspect", handle_inspect)
+        self.page.route("**/api/studio/conformers", handle_conformers)
+
+        # Stub clipboard inside iframe so Copy works deterministically in headless Chromium
+        self.studio.locator("#studio").evaluate("""() => {
+          window.__copied = [];
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: async (text) => { window.__copied.push(text); } },
+          });
+        }""")
+
+        st = self.studio
+        st.locator("#inspect").click()
+        items = st.locator("#inspect-variants li")
+        expect(items).to_have_count(2)
+        self.assertEqual(len(inspect_calls), 1)
+
+        # Copy keeps visible label matching aria-label (WCAG 2.5.3) and announces via status
+        copy0 = items.nth(0).locator('[data-inspect-action="copy"]')
+        copy1 = items.nth(1).locator('[data-inspect-action="copy"]')
+        status_el = st.locator("#inspect-status")
+        copy0.click()
+        expect(copy0).to_have_text("Copy")
+        expect(status_el).to_have_text("Copied candidate 1")
+        copy1.click()
+        expect(copy1).to_have_text("Copy")
+        expect(status_el).to_have_text("Copied candidate 2")
+
+        # Add row promotes candidate into Studio with Undo support
+        items.nth(0).locator('[data-inspect-action="add"]').click()
+        expect(st.locator("#chem-inspector")).to_be_hidden()
+        expect(self.rows).to_have_count(6)
+        expect(st.locator("#name")).to_have_text("Seed (q=-1)")
+        expect(st.locator("#picture img")).to_have_attribute("alt", "Seed (q=-1) · CC[O-]")
+        st.locator("#undo").click()
+        expect(self.rows).to_have_count(5)
+        expect(st.locator("#name")).to_have_text("Seed")
+
+        # Re-open hits LRU cache (no second inspect network call) and Replace row updates active row with Undo
+        st.locator("#inspect").click()
+        expect(items).to_have_count(2)
+        self.assertEqual(len(inspect_calls), 1)
+        items.nth(0).locator('[data-inspect-action="replace"]').click()
+        expect(st.locator("#chem-inspector")).to_be_hidden()
+        expect(self.rows).to_have_count(5)
+        expect(st.locator("#picture img")).to_have_attribute("alt", "Seed · CC[O-]")
+        st.locator("#undo").click()
+        expect(st.locator("#picture img")).to_have_attribute("alt", "Seed · CCO")
+
+        # 3D handoff opens 3D conformers for candidate SMILES
+        st.locator("#inspect").click()
+        expect(items).to_have_count(2)
+        items.nth(0).locator('[data-inspect-action="3d"]').click()
+        expect(st.locator("#chem-inspector")).to_be_hidden()
+        expect(st.locator("#sv-conformers")).to_be_visible()
+        self.assertEqual(len(conformer_calls), 1)
+        self.assertEqual(conformer_calls[0]["smiles"], "CC[O-]")
+        st.locator("#sv-conformers").get_by_role("button", name="Close").click()
+        expect(st.locator("#sv-conformers")).to_be_hidden()
+
+        # WaveLens handoff posts studio-quantum message for candidate SMILES
+        self.page.evaluate("""() => {
+          window.__wlMessages = [];
+          window.addEventListener("message", (e) => {
+            if (e.data && e.data.kind === "studio-quantum") window.__wlMessages.push(e.data);
+          });
+        }""")
+        st.locator("#inspect").click()
+        expect(items).to_have_count(2)
+        items.nth(1).locator('[data-inspect-action="wavelens"]').click()
+        expect(st.locator("#chem-inspector")).to_be_hidden()
+        wl_msgs = self.page.evaluate("() => window.__wlMessages")
+        self.assertEqual(len(wl_msgs), 1)
+        self.assertEqual(wl_msgs[0]["smiles"], "CC[OH2+]")
+
+    def test_inspector_stale_retention_presets_cache_retry_and_filename(self):
+        import json
+
+        calls = []
+        fail_once = {"429": True, "408": True}
+
+        def handle_inspect(route):
+            data = route.request.post_data_json
+            calls.append(data)
+            if data["ph_min"] == 9 and data["ph_max"] == 11 and fail_once["429"]:
+                fail_once["429"] = False
+                return route.fulfill(status=429, json={"detail": "Molecular studio is busy. Please try again shortly."})
+            if data["ph_min"] == 4 and data["ph_max"] == 5 and fail_once["408"]:
+                fail_once["408"] = False
+                return route.fulfill(status=408, json={"detail": "Calculation timed out. Simplify the query or reduce the batch size."})
+            route.fulfill(json={
+                "formula": "C2H6O", "ph_min": data["ph_min"], "ph_max": data["ph_max"],
+                "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
+                "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
+            })
+
+        self.page.route("**/api/studio/inspect", handle_inspect)
+        st = self.studio
+        st.locator("#inspect").click()
+        expect(st.locator("#inspect-results")).to_be_visible()
+        expect(st.locator("#inspect-peaks")).to_contain_text("46.041865")
+        self.assertEqual(len(calls), 1)
+
+        # Typing into #ph-min keeps results visible and marks them stale
+        st.locator("#ph-min").fill("2")
+        expect(st.locator("#inspect-results")).to_be_visible()
+        expect(st.locator("#inspect-results")).to_have_attribute("data-stale", "true")
+        expect(st.locator("#inspect-status")).to_contain_text("pH changed")
+        expect(st.locator("#inspect-peaks")).to_contain_text("46.041865")
+
+        # Clicking Acidic preset recalculates and clears stale state
+        st.locator('.inspect-ph-preset[data-ph-min="1"][data-ph-max="3"]').click()
+        expect(st.locator("#inspect-status")).to_contain_text("pH 1 – 3")
+        expect(st.locator("#inspect-results")).not_to_have_attribute("data-stale", "true")
+        self.assertEqual(len(calls), 2)
+
+        # Switching back to Physiological preset hits LRU cache with zero extra requests
+        st.locator('.inspect-ph-preset[data-ph-min="6.4"][data-ph-max="8.4"]').click()
+        expect(st.locator("#inspect-status")).to_contain_text("pH 6.4 – 8.4")
+        self.assertEqual(len(calls), 2)
+
+        # Simulated HTTP 429 displays inline Retry button that re-submits and succeeds
+        st.locator('.inspect-ph-preset[data-ph-min="9"][data-ph-max="11"]').click()
+        retry_btn = st.locator("#inspect-status .inspect-retry")
+        expect(retry_btn).to_be_visible()
+        expect(st.locator("#inspect-status")).to_contain_text("busy")
+        retry_btn.click()
+        expect(st.locator("#inspect-status")).to_contain_text("pH 9 – 11")
+        expect(retry_btn).to_have_count(0)
+        self.assertEqual(len(calls), 4)
+
+        # Export uses sanitized molecule name + pH range filename
+        with self.page.expect_download() as download:
+            st.locator("#inspect-export").click()
+        self.assertEqual(download.value.suggested_filename, "seed-ph9-11-inspection.json")
+        exported = json.loads(download.value.path().read_text(encoding="utf-8"))
+        self.assertEqual((exported["smiles"], exported["ph_min"], exported["ph_max"]), ("CCO", 9, 11))
+
+        # Simulated HTTP 408 also displays inline Retry button
+        st.locator("#ph-min").fill("4")
+        st.locator("#ph-max").fill("5")
+        st.locator("#inspect-run").click()
+        expect(retry_btn).to_be_visible()
+        expect(st.locator("#inspect-status")).to_contain_text("timed out")
+        retry_btn.click()
+        expect(st.locator("#inspect-status")).to_contain_text("pH 4 – 5")
+
+    def test_inspector_disables_controls_for_ineligible_rows(self):
+        inspect_calls = []
+        self.page.route("**/api/studio/inspect", lambda route: (inspect_calls.append(route.request.post_data_json), route.fulfill(status=422, json={"detail": "Should not be called"})))
+
+        def custom_analyze(payload):
+            res = analysis_fixture(payload)
+            for row in res["rows"]:
+                if row["smiles"] == "CC(=O)[O-]":
+                    row["charge"] = -1
+            return res
+
+        self.analyze_hook = custom_analyze
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.draft.fill("Acetate,CC(=O)[O-]\nSalt,CCO.[Na+]\nLabeled,[13CH3]C")
+        self.page.locator("#btn-studio-encode").click()
+        expect(self.rows).to_have_count(3)
+
+        st = self.studio
+        for name, expected_text in [
+            ("Acetate", "Charged"),
+            ("Salt", "Multi-fragment"),
+            ("Labeled", "Isotope-labeled"),
+        ]:
+            self.rows.filter(has_text=name).click()
+            st.locator("#inspect").click()
+            expect(st.locator("#chem-inspector")).to_be_visible()
+            expect(st.locator("#inspect-status")).to_contain_text(expected_text)
+            expect(st.locator("#inspect-run")).to_be_disabled()
+            expect(st.locator("#ph-min")).to_be_disabled()
+            expect(st.locator("#ph-max")).to_be_disabled()
+            for preset in st.locator(".inspect-ph-preset").all():
+                expect(preset).to_be_disabled()
+            expect(st.locator("#inspect-close")).to_be_enabled()
+            st.locator("#inspect-close").click()
+            expect(st.locator("#chem-inspector")).to_be_hidden()
+
+        self.assertEqual(inspect_calls, [])
+

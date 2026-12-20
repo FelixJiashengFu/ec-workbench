@@ -178,7 +178,7 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         self.assertEqual(inspect_status.get("role"), "status")
 
         loop_match = re.search(
-            r'const variants = \$\("inspect-variants"\);(.*?)info\.textContent = result\.formula',
+            r'const variants = \$\("inspect-variants"\);(.*?)setInspectStatus\(result\.formula',
             self.studio_js,
             flags=re.S,
         )
@@ -188,7 +188,7 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         self.assertIn('copy.setAttribute("aria-label", t("复制候选结构 ","Copy candidate ") + idx);', block)
         self.assertNotIn("copy.textContent =", block)
         self.assertIn('t("已复制候选结构 ","Copied candidate ") + idx', block)
-        self.assertIn("info.textContent =", block)
+        self.assertIn("setInspectorStatus(", block)
         self.assertIn('t("请手动选择并复制 SMILES。","Select and copy the SMILES manually.")', block)
 
 

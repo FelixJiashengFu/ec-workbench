@@ -552,7 +552,9 @@
     const resp = await fetch("/api/" + path, config);
     if (!resp.ok) {
       const error = (await resp.json().catch(() => ({}))).detail;
-      throw new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
+      const err = new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
+      err.httpStatus = resp.status;
+      throw err;
     }
     return binary ? resp.blob() : resp.json();
   }
@@ -1074,14 +1076,23 @@
   // The inspector operates on a snapshot. A late response must never replace
   // a newer pH range or a result for a different molecule.
   const inspector = $("chem-inspector");
+  const INSPECT_CACHE_LIMIT = 32;
+  const inspectCache = new Map();
   let inspection = null;
   let inspectedSmiles = "";
-  function setInspectorStatus(text = "", error = false) {
+  let inspectedRow = null;
+  let inspectIneligible = false;
+  let lastInspectMeta = null;
+
+  function setInspectorStatus(text = "", error = false, { stale = false } = {}) {
     const info = $("inspect-status");
     if (!info) return;
     const isError = Boolean(error);
+    const isStale = Boolean(stale) && !isError;
     info.textContent = "";
+    info.classList.toggle("is-stale", isStale);
     info.classList.toggle("error", isError);
+    info.classList.toggle("is-error", isError);
     info.setAttribute("role", isError ? "alert" : "status");
     info.textContent = text;
   }
@@ -1098,39 +1109,299 @@
       }
     }
   }
+
+  function inspectCacheKey(canonical, phMin, phMax) {
+    const id = typeof canonical === "string" ? canonical.trim() : "";
+    return id + "\0" + Number(phMin) + "\0" + Number(phMax);
+  }
+  function getCachedInspection(key) {
+    if (!inspectCache.has(key)) return null;
+    const value = inspectCache.get(key);
+    inspectCache.delete(key);
+    inspectCache.set(key, value);
+    return value;
+  }
+  function setCachedInspection(key, value) {
+    if (inspectCache.has(key)) inspectCache.delete(key);
+    inspectCache.set(key, value);
+    while (inspectCache.size > INSPECT_CACHE_LIMIT) {
+      const oldest = inspectCache.keys().next().value;
+      inspectCache.delete(oldest);
+    }
+  }
+  function hasIsotopeLabel(smiles) {
+    return typeof smiles === "string" && /\[\d+[A-Za-z*]/.test(smiles);
+  }
+  function inspectIneligibilityReason(r) {
+    const canonical = r?.canonical || r?.smiles || "";
+    const hasFragments = canonical.includes(".");
+    const hasCharge = Number.isFinite(r?.charge) && r.charge !== 0;
+    const hasIsotopes = hasIsotopeLabel(canonical) || hasIsotopeLabel(r?.smiles);
+    if (hasFragments && hasCharge) {
+      return t(
+        "该结构包含多个片段且带净电荷，仅支持单个电中性分子。",
+        "Multi-fragment charged structure is not supported. Choose a single neutral molecule."
+      );
+    }
+    if (hasFragments) {
+      return t(
+        "该结构包含多个片段（如盐或反离子），仅支持单个电中性分子。",
+        "Multi-fragment structures (salts or counterions) are not supported. Choose a single neutral molecule."
+      );
+    }
+    if (hasCharge) {
+      const chargeLabel = r.charge > 0 ? "+" + r.charge : String(r.charge);
+      return t(
+        `该结构净电荷为 ${chargeLabel}，仅支持电中性分子。`,
+        `Charged structure (charge ${chargeLabel}) is not supported. Choose a neutral molecule.`
+      );
+    }
+    if (hasIsotopes) {
+      return t(
+        "该结构包含同位素标记，天然同位素分布仅支持无同位素标记的分子。",
+        "Isotope-labeled structures are not supported. Choose a molecule without isotope labels."
+      );
+    }
+    return "";
+  }
+  function inspectExportFilename(name, phMin, phMax) {
+    const slug = String(name || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "molecule";
+    const lo = Number.isFinite(phMin) ? String(phMin) : "0";
+    const hi = Number.isFinite(phMax) ? String(phMax) : "14";
+    return `${slug}-ph${lo}-${hi}-inspection.json`;
+  }
+  function candidateDisplayName(baseName, variant) {
+    const root = sanitizeName(baseName) || "Mol";
+    const charge = Number.isFinite(variant?.charge) ? variant.charge : 0;
+    const chargeLabel = charge > 0 ? "+" + charge : String(charge);
+    return sanitizeName(`${root} (q=${chargeLabel})`);
+  }
+  function setInspectStatus(text, { stale = false, error = false } = {}) {
+    setInspectorStatus(text, error, { stale });
+  }
+  function showInspectError(message, retryable = false) {
+    const info = $("inspect-status");
+    if (!info) return;
+    if (!retryable) {
+      setInspectorStatus(message, true);
+      return;
+    }
+    info.classList.remove("is-stale");
+    info.classList.add("error", "is-error");
+    info.setAttribute("role", "alert");
+    const retryBtn = action(t("重试", "Retry"), () => {
+      if (!inspectIneligible && !inspection) $("inspect-form").requestSubmit();
+    });
+    retryBtn.className = "status-action inspect-retry";
+    info.replaceChildren(node("span", message), retryBtn);
+  }
+  function setInspectStale(stale) {
+    const results = $("inspect-results");
+    results.classList.toggle("is-stale", stale);
+    if (stale) results.dataset.stale = "true";
+    else delete results.dataset.stale;
+  }
+  function syncPhPresets() {
+    const lo = $("ph-min").valueAsNumber;
+    const hi = $("ph-max").valueAsNumber;
+    for (const btn of inspector.querySelectorAll(".inspect-ph-preset")) {
+      const active = Number(btn.dataset.phMin) === lo && Number(btn.dataset.phMax) === hi;
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
+  function setInspectorControlsDisabled(disabled) {
+    const opts = { fallbacks: [$("inspect-close")], container: inspector };
+    setDisabled($("ph-min"), disabled, opts);
+    setDisabled($("ph-max"), disabled, opts);
+    setDisabled($("inspect-run"), disabled, opts);
+    for (const btn of inspector.querySelectorAll(".inspect-ph-preset")) {
+      setDisabled(btn, disabled, opts);
+    }
+  }
   function resetInspection() {
     inspection?.abort();
     inspection = null;
-    $("inspect-run").disabled = false;
+    lastInspectMeta = null;
+    setInspectStale(false);
+    if (!inspectIneligible) $("inspect-run").disabled = false;
     $("inspect-results").hidden = true;
     $("inspect-export").onclick = null;
     setInspectorPhInvalid(false);
     setInspectorStatus("");
   }
+  function renderInspectionResult(smiles, ph_min, ph_max, result) {
+    const peaks = $("inspect-peaks");
+    peaks.replaceChildren();
+    for (const peak of result.peaks) {
+      const row = node("tr");
+      const intensity = node("td");
+      const bar = node("span", null, "peak-bar");
+      bar.style.width = Math.min(100, peak.intensity) + "%";
+      bar.setAttribute("aria-hidden", "true");
+      intensity.append(bar, num(peak.intensity, 2) + "%");
+      row.append(node("td", peak.nominal), node("td", num(peak.mass, 6)), intensity);
+      peaks.append(row);
+    }
+    const variants = $("inspect-variants");
+    variants.replaceChildren();
+    const sourceRow = inspectedRow;
+    const sourceName = sourceRow?.name || "Mol";
+    for (const v of result.variants) {
+      const item = node("li");
+      const idx = variants.children.length + 1;
+      const candName = candidateDisplayName(sourceName, v);
+      const candRow = {
+        valid: true,
+        name: candName,
+        smiles: v.smiles,
+        canonical: v.smiles,
+        formula: v.formula,
+        charge: v.charge,
+      };
+      const actions = node("span", null, "inspect-variant-actions");
+      const addBtn = action(t("添加为新行", "Add row"), () => {
+        if (state.busy) return;
+        inspector.close();
+        task(() => add([{ name: candName, smiles: v.smiles }]));
+      });
+      addBtn.dataset.inspectAction = "add";
+      addBtn.setAttribute("aria-label", t("添加为新行 · 候选 ", "Add row · candidate ") + idx);
+
+      const replaceBtn = action(t("替换当前行", "Replace row"), () => {
+        if (state.busy) return;
+        const targetIndex = sourceRow?.index;
+        inspector.close();
+        if (!Number.isInteger(targetIndex) || !state.rows[targetIndex]) return;
+        const current = state.rows[targetIndex];
+        if (v.smiles === current.smiles) {
+          status(t("当前行已是该结构。", "Active row already has this structure."));
+          return;
+        }
+        task(() => replaceRowStructure(current, current.name, v.smiles));
+      });
+      replaceBtn.dataset.inspectAction = "replace";
+      replaceBtn.setAttribute("aria-label", t("替换当前行 · 候选 ", "Replace row · candidate ") + idx);
+
+      const view3dBtn = action("3D", () => {
+        if (state.busy) return;
+        inspector.close();
+        StudioViewer.open3D({ ...candRow, onQuantum: data => toWaveLens(candRow, data) });
+      });
+      view3dBtn.dataset.inspectAction = "3d";
+      view3dBtn.setAttribute("aria-label", t("三维构象 · 候选 ", "3D conformers · candidate ") + idx);
+
+      const wlBtn = action("WaveLens", () => {
+        if (state.busy) return;
+        inspector.close();
+        toWaveLens(candRow);
+      });
+      wlBtn.dataset.inspectAction = "wavelens";
+      wlBtn.setAttribute("aria-label", t("发送到 WaveLens · 候选 ", "WaveLens · candidate ") + idx);
+
+      const copy = action(t("复制", "Copy"), async () => {
+        try {
+          await navigator.clipboard.writeText(v.smiles);
+          const msg = t("已复制候选结构 ","Copied candidate ") + idx;
+          const prevStatus = $("inspect-status")?.textContent || "";
+          setInspectorStatus(prevStatus === msg ? msg + "\u00a0" : msg);
+        } catch {
+          setInspectorStatus(t("请手动选择并复制 SMILES。","Select and copy the SMILES manually."));
+        }
+      });
+      copy.dataset.inspectAction = "copy";
+      copy.setAttribute("aria-label", t("复制候选结构 ","Copy candidate ") + idx);
+
+      actions.append(addBtn, replaceBtn, view3dBtn, wlBtn, copy);
+      item.append(node("b", v.formula), node("span", t("电荷 ", "Charge ") + v.charge), actions, node("code", v.smiles));
+      variants.append(item);
+    }
+    lastInspectMeta = { formula: result.formula, ph_min, ph_max };
+    setInspectStale(false);
+    setInspectStatus(result.formula + " · pH " + ph_min + " – " + ph_max);
+    const filename = inspectExportFilename(sourceName, ph_min, ph_max);
+    $("inspect-export").onclick = () => save(
+      new Blob([JSON.stringify({ smiles, ...result }, null, 2)], { type: "application/json" }), filename
+    );
+    $("inspect-results").hidden = false;
+  }
+
   inspector.addEventListener("close", () => {
     if (!inspector.open) resetInspection();
   });
   $("inspect-close").onclick = () => inspector.close();
-  $("inspect-form").oninput = resetInspection;
+  for (const btn of inspector.querySelectorAll(".inspect-ph-preset")) {
+    btn.onclick = () => {
+      if (inspectIneligible) return;
+      $("ph-min").value = btn.dataset.phMin;
+      $("ph-max").value = btn.dataset.phMax;
+      syncPhPresets();
+      $("inspect-form").requestSubmit();
+    };
+  }
+  $("inspect-form").oninput = () => {
+    if (inspectIneligible) return;
+    if (inspection) {
+      inspection.abort();
+      inspection = null;
+      $("inspect-run").disabled = false;
+    }
+    syncPhPresets();
+    setInspectorPhInvalid(false);
+    if (!$("inspect-results").hidden && lastInspectMeta) {
+      const ph_min = $("ph-min").valueAsNumber;
+      const ph_max = $("ph-max").valueAsNumber;
+      const changed = ph_min !== lastInspectMeta.ph_min || ph_max !== lastInspectMeta.ph_max;
+      setInspectStale(changed);
+      if (changed) {
+        setInspectStatus(
+          t(
+            `当前显示 pH ${lastInspectMeta.ph_min}–${lastInspectMeta.ph_max} 的结果（pH 范围已更改，请重新计算）`,
+            `Showing pH ${lastInspectMeta.ph_min}–${lastInspectMeta.ph_max} results (pH changed — click Calculate to update)`
+          ),
+          { stale: true }
+        );
+      } else {
+        setInspectStatus(lastInspectMeta.formula + " · pH " + lastInspectMeta.ph_min + " – " + lastInspectMeta.ph_max);
+      }
+    }
+  };
   $("inspect-form").onsubmit = async event => {
     event.preventDefault();
-    resetInspection();
+    if (inspectIneligible) return;
     const ph_min = $("ph-min").valueAsNumber, ph_max = $("ph-max").valueAsNumber;
     if (ph_min > ph_max) {
+      resetInspection();
       setInspectorPhInvalid(true);
-      setInspectorStatus(t("最低 pH 不能超过最高 pH。","Min pH must not exceed max pH."), true);
+      setInspectorStatus(t("最低 pH 不能超过最高 pH。", "Min pH must not exceed max pH."), true);
       $("ph-min").focus();
+      return;
+    }
+    setInspectorPhInvalid(false);
+    inspection?.abort();
+    inspection = null;
+    syncPhPresets();
+    const smiles = inspectedSmiles;
+    const cacheKey = inspectCacheKey(smiles, ph_min, ph_max);
+    const cached = getCachedInspection(cacheKey);
+    if (cached) {
+      renderInspectionResult(smiles, ph_min, ph_max, cached);
       return;
     }
     const controller = new AbortController();
     inspection = controller;
-    const smiles = inspectedSmiles;
     const runBtn = $("inspect-run");
     const focusIntent =
       runBtn && window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
         ? window.ZaoFocus.captureFocusIntent(runBtn, inspector)
         : null;
-    setDisabled(runBtn, true, { fallbacks: [$("ph-min"), $("inspect-close")], container: inspector });
+    setDisabled(runBtn, true, {
+      fallbacks: [$("inspect-close"), $("ph-min"), $("ph-max")].filter(Boolean),
+      container: inspector,
+    });
     const activeAfterDisable = document.activeElement;
     const handoffEl =
       runBtn &&
@@ -1140,53 +1411,24 @@
       activeAfterDisable !== document.documentElement
         ? activeAfterDisable
         : null;
-    setInspectorStatus(t("正在本机计算…","Calculating locally…"));
+    if (!$("inspect-results").hidden && lastInspectMeta) {
+      setInspectStale(ph_min !== lastInspectMeta.ph_min || ph_max !== lastInspectMeta.ph_max);
+    }
+    setInspectorStatus(t("正在本机计算…", "Calculating locally…"));
     try {
-      const result = await request("studio/inspect", {smiles, ph_min, ph_max}, {}, false, controller.signal);
-      if (controller.signal.aborted || !inspector.open) return;
-      const peaks = $("inspect-peaks");
-      peaks.replaceChildren();
-      for (const peak of result.peaks) {
-        const row = node("tr");
-        const intensity = node("td");
-        const bar = node("span", null, "peak-bar");
-        bar.style.width = Math.min(100, peak.intensity) + "%";
-        bar.setAttribute("aria-hidden", "true");
-        intensity.append(bar, num(peak.intensity, 2) + "%");
-        row.append(node("td", peak.nominal), node("td", num(peak.mass, 6)), intensity);
-        peaks.append(row);
-      }
-      const variants = $("inspect-variants");
-      variants.replaceChildren();
-      for (const v of result.variants) {
-        const idx = variants.children.length + 1;
-        const item = node("li");
-        const copy = action(t("复制","Copy"), async () => {
-          try {
-            await navigator.clipboard.writeText(v.smiles);
-            const msg = t("已复制候选结构 ","Copied candidate ") + idx;
-            const prevStatus = $("inspect-status")?.textContent || "";
-            setInspectorStatus(prevStatus === msg ? msg + "\u00a0" : msg);
-          } catch {
-            setInspectorStatus(t("请手动选择并复制 SMILES。","Select and copy the SMILES manually."));
-          }
-        });
-        copy.setAttribute("aria-label", t("复制候选结构 ","Copy candidate ") + idx);
-        item.append(node("b", v.formula), node("span", t("电荷 ","Charge ") + v.charge), copy, node("code", v.smiles));
-        variants.append(item);
-      }
-      setInspectorStatus(result.formula + " · pH " + ph_min + " – " + ph_max);
-      $("inspect-export").onclick = () => save(
-        new Blob([JSON.stringify({smiles, ...result}, null, 2)], {type:"application/json"}), "inspection.json"
-      );
-      $("inspect-results").hidden = false;
+      const result = await request("studio/inspect", { smiles, ph_min, ph_max }, {}, false, controller.signal);
+      if (controller.signal.aborted || !inspector.open || smiles !== inspectedSmiles || inspection !== controller) return;
+      setCachedInspection(cacheKey, result);
+      renderInspectionResult(smiles, ph_min, ph_max, result);
     } catch (error) {
-      if (!controller.signal.aborted) setInspectorStatus(error.message, true);
+      if (controller.signal.aborted || !inspector.open || smiles !== inspectedSmiles || inspection !== controller) return;
+      const retryable = error?.httpStatus === 429 || error?.httpStatus === 408;
+      showInspectError(error.message || t("本机计算失败。", "Local calculation failed."), retryable);
     } finally {
       if (inspection === controller) {
         inspection = null;
-        setDisabled(runBtn, false);
-        if (inspector.open && focusIntent && focusIntent.hadFocus) {
+        if (!inspectIneligible) setDisabled(runBtn, false);
+        if (!inspectIneligible && inspector.open && focusIntent && focusIntent.hadFocus) {
           const activeNow = document.activeElement;
           const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
           const stillOnHandoff = Boolean(handoffEl && activeNow === handoffEl);
@@ -1207,13 +1449,19 @@
     }
   };
   function openInspector(r) {
+    inspectIneligible = false;
     resetInspection();
     inspectedSmiles = r.canonical;
+    inspectedRow = { index: r.index, name: r.name, canonical: r.canonical, smiles: r.smiles };
     $("inspect-name").textContent = [r.name, r.canonical].filter(Boolean).join(" · ");
+    const reason = inspectIneligibilityReason(r);
+    inspectIneligible = Boolean(reason);
+    syncPhPresets();
     inspector.showModal();
     inspector.scrollTop = 0;
-    if (r.charge || r.canonical.includes(".")) {
-      setInspectorStatus(t("请选择单个电中性分子，不支持同位素标记。","Choose a single neutral molecule without isotope labels."), true);
+    setInspectorControlsDisabled(inspectIneligible);
+    if (inspectIneligible) {
+      setInspectorStatus(reason, true);
       return;
     }
     $("inspect-form").requestSubmit();
@@ -2018,6 +2266,36 @@
     await add(data.molecules,data.warnings?.join(" "));
     if (!$("source").open || pendingSourceClose) $("lines").value = $("file").value = "";
   });
+  async function replaceRowStructure(current, nextName, smiles) {
+    if (state.library && !confirm(t("编辑后将退出近邻对照并保留这批结构，是否继续？",
+        "Editing exits the ZAO comparison and keeps these structures. Continue?"))) { status(); return; }
+    if (state.demo || state.library) {
+      const items = state.items.slice();
+      items[current.index] = {name:nextName,smiles};
+      return analyze(items,{active:current.index,ref:state.ref,pattern:state.smarts,subset:state.subset,recordUndo:true,markDirty:true});
+    }
+    const molecules = normalizeMolecules([{name:nextName,smiles}], current.index);
+    wasm = await fp;
+    const {rows} = await request("studio/analyze", {
+      molecules, smarts:state.smarts || null, draw:false, fingerprints:true, query:null,
+    });
+    if (rows.length !== 1) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
+    sourceTask?.signal.throwIfAborted();
+    pushUndo();
+    state.items[current.index] = {name:molecules[0].name, smiles:molecules[0].smiles};
+    state.rows[current.index] = {...rows[0], cosine:null, source:"", id:"", library_index:null};
+    syncQuantumAxes();
+    reindexAndDedupe(state.rows);
+    state.active = current.index;
+    $("matches").disabled = !state.smarts;
+    reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
+    setDirty(true);
+    status(wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled."),!wasm);
+    render();
+    if (wasm && !state.visible.some(r => r.index === current.index)) {
+      notifyFilteredOut(1, 1, true);
+    }
+  }
   function sketch(edit) {
     if (state.busy) return;
     const current = edit && state.rows[state.active];
@@ -2037,34 +2315,7 @@
         render();
         return;
       }
-      if (state.library && !confirm(t("编辑后将退出近邻对照并保留这批结构，是否继续？",
-          "Editing exits the ZAO comparison and keeps these structures. Continue?"))) { status(); return; }
-      if (state.demo || state.library) {
-        const items = state.items.slice();
-        items[current.index] = {name:nextName,smiles};
-        return analyze(items,{active:current.index,ref:state.ref,pattern:state.smarts,subset:state.subset,recordUndo:true,markDirty:true});
-      }
-      const molecules = normalizeMolecules([{name:nextName,smiles}], current.index);
-      wasm = await fp;
-      const {rows} = await request("studio/analyze", {
-        molecules, smarts:state.smarts || null, draw:false, fingerprints:true, query:null,
-      });
-      if (rows.length !== 1) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
-      sourceTask?.signal.throwIfAborted();
-      pushUndo();
-      state.items[current.index] = {name:molecules[0].name, smiles:molecules[0].smiles};
-      state.rows[current.index] = {...rows[0], cosine:null, source:"", id:"", library_index:null};
-      syncQuantumAxes();
-      reindexAndDedupe(state.rows);
-      state.active = current.index;
-      $("matches").disabled = !state.smarts;
-      reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
-      setDirty(true);
-      status(wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled."),!wasm);
-      render();
-      if (wasm && !state.visible.some(r => r.index === current.index)) {
-        notifyFilteredOut(1, 1, true);
-      }
+      return replaceRowStructure(current, nextName, smiles);
     })});
   }
   function openRenameForm() {

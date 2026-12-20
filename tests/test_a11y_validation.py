@@ -155,14 +155,14 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
         self.assertIn("setInspectorPhInvalid(false);", block)
         self.assertIn('setInspectorStatus("");', block)
         self.assertIn("setInspectorPhInvalid(true);", block)
-        self.assertIn("setInspectorStatus(error.message, true);", block)
+        self.assertIn("setInspectorStatus(message, true);", block)
         self.assertRegex(
             block,
             r'if \(ph_min > ph_max\) \{[\s\S]*?setInspectorPhInvalid\(true\);[\s\S]*?setInspectorStatus\([^\n]+,\s*true\);[\s\S]*?\$\("ph-min"\)\.focus\(\);',
         )
         self.assertRegex(
             block,
-            r'if \(r\.charge \|\| r\.canonical\.includes\("\."\)\) \{[\s\S]*?setInspectorStatus\([^\n]+,\s*true\);',
+            r'if \(inspectIneligible\) \{[\s\S]*?setInspectorStatus\(reason,\s*true\);',
         )
 
         self.assertIn("#chem-inspector #inspect-status.error", self.studio_css)

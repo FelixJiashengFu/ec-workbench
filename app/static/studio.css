@@ -211,18 +211,29 @@ body { background: var(--app-background); background-attachment: fixed; }
 }
 
 #chem-inspector {
-  width:min(570px,94vw); max-height:90vh; background:var(--dialog-background);
+  width:min(620px,94vw); max-height:90vh; background:var(--dialog-background);
   scroll-padding-top:var(--table-sticky-clear);
   font-size:var(--text-sm); font-variant-numeric:tabular-nums;
 }
 #chem-inspector::backdrop {background:var(--modal-backdrop,rgba(10,22,40,.45));}
 #chem-inspector :is(p,code) {overflow-wrap:anywhere;color:var(--text-secondary);line-height:1.5;}
 #chem-inspector #inspect-name {font-family:var(--font-mono); margin:14px 0;}
-#chem-inspector #inspect-status {color:var(--accent);font-weight:600;}
-#chem-inspector #inspect-status.error {color:var(--danger);}
+#chem-inspector .inspect-presets {
+  display:flex; align-items:center; flex-wrap:wrap; gap:6px; flex-basis:100%; margin-top:2px;
+}
+#chem-inspector #inspect-status {
+  color:var(--accent); font-weight:600; display:flex; align-items:center; flex-wrap:wrap; gap:8px;
+}
+#chem-inspector #inspect-status.is-stale { color:var(--warn); }
+#chem-inspector #inspect-status.error { color:var(--danger); }
+#chem-inspector #inspect-status.is-error { color:var(--danger); }
+#chem-inspector #inspect-results.is-stale {
+  opacity:.72; transition:opacity .15s ease;
+}
 #chem-inspector h3 {margin:18px 0 6px;font-size:var(--text-base);}
 #chem-inspector h3 + p {margin:0 0 10px;}
 #chem-inspector input {width:78px;}
+#chem-inspector input:disabled {opacity:.52;cursor:default;}
 #chem-inspector input[aria-invalid="true"] {border-color:var(--danger);background:var(--danger-soft);box-shadow:inset 0 0 0 1px var(--danger);}
 #chem-inspector input[aria-invalid="true"]:focus-visible {outline:2px solid var(--danger);outline-offset:2px;}
 #chem-inspector table {width:100%;min-width:0;border-collapse:collapse;}
@@ -235,8 +246,15 @@ body { background: var(--app-background); background-attachment: fixed; }
 }
 #inspect-variants {list-style:none;margin:0 0 14px;padding:0;}
 #inspect-variants li {
-  display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:5px 14px;
-  padding:8px 0;border-top:1px solid var(--border-default);
+  display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:6px 12px;
+  padding:9px 0;border-top:1px solid var(--border-default);
+}
+#inspect-variants .inspect-variant-actions {
+  display:inline-flex; align-items:center; flex-wrap:wrap; justify-content:flex-end; gap:5px;
+}
+#chem-inspector #inspect-variants .inspect-variant-actions button {
+  padding:3px 8px; font-size:var(--text-xs); border-radius:var(--radius-pill);
+  background:var(--glass-strong);
 }
 #inspect-variants code {grid-column:1/-1;}
 @media (forced-colors: active) {
