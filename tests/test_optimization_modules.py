@@ -389,6 +389,20 @@ class TestServerOptimizations(unittest.TestCase):
             self.assertEqual(r4["avail_gb"], 17.0)
             self.assertEqual(calls["n"], 3)
 
+    def test_stubbed_server_import_does_not_leak_app_attributes(self):
+        import app as app_pkg
+
+        before_has_server = hasattr(app_pkg, "server")
+        before_server_attr = getattr(app_pkg, "server", None)
+        before_sys_server = sys.modules.get("app.server")
+
+        stubbed_server, _ = _import_server_with_stubs(include_starlette_gzip=True)
+
+        self.assertIsNot(getattr(app_pkg, "server", None), stubbed_server)
+        self.assertEqual(hasattr(app_pkg, "server"), before_has_server)
+        self.assertIs(getattr(app_pkg, "server", None), before_server_attr)
+        self.assertIs(sys.modules.get("app.server"), before_sys_server)
+
 
 class TestDoctorStaticAssets(unittest.TestCase):
     def test_static_assets_includes_new_files_and_all_exist(self):

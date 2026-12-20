@@ -214,6 +214,17 @@ class LazySnapshotStaticTests(unittest.TestCase):
         ):
             self.assertIn(f'"{key}"', self.app_js)
 
+    def test_boot_decoupling_and_deferred_preflight_helpers_exist(self):
+        self.assertIn("preflight: new Set()", self.app_js)
+        self.assertIn("function flushPanelPreflight(", self.app_js)
+        self.assertIn("dirtyTabs.preflight.has(panelId)", self.app_js)
+        self.assertIn("function reconcilePredictPreflightForModelChange(", self.app_js)
+        init_idx = self.app_js.index("async function init()")
+        init_body = self.app_js[init_idx:]
+        self.assertNotIn("await Promise.allSettled(bootTasks)", init_body)
+        self.assertIn("const workflowChainTask = hydrateWorkflowChain()", init_body)
+        self.assertIn("await Promise.allSettled([workflowChainTask, queueTask])", init_body)
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class LazySnapshotHydrationBrowserTests(unittest.TestCase):
@@ -543,6 +554,425 @@ class LazySnapshotHydrationBrowserTests(unittest.TestCase):
         self.assertTrue(
             page.evaluate("() => document.getElementById('panel-scaffold').classList.contains('active')")
         )
+        self.assertEqual(errors, [])
+
+    def _preflight_and_inspect_routes(self, recorded_posts: list, *, models=None):
+        mini_svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 60"><circle cx="40" cy="30" r="16"/></svg>'
+
+        def handle_inspect(route):
+            body = json.loads(route.request.post_data or "{}")
+            recorded_posts.append({"path": "/api/inspect", "body": body})
+            smiles = body.get("smiles") or []
+            names = body.get("names") or []
+            items = [
+                {
+                    "index": idx,
+                    "name": names[idx] if idx < len(names) else f"mol_{idx}",
+                    "smiles": smi,
+                    "eligible": True,
+                    "mw": 78.1,
+                    "svg": mini_svg,
+                }
+                for idx, smi in enumerate(smiles)
+            ]
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "ok": True,
+                    "total_received": len(smiles),
+                    "inspected": len(items),
+                    "items": items,
+                }),
+            )
+
+        def handle_preflight(route):
+            body = json.loads(route.request.post_data or "{}")
+            recorded_posts.append({"path": "/api/preflight", "body": body})
+            smiles = body.get("smiles") or []
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "ok": True,
+                    "total_rows": len(smiles),
+                    "evaluated_rows": len(smiles),
+                    "eligible_count": len(smiles),
+                    "unique_parents": len(smiles),
+                    "n_total": len(smiles),
+                    "n_valid": len(smiles),
+                    "n_eligible": len(smiles),
+                    "n_ineligible": 0,
+                    "n_rdkit_invalid": 0,
+                    "generic_scaffolds": 2,
+                    "murcko_scaffolds": 2,
+                    "model_name": body.get("model_name"),
+                    "domain": {
+                        "model_name": body.get("model_name"),
+                        "in_domain_count": len(smiles),
+                        "out_of_domain_count": 0,
+                    },
+                    "warnings": [],
+                }),
+            )
+
+        routes = {
+            "/api/inspect": handle_inspect,
+            "/api/preflight": handle_preflight,
+        }
+        if models is not None:
+            def handle_system(route):
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({
+                        "ok": True,
+                        "device": "cuda",
+                        "gpu_name": "Mock GPU",
+                        "vram_free_gb": 12.0,
+                        "vram_total_gb": 16.0,
+                        "models": models,
+                        "outputs": [],
+                        "libraries": [],
+                    }),
+                )
+
+            routes["/api/system"] = handle_system
+        return routes
+
+    def test_active_tab_hydration_decoupled_from_slow_system_probe(self):
+        recorded_posts = []
+        models = [
+            {
+                "name": "snap_model_old",
+                "task_type": "regression",
+                "engine": "local",
+                "n_samples": 40,
+                "metrics": {"r2": 0.91},
+            }
+        ]
+        page = self._new_page(extra_routes=self._preflight_and_inspect_routes(recorded_posts, models=models))
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        self._seed_snapshots(page, _sample_snapshots())
+        page.evaluate(
+            """() => localStorage.setItem("zao-workbench-state", JSON.stringify({
+                activeTab: "tab-btn-cluster",
+                searchMode: "new",
+                fields: {
+                    "pred-model-select": "snap_model_old",
+                    "search-query-smiles": "c1ccccc1\\nCCO",
+                },
+                textareas: {
+                    "encode-smiles-input": "c1ccccc1 benzene\\nCCO ethanol",
+                    "pred-smiles-input": "c1ccccc1\\nCCO",
+                    "scaffold-smiles-input": "c1ccccc1\\nCc1ccccc1",
+                },
+            }))"""
+        )
+        page.add_init_script(
+            """
+            window.__bootTiming = {
+                idbGetTimes: {},
+                systemStartedAt: null,
+                systemFinishedAt: null,
+                clusterRenderedAt: null,
+                domContentLoadedAt: null,
+            };
+            document.addEventListener("DOMContentLoaded", () => {
+                window.__bootTiming.domContentLoadedAt = performance.now();
+                const el = document.getElementById("cluster-results");
+                if (el) {
+                    if (!el.classList.contains("hidden")) {
+                        window.__bootTiming.clusterRenderedAt = performance.now();
+                    } else {
+                        const obs = new MutationObserver(() => {
+                            if (!el.classList.contains("hidden") && window.__bootTiming.clusterRenderedAt === null) {
+                                window.__bootTiming.clusterRenderedAt = performance.now();
+                                obs.disconnect();
+                            }
+                        });
+                        obs.observe(el, { attributes: true, attributeFilter: ["class"] });
+                    }
+                }
+            });
+            const origGet = IDBObjectStore.prototype.get;
+            IDBObjectStore.prototype.get = function(key) {
+                if (this.name === "snapshots") {
+                    const k = String(key);
+                    if (!(k in window.__bootTiming.idbGetTimes)) {
+                        window.__bootTiming.idbGetTimes[k] = performance.now();
+                    }
+                }
+                return origGet.apply(this, arguments);
+            };
+            const origFetch = window.fetch.bind(window);
+            window.fetch = function(input, init) {
+                const url = typeof input === "string" ? input : (input && input.url) || "";
+                if (url.includes("/api/system")) {
+                    if (window.__bootTiming.systemStartedAt === null) {
+                        window.__bootTiming.systemStartedAt = performance.now();
+                    }
+                    return new Promise((resolve, reject) => {
+                        setTimeout(() => {
+                            origFetch(input, init).then((resp) => {
+                                if (window.__bootTiming.systemFinishedAt === null) {
+                                    window.__bootTiming.systemFinishedAt = performance.now();
+                                }
+                                resolve(resp);
+                            }, reject);
+                        }, 1500);
+                    });
+                }
+                return origFetch(input, init);
+            };
+            """
+        )
+
+        page.goto("http://workbench.test/", wait_until="domcontentloaded")
+        page.wait_for_function("() => !document.getElementById('cluster-results').classList.contains('hidden')")
+        before_system = page.evaluate(
+            """() => {
+                if (window.__bootTiming.clusterRenderedAt === null) {
+                    window.__bootTiming.clusterRenderedAt = performance.now();
+                }
+                return {
+                    navStartToClusterMs: window.__bootTiming.clusterRenderedAt,
+                    dclToClusterMs:
+                        window.__bootTiming.domContentLoadedAt !== null
+                            ? window.__bootTiming.clusterRenderedAt - window.__bootTiming.domContentLoadedAt
+                            : window.__bootTiming.clusterRenderedAt,
+                    systemStartedAt: window.__bootTiming.systemStartedAt,
+                    systemFinishedAt: window.__bootTiming.systemFinishedAt,
+                    workflowChainReadAt: window.__bootTiming.idbGetTimes["workflowChain"] ?? null,
+                    clusterReadAt: window.__bootTiming.idbGetTimes["clusterResult"] ?? null,
+                    clusterActive: document.getElementById("panel-cluster").classList.contains("active"),
+                    searchCountText: document.getElementById("search-query-count").textContent,
+                    searchCountHidden: document.getElementById("search-query-count").classList.contains("hidden"),
+                };
+            }"""
+        )
+
+        # Active-tab snapshot renders well under 250ms and before 1500ms /api/system finishes
+        self.assertTrue(before_system["clusterActive"])
+        self.assertIsNone(
+            before_system["systemFinishedAt"],
+            "panel-cluster should render before the 1500ms /api/system probe completes",
+        )
+        self.assertLess(
+            before_system["dclToClusterMs"],
+            250.0,
+            f"Expected panel-cluster hydration under 250ms with 1500ms /api/system delay, got {before_system['dclToClusterMs']:.1f}ms (navStart={before_system['navStartToClusterMs']:.1f}ms)",
+        )
+        self.assertIsNotNone(before_system["workflowChainReadAt"])
+        self.assertIsNotNone(before_system["clusterReadAt"])
+        # Search query count label stays synchronized without firing POST /api/preflight
+        self.assertFalse(before_system["searchCountHidden"])
+        self.assertIn("2", before_system["searchCountText"])
+        # Zero boot POST /api/inspect and zero POST /api/preflight while on tab-btn-cluster
+        self.assertEqual(recorded_posts, [], f"Expected zero boot POSTs on cluster reload, got {recorded_posts}")
+
+        # Wait for background /api/system to finish and verify telemetry + model dropdown update
+        page.wait_for_function("() => window.__bootTiming.systemFinishedAt !== null && document.getElementById('pred-model-select').value === 'snap_model_old'")
+        after_system = page.evaluate(
+            """() => ({
+                workflowChainReadAt: window.__bootTiming.idbGetTimes["workflowChain"],
+                systemFinishedAt: window.__bootTiming.systemFinishedAt,
+                selectedModel: document.getElementById("pred-model-select").value,
+            })"""
+        )
+        self.assertLess(after_system["workflowChainReadAt"], after_system["systemFinishedAt"])
+        self.assertEqual(after_system["selectedModel"], "snap_model_old")
+        # Still zero POSTs while panel-train remains hidden
+        page.wait_for_timeout(80)
+        self.assertEqual(recorded_posts, [])
+        self.assertEqual(errors, [])
+
+    def test_deferred_hidden_tab_preflights_fire_once_on_activation(self):
+        recorded_posts = []
+        models = [
+            {
+                "name": "snap_model_old",
+                "task_type": "regression",
+                "engine": "local",
+                "n_samples": 40,
+                "metrics": {"r2": 0.91},
+            }
+        ]
+        page = self._new_page(extra_routes=self._preflight_and_inspect_routes(recorded_posts, models=models))
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        # Omit trainDataset snapshot so only Predict preflight fires on panel-train activation
+        snaps = _sample_snapshots()
+        snaps.pop("trainDataset", None)
+        self._seed_snapshots(page, snaps)
+        page.evaluate(
+            """() => localStorage.setItem("zao-workbench-state", JSON.stringify({
+                activeTab: "tab-btn-cluster",
+                searchMode: "new",
+                fields: {
+                    "pred-model-select": "snap_model_old",
+                    "search-query-smiles": "c1ccccc1\\nCCO",
+                },
+                textareas: {
+                    "encode-smiles-input": "c1ccccc1 benzene\\nCCO ethanol",
+                    "pred-smiles-input": "c1ccccc1\\nCCO",
+                    "scaffold-smiles-input": "c1ccccc1\\nCc1ccccc1",
+                },
+            }))"""
+        )
+
+        page.goto("http://workbench.test/", wait_until="load")
+        page.wait_for_function("() => !document.getElementById('cluster-results').classList.contains('hidden')")
+        page.wait_for_function("() => document.getElementById('pred-model-select').value === 'snap_model_old'")
+        page.wait_for_timeout(120)
+        self.assertEqual(recorded_posts, [])
+
+        # 1. Switch to Encode -> triggers POST /api/inspect exactly once
+        page.click("#tab-btn-encode")
+        page.wait_for_function("() => document.querySelectorAll('#inspect-grid .mol-card').length === 2")
+        self.assertEqual(len(recorded_posts), 1)
+        self.assertEqual(recorded_posts[0]["path"], "/api/inspect")
+        self.assertEqual(recorded_posts[0]["body"]["smiles"], ["c1ccccc1", "CCO"])
+
+        # 2. Switch to Train -> triggers Predict POST /api/preflight once with restored model_name
+        page.click("#tab-btn-train")
+        page.wait_for_function("() => !document.getElementById('predict-rec-card').classList.contains('hidden')")
+        self.assertEqual(len(recorded_posts), 2)
+        self.assertEqual(recorded_posts[1]["path"], "/api/preflight")
+        self.assertEqual(recorded_posts[1]["body"].get("model_name"), "snap_model_old")
+
+        # 3. Switch to Scaffold -> triggers Scaffold POST /api/preflight once
+        page.click("#tab-btn-scaffold")
+        page.wait_for_function("() => !document.getElementById('scaffold-rec-card').classList.contains('hidden')")
+        self.assertEqual(len(recorded_posts), 3)
+        self.assertEqual(recorded_posts[2]["path"], "/api/preflight")
+        self.assertEqual(recorded_posts[2]["body"]["smiles"], ["c1ccccc1", "Cc1ccccc1"])
+
+        # 4. Switch to Search -> triggers batch Search POST /api/preflight once
+        page.click("#tab-btn-search")
+        page.wait_for_function("() => !document.getElementById('search-rec-card').classList.contains('hidden')")
+        self.assertEqual(len(recorded_posts), 4)
+        self.assertEqual(recorded_posts[3]["path"], "/api/preflight")
+        self.assertEqual(recorded_posts[3]["body"].get("scaffolds"), [])
+
+        # Revisiting all four tabs triggers zero additional inspect/preflight requests
+        for tab_id in ("#tab-btn-cluster", "#tab-btn-encode", "#tab-btn-train", "#tab-btn-scaffold", "#tab-btn-search"):
+            page.click(tab_id)
+        page.wait_for_timeout(120)
+        self.assertEqual(len(recorded_posts), 4)
+        self.assertEqual(errors, [])
+
+    def test_reload_on_encode_dispatches_only_inspect_and_zero_hidden_preflights(self):
+        recorded_posts = []
+        page = self._new_page(extra_routes=self._preflight_and_inspect_routes(recorded_posts))
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        self._seed_snapshots(page, _sample_snapshots())
+        page.evaluate(
+            """() => localStorage.setItem("zao-workbench-state", JSON.stringify({
+                activeTab: "tab-btn-encode",
+                searchMode: "new",
+                fields: {
+                    "search-query-smiles": "c1ccccc1\\nCCO",
+                },
+                textareas: {
+                    "encode-smiles-input": "c1ccccc1 benzene",
+                    "pred-smiles-input": "c1ccccc1",
+                    "scaffold-smiles-input": "c1ccccc1\\nCc1ccccc1",
+                },
+            }))"""
+        )
+
+        page.goto("http://workbench.test/", wait_until="load")
+        page.wait_for_function("() => document.querySelectorAll('#inspect-grid .mol-card').length === 1")
+        page.wait_for_timeout(120)
+
+        self.assertEqual([p["path"] for p in recorded_posts], ["/api/inspect"])
+        self.assertEqual(errors, [])
+
+    def test_train_tab_reruns_predict_preflight_when_delayed_system_restores_model(self):
+        recorded_posts = []
+        models = [
+            {
+                "name": "restored_model",
+                "task_type": "regression",
+                "engine": "local",
+                "n_samples": 60,
+                "metrics": {"r2": 0.93},
+            }
+        ]
+        page = self._new_page(extra_routes=self._preflight_and_inspect_routes(recorded_posts, models=models))
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        snaps = _sample_snapshots()
+        snaps.pop("trainDataset", None)
+        self._seed_snapshots(page, snaps)
+        page.evaluate(
+            """() => localStorage.setItem("zao-workbench-state", JSON.stringify({
+                activeTab: "tab-btn-train",
+                fields: { "pred-model-select": "restored_model" },
+                textareas: {
+                    "pred-smiles-input": "c1ccccc1\\nCCO",
+                },
+            }))"""
+        )
+        page.add_init_script(
+            """
+            const origFetch = window.fetch.bind(window);
+            window.fetch = function(input, init) {
+                const url = typeof input === "string" ? input : (input && input.url) || "";
+                if (url.includes("/api/system")) {
+                    return new Promise((resolve, reject) => {
+                        setTimeout(() => origFetch(input, init).then(resolve, reject), 350);
+                    });
+                }
+                return origFetch(input, init);
+            };
+            """
+        )
+
+        page.goto("http://workbench.test/", wait_until="load")
+        page.wait_for_function("() => document.getElementById('pred-model-select').value === 'restored_model'")
+        page.wait_for_timeout(120)
+
+        preflight_models = [p["body"].get("model_name") for p in recorded_posts if p["path"] == "/api/preflight"]
+        self.assertGreaterEqual(len(preflight_models), 1)
+        self.assertEqual(preflight_models[-1], "restored_model")
+        self.assertEqual(errors, [])
+
+    def test_session_reset_clears_deferred_preflight_flags(self):
+        recorded_posts = []
+        page = self._new_page(extra_routes=self._preflight_and_inspect_routes(recorded_posts))
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        self._seed_snapshots(page, _sample_snapshots())
+        page.evaluate(
+            """() => localStorage.setItem("zao-workbench-state", JSON.stringify({
+                activeTab: "tab-btn-cluster",
+                searchMode: "new",
+                fields: {
+                    "search-query-smiles": "c1ccccc1\\nCCO",
+                },
+                textareas: {
+                    "encode-smiles-input": "c1ccccc1 benzene",
+                    "pred-smiles-input": "c1ccccc1",
+                    "scaffold-smiles-input": "c1ccccc1\\nCc1ccccc1",
+                },
+            }))"""
+        )
+
+        page.goto("http://workbench.test/", wait_until="load")
+        page.wait_for_function("() => !document.getElementById('cluster-results').classList.contains('hidden')")
+        page.on("dialog", lambda d: d.accept())
+        page.click("#btn-reset-session")
+        page.wait_for_function("() => document.getElementById('encode-smiles-input').value === ''")
+
+        for tab_id in ("#tab-btn-encode", "#tab-btn-train", "#tab-btn-scaffold", "#tab-btn-search"):
+            page.click(tab_id)
+        page.wait_for_timeout(120)
+
+        self.assertEqual(recorded_posts, [])
         self.assertEqual(errors, [])
 
 
