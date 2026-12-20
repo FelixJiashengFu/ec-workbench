@@ -26,14 +26,12 @@ NEEDED = ("fastapi", "httpx", "rdkit", "numpy", "joblib", "sklearn")
 HAS_DEPS = all(importlib.util.find_spec(m) is not None for m in NEEDED)
 
 
-def install_stubs() -> None:
-    """Register fake ``torch`` and ``zao`` modules before app.server is imported."""
+def install_stubs(case: type[unittest.TestCase]) -> None:
+    """Scope fake ML dependencies and any server imports that bind them to this test class."""
+    import app
     import numpy as np
     from rdkit import Chem
     from rdkit.Chem import rdFingerprintGenerator
-
-    if "zao" in sys.modules and getattr(sys.modules["zao"], "_IS_TEST_STUB", False):
-        return
 
     torch = types.ModuleType("torch")
     torch.Tensor = type("Tensor", (), {})  # scipy's array-API shim probes this
@@ -46,7 +44,6 @@ def install_stubs() -> None:
         empty_cache=lambda: None,
     )
     torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
-    sys.modules["torch"] = torch
 
     gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 
@@ -76,14 +73,31 @@ def install_stubs() -> None:
     standardize.standardize_smiles = lambda smi: (
         Chem.MolToSmiles(Chem.MolFromSmiles(smi)) if Chem.MolFromSmiles(smi) is not None else None
     )
-    for name, mod in {
+    stubs = {
+        "torch": torch,
         "zao": zao,
         "zao.predictors": predictors,
         "zao.predictors.estimator": estimator,
         "zao.preprocess": preprocess,
         "zao.preprocess.standardize": standardize,
-    }.items():
-        sys.modules[name] = mod
+    }
+    # These two modules bind the stubs at import time. Python also stores
+    # imported submodules on their parent, which `from app import server` reads.
+    missing = object()
+    app_attrs = {name: vars(app).get(name, missing) for name in ("server", "wsl_worker")}
+    targets = [*stubs, *(f"app.{name}" for name in app_attrs)]
+    modules = {name: sys.modules.get(name, missing) for name in targets}
+
+    def restore():
+        for namespace, saved in ((sys.modules, modules), (vars(app), app_attrs)):
+            for name, previous in saved.items():
+                if previous is missing:
+                    namespace.pop(name, None)
+                else:
+                    namespace[name] = previous
+
+    case.addClassCleanup(restore)
+    sys.modules.update(stubs)
 
 
 LIBRARY = [
@@ -106,7 +120,7 @@ LIBRARY = [
 class LibraryApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        install_stubs()
+        install_stubs(cls)
         from fastapi.testclient import TestClient
 
         from app import server

@@ -6007,18 +6007,18 @@
     const orphansEl = $("sys-models-orphans");
     ZaoFocus.preserveFocusAcrossUpdate(
       () => runPendingAction(btn,
-      async () => {
-        try {
-          await apiJson(`/api/models/${encodeURIComponent(stem)}`, { method: "DELETE" });
-          const msg = t("system.toast_orphan_deleted", { name: fileName });
-          showToast(msg);
-          ZAO_ANNOUNCE.status(msg);
-          await loadSystemModelsHealth();
-        } catch (err) {
-          showToast(err?.message || t("common.job_failed"), "error");
-        }
-      },
-      { busyKey: "pending.deleting", idleKey: "system.clean_orphan_btn" }
+        async () => {
+          try {
+            await apiJson(`/api/models/${encodeURIComponent(stem)}`, { method: "DELETE" });
+            const msg = t("system.toast_orphan_deleted", { name: fileName });
+            showToast(msg);
+            ZAO_ANNOUNCE.status(msg);
+            await loadSystemModelsHealth();
+          } catch (err) {
+            showToast(err?.message || t("common.job_failed"), "error");
+          }
+        },
+        { busyKey: "pending.deleting", idleKey: "system.clean_orphan_btn" }
       ),
       {
         triggerEl: btn,
@@ -20770,7 +20770,7 @@
         prevDisabled: offset <= 0,
         nextDisabled: offset + limit >= total,
         container: pagEl.closest(".card") || panel,
-        fallbacks: [$("history-search-input"), panel, $("main-content")].filter(Boolean),
+        fallbacks: [$("history-search"), panel, $("main-content")].filter(Boolean),
       });
     }
     updateHistoryCompareBar();
@@ -20902,7 +20902,6 @@
         setHistoryLoading(false);
       }
     }
-    if (outcome.stale) return false;
     const data = outcome.result || {};
     const total = Number.isFinite(data.total)
       ? data.total
@@ -21986,6 +21985,8 @@
   }
 
   commandPalette.dialog?.addEventListener("close", () => {
+    // A queued close can arrive after reopening or focusing another control.
+    if (commandPalette.dialog.open) return;
     commandPalette.refreshToken += 1;
     const prev = commandPalette.prevFocus;
     const shouldRestore = commandPalette.restoreOnClose;
@@ -21993,7 +21994,9 @@
     commandPalette.activePanelId = null;
     commandPalette.primaryRunButton = null;
     commandPalette.restoreOnClose = true;
-    if (shouldRestore && prev && prev.isConnected && typeof prev.focus === "function") {
+    if (shouldRestore && prev?.isConnected && typeof prev.focus === "function" &&
+        (!document.activeElement || document.activeElement === document.body ||
+          commandPalette.dialog.contains(document.activeElement))) {
       prev.focus();
     }
   });

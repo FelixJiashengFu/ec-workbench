@@ -191,7 +191,7 @@ class HoldoutAndBatchSearchApiTests(unittest.TestCase):
     def setUpClass(cls):
         from tests.test_library_api import LIBRARY, install_stubs
 
-        install_stubs()
+        install_stubs(cls)
         from fastapi.testclient import TestClient
         from app import model_io, server, wsl_worker
 

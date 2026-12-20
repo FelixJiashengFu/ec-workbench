@@ -932,7 +932,7 @@ class ServerCacheTests(unittest.TestCase):
                 wraps=sim.describe_orphaned_library_csv,
             ) as orphan_spy:
                 # 1. best_match_library must not scan orphaned/non-library CSVs
-                best = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO"]))
+                best = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO"])))
                 self.assertEqual(best["library"], "saved_lib")
                 self.assertEqual(best["matched"], 1)
                 self.assertEqual(orphan_spy.call_count, 0)
