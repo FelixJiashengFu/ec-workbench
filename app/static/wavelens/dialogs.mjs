@@ -1,10 +1,10 @@
-import { $, t, node, field, button, add, scrollBox, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
+import { $, t, node, field, button, add, scrollBox, choose, notice, modal, emit, fmt, download, csv, setBusy, announceStatus } from "./ui.mjs";
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
 import { exportObj } from "./surface.mjs";
 
-export function dialogs({ active, other, entries, renderFile, nameStem, frame }) {
+export function dialogs({ active, other, entries, renderFile, nameStem, frame, trainHasData }) {
     function exportMenu() {
         const m = active(),
             current = frame();
@@ -168,15 +168,51 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
         const preview = scrollBox(null, t("回归目标预览表", "Regression target preview table")),
             info = node("p");
         let molecules = [];
-        const apply = button(
-            t("载入建模面板", "Load regression data"),
+        const confirmBox = node("div", null, "advisor warn");
+        confirmBox.id = "targets-overwrite-confirm";
+        confirmBox.setAttribute("role", "region");
+        confirmBox.hidden = true;
+        const confirmMessage = t(
+            "建模面板中已有数据集。继续将用所选量化结果替换当前建模数据。",
+            "Train already holds a dataset. Continuing will replace the current training dataset with the selected quantum results.",
+        );
+        const confirmSend = button(
+            t("确认替换并载入", "Replace & load"),
             () => {
                 emit({ kind: "wl-targets", targetCol: property.value, method: group.value, molecules });
                 $("dialog").close();
             },
             "primary",
         );
+        confirmSend.id = "targets-confirm-replace";
+        const confirmCancel = button(t("取消", "Cancel"), () => {
+            confirmBox.hidden = true;
+            apply.hidden = false;
+            apply.focus();
+        });
+        confirmCancel.id = "targets-cancel-replace";
+        confirmBox.append(
+            node("p", confirmMessage),
+            add(node("div", null, "actions"), confirmSend, confirmCancel),
+        );
+        const apply = button(
+            t("载入建模面板", "Load regression data"),
+            () => {
+                if (trainHasData?.()) {
+                    confirmBox.hidden = false;
+                    apply.hidden = true;
+                    confirmSend.focus();
+                    announceStatus(confirmMessage);
+                    return;
+                }
+                emit({ kind: "wl-targets", targetCol: property.value, method: group.value, molecules });
+                $("dialog").close();
+            },
+            "primary",
+        );
         function update() {
+            confirmBox.hidden = true;
+            apply.hidden = false;
             molecules = [];
             const seen = new Set();
             for (const m of input) {
@@ -222,6 +258,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                     "Loads data without starting training. Examples are for practice only.",
                 ),
             ),
+            confirmBox,
             apply,
         );
         update();

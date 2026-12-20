@@ -5,6 +5,7 @@
     trainCsvData: null,
     trainDataset: null, // { smiles, y, names }
     trainDatasetCleaned: false,
+    wavelensSnapshot: null,
     inspectTimer: null,
     systemTimer: null,
     queueTimer: null,
@@ -1969,6 +1970,7 @@
     "panel-search": ["searchResult"],
     "panel-cluster": ["clusterResult"],
     "panel-egmof": ["egmofResult"],
+    "panel-wavelens": ["wavelensState"],
   };
 
   const SNAPSHOT_KEY_TO_PANEL = Object.fromEntries(
@@ -2657,6 +2659,7 @@
   function saveTrainDatasetSnapshot() {
     if (!state.trainDataset && !state.trainCsvData) {
       saveSnapshot("trainDataset", null);
+      syncLens();
       return;
     }
     const canDeriveFromCsv = Boolean(
@@ -2677,6 +2680,7 @@
       payload.trainDataset = state.trainDataset;
     }
     saveSnapshot("trainDataset", payload);
+    syncLens();
   }
 
   function savePredictHoldoutSnapshot() {
@@ -2821,6 +2825,7 @@
       checks,
       textareas,
       draftInputsOmitted,
+      wavelens: state.wavelensSnapshot || null,
     };
     try {
       localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(payload));
@@ -2928,6 +2933,7 @@
         }
       });
     }
+    state.wavelensSnapshot = normalizeWaveLensSnapshot(saved.wavelens);
     const hash = location.hash || "";
     const isTheoryDeepLink = hash === "#theory" || hash.startsWith("#th-");
     if (!isTheoryDeepLink && typeof saved.activeTab === "string" && $(saved.activeTab)) {
@@ -6432,6 +6438,8 @@
     state.trainCsvData = null;
     state.trainDataset = null;
     state.trainDatasetCleaned = false;
+    state.wavelensSnapshot = null;
+    syncLens();
     state.trainCsvFileName = null;
     state.trainTargetProfile = null;
     state.lastTrainDatasetInfo = null;
@@ -8662,7 +8670,7 @@
     handoffToPanel(target, {
       molecules: selected.map((r) => ({ name: r.name, smiles: r.smiles })),
       library: target === "predict" && encodeStem ? encodeStem : undefined,
-      returnTarget: target === "studio" ? "encode" : undefined,
+      returnTarget: target === "studio" || target === "wavelens" ? "encode" : undefined,
     });
   }
 
@@ -9879,6 +9887,7 @@
         try {
           const data = await apiJson("/api/parse-csv", { method: "POST", body: fd });
           state.trainCsvData = data;
+          syncLens();
           state.trainCsvFileName = file.name;
           state.trainPreflight = null;
           state.dismissedRecs.train = false;
@@ -10994,7 +11003,7 @@
       handoffToPanel(target, {
         molecules,
         prefix: target === "encode" ? "predict_selected" : undefined,
-        returnTarget: target === "studio" ? "pred" : undefined,
+        returnTarget: target === "studio" || target === "wavelens" ? "pred" : undefined,
       });
     }
   }
@@ -11610,7 +11619,76 @@
   studioParkedDialog?.addEventListener("close", () => { studioParkedPending = null; });
   const lens = $("wavelens-frame");
   let lensReady = false;
+  let wavelensOriginPanel = null;
+  let lensHandoffOpening = false;
   const lensMessages = [];
+  function hasTrainData() {
+    return Boolean(state.trainCsvData || state.trainDataset);
+  }
+  function normalizeWaveLensDatasetRef(ref) {
+    if (!ref || typeof ref !== "object") return null;
+    if (ref.kind === "job" && typeof ref.jobId === "string") {
+      const jobId = ref.jobId.trim();
+      if (jobId.length >= 1 && jobId.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(jobId)) {
+        return { kind: "job", jobId };
+      }
+      return null;
+    }
+    if (ref.kind === "sample" && typeof ref.sample === "string") {
+      const sample = ref.sample.trim();
+      if (/^[a-z0-9_-]{1,64}$/.test(sample)) {
+        return { kind: "sample", sample };
+      }
+      return null;
+    }
+    return null;
+  }
+  function normalizeWaveLensSnapshot(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const seen = new Set();
+    const refKey = (r) => (r.kind === "job" ? "job:" + r.jobId : "sample:" + r.sample);
+    const datasets = [];
+    if (Array.isArray(raw.datasets)) {
+      for (const item of raw.datasets) {
+        if (datasets.length >= 16) break;
+        const ref = normalizeWaveLensDatasetRef(item);
+        if (!ref) continue;
+        const k = refKey(ref);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        datasets.push(ref);
+      }
+    }
+    const activeRef = normalizeWaveLensDatasetRef(raw.activeRef);
+    if (activeRef && !seen.has(refKey(activeRef)) && datasets.length < 16) {
+      seen.add(refKey(activeRef));
+      datasets.push(activeRef);
+    }
+    const otherRef = normalizeWaveLensDatasetRef(raw.otherRef);
+    if (otherRef && !seen.has(refKey(otherRef)) && datasets.length < 16) {
+      seen.add(refKey(otherRef));
+      datasets.push(otherRef);
+    }
+    const batchRows = Array.isArray(raw.lastBatchResults) && raw.lastBatchResults.length
+      ? (normalizeWaveLensQmRows(raw.lastBatchResults) || [])
+      : [];
+    if (!datasets.length && !batchRows.length) return null;
+    const validModes = ["single", "split", "diff", "slice", "map"];
+    const mode = validModes.includes(raw.mode) ? raw.mode : "single";
+    const fieldA = typeof raw.fieldA === "string" ? raw.fieldA.slice(0, 32) : "";
+    const fieldB = typeof raw.fieldB === "string" ? raw.fieldB.slice(0, 32) : "";
+    const spin = raw.spin === "β" ? "β" : "α";
+    return {
+      datasets,
+      activeRef: activeRef || datasets[0] || null,
+      otherRef,
+      mode,
+      fieldA,
+      fieldB,
+      spin,
+      lastBatchResults: batchRows,
+    };
+  }
   function sendLens(message) {
     if (!lensReady) {
       if (message) lensMessages.push(message);
@@ -11622,11 +11700,28 @@
     }
     if (message) lens.contentWindow.postMessage(message, location.origin);
   }
-  function syncLens() {
-    if (lensReady) sendLens({kind:"wl-settings", lang:currentLang(), studioParked});
+  function syncLens(extra = {}) {
+    if (lensReady) {
+      const payload = {
+        kind: "wl-settings",
+        lang: currentLang(),
+        studioParked,
+        trainHasData: hasTrainData(),
+      };
+      if (extra && typeof extra === "object" && "hasSnapshot" in extra) {
+        payload.hasSnapshot = Boolean(extra.hasSnapshot);
+      }
+      sendLens(payload);
+    }
   }
-  function showLens(message) {
-    activateTab("tab-btn-wavelens", { focusTarget: "panel" });
+  function showLens(message, { origin = null } = {}) {
+    wavelensOriginPanel = typeof origin === "string" && origin ? origin : null;
+    lensHandoffOpening = true;
+    try {
+      activateTab("tab-btn-wavelens", { focusTarget: "panel" });
+    } finally {
+      lensHandoffOpening = false;
+    }
     sendLens(message);
   }
   function resumeStudio() {
@@ -11678,9 +11773,13 @@
     openStudioModal({ target, molecules });
   }
   window.addEventListener("zao-tab-change", ({detail}) => {
-    if (detail.panelId === "panel-wavelens") sendLens();
+    if (detail.panelId === "panel-wavelens") {
+      if (!lensHandoffOpening) wavelensOriginPanel = null;
+      sendLens();
+      syncLens();
+    }
   });
-  new MutationObserver(syncLens).observe(document.documentElement, {
+  new MutationObserver(() => syncLens()).observe(document.documentElement, {
     attributes: true, attributeFilter: ["data-lang"],
   });
   window.addEventListener("message", event => {
@@ -11688,8 +11787,24 @@
     const msg = event.data;
     if (msg?.kind === "wl-ready") {
       lensReady = true;
-      syncLens();
-      lensMessages.splice(0).forEach(sendLens);
+      const sendInitial = () => {
+        const snap = state.wavelensSnapshot;
+        syncLens({ hasSnapshot: Boolean(snap) });
+        if (snap) {
+          sendLens({ kind: "wl-snapshot", snapshot: snap });
+        }
+        lensMessages.splice(0).forEach(sendLens);
+      };
+      if (!state.wavelensSnapshot && dirtyTabs.snapshot.has("panel-wavelens")) {
+        hydratePanelSnapshots("panel-wavelens").finally(sendInitial);
+      } else {
+        sendInitial();
+      }
+    } else if (msg?.kind === "wl-snapshot") {
+      const normalized = normalizeWaveLensSnapshot(msg.snapshot);
+      state.wavelensSnapshot = normalized;
+      saveSnapshot("wavelensState", normalized);
+      scheduleSaveWorkbenchState();
     } else if (msg?.kind === "wl-queue") {
       refreshQueue();
     } else if (state.activeTab === "tab-btn-wavelens" && !studio.open) {
@@ -11705,8 +11820,9 @@
           name: r.name || `Mol_${i + 1}`,
           smiles: r.smiles,
         }));
+        const returnTarget = studioPanels.includes(wavelensOriginPanel) ? wavelensOriginPanel : "encode";
         openStudioModal({
-          target: "encode",
+          target: returnTarget,
           molecules,
           pendingQmRows: qmRows,
         });
@@ -11750,7 +11866,6 @@
       } else if (msg.kind === "wl-targets" && msg.molecules.length >= 2 &&
                  ["HOMO_eV","LUMO_eV","gap_eV","dipole_D"].includes(msg.targetCol) &&
                  msg.molecules.every(m=>Number.isFinite(m.target))) {
-        if ((state.trainCsvData || state.trainDataset) && !confirm(t("wavelens.replace"))) return;
         handoffToPanel("train", {molecules:msg.molecules, targetCol:msg.targetCol,
           sourceLabel:"WaveLens · "+String(msg.method).slice(0,120)});
       }
@@ -12722,7 +12837,7 @@
       handoffToPanel(target, {
         molecules: selected.map((r) => ({ name: r.name, smiles: r.smiles })),
         prefix: target === "encode" ? `scaffold_${(splitVal || "selected").toLowerCase().replace(/\s+/g, "_")}` : undefined,
-        returnTarget: target === "studio" ? "scaffold" : undefined,
+        returnTarget: target === "studio" || target === "wavelens" ? "scaffold" : undefined,
       });
     }
   }
@@ -15627,14 +15742,23 @@
         );
         return false;
       }
+      const tabToOrigin = {
+        "tab-btn-encode": "encode",
+        "tab-btn-train": "pred",
+        "tab-btn-scaffold": "scaffold",
+        "tab-btn-search": "search",
+        "tab-btn-cluster": "cluster",
+        "tab-btn-egmof": "egmof",
+      };
+      const origin = payload.returnTarget || tabToOrigin[state.activeTab] || null;
       if (cleaned.length === 1) {
-        showLens({ kind: "wl-geometry", name: cleaned[0].name, smiles: cleaned[0].smiles });
+        showLens({ kind: "wl-geometry", name: cleaned[0].name, smiles: cleaned[0].smiles }, { origin });
         if (!payload.silent) {
           showToast(payload.toast || t("handoff.toast_wavelens_single", { name: cleaned[0].name || cleaned[0].smiles }));
         }
         return true;
       }
-      showLens({ kind: "wl-geometry", name: cleaned[0].name, smiles: cleaned[0].smiles, batch: cleaned });
+      showLens({ kind: "wl-geometry", name: cleaned[0].name, smiles: cleaned[0].smiles, batch: cleaned }, { origin });
       if (!payload.silent) {
         showToast(payload.toast || t("handoff.toast_wavelens_batch", { n: cleaned.length }));
       }
@@ -17321,7 +17445,7 @@
       molecules,
       library: target === "predict" ? (state.lastSearchResult?.library || undefined) : undefined,
       prefix: target === "encode" ? `${state.lastSearchResult?.library || "search"}_hits` : undefined,
-      returnTarget: target === "studio" ? "search" : undefined,
+      returnTarget: target === "studio" || target === "wavelens" ? "search" : undefined,
       toast,
     });
   }
@@ -18352,7 +18476,7 @@
         target === "encode"
           ? `${state.lastClusterResult?.library || "cluster"}_${src === "reps" ? "reps" : "picks"}`
           : undefined,
-      returnTarget: target === "studio" ? "encode" : undefined,
+      returnTarget: target === "studio" ? "encode" : (target === "wavelens" ? "cluster" : undefined),
     });
   }
 
@@ -19012,6 +19136,7 @@
           target === "encode"
             ? `${clusterMemberDrawer.library || "cluster"}_c${clusterMemberDrawer.clusterId + 1}`
             : undefined,
+        returnTarget: target === "wavelens" ? "cluster" : undefined,
       });
     });
   }
@@ -20343,6 +20468,7 @@
       state.trainTargetProfile = null;
       state.trainDataset = null;
       state.trainDatasetCleaned = false;
+      syncLens();
       $("train-csv-mapper").classList.add("hidden");
       $("tr-task-autodetect").classList.add("hidden");
       activateTab("tab-btn-train", { focusTarget: "panel" });
@@ -22410,6 +22536,7 @@
           }
           updateTrainLibraryMatch();
         }
+        syncLens();
       }
       if (snapshots.trainResult && !activeJobIds.train && !state.lastTrainResult) {
         renderTrainResults(snapshots.trainResult, { persist: false });
@@ -22461,6 +22588,17 @@
           renderEgmofExtraction(eg.egmofExtracted, eg.lastEgmofMetrics || null, eg.egmofMofCsvName || null, { persist: false });
         } else if (Array.isArray(eg.egmofMofs) && eg.egmofMofs.length) {
           renderEgmofMofs(eg.egmofMofs, eg.lastEgmofMetrics || null, eg.egmofMofCsvName || null, { persist: false });
+        }
+      }
+      return;
+    }
+
+    if (panelId === "panel-wavelens") {
+      const wl = normalizeWaveLensSnapshot(snapshots.wavelensState);
+      if (wl && !state.wavelensSnapshot) {
+        state.wavelensSnapshot = wl;
+        if (lensReady) {
+          sendLens({ kind: "wl-snapshot", snapshot: wl });
         }
       }
     }
