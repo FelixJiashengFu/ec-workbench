@@ -164,7 +164,17 @@ def _import_server_with_stubs() -> tuple[types.ModuleType, dict[str, object | No
                 "UploadFile": object,
             },
         )
-        _ensure_mod("fastapi.responses", {"FileResponse": object, "HTMLResponse": object})
+        class _DummyStreamingResponse:
+            def __init__(self, content, media_type=None, headers=None, status_code=200):
+                self.body_iterator = content
+                self.media_type = media_type
+                self.headers = dict(headers or {})
+                self.status_code = status_code
+
+        _ensure_mod(
+            "fastapi.responses",
+            {"FileResponse": object, "HTMLResponse": object, "StreamingResponse": _DummyStreamingResponse},
+        )
         _ensure_mod("fastapi.staticfiles", {"StaticFiles": lambda *a, **kw: None})
         _ensure_mod("app.decimer", {"router": object()})
         _ensure_mod("app.studio", {"router": object()})
@@ -195,10 +205,15 @@ class ServerCacheTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         if cls._injected:
+            app_pkg = sys.modules.get("app")
             if cls._saved_server is None:
                 sys.modules.pop("app.server", None)
+                if app_pkg is not None and hasattr(app_pkg, "server"):
+                    delattr(app_pkg, "server")
             else:
                 sys.modules["app.server"] = cls._saved_server
+                if app_pkg is not None:
+                    setattr(app_pkg, "server", cls._saved_server)
             for name, orig in cls._saved_modules.items():
                 if orig is None:
                     sys.modules.pop(name, None)
@@ -216,6 +231,8 @@ class ServerCacheTests(unittest.TestCase):
             self.server._library_cache.clear()
         with self.server._library_index_cache_lock:
             self.server._library_index_cache.clear()
+        with self.server._cluster_index_cache_lock:
+            self.server._cluster_index_cache.clear()
         self.server._clear_verified_model_cache()
         self.tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp.name)
@@ -231,6 +248,8 @@ class ServerCacheTests(unittest.TestCase):
             self.server._library_cache.clear()
         with self.server._library_index_cache_lock:
             self.server._library_index_cache.clear()
+        with self.server._cluster_index_cache_lock:
+            self.server._cluster_index_cache.clear()
         self.server._clear_verified_model_cache()
         self.tmp.cleanup()
 
@@ -935,6 +954,258 @@ class ServerCacheTests(unittest.TestCase):
                 self.assertIn("orphan_only", stems)
                 self.assertEqual(stems["orphan_only"]["health"], "orphaned_csv")
                 self.assertGreater(orphan_spy.call_count, 0)
+
+    def _write_cluster_csv(self, path: Path, rows: list[list[object]]) -> None:
+        import csv as csv_mod
+
+        from app.csv_safety import sanitize_csv_row
+
+        with path.open("w", encoding="utf-8", newline="") as f:
+            w = csv_mod.writer(f, lineterminator="\r\n")
+            w.writerow(["name", "smiles", "cluster", "is_representative", "is_maxmin_pick", "library_index"])
+            for row in rows:
+                w.writerow(sanitize_csv_row(row))
+
+    @staticmethod
+    def _collect_streaming_bytes(resp) -> bytes:
+        import asyncio
+
+        async def _drain() -> bytes:
+            chunks: list[bytes] = []
+            if hasattr(resp.body_iterator, "__aiter__"):
+                async for chunk in resp.body_iterator:
+                    chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
+            else:
+                for chunk in resp.body_iterator:
+                    chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
+            return b"".join(chunks)
+
+        return asyncio.run(_drain())
+
+    def test_cluster_index_cache_reads_only_limit_rows_and_unsanitizes_only_returned_items(self):
+        out_dir = self.tmp_path / "outputs"
+        out_dir.mkdir()
+        csv_path = out_dir / "cluster_slice.csv"
+        rows = []
+        for i in range(40):
+            cid = 0 if i % 2 == 0 else 1
+            rows.append([f"=Mol_{i + 1}" if i % 5 == 0 else f"Mol_{i + 1}", "CCO", cid, int(i == 0), int(i < 4), i])
+        self._write_cluster_csv(csv_path, rows)
+
+        srv = self.server
+        with mock.patch.object(srv, "OUTPUTS_DIR", out_dir):
+            # Cold call builds the cached byte-offset index.
+            cold = srv.get_cluster_members(csv_path.name, 0, offset=0, limit=3, render_svg=False)
+            self.assertEqual(cold["cluster_total"], 20)
+            self.assertEqual(cold["total"], 20)
+            self.assertEqual([it["index"] for it in cold["items"]], [0, 2, 4])
+            self.assertEqual(cold["items"][0]["name"], "=Mol_1")
+
+            # Warm call with q="" must read only limit=3 rows and unsanitize only those 3 items (2 cells each).
+            with (
+                mock.patch.object(srv, "_build_cluster_csv_index", wraps=srv._build_cluster_csv_index) as build_spy,
+                mock.patch.object(srv, "_read_csv_record_bytes", wraps=srv._read_csv_record_bytes) as read_spy,
+                mock.patch.object(srv, "unsanitize_csv_cell", wraps=srv.unsanitize_csv_cell) as unsan_spy,
+            ):
+                warm = srv.get_cluster_members(csv_path.name, 0, offset=5, limit=3, render_svg=False)
+                self.assertEqual(build_spy.call_count, 0)
+                self.assertEqual(read_spy.call_count, 3)
+                self.assertEqual(unsan_spy.call_count, 6)
+                self.assertEqual([it["index"] for it in warm["items"]], [10, 12, 14])
+                self.assertTrue(warm["has_more"])
+
+            # Out-of-range offset does not even read any rows.
+            with mock.patch.object(srv, "_read_csv_record_bytes", wraps=srv._read_csv_record_bytes) as read_spy:
+                tail = srv.get_cluster_members(csv_path.name, 0, offset=100, limit=5, render_svg=False)
+                self.assertEqual(read_spy.call_count, 0)
+                self.assertEqual(tail["items"], [])
+                self.assertEqual(tail["total"], 20)
+                self.assertFalse(tail["has_more"])
+
+    def test_cluster_index_cache_invalidates_on_modify_replace_delete_and_evicts_lru(self):
+        out_dir = self.tmp_path / "outputs"
+        out_dir.mkdir()
+        csv_path = out_dir / "cluster_mut.csv"
+        self._write_cluster_csv(csv_path, [["Mol_A", "CCO", 0, 1, 0, 0]])
+
+        srv = self.server
+        with mock.patch.object(srv, "OUTPUTS_DIR", out_dir):
+            r1 = srv.get_cluster_members(csv_path.name, 0, offset=0, limit=10, render_svg=False)
+            self.assertEqual([it["name"] for it in r1["items"]], ["Mol_A"])
+
+            # Modify file in-place with updated rows and bumped mtime -> cache must invalidate.
+            self._write_cluster_csv(
+                csv_path,
+                [["Mol_B", "CCN", 0, 1, 0, 0], ["Mol_C", "CCC", 0, 0, 1, 1]],
+            )
+            os.utime(csv_path, (1_700_000_500.0, 1_700_000_500.0))
+            r2 = srv.get_cluster_members(csv_path.name, 0, offset=0, limit=10, render_svg=False)
+            self.assertEqual([it["name"] for it in r2["items"]], ["Mol_B", "Mol_C"])
+            self.assertEqual(r2["cluster_total"], 2)
+
+            # Atomic file replacement -> inode/stamp changes -> cache must invalidate.
+            tmp_replace = out_dir / "cluster_tmp_replace.csv"
+            self._write_cluster_csv(tmp_replace, [["Mol_Z", "c1ccccc1", 0, 1, 0, 0]])
+            os.replace(tmp_replace, csv_path)
+            r3 = srv.get_cluster_members(csv_path.name, 0, offset=0, limit=10, render_svg=False)
+            self.assertEqual([it["name"] for it in r3["items"]], ["Mol_Z"])
+
+            # Deleting the file must evict its cached entry and raise 404.
+            csv_path.unlink()
+            with self.assertRaises(srv.HTTPException) as ctx:
+                srv.get_cluster_members(csv_path.name, 0, offset=0, limit=10, render_svg=False)
+            self.assertEqual(ctx.exception.status_code, 404)
+            self.assertNotIn(csv_path.resolve(), srv._cluster_index_cache)
+
+            # Bounded LRU eviction at _CLUSTER_INDEX_CACHE_MAX_ENTRIES.
+            cap = srv._CLUSTER_INDEX_CACHE_MAX_ENTRIES
+            paths = []
+            for i in range(cap + 2):
+                p = out_dir / f"cluster_lru_{i}.csv"
+                self._write_cluster_csv(p, [[f"M{i}", "CCO", 0, 1, 0, 0]])
+                paths.append(p)
+                srv.get_cluster_members(p.name, 0, offset=0, limit=5, render_svg=False)
+            self.assertEqual(len(srv._cluster_index_cache), cap)
+            self.assertNotIn(paths[0].resolve(), srv._cluster_index_cache)
+            self.assertIn(paths[-1].resolve(), srv._cluster_index_cache)
+
+    def test_cluster_members_filtered_query_and_multiline_quoted_cells(self):
+        out_dir = self.tmp_path / "outputs"
+        out_dir.mkdir()
+        csv_path = out_dir / "cluster_quoted.csv"
+        self._write_cluster_csv(
+            csv_path,
+            [
+                ["=SUM(A1)", "c1ccccc1", 0, 1, 0, 0],
+                ['Alpha, "Beta"', "CCO", 0, 0, 1, 1],
+                ["\rCrMol", "CCN", 0, 0, 0, 2],
+                ["Line1\nLine2", "CCC", 0, 0, 0, 3],
+                ["OtherCluster", "c1ccccc1", 1, 1, 0, 4],
+            ],
+        )
+
+        srv = self.server
+        with mock.patch.object(srv, "OUTPUTS_DIR", out_dir):
+            # Warm cache
+            all_c0 = srv.get_cluster_members(csv_path.name, 0, offset=0, limit=10, render_svg=False)
+            self.assertEqual(
+                [it["name"] for it in all_c0["items"]],
+                ["=SUM(A1)", 'Alpha, "Beta"', "\rCrMol", "Line1\nLine2"],
+            )
+
+            # Filtered query scans only cluster 0's 4 rows (not cluster 1's row) and matches by name, SMILES, and #index.
+            with mock.patch.object(srv, "_read_csv_record_bytes", wraps=srv._read_csv_record_bytes) as read_spy:
+                by_idx = srv.get_cluster_members(csv_path.name, 0, q="#4", offset=0, limit=10, render_svg=False)
+                self.assertEqual(read_spy.call_count, 4)
+                self.assertEqual(by_idx["total"], 1)
+                self.assertEqual(by_idx["cluster_total"], 4)
+                self.assertEqual(by_idx["items"][0]["name"], "Line1\nLine2")
+
+            by_smi = srv.get_cluster_members(csv_path.name, 0, q="ccn", offset=0, limit=10, render_svg=False)
+            self.assertEqual([it["index"] for it in by_smi["items"]], [2])
+
+    def test_export_cluster_members_parity_all_modes_and_validation(self):
+        out_dir = self.tmp_path / "outputs"
+        out_dir.mkdir()
+        csv_path = out_dir / "cluster_export_test.csv"
+        self._write_cluster_csv(
+            csv_path,
+            [
+                ["=1+1", "c1ccccc1", 0, 1, 1, 0],
+                ['Mol, "2"', "CCO", 0, 0, 0, 1],
+                ["-1.25", "CCN", 0, 0, 0, 2],
+                ["", "CCC", 0, 0, 0, 3],
+                ["OtherC1", "CCCC", 1, 1, 0, 4],
+            ],
+        )
+
+        srv = self.server
+        with mock.patch.object(srv, "OUTPUTS_DIR", out_dir):
+            # 1. Select all
+            resp_all = srv.export_cluster_members(
+                srv.ClusterMembersExportRequest(csv_name=csv_path.name, cluster_id=0, select_all=True)
+            )
+            self.assertEqual(
+                resp_all.headers.get("Content-Disposition"),
+                'attachment; filename="cluster_export_test_c1_members.csv"',
+            )
+            text_all = self._collect_streaming_bytes(resp_all).decode("utf-8")
+            expected_all = (
+                "name,smiles,cluster,is_representative,is_maxmin_pick,library_index\r\n"
+                "'=1+1,c1ccccc1,0,1,1,0\r\n"
+                '"Mol, ""2""",CCO,0,0,0,1\r\n'
+                "-1.25,CCN,0,0,0,2\r\n"
+                "Mol_4,CCC,0,0,0,3\r\n"
+            )
+            self.assertEqual(text_all, expected_all)
+
+            # 2. Select all with exclusions
+            resp_excl = srv.export_cluster_members(
+                srv.ClusterMembersExportRequest(
+                    csv_name=csv_path.name,
+                    cluster_id=0,
+                    select_all=True,
+                    excluded_keys=["0:c1ccccc1", "2:CCN"],
+                )
+            )
+            text_excl = self._collect_streaming_bytes(resp_excl).decode("utf-8")
+            expected_excl = (
+                "name,smiles,cluster,is_representative,is_maxmin_pick,library_index\r\n"
+                '"Mol, ""2""",CCO,0,0,0,1\r\n'
+                "Mol_4,CCC,0,0,0,3\r\n"
+            )
+            self.assertEqual(text_excl, expected_excl)
+
+            # 3. Explicit selection
+            resp_sel = srv.export_cluster_members(
+                srv.ClusterMembersExportRequest(
+                    csv_name=csv_path.name,
+                    cluster_id=0,
+                    select_all=False,
+                    selected_keys=["3:CCC", "0:c1ccccc1"],
+                )
+            )
+            text_sel = self._collect_streaming_bytes(resp_sel).decode("utf-8")
+            expected_sel = (
+                "name,smiles,cluster,is_representative,is_maxmin_pick,library_index\r\n"
+                "'=1+1,c1ccccc1,0,1,1,0\r\n"
+                "Mol_4,CCC,0,0,0,3\r\n"
+            )
+            self.assertEqual(text_sel, expected_sel)
+
+            # 4. Filtered search
+            resp_q = srv.export_cluster_members(
+                srv.ClusterMembersExportRequest(
+                    csv_name=csv_path.name,
+                    cluster_id=0,
+                    q="mol_4",
+                    select_all=True,
+                )
+            )
+            text_q = self._collect_streaming_bytes(resp_q).decode("utf-8")
+            expected_q = (
+                "name,smiles,cluster,is_representative,is_maxmin_pick,library_index\r\n"
+                "Mol_4,CCC,0,0,0,3\r\n"
+            )
+            self.assertEqual(text_q, expected_q)
+
+            # 5. Path safety and 404 validation
+            for bad_name in ("../secret.csv", "search_1.csv", "cluster_bad.txt", ""):
+                with self.assertRaises(srv.HTTPException) as ctx:
+                    srv.export_cluster_members(
+                        srv.ClusterMembersExportRequest(csv_name=bad_name, cluster_id=0)
+                    )
+                self.assertEqual(ctx.exception.status_code, 400)
+            with self.assertRaises(srv.HTTPException) as ctx:
+                srv.export_cluster_members(
+                    srv.ClusterMembersExportRequest(csv_name=csv_path.name, cluster_id=-1)
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+            with self.assertRaises(srv.HTTPException) as ctx:
+                srv.export_cluster_members(
+                    srv.ClusterMembersExportRequest(csv_name="cluster_missing.csv", cluster_id=0)
+                )
+            self.assertEqual(ctx.exception.status_code, 404)
 
 
 if __name__ == "__main__":
