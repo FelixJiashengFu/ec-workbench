@@ -196,6 +196,39 @@ class FrontendPendingAndRaceGuardTests(unittest.TestCase):
         ):
             self.assertEqual(i18n_js.count(f'"{key}"'), 2, f"expected zh+en definitions for {key}")
 
+    def test_system_loaders_pagination_and_palette_async_feedback_guards(self):
+        i18n_js = I18N_JS.read_text(encoding="utf-8")
+        for elem_id in (
+            "sys-models-loading",
+            "sys-models-error",
+            "sys-outputs-loading",
+            "sys-outputs-error",
+            "command-palette-status",
+        ):
+            self.assertIn(f'id="{elem_id}"', self.index_html)
+        for symbol in (
+            "function setSystemInlineError(",
+            "function setSystemModelsLoading(",
+            "function syncSystemOutputsPagerControls(",
+            "function setSystemOutputsLoading(",
+            "function syncCommandPaletteStatus(",
+            "systemOutputsPending: false",
+            "if (!systemModelsRunner.isPending())",
+            "if (!systemOutputsRunner.isPending())",
+            "state.systemOutputsPage?.total",
+            "loadSystemOutputs({ offset: nextOffset })",
+            "commandPalette.loadingAssets",
+        ):
+            self.assertIn(symbol, self.app_js)
+        for key in (
+            "common.retry",
+            "system.models_load_failed",
+            "system.outputs_load_failed",
+            "cmd.loading_assets",
+            "cmd.history_load_failed",
+        ):
+            self.assertEqual(i18n_js.count(f'"{key}"'), 2, f"expected zh+en definitions for {key}")
+
 
 if __name__ == "__main__":
     unittest.main()

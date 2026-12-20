@@ -28,6 +28,7 @@
     systemOutputsOffset: 0,
     systemOutputsLimit: 25,
     systemOutputsPage: null,
+    systemOutputsPending: false,
     systemOutputsTimer: null,
     manualSystemRefreshPending: false,
     egmofStatus: null,
@@ -5737,19 +5738,111 @@
     state.domSigs.systemCards = cardsSig;
   }
 
+  function setSystemInlineError(elId, msg, onRetry) {
+    const el = $(elId);
+    if (!el) return;
+    if (!msg) {
+      ZaoFocus.setElementHidden(el, true, {
+        fallbacks: [$("panel-system"), $("main-content")].filter(Boolean),
+        container: el.closest(".card") || $("panel-system"),
+      });
+      el.innerHTML = "";
+      return;
+    }
+    ZaoFocus.setElementHidden(el, false);
+    el.innerHTML = "";
+    const textSpan = document.createElement("span");
+    textSpan.textContent = msg;
+    el.appendChild(textSpan);
+    if (typeof onRetry === "function") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn btn-secondary btn-sm";
+      retryBtn.dataset.sysRetry = elId;
+      retryBtn.textContent = t("common.retry");
+      retryBtn.addEventListener("click", () => {
+        onRetry();
+      });
+      el.appendChild(retryBtn);
+    }
+    ZAO_ANNOUNCE.alert(msg);
+  }
+
+  function setSystemModelsLoading(loading) {
+    const indicator = $("sys-models-loading");
+    if (indicator) indicator.classList.toggle("hidden", !loading);
+    const tbody = $("sys-models-tbody");
+    if (tbody) {
+      tbody.classList.toggle("is-loading", loading);
+      tbody.setAttribute("aria-busy", loading ? "true" : "false");
+    }
+  }
+
+  function syncSystemOutputsPagerControls() {
+    const panel = $("panel-system");
+    const pager = $("sys-outputs-pager");
+    const info = $("sys-outputs-page-info");
+    const prevBtn = $("sys-outputs-prev");
+    const nextBtn = $("sys-outputs-next");
+    if (!pager || !info || !prevBtn || !nextBtn) return;
+    const page = state.systemOutputsPage;
+    const files = page ? page.files : (state.lastSystem?.outputs || []);
+    const total = page ? page.total : files.length;
+    const offset = page ? page.offset : 0;
+    const hasMore = page ? Boolean(page.has_more) : false;
+    const busy = Boolean(state.systemOutputsPending);
+    const showPager = Boolean(page && total > state.systemOutputsLimit);
+    if (showPager) {
+      const from = total ? offset + 1 : 0;
+      const to = offset + files.length;
+      info.textContent = t("system.outputs_page_info", { from, to, total });
+    }
+    ZaoFocus.syncPaginationControls({
+      bar: pager,
+      hidden: !showPager,
+      prevBtn,
+      nextBtn,
+      prevDisabled: busy || offset <= 0,
+      nextDisabled: busy || !hasMore || offset + state.systemOutputsLimit >= total,
+      container: pager.closest(".card") || panel,
+      fallbacks: [$("sys-outputs-search"), $("btn-open-outputs-dir"), panel, $("main-content")].filter(Boolean),
+    });
+  }
+
+  function setSystemOutputsLoading(loading) {
+    state.systemOutputsPending = Boolean(loading);
+    const indicator = $("sys-outputs-loading");
+    if (indicator) indicator.classList.toggle("hidden", !loading);
+    const tbody = $("sys-outputs-tbody");
+    if (tbody) {
+      tbody.classList.toggle("is-loading", loading);
+      tbody.setAttribute("aria-busy", loading ? "true" : "false");
+    }
+    syncSystemOutputsPagerControls();
+  }
+
   async function loadSystemModelsHealth() {
+    setSystemInlineError("sys-models-error", "");
+    setSystemModelsLoading(true);
     let outcome;
     try {
       outcome = await systemModelsRunner.run(({ signal }) =>
         apiJson("/api/models", { signal })
       );
-    } catch (_err) {
-      // Keep cached /api/system models if /api/models is not available
-      return;
+    } catch (err) {
+      if (isAbortError(err)) return false;
+      const detail = err?.message || t("common.failed");
+      const msg = t("system.models_load_failed", { error: detail });
+      setSystemInlineError("sys-models-error", msg, () => loadSystemModelsHealth());
+      return false;
+    } finally {
+      if (!systemModelsRunner.isPending()) {
+        setSystemModelsLoading(false);
+      }
     }
-    if (!outcome || outcome.stale) return;
+    if (!outcome || outcome.stale) return false;
     const res = outcome.result;
-    if (!res) return;
+    if (!res) return false;
     state.systemOrphanedModels = Array.isArray(res.orphaned_files) ? res.orphaned_files : [];
     if (state.lastSystem && Array.isArray(res.models)) {
       state.lastSystem = { ...state.lastSystem, models: res.models };
@@ -5759,32 +5852,53 @@
     if (state.lastSystem && $("panel-system")?.classList.contains("active")) {
       renderSystemTab(state.lastSystem, true);
     }
+    return true;
   }
 
-  async function loadSystemOutputs({ resetOffset = false } = {}) {
-    if (resetOffset) state.systemOutputsOffset = 0;
+  async function loadSystemOutputs({ resetOffset = false, offset } = {}) {
+    const requestedOffset = resetOffset
+      ? 0
+      : Number.isFinite(offset)
+        ? Math.max(0, Math.floor(offset))
+        : Math.max(0, state.systemOutputsOffset);
     const params = new URLSearchParams({
-      offset: String(state.systemOutputsOffset),
+      offset: String(requestedOffset),
       limit: String(state.systemOutputsLimit),
       exclude_libraries: "true",
     });
     const q = (state.systemOutputsQuery || "").trim();
     if (q) params.set("q", q);
+    setSystemInlineError("sys-outputs-error", "");
+    setSystemOutputsLoading(true);
     let outcome;
     try {
       outcome = await systemOutputsRunner.run(({ signal }) =>
         apiJson(`/api/outputs?${params.toString()}`, { signal })
       );
-    } catch (_err) {
-      // Fallback to /api/system outputs list when /api/outputs is unavailable
-      return;
+    } catch (err) {
+      if (isAbortError(err)) return false;
+      const detail = err?.message || t("common.failed");
+      const msg = t("system.outputs_load_failed", { error: detail });
+      setSystemInlineError("sys-outputs-error", msg, () =>
+        loadSystemOutputs({ offset: requestedOffset })
+      );
+      return false;
+    } finally {
+      if (!systemOutputsRunner.isPending()) {
+        setSystemOutputsLoading(false);
+      }
     }
-    if (!outcome || outcome.stale) return;
+    if (!outcome || outcome.stale) return false;
     const res = outcome.result;
     if (res && Array.isArray(res.files)) {
+      state.systemOutputsOffset = Number.isFinite(res.offset)
+        ? Math.max(0, res.offset)
+        : requestedOffset;
       state.systemOutputsPage = res;
       renderSystemOutputsTable(true);
+      return true;
     }
+    return false;
   }
 
   function renderSystemOrphanModelsBanner() {
@@ -5938,6 +6052,7 @@
     const prevBtn = $("sys-outputs-prev");
     const nextBtn = $("sys-outputs-next");
     if (pager && info && prevBtn && nextBtn) {
+      const busy = Boolean(state.systemOutputsPending);
       const showPager = Boolean(page && total > state.systemOutputsLimit);
       if (showPager) {
         const from = total ? offset + 1 : 0;
@@ -5949,8 +6064,8 @@
         hidden: !showPager,
         prevBtn,
         nextBtn,
-        prevDisabled: offset <= 0,
-        nextDisabled: !hasMore,
+        prevDisabled: busy || offset <= 0,
+        nextDisabled: busy || !hasMore || offset + state.systemOutputsLimit >= total,
         container: pager.closest(".card") || panel,
         fallbacks: [$("sys-outputs-search"), $("btn-open-outputs-dir"), panel, $("main-content")].filter(Boolean),
       });
@@ -6354,13 +6469,21 @@
   });
 
   $("sys-outputs-prev")?.addEventListener("click", () => {
-    state.systemOutputsOffset = Math.max(0, state.systemOutputsOffset - state.systemOutputsLimit);
-    loadSystemOutputs();
+    if (systemOutputsRunner.isPending() || state.systemOutputsPending) return;
+    if (state.systemOutputsOffset <= 0) return;
+    const nextOffset = Math.max(0, state.systemOutputsOffset - state.systemOutputsLimit);
+    loadSystemOutputs({ offset: nextOffset });
   });
 
   $("sys-outputs-next")?.addEventListener("click", () => {
-    state.systemOutputsOffset += state.systemOutputsLimit;
-    loadSystemOutputs();
+    if (systemOutputsRunner.isPending() || state.systemOutputsPending) return;
+    const total = Number.isFinite(state.systemOutputsPage?.total)
+      ? state.systemOutputsPage.total
+      : 0;
+    const nextOffset = state.systemOutputsOffset + state.systemOutputsLimit;
+    if (nextOffset < total) {
+      loadSystemOutputs({ offset: nextOffset });
+    }
   });
 
   function formatModelPrimaryScore(m) {
@@ -21325,9 +21448,23 @@
       );
     } catch (err) {
       if (isAbortError(err)) return false;
+      const detail = err?.message || t("common.failed");
+      const msg = t("cmd.history_load_failed", { error: detail });
+      if (commandPalette.dialog?.open) {
+        commandPalette.statusError = msg;
+        syncCommandPaletteStatus();
+      } else {
+        showToast(msg, "error");
+      }
       return false;
     }
     if (outcome.stale) return false;
+    if (commandPalette.statusError) {
+      commandPalette.statusError = "";
+      if (commandPalette.dialog?.open) {
+        syncCommandPaletteStatus();
+      }
+    }
     setPaletteHistoryCache(outcome.result, {
       keepStale: paletteHistoryInvalidationSeq !== invalidationSeqAtStart,
     });
@@ -21756,6 +21893,7 @@
   const commandPalette = {
     dialog: $("command-palette"),
     input: $("command-palette-input"),
+    status: $("command-palette-status"),
     list: $("command-palette-list"),
     empty: $("command-palette-empty"),
     items: [],
@@ -21765,7 +21903,34 @@
     primaryRunButton: null,
     restoreOnClose: true,
     refreshToken: 0,
+    loadingAssets: false,
+    statusError: "",
   };
+
+  function syncCommandPaletteStatus() {
+    if (commandPalette.dialog) {
+      commandPalette.dialog.setAttribute(
+        "aria-busy",
+        commandPalette.loadingAssets ? "true" : "false"
+      );
+    }
+    const statusEl = commandPalette.status;
+    if (!statusEl) return;
+    if (commandPalette.loadingAssets) {
+      statusEl.classList.remove("hidden", "is-error");
+      statusEl.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(t("cmd.loading_assets"))}</span>`;
+      return;
+    }
+    if (commandPalette.statusError) {
+      statusEl.classList.remove("hidden");
+      statusEl.classList.add("is-error");
+      statusEl.textContent = commandPalette.statusError;
+      return;
+    }
+    statusEl.classList.add("hidden");
+    statusEl.classList.remove("is-error");
+    statusEl.textContent = "";
+  }
 
   function isCommandButtonAvailable(btn) {
     if (
@@ -22372,7 +22537,7 @@
 
     if (!filtered.length) {
       commandPalette.list.innerHTML = "";
-      commandPalette.empty?.classList.remove("hidden");
+      commandPalette.empty?.classList.toggle("hidden", Boolean(commandPalette.loadingAssets));
       commandPalette.input.removeAttribute("aria-activedescendant");
       return;
     }
@@ -22418,30 +22583,53 @@
   function refreshCommandPaletteAssets() {
     const needsLibraries = !state.librariesLoaded || state.librariesStale;
     const needsHistory = !state.paletteHistoryLoaded || state.paletteHistoryStale;
-    if (!needsLibraries && !needsHistory) return;
+    if (!needsLibraries && !needsHistory) {
+      commandPalette.loadingAssets = false;
+      syncCommandPaletteStatus();
+      return;
+    }
 
     const token = ++commandPalette.refreshToken;
     const prevLibLoadedAt = state.librariesLoadedAt;
     const prevHistLoadedAt = state.paletteHistoryLoadedAt;
+    commandPalette.loadingAssets = true;
+    commandPalette.statusError = "";
+    syncCommandPaletteStatus();
+    if (!commandPalette.items.length) {
+      renderCommandPaletteList({ preserveSelection: true });
+    }
+
     const rerenderIfCurrent = () => {
       if (token !== commandPalette.refreshToken || !commandPalette.dialog?.open) return;
       renderCommandPaletteList({ preserveSelection: true });
     };
 
+    const pending = [];
     if (needsLibraries) {
-      ensureLibrariesLoaded({ loadMolecules: false, silent: true }).then(() => {
-        if (state.librariesLoadedAt !== prevLibLoadedAt) {
-          rerenderIfCurrent();
-        }
-      });
+      pending.push(
+        ensureLibrariesLoaded({ loadMolecules: false, silent: true }).then(() => {
+          if (state.librariesLoadedAt !== prevLibLoadedAt) {
+            rerenderIfCurrent();
+          }
+        })
+      );
     }
     if (needsHistory) {
-      ensurePaletteHistoryLoaded().then(() => {
-        if (state.paletteHistoryLoadedAt !== prevHistLoadedAt) {
-          rerenderIfCurrent();
-        }
-      });
+      pending.push(
+        ensurePaletteHistoryLoaded().then(() => {
+          if (state.paletteHistoryLoadedAt !== prevHistLoadedAt) {
+            rerenderIfCurrent();
+          }
+        })
+      );
     }
+
+    Promise.allSettled(pending).then(() => {
+      if (token !== commandPalette.refreshToken || !commandPalette.dialog?.open) return;
+      commandPalette.loadingAssets = false;
+      syncCommandPaletteStatus();
+      renderCommandPaletteList({ preserveSelection: true });
+    });
   }
 
   function openCommandPalette() {
@@ -22454,6 +22642,9 @@
     commandPalette.restoreOnClose = true;
     commandPalette.activeIndex = 0;
     commandPalette.refreshToken += 1;
+    commandPalette.loadingAssets = false;
+    commandPalette.statusError = "";
+    syncCommandPaletteStatus();
     if (commandPalette.input) commandPalette.input.value = "";
     renderCommandPaletteList();
     if (typeof dlg.showModal === "function") {
@@ -22469,6 +22660,9 @@
     const dlg = commandPalette.dialog;
     if (!dlg || !dlg.open) return;
     commandPalette.refreshToken += 1;
+    commandPalette.loadingAssets = false;
+    commandPalette.statusError = "";
+    syncCommandPaletteStatus();
     commandPalette.restoreOnClose = restoreFocus;
     if (typeof dlg.close === "function") {
       dlg.close();
@@ -22496,6 +22690,9 @@
     // A queued close can arrive after reopening or focusing another control.
     if (commandPalette.dialog.open) return;
     commandPalette.refreshToken += 1;
+    commandPalette.loadingAssets = false;
+    commandPalette.statusError = "";
+    syncCommandPaletteStatus();
     const prev = commandPalette.prevFocus;
     const shouldRestore = commandPalette.restoreOnClose;
     commandPalette.prevFocus = null;
