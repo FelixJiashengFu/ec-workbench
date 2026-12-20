@@ -321,7 +321,7 @@ curl -fsS -X POST http://127.0.0.1:8765/api/inspect \
 - `/neighbors?library=demo&index=0&limit=30` 的 `index` 是原始库行号，从 0 开始。首行为参照，其后按余弦值降序排列，`limit` 为 1–199。无效参照返回 400。不会提交模型任务。
 - `/lookup` 需遵循主机控制策略，并提供单个 `X-ZAO-Lookup` 请求头，值与 `{"source":"pubchem","query":"aspirin"}` 中的 `source` 一致。来源为 `pubchem` 或 `chembl`，关键词最长 100 字符。只发送单个关键词或 ID，禁止客户端传 URL 或脚本路径。并发或频繁请求返回 429，客户端不可用返回 503。详见[使用条款和来源](../integrations/science-skills/NOTICE.md)。
 
-### 同位素与质子化 / Isotopes and protonation
+### 同位素与质子化
 
 在工作室选中一个分子，点击 **同位素与 pH**。以下请求使用阿司匹林，两个 pH 字段均可省略。
 
