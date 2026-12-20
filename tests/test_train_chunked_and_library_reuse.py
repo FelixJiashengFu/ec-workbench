@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -663,7 +664,7 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
             ),
         ):
             # 1. Match endpoint counts matched/unmatched correctly.
-            match_res = srv.match_library("saved_lib", srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCCC"]))
+            match_res = asyncio.run(srv.match_library("saved_lib", srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCCC"])))
             self.assertEqual(match_res["matched"], 2)
             self.assertEqual(match_res["unmatched"], 1)
             self.assertEqual(match_res["total"], 3)
@@ -781,7 +782,7 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
             mock.patch.object(srv, "get_library", side_effect=AssertionError("must not load full .npy")),
             mock.patch.object(sim, "load_matrix", side_effect=AssertionError("must not load full .npy")),
         ):
-            res = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCCC"]))
+            res = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCCC"])))
             self.assertEqual(res["library"], "newer_tie_lib")
             self.assertEqual(res["matched"], 2)
             self.assertEqual(res["total"], 3)
@@ -790,14 +791,14 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
             self.assertFalse(res["truncated"])
 
             # Zero-match query returns library=None
-            no_hit = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
+            no_hit = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"])))
             self.assertIsNone(no_hit["library"])
             self.assertIsNone(no_hit["best"])
             self.assertEqual(no_hit["matched"], 0)
             self.assertEqual(no_hit["unmatched"], 1)
 
             # Empty query returns immediately
-            empty_res = srv.best_match_library(srv.LibraryMatchRequest(smiles=[]))
+            empty_res = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=[])))
             self.assertIsNone(empty_res["library"])
             self.assertEqual(empty_res["scanned"], 0)
 
@@ -817,14 +818,14 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
             )
 
         with mock.patch.object(srv, "BEST_MATCH_MAX_LIBRARIES", 2):
-            res = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
+            res = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"])))
             self.assertEqual(res["scanned"], 2)
             self.assertTrue(res["truncated"])
 
         # Wall-clock budget stops scan after first library when deadline exceeded
         times = iter([100.0, 102.0, 103.0, 104.0])
         with mock.patch.object(srv.time, "monotonic", side_effect=lambda: next(times, 200.0)):
-            res = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
+            res = srv._best_match_library_sync(srv.LibraryMatchRequest(smiles=["O=C=O"]))
             self.assertEqual(res["scanned"], 1)
             self.assertTrue(res["truncated"])
 
@@ -854,7 +855,7 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
         )
 
         # Warm the server index cache via the match endpoint.
-        match_res = srv.match_library("cached_lib", srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCN"]))
+        match_res = asyncio.run(srv.match_library("cached_lib", srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCN"])))
         self.assertEqual(match_res["matched"], 3)
         self.assertIn("cached_lib", srv._library_index_cache)
 
@@ -979,7 +980,7 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
             "build_library_smiles_lookup",
             wraps=sim.build_library_smiles_lookup,
         ) as build_spy:
-            first = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCCC"]))
+            first = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC", "CCCC"])))
             self.assertEqual(first["library"], "reuse_newer_tie")
             self.assertEqual(first["matched"], 2)
             self.assertEqual(first["scanned"], 2)
@@ -987,13 +988,13 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
             self.assertEqual(build_spy.call_count, 2)
 
             # Repeated calls with different queries must reuse cached lookups with 0 rebuilds.
-            second = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCN", "O=C=O"]))
+            second = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCN", "O=C=O"])))
             self.assertEqual(second["library"], "reuse_newer_tie")
             self.assertEqual(second["matched"], 1)
             self.assertEqual(second["scanned"], 2)
             self.assertEqual(build_spy.call_count, 2)
 
-            third = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC"]))
+            third = asyncio.run(srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO", "CCC"])))
             self.assertEqual(third["library"], "reuse_newer_tie")
             self.assertEqual(third["matched"], 2)
             # Early stop at 100% coverage on the newer tie library.
@@ -1003,7 +1004,7 @@ class ServerWeightCacheAndChunkedTrainingTests(unittest.TestCase):
             # Wall-clock budget truncation still works with cached lookups.
             times = iter([100.0, 102.0, 103.0])
             with mock.patch.object(srv.time, "monotonic", side_effect=lambda: next(times, 200.0)):
-                truncated = srv.best_match_library(srv.LibraryMatchRequest(smiles=["O=C=O"]))
+                truncated = srv._best_match_library_sync(srv.LibraryMatchRequest(smiles=["O=C=O"]))
                 self.assertEqual(truncated["scanned"], 1)
                 self.assertTrue(truncated["truncated"])
             self.assertEqual(build_spy.call_count, 2)

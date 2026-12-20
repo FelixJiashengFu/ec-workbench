@@ -629,6 +629,84 @@ class PreflightAuditTests(unittest.TestCase):
         self.assertEqual(res["gen_groups"], ["generic_A", "generic_B"])
         self.assertEqual(res["mur_groups"], ["murcko_A", "murcko_B"])
 
+    def test_cancel_event_stops_row_loop_and_skips_scaffolds(self):
+        import threading
+
+        smiles = [f"MOL_{i}" for i in range(50)]
+        cancel_event = threading.Event()
+        inspected: list[str] = []
+        scaffold_calls: list[str] = []
+
+        def fake_inspect(smi: str):
+            inspected.append(smi)
+            if len(inspected) >= 5:
+                cancel_event.set()
+            return True, "ok", smi
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append(kind)
+            return list(parents)
+
+        res = audit_dataset(
+            smiles,
+            inspect_fn=fake_inspect,
+            scaffold_fn=spy_scaffolds,
+            cancel_event=cancel_event,
+        )
+        self.assertEqual(len(inspected), 5)
+        self.assertEqual(res["evaluated_rows"], 5)
+        self.assertTrue(res["sampled"])
+        self.assertEqual(scaffold_calls, [])
+        self.assertEqual(res["generic_scaffolds"], 0)
+        self.assertEqual(res["murcko_scaffolds"], 0)
+
+    def test_cancel_event_set_between_generic_and_murcko_skips_murcko(self):
+        import threading
+
+        smiles = ["A", "B", "C"]
+        cancel_event = threading.Event()
+        scaffold_calls: list[str] = []
+
+        def spy_scaffolds(parents, kind):
+            scaffold_calls.append(kind)
+            if kind == "generic":
+                cancel_event.set()
+            return [f"{kind}_{p}" for p in parents]
+
+        res = audit_dataset(
+            smiles,
+            inspect_fn=lambda s: (True, "ok", s),
+            scaffold_fn=spy_scaffolds,
+            cancel_event=cancel_event,
+        )
+        self.assertEqual(scaffold_calls, ["generic"])
+        self.assertEqual(res["generic_scaffolds"], 3)
+        self.assertEqual(res["murcko_scaffolds"], 0)
+        self.assertFalse(res["sampled"])
+
+    def test_cancel_event_pre_set_exits_before_first_row(self):
+        import threading
+
+        cancel_event = threading.Event()
+        cancel_event.set()
+        called = False
+
+        def fail_inspect(smi: str):
+            nonlocal called
+            called = True
+            return True, "ok", smi
+
+        res = audit_dataset(
+            ["CCO", "CCC"],
+            inspect_fn=fail_inspect,
+            scaffold_fn=lambda p, k: (_ for _ in ()).throw(AssertionError("should not run scaffolds")),
+            cancel_event=cancel_event,
+        )
+        self.assertFalse(called)
+        self.assertEqual(res["evaluated_rows"], 0)
+        self.assertEqual(res["pass_rate"], 0.0)
+        self.assertTrue(res["sampled"])
+
 
 class InspectSmilesEligibilityTests(unittest.TestCase):
     def _make_fake_deps(self):
