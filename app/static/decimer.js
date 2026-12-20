@@ -24,6 +24,9 @@ window.ZAO_DECIMER = {
     const pageFilter = $("page-filter");
     const filterFlaggedBtn = $("filter-flagged");
     const filterEmpty = $("filter-empty");
+    const selectionSummary = $("selection-summary");
+    const selectionCount = $("selection-count");
+    const clearAllBtn = $("clear-all");
     const runner = createLatestRunner("decimer");
     const CONSENT_STORAGE_KEY = "zao.decimer.consentEndpoint";
     const panelKeys = { encode: "history.kind_encode", pred: "history.kind_predict", scaffold: "history.kind_scaffold", search: "history.kind_search" };
@@ -226,6 +229,9 @@ window.ZAO_DECIMER = {
       $("cancel").classList.add("hidden");
       $("apply").disabled = true;
       studioBtn.disabled = true;
+      if (selectionSummary) selectionSummary.classList.add("hidden");
+      if (selectionCount) selectionCount.textContent = "";
+      if (clearAllBtn) clearAllBtn.disabled = true;
       toolbar.classList.add("hidden");
       if (pageFilter) {
         pageFilter.replaceChildren();
@@ -438,9 +444,13 @@ window.ZAO_DECIMER = {
 
     function isHighConfidence(row) {
       return isSelectable(row) &&
+        row.localStatus === "eligible" &&
         Number.isFinite(row.result.confidence) &&
         row.result.confidence >= 0.8 &&
-        row.result.is_structure !== false;
+        row.result.is_structure !== false &&
+        row.result.valid !== false &&
+        !row.result.incomplete &&
+        !row.duplicateOf;
     }
 
     function isFlagged(row) {
@@ -453,14 +463,16 @@ window.ZAO_DECIMER = {
     }
 
     function isAutoSelectable(row) {
-      return isSelectable(row) &&
-        row.localStatus === "eligible" &&
-        Number.isFinite(row.result.confidence) &&
-        row.result.confidence >= 0.8 &&
-        row.result.is_structure !== false &&
-        row.result.valid !== false &&
-        !row.result.incomplete &&
-        !row.duplicateOf;
+      return isHighConfidence(row);
+    }
+
+    function isRowVisible(row) {
+      const matchesPage = selectedPage === "all" || String(row.result.page) === selectedPage;
+      return matchesPage && (!flaggedOnly || isFlagged(row));
+    }
+
+    function visibleRows() {
+      return rows.filter(isRowVisible);
     }
 
     function rowName(row) {
@@ -510,13 +522,12 @@ window.ZAO_DECIMER = {
       const flaggedCount = pageRows.filter(isFlagged).length;
       filterFlaggedBtn.textContent = t("decimer.flagged_only", { n: flaggedCount });
       filterFlaggedBtn.setAttribute("aria-pressed", String(flaggedOnly));
-      let visibleCount = 0;
+      const visible = visibleRows();
+      const visibleSet = new Set(visible);
       for (const row of rows) {
-        const matchesPage = selectedPage === "all" || String(row.result.page) === selectedPage;
-        const hide = !matchesPage || (flaggedOnly && !isFlagged(row));
-        row.el.classList.toggle("hidden", hide);
-        if (!hide) visibleCount += 1;
+        row.el.classList.toggle("hidden", !visibleSet.has(row));
       }
+      const visibleCount = visible.length;
       const isFiltered = flaggedOnly || selectedPage !== "all";
       const showFilterEmpty = isFiltered && visibleCount === 0;
       const wasFilterEmptyHidden = filterEmpty.classList.contains("hidden");
@@ -547,9 +558,9 @@ window.ZAO_DECIMER = {
           el.disabled = Boolean(disabled);
         }
       };
-      setToolbarButtonDisabled(selectValidBtn, !rows.some(isSelectable));
-      setToolbarButtonDisabled(selectHighBtn, !rows.some(isHighConfidence));
-      setToolbarButtonDisabled(clearSelectionBtn, !rows.some((row) => row.box.checked));
+      setToolbarButtonDisabled(selectValidBtn, !visible.some(isSelectable));
+      setToolbarButtonDisabled(selectHighBtn, !visible.some(isHighConfidence));
+      setToolbarButtonDisabled(clearSelectionBtn, !visible.some((row) => row.box.checked));
     }
 
     function updateApply() {
@@ -557,11 +568,48 @@ window.ZAO_DECIMER = {
       $("apply").disabled = !n;
       $("apply").textContent = t("decimer.apply", { n, panel: t(panelKeys[target]) });
       studioBtn.disabled = !n || !openStudio;
+      const visible = visibleRows();
+      const visibleSelectable = visible.filter(isSelectable);
+      const visibleSelected = visibleSelectable.filter((row) => row.box.checked).length;
+      const hasHiddenSelected = n > visibleSelected;
+      const footerEl = $("footer");
+      const footerFallbacks = [
+        $("apply"),
+        studioBtn,
+        $("reset"),
+        $("select-valid"),
+        $("select-high"),
+        filterFlaggedBtn,
+        pageFilter,
+        $("close"),
+      ];
+      if (clearAllBtn) {
+        if (window.ZaoFocus && typeof window.ZaoFocus.setControlDisabled === "function") {
+          window.ZaoFocus.setControlDisabled(clearAllBtn, !hasHiddenSelected, {
+            fallbacks: footerFallbacks,
+            container: footerEl,
+          });
+        } else {
+          clearAllBtn.disabled = !hasHiddenSelected;
+        }
+      }
+      if (selectionSummary) {
+        selectionSummary.classList.toggle("hidden", !hasHiddenSelected);
+      }
+      if (selectionCount) {
+        selectionCount.textContent = hasHiddenSelected
+          ? t("decimer.selection_hidden_summary", {
+              total: n,
+              visible: visibleSelected,
+              visibleTotal: visibleSelectable.length,
+            })
+          : "";
+      }
       updateToolbar();
     }
 
     $("select-valid").addEventListener("click", () => {
-      for (const row of rows) {
+      for (const row of visibleRows()) {
         if (isSelectable(row)) {
           row.box.checked = true;
           row.autoCheckOnValid = false;
@@ -570,27 +618,36 @@ window.ZAO_DECIMER = {
       updateApply();
     });
     $("select-high").addEventListener("click", () => {
-      for (const row of rows) {
+      for (const row of visibleRows()) {
         row.box.checked = isHighConfidence(row);
         row.autoCheckOnValid = false;
       }
       updateApply();
     });
     $("clear-selection").addEventListener("click", () => {
-      for (const row of rows) {
+      for (const row of visibleRows()) {
         row.box.checked = false;
         row.autoCheckOnValid = false;
       }
       updateApply();
     });
+    if (clearAllBtn) {
+      clearAllBtn.addEventListener("click", () => {
+        for (const row of rows) {
+          row.box.checked = false;
+          row.autoCheckOnValid = false;
+        }
+        updateApply();
+      });
+    }
     filterFlaggedBtn.addEventListener("click", () => {
       flaggedOnly = !flaggedOnly;
-      updateToolbar();
+      updateApply();
     });
     if (pageFilter) {
       pageFilter.addEventListener("change", () => {
         selectedPage = pageFilter.value || "all";
-        updateToolbar();
+        updateApply();
       });
     }
 
@@ -806,7 +863,7 @@ window.ZAO_DECIMER = {
               row.box.checked = true;
             }
           } else if (row.autoCheckOnValid) {
-            if (!row.box.disabled) row.box.checked = true;
+            if (!row.box.disabled && !row.duplicateOf) row.box.checked = true;
             row.autoCheckOnValid = false;
           }
         });

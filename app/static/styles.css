@@ -2708,11 +2708,24 @@ math {
 }
 
 .decimer-toolbar-group,
+.decimer-footer-secondary,
 .decimer-footer-primary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.decimer-selection-summary {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.decimer-selection-count {
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
 }
 
 #decimer-page-filter {

@@ -345,6 +345,15 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertNotIn('$("select-high").disabled =', toolbar_body)
         self.assertIn('t("decimer.flagged_empty")', toolbar_body)
 
+        apply_match = re.search(
+            r"function updateApply\(\)\s*\{.*?\n    \}",
+            decimer_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(apply_match, "missing updateApply in decimer.js")
+        apply_body = apply_match.group(0)
+        self.assertIn("window.ZaoFocus.setControlDisabled(clearAllBtn", apply_body)
+
         # #decimer-filter-empty has polite status live-region attributes in index.html.
         filter_empty_match = re.search(r'<p\b[^>]*id="decimer-filter-empty"[^>]*>', self.html)
         self.assertIsNotNone(filter_empty_match, "missing #decimer-filter-empty in index.html")
