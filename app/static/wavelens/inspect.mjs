@@ -39,6 +39,8 @@ function list(target, rows) {
 }
 function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
     const graph = $("dos");
+    graph._dosTooltipCleanup?.();
+    graph._dosTooltipCleanup = null;
     const firstEmpty = mos.filter((m) => m.occ === 0).map((m) => m.energy * EV);
     const lo = Math.floor(reference - 7),
         hi = Math.ceil(Math.max(reference + 10, firstEmpty.length ? Math.min(...firstEmpty) + 4 : reference));
@@ -92,8 +94,42 @@ function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
         element("path", { d, stroke: color, fill: color, "fill-opacity": 0.12, "stroke-width": 1.65 });
     });
     const tooltip = node("div", "", "dos-tooltip");
+    tooltip.setAttribute("role", "tooltip");
     tooltip.hidden = true;
+    let hideTimer = null;
+    let keydownController = null;
+    let tooltipHovered = false;
+    const hasFocusedTick = () => {
+        const active = document.activeElement;
+        return Boolean(active && graph.contains(active) && active.closest?.(".dos-tick"));
+    };
+    const cancelHideTooltip = () => {
+        if (hideTimer != null) {
+            clearTimeout(hideTimer);
+            hideTimer = null;
+        }
+    };
+    const removeEscapeListener = () => {
+        if (keydownController) {
+            keydownController.abort();
+            keydownController = null;
+        }
+    };
+    const hideTooltip = () => {
+        cancelHideTooltip();
+        removeEscapeListener();
+        tooltipHovered = false;
+        tooltip.hidden = true;
+    };
+    const scheduleHideTooltip = () => {
+        cancelHideTooltip();
+        hideTimer = setTimeout(() => {
+            hideTimer = null;
+            if (!tooltipHovered && !hasFocusedTick()) hideTooltip();
+        }, 150);
+    };
     const showTooltip = (text, x) => {
+        cancelHideTooltip();
         tooltip.textContent = text;
         tooltip.hidden = false;
         const width = graph.clientWidth || 300;
@@ -101,10 +137,28 @@ function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
         const target = (x / 300) * width - tipWidth / 2;
         const clamped = Math.max(0, Math.min(Math.max(0, width - tipWidth), target));
         tooltip.style.left = clamped.toFixed(1) + "px";
+        if (!keydownController) {
+            keydownController = new AbortController();
+            document.addEventListener(
+                "keydown",
+                (ev) => {
+                    if (ev.key === "Escape" && !$("dialog")?.open) {
+                        hideTooltip();
+                    }
+                },
+                { signal: keydownController.signal },
+            );
+        }
     };
-    const hideTooltip = () => {
-        tooltip.hidden = true;
-    };
+    tooltip.addEventListener("mouseenter", () => {
+        tooltipHovered = true;
+        cancelHideTooltip();
+    });
+    tooltip.addEventListener("mouseleave", () => {
+        tooltipHovered = false;
+        if (!hasFocusedTick()) hideTooltip();
+    });
+    graph._dosTooltipCleanup = hideTooltip;
     const ticks = plotted
         .filter(({ e }) => e >= lo && e <= hi)
         .map((item) => ({ ...item, x: 16 + (260 * (item.e - lo)) / (hi - lo) }))
@@ -134,7 +188,6 @@ function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
             groupAttrs["aria-pressed"] = String(isActive);
         }
         const g = svgNode("g", groupAttrs);
-        g.append(svgNode("title", {}, tipText));
         g.append(
             svgNode("rect", {
                 x: hitX.toFixed(2),
@@ -165,9 +218,11 @@ function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
             );
         }
         g.addEventListener("mouseenter", () => showTooltip(tipText, x));
-        g.addEventListener("mouseleave", hideTooltip);
+        g.addEventListener("mouseleave", scheduleHideTooltip);
         g.addEventListener("focus", () => showTooltip(tipText, x));
-        g.addEventListener("blur", hideTooltip);
+        g.addEventListener("blur", () => {
+            if (!tooltipHovered) hideTooltip();
+        });
         if (onSelect) {
             g.addEventListener("click", () => onSelect(mo));
             g.addEventListener("keydown", (ev) => {
@@ -215,6 +270,7 @@ export function inspect(m, selectOrbital, changed = false) {
     const energyList = $("energy-list");
     overview.replaceChildren();
     $("dos-block").hidden = !levels.length;
+    if (!levels.length) $("dos")?._dosTooltipCleanup?.();
     $("assign").parentElement.hidden = !m.hasBasis;
     $("all-levels").hidden = levels.length <= 8;
     preserveFocus(

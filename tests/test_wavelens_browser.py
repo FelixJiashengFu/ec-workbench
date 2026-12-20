@@ -1612,20 +1612,36 @@ class WaveLensBrowserTests(BrowserCase):
         inactive_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').first
         target_idx = inactive_tick.get_attribute("data-mo-index")
         self.assertIsNotNone(target_idx)
+        expect(p.locator("#dos .dos-tick title")).to_have_count(0)
         inactive_tick.hover()
         tooltip = p.locator("#dos .dos-tooltip")
         expect(tooltip).to_be_visible()
+        expect(tooltip).to_have_attribute("role", "tooltip")
         expect(tooltip).to_contain_text("eV")
         expect(tooltip).to_contain_text("occ.")
+        self.assertEqual(tooltip.evaluate("el => getComputedStyle(el).pointerEvents"), "auto")
+        # Moving pointer from the tick onto the tooltip keeps it visible past the leave delay
+        tooltip.hover()
+        p.wait_for_timeout(250)
+        expect(tooltip).to_be_visible()
         inactive_tick.click()
         self.ready()
         expect(p.locator("#field-a")).to_have_value(target_idx)
         expect(p.locator(f'#dos g.dos-tick[data-mo-index="{target_idx}"]')).to_have_attribute("aria-pressed", "true")
 
-        # Keyboard Enter on another DOS tick selects it and preserves focus
+        # Focusing a tick shows the tooltip; pressing Escape dismisses it while keeping focus on the tick
         next_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').last
         next_idx = next_tick.get_attribute("data-mo-index")
         next_tick.focus()
+        expect(tooltip).to_be_visible()
+        p.keyboard.press("Escape")
+        expect(tooltip).to_be_hidden()
+        self.assertEqual(
+            p.evaluate("() => document.activeElement?.getAttribute('data-mo-index')"),
+            next_idx,
+        )
+
+        # Keyboard Enter on another DOS tick selects it and preserves focus
         p.keyboard.press("Enter")
         self.ready()
         expect(p.locator("#field-a")).to_have_value(next_idx)
