@@ -331,6 +331,29 @@ class ContrastTokenRegressionTests(unittest.TestCase):
         self.assertIn(".library-picker-list:focus-visible", self.studio_css)
         self.assertIn("@media (forced-colors: active)", self.studio_css)
 
+    def test_chem_inspector_table_isolation_scroll_padding_and_peak_bar_tokens(self):
+        # Main Studio molecule table rules must stay scoped to #studio .grid-scroll.
+        self.assertNotRegex(self.studio_css, r"(?m)^#studio\s+(?:table|th|td|tbody|tr|:is\(td,th\))\b")
+        self.assertRegex(self.studio_css, r"#studio\s+\.grid-scroll\s+th\s*\{[^}]*position\s*:\s*sticky")
+        self.assertRegex(self.studio_css, r"#studio\s+\.grid-scroll\s+td:last-child\s*\{[^}]*color\s*:\s*var\(--warn\)")
+
+        inspector_block = self._extract_block(self.studio_css, "#chem-inspector")
+        self.assertRegex(inspector_block, r"scroll-padding-top:\s*var\(--table-sticky-clear\)\s*;")
+
+        th_block = self._extract_block(self.studio_css, "#chem-inspector th")
+        self.assertRegex(th_block, r"font-weight:\s*600\s*;")
+        self.assertNotRegex(th_block, r"position:\s*sticky")
+
+        last_td_block = self._extract_block(self.studio_css, "#chem-inspector td:last-child")
+        self.assertRegex(last_td_block, r"color:\s*var\(--text-primary\)\s*;")
+
+        peak_block = self._extract_block(self.studio_css, "#chem-inspector .peak-bar")
+        self.assertRegex(peak_block, r"border:\s*1px\s+solid\s+var\(--control-border\)\s*;")
+        self.assertRegex(peak_block, r"border-left:\s*2px\s+solid\s+var\(--accent\)\s*;")
+
+        forced_block = _extract_media_block(self.studio_css, "forced-colors: active")
+        self.assertRegex(forced_block, r"#chem-inspector\s+\.peak-bar\s*\{[^}]*border:\s*1px\s+solid\s+CanvasText\s*;")
+
     def test_chart_categorical_tokens_meet_3_to_1_in_both_themes(self):
         cat_keys = [f"--cat-{i}" for i in range(8)] + ["--cat-other"]
         themes = [
@@ -1126,6 +1149,172 @@ class ContrastComputedStyleTests(unittest.TestCase):
                                     4.5,
                                     f"{theme}/{variant_name}/{sky_name} {label}: {ratio:.2f}",
                                 )
+
+    def test_chem_inspector_table_isolation_scroll_padding_and_peak_bar_contrast(self):
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                page = self._open_page(theme, route_path="/studio.html")
+                data = page.evaluate("""() => {
+                    const rootCs = getComputedStyle(document.documentElement);
+                    const tokens = {
+                        sky0: rootCs.getPropertyValue('--sky-0').trim(),
+                        glassStrong: rootCs.getPropertyValue('--glass-strong').trim(),
+                        controlBorder: rootCs.getPropertyValue('--control-border').trim(),
+                        accent: rootCs.getPropertyValue('--accent').trim(),
+                        accentSoft: rootCs.getPropertyValue('--accent-soft').trim(),
+                        textPrimary: rootCs.getPropertyValue('--text-primary').trim(),
+                        warn: rootCs.getPropertyValue('--warn').trim(),
+                        stickyClear: rootCs.getPropertyValue('--table-sticky-clear').trim(),
+                    };
+
+                    // Populate a row in the main molecule table to verify .grid-scroll styling stays intact.
+                    const mainRows = document.getElementById('rows');
+                    const mainTr = document.createElement('tr');
+                    for (let i = 0; i < 13; i++) {
+                        const td = document.createElement('td');
+                        td.textContent = i === 12 ? 'PAINS' : String(i);
+                        mainTr.appendChild(td);
+                    }
+                    mainRows.appendChild(mainTr);
+
+                    const mainTh = document.querySelector('#studio .grid-scroll th');
+                    const mainThCs = getComputedStyle(mainTh);
+                    const mainLastTd = mainTr.querySelector('td:last-child');
+                    const mainLastTdCs = getComputedStyle(mainLastTd);
+
+                    // Open #chem-inspector and populate realistic isotope peaks.
+                    const dialog = document.getElementById('chem-inspector');
+                    if (!dialog.open) dialog.showModal();
+                    const results = document.getElementById('inspect-results');
+                    results.hidden = false;
+                    const tbody = document.getElementById('inspect-peaks');
+                    tbody.innerHTML = '';
+                    for (const [nominal, mass, intensity] of [
+                        [50, '49.992330', 100],
+                        [52, '51.989380', 31.98],
+                        [53, '52.992735', 0.35],
+                    ]) {
+                        const tr = document.createElement('tr');
+                        const td0 = document.createElement('td');
+                        td0.textContent = String(nominal);
+                        const td1 = document.createElement('td');
+                        td1.textContent = mass;
+                        const td2 = document.createElement('td');
+                        const bar = document.createElement('span');
+                        bar.className = 'peak-bar';
+                        bar.style.width = intensity + '%';
+                        bar.setAttribute('aria-hidden', 'true');
+                        td2.append(bar, intensity.toFixed(2) + '%');
+                        tr.append(td0, td1, td2);
+                        tbody.appendChild(tr);
+                    }
+
+                    const dialogCs = getComputedStyle(dialog);
+                    const inspTh = dialog.querySelector('th');
+                    const inspThCs = getComputedStyle(inspTh);
+                    const firstTd = tbody.querySelector('tr td:first-child');
+                    const firstTdCs = getComputedStyle(firstTd);
+                    const lastTd = tbody.querySelector('tr td:last-child');
+                    const lastTdCs = getComputedStyle(lastTd);
+                    const bar = tbody.querySelector('.peak-bar');
+                    const barCs = getComputedStyle(bar);
+
+                    return {
+                        tokens,
+                        mainTable: {
+                            thPosition: mainThCs.position,
+                            thBg: mainThCs.backgroundColor,
+                            lastTdColor: mainLastTdCs.color,
+                        },
+                        inspector: {
+                            scrollPaddingTop: dialogCs.scrollPaddingTop,
+                            thPosition: inspThCs.position,
+                            thFontWeight: inspThCs.fontWeight,
+                            thBg: inspThCs.backgroundColor,
+                            firstTdColor: firstTdCs.color,
+                            firstTdFontSize: firstTdCs.fontSize,
+                            lastTdColor: lastTdCs.color,
+                            lastTdFontSize: lastTdCs.fontSize,
+                            barBorderTopWidth: barCs.borderTopWidth,
+                            barBorderRightWidth: barCs.borderRightWidth,
+                            barBorderBottomWidth: barCs.borderBottomWidth,
+                            barBorderLeftWidth: barCs.borderLeftWidth,
+                            barBorderTopColor: barCs.borderTopColor,
+                            barBorderLeftColor: barCs.borderLeftColor,
+                        },
+                    };
+                }""")
+
+                tokens = data["tokens"]
+                sky_rgb = _parse_rgb_or_hex(tokens["sky0"])[:3]
+                dialog_bg = _composite(_parse_rgb_or_hex(tokens["glassStrong"]), sky_rgb)
+                expected_control_border = _parse_rgb_or_hex(tokens["controlBorder"])[:3]
+                expected_accent = _parse_rgb_or_hex(tokens["accent"])[:3]
+                expected_text = _parse_rgb_or_hex(tokens["textPrimary"])[:3]
+                expected_warn = _parse_rgb_or_hex(tokens["warn"])[:3]
+
+                # Main molecule table retains sticky header and warning notes color.
+                main_table = data["mainTable"]
+                self.assertEqual(main_table["thPosition"], "sticky")
+                self.assertEqual(_parse_rgb_or_hex(main_table["thBg"])[:3], sky_rgb)
+                self.assertEqual(_parse_rgb_or_hex(main_table["lastTdColor"])[:3], expected_warn)
+
+                # #chem-inspector has safe scroll-padding-top, non-sticky th, and neutral td:last-child.
+                insp = data["inspector"]
+                self.assertEqual(insp["scrollPaddingTop"], tokens["stickyClear"])
+                self.assertEqual(insp["thPosition"], "static")
+                self.assertEqual(insp["thFontWeight"], "600")
+                self.assertEqual(_parse_rgb_or_hex(insp["thBg"])[3], 0.0)
+                self.assertEqual(insp["lastTdColor"], insp["firstTdColor"])
+                self.assertEqual(insp["lastTdFontSize"], insp["firstTdFontSize"])
+                self.assertEqual(_parse_rgb_or_hex(insp["lastTdColor"])[:3], expected_text)
+
+                # .peak-bar outline uses 1px --control-border + 2px --accent left edge with >= 3:1 contrast.
+                self.assertEqual(insp["barBorderTopWidth"], "1px")
+                self.assertEqual(insp["barBorderRightWidth"], "1px")
+                self.assertEqual(insp["barBorderBottomWidth"], "1px")
+                self.assertEqual(insp["barBorderLeftWidth"], "2px")
+                border_rgb = _parse_rgb_or_hex(insp["barBorderTopColor"])[:3]
+                accent_rgb = _parse_rgb_or_hex(insp["barBorderLeftColor"])[:3]
+                self.assertEqual(border_rgb, expected_control_border)
+                self.assertEqual(accent_rgb, expected_accent)
+
+                border_ratio = _contrast_ratio(border_rgb, dialog_bg)
+                self.assertGreaterEqual(
+                    border_ratio,
+                    3.0,
+                    f"{theme} .peak-bar border vs --dialog-background: {border_ratio:.2f}",
+                )
+                accent_ratio = _contrast_ratio(accent_rgb, dialog_bg)
+                self.assertGreaterEqual(
+                    accent_ratio,
+                    3.0,
+                    f"{theme} .peak-bar left border vs --dialog-background: {accent_ratio:.2f}",
+                )
+                bar_fill_bg = _composite(_parse_rgb_or_hex(tokens["accentSoft"]), dialog_bg)
+                text_ratio = _contrast_ratio(expected_text, bar_fill_bg)
+                self.assertGreaterEqual(
+                    text_ratio,
+                    4.5,
+                    f"{theme} #chem-inspector td:last-child text over .peak-bar fill: {text_ratio:.2f}",
+                )
+
+        # In forced-colors mode, .peak-bar keeps a visible border.
+        fc_page = self._open_page("light", route_path="/studio.html", forced_colors="active")
+        fc_border = fc_page.evaluate("""() => {
+            const dialog = document.getElementById('chem-inspector');
+            if (!dialog.open) dialog.showModal();
+            document.getElementById('inspect-results').hidden = false;
+            const tbody = document.getElementById('inspect-peaks');
+            tbody.innerHTML = '<tr><td>50</td><td>49.992330</td><td><span class="peak-bar" style="width:100%" aria-hidden="true"></span>100.00%</td></tr>';
+            const cs = getComputedStyle(tbody.querySelector('.peak-bar'));
+            return {
+                topWidth: cs.borderTopWidth,
+                topStyle: cs.borderTopStyle,
+            };
+        }""")
+        self.assertEqual(fc_border["topWidth"], "1px")
+        self.assertEqual(fc_border["topStyle"], "solid")
 
 
 if __name__ == "__main__":
