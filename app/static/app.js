@@ -4422,7 +4422,10 @@
   if (btnCleanTrain) {
     btnCleanTrain.addEventListener("click", async () => {
       const ds = state.trainDataset;
-      if (!ds || !ds.smiles || !ds.smiles.length) return;
+      if (!ds || !ds.smiles || !ds.smiles.length) {
+        delete pendingRecoveryClean.train;
+        return;
+      }
       const focusIntent = ZaoFocus.captureFocusIntent(btnCleanTrain, $("train-rec-card"));
       let auditOutcome = null;
       await runPendingAction(
@@ -4466,6 +4469,7 @@
         { busyKey: "pending.cleaning" }
       );
       if (!auditOutcome) {
+        delete pendingRecoveryClean.train;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: btnCleanTrain,
           container: $("train-rec-card"),
@@ -4488,7 +4492,10 @@
         container: $("train-rec-card"),
         fallbackEl: $("train-rec-card") || $("panel-train"),
       });
-      if (!confirmed) return;
+      if (!confirmed) {
+        delete pendingRecoveryClean.train;
+        return;
+      }
 
       pendingCleanFocusIntents.train = focusIntent;
       const summaryVars = {
@@ -4559,7 +4566,9 @@
         announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
       });
       renderTrainRecommendations();
-      if (pendingCleanFocusIntents.train === focusIntent && !focusIntent.consumed) {
+      if (completeRecoveryCleanAction("train")) {
+        pendingCleanFocusIntents.train = null;
+      } else if (pendingCleanFocusIntents.train === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.train = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("train"),
@@ -4916,7 +4925,10 @@
     btnExcludePredEl.addEventListener("click", async () => {
       const rawText = $("pred-smiles-input").value;
       const { smiles, names } = parseSmilesLines(rawText);
-      if (!smiles.length) return;
+      if (!smiles.length) {
+        delete pendingRecoveryClean.predict;
+        return;
+      }
       const focusIntent = ZaoFocus.captureFocusIntent(btnExcludePredEl, $("predict-rec-card"));
       let auditOutcome = null;
       await runPendingAction(
@@ -4954,6 +4966,7 @@
         { busyKey: "pending.cleaning" }
       );
       if (!auditOutcome) {
+        delete pendingRecoveryClean.predict;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: btnExcludePredEl,
           container: $("predict-rec-card"),
@@ -4976,12 +4989,16 @@
         container: $("predict-rec-card"),
         fallbackEl: $("predict-rec-card") || $("pred-smiles-input"),
       });
-      if (!confirmed) return;
+      if (!confirmed) {
+        delete pendingRecoveryClean.predict;
+        return;
+      }
 
       pendingCleanFocusIntents.predict = focusIntent;
       const prevPreflight = state.predictPreflight;
       if (!cleanLabeledRows("predict", $("pred-smiles-input"), predictImporter, rawText, ineligible)) {
         pendingCleanFocusIntents.predict = null;
+        delete pendingRecoveryClean.predict;
         return;
       }
       const summaryVars = {
@@ -5001,7 +5018,9 @@
       showToast(doneMsg, "success", {
         announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
       });
-      if (pendingCleanFocusIntents.predict === focusIntent && !focusIntent.consumed) {
+      if (completeRecoveryCleanAction("predict")) {
+        pendingCleanFocusIntents.predict = null;
+      } else if (pendingCleanFocusIntents.predict === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.predict = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("predict"),
@@ -5435,10 +5454,14 @@
       if (!input) return;
       const rawText = input.value;
       const { smiles, names } = parseSmilesLines(rawText);
-      if (!smiles.length) return;
+      if (!smiles.length) {
+        delete pendingRecoveryClean.search;
+        return;
+      }
       const recCard = $("search-rec-card") || $("panel-search");
       const focusIntent = ZaoFocus.captureFocusIntent(btnCleanSearch, recCard);
       pendingCleanFocusIntents.search = focusIntent;
+      let cleanedSearch = false;
       await runPendingAction(
         btnCleanSearch,
         async () => {
@@ -5511,19 +5534,25 @@
             showToast(doneMsg, "success", {
               announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
             });
+            cleanedSearch = true;
           } catch (err) {
             showToast(err.message, "error");
           }
         },
         { busyKey: "pending.cleaning" }
       );
-      if (pendingCleanFocusIntents.search === focusIntent && !focusIntent.consumed) {
+      if (cleanedSearch && completeRecoveryCleanAction("search")) {
         pendingCleanFocusIntents.search = null;
-        ZaoFocus.restoreFocusFromIntent(focusIntent, {
-          preferredEl: getCleanUndoButton("search"),
-          container: recCard,
-          fallbackEl: recCard || input,
-        });
+      } else {
+        delete pendingRecoveryClean.search;
+        if (pendingCleanFocusIntents.search === focusIntent && !focusIntent.consumed) {
+          pendingCleanFocusIntents.search = null;
+          ZaoFocus.restoreFocusFromIntent(focusIntent, {
+            preferredEl: getCleanUndoButton("search"),
+            container: recCard,
+            fallbackEl: recCard || input,
+          });
+        }
       }
     });
   }
@@ -7256,7 +7285,11 @@
   const JOB_RECOVERY_PANELS = {
     encode: {
       bannerId: "encode-recovery-banner",
+      progressWrapId: "encode-progress-card",
+      statusBadgeId: "encode-status-badge",
+      progressMetaId: "encode-progress-meta",
       logId: "encode-log-box",
+      statusKey: "lastEncodeStatus",
       tabId: "tab-btn-encode",
       cleanPanel: "encode",
       supportsHardware: true,
@@ -7266,7 +7299,11 @@
     },
     train: {
       bannerId: "train-recovery-banner",
+      progressWrapId: "train-progress-wrap",
+      statusBadgeId: "train-status-badge",
+      progressMetaId: "train-progress-meta",
       logId: "train-log-box",
+      statusKey: "lastTrainStatus",
       tabId: "tab-btn-train",
       cleanPanel: "train",
       supportsHardware: true,
@@ -7277,7 +7314,11 @@
     },
     predict: {
       bannerId: "predict-recovery-banner",
+      progressWrapId: "pred-progress-wrap",
+      statusBadgeId: "pred-status-badge",
+      progressMetaId: "pred-progress-meta",
       logId: "pred-log-box",
+      statusKey: "lastPredictStatus",
       tabId: "tab-btn-train",
       cleanPanel: "predict",
       supportsHardware: false,
@@ -7288,7 +7329,11 @@
     },
     egmof_generate: {
       bannerId: "egmof-gen-recovery-banner",
+      progressWrapId: "egmof-gen-progress-wrap",
+      statusBadgeId: "egmof-gen-status-badge",
+      progressMetaId: "egmof-gen-progress-meta",
       logId: "egmof-gen-log-box",
+      statusKey: "lastEgmofGenStatus",
       tabId: "tab-btn-egmof",
       cleanPanel: null,
       supportsHardware: true,
@@ -7298,7 +7343,11 @@
     },
     egmof_cif: {
       bannerId: "egmof-cif-recovery-banner",
+      progressWrapId: "egmof-cif-progress-wrap",
+      statusBadgeId: "egmof-cif-status-badge",
+      progressMetaId: "egmof-cif-progress-meta",
       logId: "egmof-cif-log-box",
+      statusKey: "lastEgmofCifStatus",
       tabId: "tab-btn-egmof",
       cleanPanel: null,
       supportsHardware: false,
@@ -7308,7 +7357,11 @@
     },
     search: {
       bannerId: "search-recovery-banner",
+      progressWrapId: "search-progress-card",
+      statusBadgeId: "search-status-badge",
+      progressMetaId: "search-progress-meta",
       logId: "search-log-box",
+      statusKey: "lastSearchStatus",
       tabId: "tab-btn-search",
       cleanPanel: "search",
       supportsHardware: false,
@@ -7318,7 +7371,11 @@
     },
     cluster: {
       bannerId: "cluster-recovery-banner",
+      progressWrapId: "cluster-progress-card",
+      statusBadgeId: "cluster-status-badge",
+      progressMetaId: "cluster-progress-meta",
       logId: "cluster-log-box",
+      statusKey: "lastClusterStatus",
       tabId: "tab-btn-cluster",
       cleanPanel: null,
       supportsHardware: true,
@@ -7520,6 +7577,36 @@
     return { key: "recovery.applied_hw", vars: { batch: hw.batch_size, chunk: hw.chunk_size, jobs: hw.n_jobs } };
   }
 
+  const pendingRecoveryClean = Object.create(null);
+
+  function completeRecoveryCleanAction(cleanPanel, note = null) {
+    const ctx = pendingRecoveryClean[cleanPanel];
+    if (!ctx) return false;
+    delete pendingRecoveryClean[cleanPanel];
+    const targetPanel = ctx.panel || cleanPanel;
+    const cfg = JOB_RECOVERY_PANELS[targetPanel];
+    const recState = state.jobRecovery[targetPanel];
+    const appliedNote = note || { key: "recovery.applied_smiles", vars: {} };
+    if (recState) {
+      recState.appliedNote = appliedNote;
+      renderJobRecoveryBanner(targetPanel);
+    }
+    showToast(t(appliedNote.key, appliedNote.vars || {}), "success");
+    const retryEl = cfg ? $(cfg.bannerId)?.querySelector('[data-recovery-action="retry_job"]') : null;
+    if (retryEl && !ctx.fromChain) {
+      focusProgrammatic(retryEl);
+      return true;
+    }
+    if (ctx.fromChain) {
+      const chainRetryEl = $("btn-retry-chain");
+      if (chainRetryEl) {
+        focusProgrammatic(chainRetryEl);
+        return true;
+      }
+    }
+    return Boolean(recState);
+  }
+
   function triggerPanelCleanForRecovery(panel) {
     const cleanCfg = CLEAN_UNDO_PANELS[panel];
     if (!cleanCfg) return false;
@@ -7571,11 +7658,79 @@
     }
   }
 
-  function openJobLogsViewer() {
+  function selectHistoryJobInList(jobId, { openLogs = true, scrollAndFocus = true } = {}) {
+    if (!jobId) return false;
+    const listEl = $("history-list");
+    if (!listEl) return false;
+    const targetEl = listEl.querySelector(`.history-item[data-id="${CSS.escape(jobId)}"]`);
+    if (!targetEl) return false;
+    listEl.querySelectorAll(".history-item.is-highlighted").forEach((el) => {
+      if (el !== targetEl) {
+        el.classList.remove("is-highlighted");
+        el.removeAttribute("aria-current");
+      }
+    });
+    targetEl.classList.add("is-highlighted");
+    targetEl.setAttribute("aria-current", "true");
+    const details = targetEl.querySelector("details.history-details");
+    if (details) details.open = true;
+    const viewLogsBtn = targetEl.querySelector("[data-view-logs]");
+    if (openLogs && viewLogsBtn && viewLogsBtn.getAttribute("aria-expanded") !== "true") {
+      viewLogsBtn.click();
+    }
+    if (scrollAndFocus) {
+      if (typeof targetEl.scrollIntoView === "function") {
+        targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      const focusTarget = targetEl.querySelector("summary") || viewLogsBtn || targetEl;
+      focusProgrammatic(focusTarget);
+    }
+    return true;
+  }
+
+  async function openJobLogsViewer(panel = null, jobId = null) {
+    const cfg = panel ? JOB_RECOVERY_PANELS[panel] : null;
+    if (!jobId && cfg) {
+      if (cfg.tabId) activateTab(cfg.tabId, { focusTarget: "panel" });
+      if (cfg.progressWrapId) $(cfg.progressWrapId)?.classList.remove("hidden");
+      const logEl = cfg.logId ? $(cfg.logId) : null;
+      if (logEl) {
+        if (typeof logEl.scrollIntoView === "function") {
+          logEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+        focusProgrammatic(logEl);
+        return;
+      }
+    }
+    state.highlightedHistoryJobId = jobId || null;
     activateTab("tab-btn-history", { focusTarget: "panel" });
     refreshQueue();
     if (typeof loadHistory === "function") {
-      loadHistory();
+      await loadHistory();
+      if (jobId) {
+        let found = selectHistoryJobInList(jobId);
+        if (!found) {
+          const searchEl = $("history-search");
+          const statusEl = $("history-status");
+          const hadFilter = Boolean(
+            state.historyKind ||
+              state.historyOffset > 0 ||
+              (searchEl && searchEl.value.trim()) ||
+              (statusEl && statusEl.value)
+          );
+          if (hadFilter) {
+            state.historyKind = "";
+            state.historyOffset = 0;
+            if (searchEl) searchEl.value = "";
+            if (statusEl) statusEl.value = "";
+            await loadHistory();
+            found = selectHistoryJobInList(jobId);
+          }
+        }
+        if (!found) {
+          state.highlightedHistoryJobId = null;
+        }
+      }
     }
   }
 
@@ -7621,7 +7776,11 @@
     }
 
     if (action.id === "clean_smiles") {
-      triggerPanelCleanForRecovery(cfg.cleanPanel || panel);
+      const cleanPanel = cfg.cleanPanel || panel;
+      pendingRecoveryClean[cleanPanel] = { panel, fromChain };
+      if (!triggerPanelCleanForRecovery(cleanPanel)) {
+        delete pendingRecoveryClean[cleanPanel];
+      }
       return;
     }
 
@@ -7680,7 +7839,7 @@
     }
 
     if (action.id === "open_logs") {
-      openJobLogsViewer();
+      await openJobLogsViewer(panel, recState?.jobId || null);
     }
   }
 
@@ -7785,8 +7944,12 @@
       diagnosis,
       appliedNote: null,
       errMsg: String(errMsg || ""),
+      jobId: job?.job_id || null,
     };
     renderJobRecoveryBanner(panel);
+    if (state.workflowChain?.status === "paused" && state.workflowChain.pauseTarget === panel) {
+      renderWorkflowChainBanner();
+    }
     ZAO_ANNOUNCE.alert(t("recovery.announce_shown", { title: t(diagnosis.titleKey) }));
 
     const primaryAction = getRecoveryRemediationAction(diagnosis) || diagnosis.actions[0] || null;
@@ -7798,6 +7961,29 @@
         void executeRecoveryAction(panel, primaryAction);
       },
     };
+  }
+
+  function handleJobSubmitFailure(panel, err, { btn = null, fromChain = false, chainId = null } = {}) {
+    if (btn) setControlBusy(btn, false);
+    const cfg = JOB_RECOVERY_PANELS[panel];
+    const errMsg = err?.message || String(err || t("common.job_failed"));
+    if (cfg) {
+      if (cfg.statusKey) state[cfg.statusKey] = "error";
+      if (cfg.progressWrapId) $(cfg.progressWrapId)?.classList.remove("hidden");
+      if (cfg.statusBadgeId && $(cfg.statusBadgeId)) {
+        applyJobBadge($(cfg.statusBadgeId), "error", 0);
+      }
+      if (cfg.progressMetaId) $(cfg.progressMetaId)?.classList.add("hidden");
+      if (cfg.logId && $(cfg.logId)) {
+        $(cfg.logId).textContent = t("common.submit_failed", { msg: errMsg });
+      }
+    }
+    const toastOpts = showJobRecoveryBanner(panel, errMsg, null);
+    if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === panel) {
+      pauseWorkflowChain(errMsg || t("common.job_failed"));
+    }
+    showToast(errMsg, "error", toastOpts);
+    return null;
   }
 
   function clearJobRecoveryBanner(panel, { restoreFocus = false } = {}) {
@@ -8227,6 +8413,7 @@
       const rawText = $("encode-smiles-input").value;
       const { smiles, names } = parseSmilesLines(rawText);
       if (!smiles.length) {
+        delete pendingRecoveryClean.encode;
         setFieldError($("encode-smiles-input"), t("encode.toast_no_smiles"), {
           i18nKey: "encode.toast_no_smiles",
         });
@@ -8272,6 +8459,7 @@
         { busyKey: "pending.cleaning" }
       );
       if (!auditOutcome) {
+        delete pendingRecoveryClean.encode;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: btnCleanEncode,
           container: encodeCard,
@@ -8294,7 +8482,10 @@
         container: encodeCard,
         fallbackEl: encodeCard || $("encode-smiles-input"),
       });
-      if (!confirmed) return;
+      if (!confirmed) {
+        delete pendingRecoveryClean.encode;
+        return;
+      }
 
       pendingCleanFocusIntents.encode = focusIntent;
       const summaryVars = {
@@ -8314,7 +8505,9 @@
       showToast(doneMsg, "success", {
         announceMsg: t("clean.announce_with_undo", { summary: doneMsg }),
       });
-      if (pendingCleanFocusIntents.encode === focusIntent && !focusIntent.consumed) {
+      if (completeRecoveryCleanAction("encode")) {
+        pendingCleanFocusIntents.encode = null;
+      } else if (pendingCleanFocusIntents.encode === focusIntent && !focusIntent.consumed) {
         pendingCleanFocusIntents.encode = null;
         ZaoFocus.restoreFocusFromIntent(focusIntent, {
           preferredEl: getCleanUndoButton("encode"),
@@ -8709,18 +8902,18 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastEncodeStatus = cancelled ? "cancelled" : "error";
-        if (isChainBoundToJob("encode", jobId)) {
-          if (cancelled) {
-            clearWorkflowChain();
-          } else {
-            pauseWorkflowChain(errMsg || t("common.job_failed"));
-          }
-        }
+        const failedJob = info?.job || (jobId ? { job_id: jobId } : null);
         if (cancelled) {
           clearJobRecoveryBanner("encode");
+          if (isChainBoundToJob("encode", jobId)) {
+            clearWorkflowChain();
+          }
           showToast(errMsg, "info");
         } else {
-          const toastOpts = showJobRecoveryBanner("encode", errMsg, info?.job);
+          const toastOpts = showJobRecoveryBanner("encode", errMsg, failedJob);
+          if (isChainBoundToJob("encode", jobId)) {
+            pauseWorkflowChain(errMsg || t("common.job_failed"), { job: failedJob });
+          }
           showToast(errMsg, "error", toastOpts);
         }
       },
@@ -8789,16 +8982,7 @@
       attachEncodeJob(job_id);
       return job_id;
     } catch (err) {
-      setControlBusy(btn, false);
-      state.lastEncodeStatus = "error";
-      applyJobBadge($("encode-status-badge"), "error", 0);
-      $("encode-progress-meta").classList.add("hidden");
-      $("encode-log-box").textContent = t("common.submit_failed", { msg: err.message });
-      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "encode") {
-        pauseWorkflowChain(err.message || t("common.job_failed"));
-      }
-      showToast(err.message, "error");
-      return null;
+      return handleJobSubmitFailure("encode", err, { btn, fromChain, chainId });
     }
   }
 
@@ -10243,18 +10427,18 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastTrainStatus = cancelled ? "cancelled" : "error";
-        if (isChainBoundToJob("train", jobId)) {
-          if (cancelled) {
-            clearWorkflowChain();
-          } else {
-            pauseWorkflowChain(errMsg || t("common.job_failed"));
-          }
-        }
+        const failedJob = info?.job || (jobId ? { job_id: jobId } : null);
         if (cancelled) {
           clearJobRecoveryBanner("train");
+          if (isChainBoundToJob("train", jobId)) {
+            clearWorkflowChain();
+          }
           showToast(errMsg, "info");
         } else {
-          const toastOpts = showJobRecoveryBanner("train", errMsg, info?.job);
+          const toastOpts = showJobRecoveryBanner("train", errMsg, failedJob);
+          if (isChainBoundToJob("train", jobId)) {
+            pauseWorkflowChain(errMsg || t("common.job_failed"), { job: failedJob });
+          }
           showToast(errMsg, "error", toastOpts);
         }
       },
@@ -10364,16 +10548,7 @@
       attachTrainJob(job_id);
       return job_id;
     } catch (err) {
-      setControlBusy(btn, false);
-      state.lastTrainStatus = "error";
-      applyJobBadge($("train-status-badge"), "error", 0);
-      $("train-progress-meta").classList.add("hidden");
-      $("train-log-box").textContent = t("common.submit_failed", { msg: err.message });
-      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "train") {
-        pauseWorkflowChain(err.message || t("common.job_failed"));
-      }
-      showToast(err.message, "error");
-      return null;
+      return handleJobSubmitFailure("train", err, { btn, fromChain, chainId });
     }
   }
 
@@ -11560,18 +11735,18 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastPredictStatus = cancelled ? "cancelled" : "error";
-        if (isChainBoundToJob("predict", jobId)) {
-          if (cancelled) {
-            clearWorkflowChain();
-          } else {
-            pauseWorkflowChain(errMsg || t("common.job_failed"));
-          }
-        }
+        const failedJob = info?.job || (jobId ? { job_id: jobId } : null);
         if (cancelled) {
           clearJobRecoveryBanner("predict");
+          if (isChainBoundToJob("predict", jobId)) {
+            clearWorkflowChain();
+          }
           showToast(errMsg, "info");
         } else {
-          const toastOpts = showJobRecoveryBanner("predict", errMsg, info?.job);
+          const toastOpts = showJobRecoveryBanner("predict", errMsg, failedJob);
+          if (isChainBoundToJob("predict", jobId)) {
+            pauseWorkflowChain(errMsg || t("common.job_failed"), { job: failedJob });
+          }
           showToast(errMsg, "error", toastOpts);
         }
       },
@@ -11732,16 +11907,7 @@
       attachPredictJob(job_id);
       return job_id;
     } catch (err) {
-      setControlBusy(btn, false);
-      state.lastPredictStatus = "error";
-      applyJobBadge($("pred-status-badge"), "error", 0);
-      $("pred-progress-meta").classList.add("hidden");
-      $("pred-log-box").textContent = t("common.submit_failed", { msg: err.message });
-      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "predict") {
-        pauseWorkflowChain(err.message || t("common.job_failed"));
-      }
-      showToast(err.message, "error");
-      return null;
+      return handleJobSubmitFailure("predict", err, { btn, fromChain, chainId });
     }
   }
 
@@ -14306,12 +14472,7 @@
       refreshQueue();
       attachEgmofGenJob(job_id);
     } catch (err) {
-      setControlBusy(btn, false);
-      state.lastEgmofGenStatus = "error";
-      applyJobBadge($("egmof-gen-status-badge"), "error", 0);
-      $("egmof-gen-progress-meta").classList.add("hidden");
-      $("egmof-gen-log-box").textContent = t("common.submit_failed", { msg: err.message });
-      showToast(err.message, "error");
+      handleJobSubmitFailure("egmof_generate", err, { btn });
     }
   });
 
@@ -14347,12 +14508,7 @@
       refreshQueue();
       attachEgmofCifJob(job_id);
     } catch (err) {
-      setControlBusy(btn, false);
-      state.lastEgmofCifStatus = "error";
-      applyJobBadge($("egmof-cif-status-badge"), "error", 0);
-      $("egmof-cif-progress-meta").classList.add("hidden");
-      $("egmof-cif-log-box").textContent = t("common.submit_failed", { msg: err.message });
-      showToast(err.message, "error");
+      handleJobSubmitFailure("egmof_cif", err, { btn });
     }
   });
 
@@ -14545,8 +14701,17 @@
     }
 
     const pausedTarget = state.workflowChain.pauseTarget || steps[currentIndex]?.target || state.workflowChain.waitingForSlot || null;
+    const pauseReason = isPaused ? resolveChainPauseReason(state.workflowChain) : "";
+    const cachedPausedRec = pausedTarget ? state.jobRecovery[pausedTarget] : null;
+    const canReuseCachedDiag = Boolean(
+      cachedPausedRec?.diagnosis &&
+        !state.workflowChain.pauseReasonI18n &&
+        (!cachedPausedRec.errMsg || !pauseReason || cachedPausedRec.errMsg === pauseReason)
+    );
     const pausedDiag = isPaused && pausedTarget && JOB_RECOVERY_PANELS[pausedTarget]
-      ? classifyJobFailure(resolveChainPauseReason(state.workflowChain), pausedTarget)
+      ? (canReuseCachedDiag
+          ? cachedPausedRec.diagnosis
+          : classifyJobFailure(pauseReason, pausedTarget, state.workflowChain.pauseJob || null))
       : null;
     const pausedRemAction = pausedDiag ? getRecoveryRemediationAction(pausedDiag) : null;
     if (remediateBtn) {
@@ -14728,7 +14893,7 @@
     }
   }
 
-  function pauseWorkflowChain(reason, { i18nKey = null, i18nVars = null } = {}) {
+  function pauseWorkflowChain(reason, { i18nKey = null, i18nVars = null, job = null } = {}) {
     if (!state.workflowChain) return;
     const stepTarget = state.workflowChain.steps?.[state.workflowChain.currentIndex]?.target || state.workflowChain.waitingForSlot || null;
     state.workflowChain.status = "paused";
@@ -14737,6 +14902,14 @@
     state.workflowChain.pauseReason = reason || t("common.job_failed");
     state.workflowChain.pauseReasonI18n = i18nKey ? { key: i18nKey, vars: i18nVars || null } : null;
     state.workflowChain.pauseTarget = stepTarget;
+    state.workflowChain.pauseJob =
+      job && typeof job === "object"
+        ? {
+            job_id: job.job_id || null,
+            error: job.error || null,
+            logs: Array.isArray(job.logs) ? job.logs.slice(-8) : [],
+          }
+        : null;
     saveWorkflowChainSnapshot();
     renderWorkflowChainBanner();
   }
@@ -14748,6 +14921,7 @@
     state.workflowChain.pendingSubmission = false;
     state.workflowChain.pauseReason = null;
     state.workflowChain.pauseReasonI18n = null;
+    state.workflowChain.pauseJob = null;
     saveWorkflowChainSnapshot();
     renderWorkflowChainBanner();
   }
@@ -14763,6 +14937,7 @@
     state.workflowChain.waitingForSlot = null;
     state.workflowChain.pauseReason = null;
     state.workflowChain.pauseReasonI18n = null;
+    state.workflowChain.pauseJob = null;
     saveWorkflowChainSnapshot();
     renderWorkflowChainBanner();
   }
@@ -14786,6 +14961,7 @@
       status: "running",
       pauseReason: null,
       pauseReasonI18n: null,
+      pauseJob: null,
     };
     saveWorkflowChainSnapshot();
     renderWorkflowChainBanner();
@@ -18007,18 +18183,18 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastSearchStatus = cancelled ? "cancelled" : "error";
-        if (isChainBoundToJob("search", jobId)) {
-          if (cancelled) {
-            clearWorkflowChain();
-          } else {
-            pauseWorkflowChain(msg || t("common.job_failed"));
-          }
-        }
+        const failedJob = info?.job || (jobId ? { job_id: jobId } : null);
         if (cancelled) {
           clearJobRecoveryBanner("search");
+          if (isChainBoundToJob("search", jobId)) {
+            clearWorkflowChain();
+          }
           showToast(msg, "info");
         } else {
-          const toastOpts = showJobRecoveryBanner("search", msg, info?.job);
+          const toastOpts = showJobRecoveryBanner("search", msg, failedJob);
+          if (isChainBoundToJob("search", jobId)) {
+            pauseWorkflowChain(msg || t("common.job_failed"), { job: failedJob });
+          }
           showToast(msg, "error", toastOpts);
         }
       },
@@ -18209,14 +18385,7 @@
       attachSearchJob(job_id);
       return job_id;
     } catch (err) {
-      setControlBusy(btn, false);
-      state.lastSearchStatus = "error";
-      $("search-progress-card").classList.add("hidden");
-      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "search") {
-        pauseWorkflowChain(err.message || t("common.job_failed"));
-      }
-      showToast(err.message, "error");
-      return null;
+      return handleJobSubmitFailure("search", err, { btn, fromChain, chainId });
     }
   }
 
@@ -19844,18 +20013,18 @@
         setControlBusy(btn, false);
         const cancelled = Boolean(info && info.cancelled);
         state.lastClusterStatus = cancelled ? "cancelled" : "error";
-        if (isChainBoundToJob("cluster", jobId)) {
-          if (cancelled) {
-            clearWorkflowChain();
-          } else {
-            pauseWorkflowChain(msg || t("common.job_failed"));
-          }
-        }
+        const failedJob = info?.job || (jobId ? { job_id: jobId } : null);
         if (cancelled) {
           clearJobRecoveryBanner("cluster");
+          if (isChainBoundToJob("cluster", jobId)) {
+            clearWorkflowChain();
+          }
           showToast(msg, "info");
         } else {
-          const toastOpts = showJobRecoveryBanner("cluster", msg, info?.job);
+          const toastOpts = showJobRecoveryBanner("cluster", msg, failedJob);
+          if (isChainBoundToJob("cluster", jobId)) {
+            pauseWorkflowChain(msg || t("common.job_failed"), { job: failedJob });
+          }
           showToast(msg, "error", toastOpts);
         }
       },
@@ -19920,14 +20089,7 @@
       attachClusterJob(job_id);
       return job_id;
     } catch (err) {
-      setControlBusy(btn, false);
-      state.lastClusterStatus = "error";
-      $("cluster-progress-card").classList.add("hidden");
-      if (fromChain && isChainActive(chainId) && state.workflowChain.waitingForSlot === "cluster") {
-        pauseWorkflowChain(err.message || t("common.job_failed"));
-      }
-      showToast(err.message, "error");
-      return null;
+      return handleJobSubmitFailure("cluster", err, { btn, fromChain, chainId });
     }
   }
 
@@ -21401,6 +21563,9 @@
       });
     }
     updateHistoryCompareBar();
+    if (state.highlightedHistoryJobId) {
+      selectHistoryJobInList(state.highlightedHistoryJobId, { openLogs: false, scrollAndFocus: false });
+    }
   }
 
   function setHistoryLoading(loading) {

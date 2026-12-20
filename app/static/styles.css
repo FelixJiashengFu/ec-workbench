@@ -3981,6 +3981,12 @@ math {
   background: color-mix(in srgb, var(--success, #16a34a) 8%, var(--bg-surface, #ffffff));
 }
 
+.history-item.is-highlighted {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+}
+
 .job-recovery-header {
   display: flex;
   align-items: flex-start;
