@@ -1477,6 +1477,37 @@ class WaveLensBrowserTests(BrowserCase):
         expect(active_tick).to_have_count(1)
         expect(active_tick.locator(".dos-active-marker")).to_have_count(1)
 
+        def dos_tick_order():
+            return p.evaluate(
+                """() => [...document.querySelectorAll('#dos svg g.dos-tick')].map((g) => {
+                    const d = g.querySelector('path.dos-line')?.getAttribute('d') || '';
+                    const match = d.match(/^M([0-9.-]+)/);
+                    return {
+                        moIndex: g.getAttribute('data-mo-index'),
+                        x: match ? Number(match[1]) : NaN,
+                        active: g.getAttribute('aria-pressed') === 'true',
+                    };
+                })"""
+            )
+
+        initial_ticks = dos_tick_order()
+        self.assertGreaterEqual(len(initial_ticks), 3)
+        initial_xs = [tick["x"] for tick in initial_ticks]
+        self.assertEqual(initial_xs, sorted(initial_xs))
+        overlay = p.locator("#dos svg g.dos-active-overlay")
+        expect(overlay).to_have_count(1)
+        expect(overlay).to_have_attribute("aria-hidden", "true")
+        expect(overlay).to_have_attribute("pointer-events", "none")
+        self.assertTrue(
+            p.evaluate(
+                "() => document.querySelector('#dos svg')?.lastElementChild?.classList.contains('dos-active-overlay')"
+            )
+        )
+        self.assertEqual(
+            overlay.locator(".dos-active-marker").get_attribute("cx"),
+            active_tick.locator(".dos-active-marker").get_attribute("cx"),
+        )
+
         inactive_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').first
         target_idx = inactive_tick.get_attribute("data-mo-index")
         self.assertIsNotNone(target_idx)
@@ -1501,6 +1532,37 @@ class WaveLensBrowserTests(BrowserCase):
             p.evaluate("() => document.activeElement?.getAttribute('data-mo-index')"),
             next_idx,
         )
+
+        # Activating an intermediate tick preserves monotonic DOM order and Tab moves to the next higher-energy tick
+        ordered_before = dos_tick_order()
+        mid_pos = next(
+            i for i in range(1, len(ordered_before) - 1) if not ordered_before[i]["active"]
+        )
+        mid_idx = ordered_before[mid_pos]["moIndex"]
+        expected_next_idx = ordered_before[mid_pos + 1]["moIndex"]
+        p.locator(f'#dos g.dos-tick[data-mo-index="{mid_idx}"]').focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(mid_idx)
+        self.assertEqual(
+            p.evaluate("() => document.activeElement?.getAttribute('data-mo-index')"),
+            mid_idx,
+        )
+        ordered_after = dos_tick_order()
+        self.assertEqual(
+            [tick["moIndex"] for tick in ordered_after],
+            [tick["moIndex"] for tick in ordered_before],
+        )
+        self.assertEqual(
+            [tick["x"] for tick in ordered_after],
+            sorted(tick["x"] for tick in ordered_after),
+        )
+        p.keyboard.press("Tab")
+        self.assertEqual(
+            p.evaluate("() => document.activeElement?.getAttribute('data-mo-index')"),
+            expected_next_idx,
+        )
+        self.assertNotEqual(p.evaluate("() => document.activeElement?.id"), "csv")
 
         # 2. Global keyboard shortcuts: H, L, [, ], 1-5, A, plus guards in inputs and dialogs
         p.locator("#canvas-a").focus()

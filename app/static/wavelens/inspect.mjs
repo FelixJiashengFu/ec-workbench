@@ -117,10 +117,11 @@ function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
         tick.hitX = right - left >= 1 ? left : tick.x - 0.5;
         tick.hitW = Math.max(1, right - left);
     });
-    const orderedTicks = ticks.slice().sort((a, b) => Number(a.mo.index === activeIndex) - Number(b.mo.index === activeIndex));
-    for (const { mo, e, k, x, hitX, hitW } of orderedTicks) {
+    let activeTick = null;
+    for (const { mo, e, k, x, hitX, hitW } of ticks) {
         const color = k ? "var(--accent)" : "var(--positive-phase)";
         const isActive = activeIndex != null && mo.index === activeIndex;
+        if (isActive) activeTick = { x, color };
         const tipText = mo.label + " · " + fmt(e, 3) + " eV · " + t("占据 ", "occ. ") + mo.occ;
         const groupAttrs = {
             class: "dos-tick" + (isActive ? " active" : ""),
@@ -178,6 +179,31 @@ function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
             });
         }
         svg.append(g);
+    }
+    if (activeTick) {
+        const overlay = svgNode("g", {
+            class: "dos-active-overlay",
+            "aria-hidden": "true",
+            "pointer-events": "none",
+        });
+        overlay.append(
+            svgNode("path", {
+                d: "M" + activeTick.x.toFixed(2) + " 77V95",
+                stroke: activeTick.color,
+                "stroke-width": 2.6,
+                class: "dos-line",
+            }),
+        );
+        overlay.append(
+            svgNode("circle", {
+                cx: activeTick.x.toFixed(2),
+                cy: 75,
+                r: 3.1,
+                fill: activeTick.color,
+                class: "dos-active-marker",
+            }),
+        );
+        svg.append(overlay);
     }
     preserveFocus(
         graph,
