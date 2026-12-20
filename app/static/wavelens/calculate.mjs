@@ -25,8 +25,26 @@ import {
 import { check, BOHR, symbols, xyz } from "./model.mjs";
 import { readXYZ } from "./formats.mjs";
 import { title } from "./inspect.mjs";
-import { batches } from "./batch.mjs";
+import { batches, batchPhaseLabel, formatElapsed } from "./batch.mjs";
 import { evaluateCapability, peekQuantumStatus, fetchQuantumStatus } from "./capability.mjs";
+
+const ALLOWED_METHODS = new Set(["HF", "PBE0", "B3LYP"]);
+const ALLOWED_BASES = new Set(["sto-3g", "6-31g*", "def2-svp"]);
+
+export function formatReplayXyz(atoms, name = "Molecule") {
+    if (!Array.isArray(atoms) || !atoms.length) return "";
+    const lines = atoms.map((row) => {
+        check(Array.isArray(row) && row.length >= 4, "Invalid replay atom entry");
+        const [sym, x, y, z] = row;
+        const coords = [Number(x), Number(y), Number(z)];
+        check(
+            typeof sym === "string" && sym.trim() && coords.every((c) => Number.isFinite(c)),
+            "Invalid replay atom coordinates",
+        );
+        return [sym.trim(), ...coords.map((c) => String(c))].join("   ");
+    });
+    return [atoms.length, String(name || "Molecule").replace(/[\r\n]/g, " "), ...lines, ""].join("\n");
+}
 
 function control(tag, options, initial) {
     const el = node(tag);
@@ -83,22 +101,89 @@ export function deck(atoms, charge, multiplicity, method, basis, program) {
 export function calculation({ active, load, entries, onResult, onBatchResults, clearInactive, activate }) {
     let jobID = null,
         timer = null,
+        elapsedTimer = null,
+        jobStartedAt = null,
         failures = 0,
         solver = null,
-        lastJobAnnouncement = "";
+        lastJobAnnouncement = "",
+        logsOpen = false,
+        lastPhaseKey = "",
+        lastLogLines = [];
     const seen = new Map();
-    const stateText = $("job").querySelector("span"),
+    const stateText = $("job-text") || $("job").querySelector("span"),
+        elapsedEl = $("job-elapsed"),
+        toggleLogsBtn = $("toggle-job-logs"),
+        logsEl = $("job-logs"),
         progress = $("job").querySelector("progress");
+    const stopElapsedTimer = () => {
+        if (elapsedTimer != null) {
+            clearInterval(elapsedTimer);
+            elapsedTimer = null;
+        }
+    };
+    const updateElapsed = () => {
+        if (!elapsedEl || jobStartedAt == null) return;
+        elapsedEl.textContent = formatElapsed(Math.max(0, Date.now() - jobStartedAt));
+    };
+    const renderJobLogs = (logs) => {
+        if (!logsEl) return;
+        const lines = Array.isArray(logs) ? logs.map((line) => String(line)) : [];
+        lastLogLines = lines;
+        const text = lines.length ? lines.join("\n") : t("暂无实时日志…", "Waiting for live logs…");
+        if (logsEl.textContent !== text) {
+            const atBottom = logsEl.scrollTop + logsEl.clientHeight >= logsEl.scrollHeight - 4;
+            logsEl.textContent = text;
+            if (atBottom) logsEl.scrollTop = logsEl.scrollHeight;
+        }
+    };
+    const setJobLogsOpen = (open, { focus = false } = {}) => {
+        logsOpen = Boolean(open);
+        if (toggleLogsBtn) toggleLogsBtn.setAttribute("aria-expanded", String(logsOpen));
+        if (logsEl) {
+            hideWithFallback(logsEl, !logsOpen, [toggleLogsBtn, $("cancel-job"), $("compute")]);
+            if (logsOpen && focus) focusControl(logsEl);
+        }
+    };
+    const renderJobStatusText = (id, phaseKey) => {
+        const nextText = "PySCF · " + id + "   /   " + batchPhaseLabel(phaseKey);
+        stateText.textContent = nextText;
+        return nextText;
+    };
+    if (toggleLogsBtn) {
+        toggleLogsBtn.onclick = () => {
+            if (!jobID || jobID === "browser" || jobID === "batch") return;
+            setJobLogsOpen(!logsOpen);
+            if (logsOpen) renderJobLogs(lastLogLines);
+        };
+    }
     const setJob = (job) => {
         jobID = job;
+        const isPyscfJob = Boolean(job) && job !== "browser" && job !== "batch";
         setBusy($("cancel-job"), false);
         disableWithFallback($("cancel-job"), !job, $("compute"));
         hideWithFallback($("job"), !job, $("compute"));
+        if (toggleLogsBtn) hideWithFallback(toggleLogsBtn, !isPyscfJob, [$("cancel-job"), $("compute")]);
+        if (elapsedEl) elapsedEl.hidden = !isPyscfJob;
+        if (!isPyscfJob) {
+            stopElapsedTimer();
+            jobStartedAt = null;
+            lastPhaseKey = "";
+            lastLogLines = [];
+            setJobLogsOpen(false);
+            if (logsEl) logsEl.textContent = "";
+            if (elapsedEl) elapsedEl.textContent = "0:00";
+        }
         if (!job) {
             stateText.textContent = t("计算进度", "Calculation progress");
             lastJobAnnouncement = "";
         }
         if (job !== "browser") emit({ kind: "wl-queue" });
+    };
+    const refreshLanguage = () => {
+        if (jobID && jobID !== "browser" && jobID !== "batch") {
+            renderJobStatusText(jobID, lastPhaseKey || "running");
+            if (logsOpen) renderJobLogs(lastLogLines);
+        }
     };
     async function restore(result, job, { select = true } = {}) {
         if (job && seen.has(job) && document.querySelector('#system option[value="' + seen.get(job) + '"]')) {
@@ -129,8 +214,14 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         onBatchResults,
         activate,
     });
-    async function watch(id) {
-        if (jobID === id) return;
+    async function watch(id, { showLogs = false } = {}) {
+        if (jobID === id) {
+            if (showLogs) {
+                setJobLogsOpen(true, { focus: true });
+                renderJobLogs(lastLogLines);
+            }
+            return;
+        }
         if (jobID) {
             notice(
                 t(
@@ -143,14 +234,28 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         setJob(id);
         failures = 0;
         progress.value = 0;
+        jobStartedAt = Date.now();
+        lastPhaseKey = "starting";
+        lastLogLines = [];
+        renderJobStatusText(id, lastPhaseKey);
+        updateElapsed();
+        stopElapsedTimer();
+        elapsedTimer = setInterval(updateElapsed, 1000);
+        renderJobLogs([]);
+        setJobLogsOpen(Boolean(showLogs), { focus: Boolean(showLogs) });
         async function poll() {
             try {
                 const status = await api("jobs/" + encodeURIComponent(id));
                 if (id !== jobID) return;
                 failures = 0;
-                const nextText = "PySCF · " + id + "   /   " + (status.progress?.phase || status.status);
-                stateText.textContent = nextText;
+                if (Number.isFinite(status.started_at) && status.started_at > 0) {
+                    jobStartedAt = Math.min(Date.now(), status.started_at * 1000);
+                }
+                updateElapsed();
+                lastPhaseKey = status.progress?.phase || status.status || "running";
+                const nextText = renderJobStatusText(id, lastPhaseKey);
                 progress.value = status.progress?.percent || 0;
+                renderJobLogs(status.logs);
                 if (["done", "cancelled", "error"].includes(status.status)) {
                     setJob(null);
                     if (status.status === "done") {
@@ -239,23 +344,27 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
     };
     async function open(source = null, options = null) {
         if (source?.batch) return batch.review(source.batch);
+        const replaySource = options?.replay && typeof options.replay === "object" ? options.replay : null;
         const fromHandoff = Boolean(source && (source.smiles != null || source.conformers != null));
         const forceEsp = Boolean(source?.esp || options?.esp);
         const prefs = loadCalcPrefs({ local });
         const m = active();
         const body = modal(t("分子单点计算", "Molecular single point"));
-        const name = control("input", null, source?.name || title(m) || "Molecule");
+        const name = control("input", null, replaySource?.name || source?.name || title(m) || "Molecule");
         name.type = "text";
         name.maxLength = 128;
-        let nameEdited = false;
+        let nameEdited = Boolean(replaySource?.name);
         name.oninput = () => {
             nameEdited = Boolean(name.value.trim());
         };
-        const xyzField = control(
-            "textarea",
-            null,
-            fromHandoff ? "" : m?.atoms.length ? xyz(m.atoms, title(m)) : "",
-        );
+        const initialXyz = replaySource
+            ? formatReplayXyz(replaySource.atoms, replaySource.name || "Molecule")
+            : fromHandoff
+              ? ""
+              : m?.atoms.length
+                ? xyz(m.atoms, title(m))
+                : "";
+        const xyzField = control("textarea", null, initialXyz);
         xyzField.rows = 5;
         xyzField.spellcheck = false;
         const choice = (arr, v) =>
@@ -264,26 +373,34 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 arr.map((x) => [x, x]),
                 v,
             );
-        const method = choice(["HF", "PBE0", "B3LYP"], prefs.method);
-        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], prefs.basis);
+        const initialMethod =
+            replaySource && ALLOWED_METHODS.has(replaySource.method) ? replaySource.method : prefs.method;
+        const initialBasis =
+            replaySource && ALLOWED_BASES.has(replaySource.basis) ? replaySource.basis : prefs.basis;
+        const method = choice(["HF", "PBE0", "B3LYP"], initialMethod);
+        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], initialBasis);
         const charge = choice(
             [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5],
-            fromHandoff ? 0 : (m?.meta.charge ?? 0),
+            replaySource?.charge != null ? replaySource.charge : fromHandoff ? 0 : (m?.meta.charge ?? 0),
         );
         const mult = choice(
             [1, 2, 3, 4, 5, 6, 7],
-            fromHandoff ? 1 : (m?.meta.multiplicity ?? 1),
+            replaySource?.multiplicity != null ? replaySource.multiplicity : fromHandoff ? 1 : (m?.meta.multiplicity ?? 1),
         );
-        const smiles = control("input", null, source?.smiles ?? m?.meta.smiles ?? "");
+        const smiles = control("input", null, replaySource ? (replaySource.smiles ?? "") : (source?.smiles ?? m?.meta.smiles ?? ""));
         smiles.type = "text";
         smiles.placeholder = "SMILES";
         smiles.maxLength = 2048;
-        let associated = fromHandoff ? "" : m?.meta.smiles || "",
-            geometry = fromHandoff ? "" : m?.meta.geometry || "Cartesian · Å";
+        let associated = replaySource ? (replaySource.smiles || "") : fromHandoff ? "" : m?.meta.smiles || "",
+            geometry = replaySource
+                ? (replaySource.geometry || "Cartesian · Å")
+                : fromHandoff
+                  ? ""
+                  : m?.meta.geometry || "Cartesian · Å";
         let curConformers = null;
         const conformer = control("select", [], 0);
         const conformerField = field(t("构象", "Conformer"), conformer);
-        const details = node("p"),
+        const details = node("p", replaySource ? geometry : ""),
             status = node("p"),
             error = node("div", null, "error");
         error.setAttribute("role", "alert");
@@ -296,11 +413,11 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         if (local) modes.unshift(["local", t("本机 PySCF", "Desktop PySCF")]);
         const cachedStatus = local ? peekQuantumStatus() : null;
         let pyscfState = !local ? "unavailable" : cachedStatus ? (cachedStatus.configured ? "ready" : "unavailable") : "checking";
-        let initialEngine = forceEsp && local && pyscfState !== "unavailable" ? "local" : prefs.engine;
+        let initialEngine = (replaySource || forceEsp) && local && pyscfState !== "unavailable" ? "local" : prefs.engine;
         if (initialEngine === "local" && (!local || pyscfState === "unavailable")) initialEngine = "browser";
         const engine = control("select", modes, initialEngine);
-        let lastLocalMethod = prefs.method,
-            lastLocalBasis = prefs.basis;
+        let lastLocalMethod = initialMethod,
+            lastLocalBasis = initialBasis;
         const state = node("p");
         const advisor = node("div", null, "advisor");
         advisor.id = "calc-advisor";
@@ -308,7 +425,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         let lastAdvisorAnnouncement = "";
         const esp = node("input");
         esp.type = "checkbox";
-        esp.checked = forceEsp ? true : prefs.esp;
+        esp.checked = replaySource ? Boolean(replaySource.esp) : forceEsp ? true : prefs.esp;
         esp.onchange = () => saveCalcPrefs({ esp: esp.checked });
         const espChoice = add(
             node("label"),
@@ -767,5 +884,41 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             else if (source?.smiles) embed.click();
         }
     }
-    return { open, watch, restore };
+    async function replay(payload, { autoRun = false } = {}) {
+        check(
+            payload && typeof payload === "object" && Array.isArray(payload.atoms) && payload.atoms.length > 0,
+            t("历史记录缺少可重放的量化坐标。", "History record is missing replayable quantum coordinates."),
+        );
+        if (!autoRun) {
+            await open(null, { replay: payload });
+            return;
+        }
+        check(local, t("仅本机桌面版支持直接重跑 PySCF 任务。", "Direct PySCF re-run is only available locally."));
+        check(!jobID, t("请先等待当前任务完成。", "Finish the tracked calculation first."));
+        const normalizedAtoms = payload.atoms.map((row) => {
+            check(Array.isArray(row) && row.length >= 4, "Invalid replay atom entry");
+            const [sym, x, y, z] = row;
+            const coords = [Number(x), Number(y), Number(z)];
+            check(
+                typeof sym === "string" && sym.trim() && coords.every((c) => Number.isFinite(c)),
+                "Invalid replay atom coordinates",
+            );
+            return [sym.trim(), ...coords];
+        });
+        const reqPayload = {
+            name: String(payload.name || "Molecule").trim().slice(0, 128) || "Molecule",
+            smiles: typeof payload.smiles === "string" ? payload.smiles.slice(0, 2048) : "",
+            geometry: typeof payload.geometry === "string" && payload.geometry ? payload.geometry.slice(0, 200) : "Cartesian · Å",
+            atoms: normalizedAtoms,
+            charge: Number.isInteger(payload.charge) ? payload.charge : Number(payload.charge ?? 0),
+            multiplicity: Number.isInteger(payload.multiplicity) ? payload.multiplicity : Number(payload.multiplicity ?? 1),
+            method: ALLOWED_METHODS.has(payload.method) ? payload.method : "HF",
+            basis: ALLOWED_BASES.has(payload.basis) ? payload.basis : "6-31g*",
+            esp: Boolean(payload.esp),
+        };
+        if ($("dialog")?.open) $("dialog").close();
+        const { job_id } = await api("quantum/calculate", reqPayload);
+        watch(job_id);
+    }
+    return { open, watch, restore, replay, refreshLanguage };
 }

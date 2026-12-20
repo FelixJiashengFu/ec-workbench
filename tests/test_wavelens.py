@@ -186,15 +186,81 @@ class QuantumHttpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_history_round_trip(self):
         result = {"model": "RHF", "energy": -74.96, "molden": "dummy wavefunction"}
+        req_payload = {
+            **WATER,
+            "smiles": "O",
+            "geometry": "ETKDGv3 · UFF #1",
+            "esp": True,
+        }
         with patch.object(quantum, "run_calculation", return_value=result):
-            job = await self.submit()
+            r = await self.client.post("/api/quantum/calculate", json=req_payload)
+            self.assertEqual(r.status_code, 202, r.text)
+            job = r.json()["job_id"]
             completed = await self.wait_job(job, {"done", "error"})
             self.assertEqual(completed["status"], "done", completed)
             self.assertEqual(completed["progress"]["percent"], 100)
             saved = (await self.client.get(f"/api/history/{job}/result")).json()
             self.assertEqual(saved["kind"], "quantum")
             self.assertEqual(saved["result"], result)
-            self.assertNotIn("molden", (await self.client.get("/api/history/" + job)).text)
+            detail_resp = await self.client.get("/api/history/" + job)
+            self.assertNotIn("molden", detail_resp.text)
+            detail = detail_resp.json()
+            self.assertTrue(detail["has_replay"])
+            self.assertEqual(
+                detail["replay"],
+                {
+                    "name": req_payload["name"],
+                    "smiles": req_payload["smiles"],
+                    "geometry": req_payload["geometry"],
+                    "atoms": req_payload["atoms"],
+                    "charge": req_payload["charge"],
+                    "multiplicity": req_payload["multiplicity"],
+                    "method": req_payload["method"],
+                    "basis": req_payload["basis"],
+                    "esp": True,
+                },
+            )
+
+    async def test_error_and_cancelled_quantum_jobs_persist_replay(self):
+        req_payload = {
+            **WATER,
+            "name": "FailedWater",
+            "smiles": "O",
+            "geometry": "Cartesian · Å",
+            "method": "B3LYP",
+            "basis": "6-31g*",
+            "esp": True,
+        }
+        with patch.object(quantum, "run_calculation", side_effect=quantum.QuantumError("SCF did not converge")):
+            r = await self.client.post("/api/quantum/calculate", json=req_payload)
+            self.assertEqual(r.status_code, 202, r.text)
+            err_job = r.json()["job_id"]
+            failed = await self.wait_job(err_job, {"done", "error"})
+            self.assertEqual(failed["status"], "error", failed)
+            err_detail = (await self.client.get(f"/api/history/{err_job}")).json()
+            self.assertTrue(err_detail["has_replay"])
+            self.assertEqual(err_detail["replay"]["name"], "FailedWater")
+            self.assertEqual(err_detail["replay"]["method"], "B3LYP")
+            self.assertEqual(err_detail["replay"]["basis"], "6-31g*")
+            self.assertIs(err_detail["replay"]["esp"], True)
+            self.assertEqual(err_detail["replay"]["atoms"], req_payload["atoms"])
+
+        def slow(payload, cancelled, phase):
+            phase("scf", 25)
+            if cancelled.wait(8):
+                raise quantum.Cancelled
+            raise AssertionError("Worker not stopped")
+
+        with patch.object(quantum, "run_calculation", side_effect=slow):
+            r = await self.client.post("/api/quantum/calculate", json=req_payload)
+            self.assertEqual(r.status_code, 202, r.text)
+            cancel_job = r.json()["job_id"]
+            await self.wait_job(cancel_job, {"running"})
+            self.assertEqual((await self.client.post(f"/api/jobs/{cancel_job}/cancel")).json()["status"], "cancelled")
+            await self.wait_job(cancel_job, {"cancelled"})
+            cancel_detail = (await self.client.get(f"/api/history/{cancel_job}")).json()
+            self.assertTrue(cancel_detail["has_replay"])
+            self.assertEqual(cancel_detail["replay"]["atoms"], req_payload["atoms"])
 
     async def test_running_and_queued_cancellation(self):
         def slow(payload, cancelled, phase):

@@ -187,17 +187,60 @@ button.icon {
   color: var(--text-primary);
   flex: none;
 }
-#notice,
-#job {
+#notice {
   display: flex;
   gap: 10px;
   align-items: center;
   margin: 0 0 10px;
 }
+#job {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+  margin: 0 0 10px;
+}
+#job .job-bar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  width: 100%;
+}
+#job .job-elapsed {
+  font: 600 12px var(--font-mono);
+  opacity: 0.9;
+}
+#job .job-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-left: auto;
+}
+#job .job-logs {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--glass-inset);
+  color: var(--text-primary);
+  font: 12px/1.45 var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+#job .job-logs:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 #notice button,
-#job button,
 .map-esp-notice button {
   margin-left: auto;
+  color: var(--text-primary);
+  flex: none;
+}
+#job button {
   color: var(--text-primary);
   flex: none;
 }
