@@ -222,6 +222,131 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(spy.call_count, 2)
             self.assertEqual(third["n_molecules"], 3)
 
+    def test_600_plus_non_library_csvs_no_cache_clears_and_zero_warm_header_reads(self):
+        from collections import OrderedDict
+        from unittest import mock
+
+        class CountingOrderedDict(OrderedDict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.clear_calls = 0
+
+            def clear(self):
+                self.clear_calls += 1
+                super().clear()
+
+        sim.clear_library_description_cache()
+        # Create 10 usable libraries
+        for i in range(10):
+            (self.out / f"lib_{i:02d}.npy").write_bytes(b"\x93NUMPY")
+            write_csv(
+                self.out / f"lib_{i:02d}.csv",
+                ["name", "smiles", "zao0", "zao1"],
+                [["A", "CCO", "0.1", "0.2"]],
+            )
+
+        # Create 620 non-library CSVs: 320 custom-named + 300 known-prefix outputs
+        known_prefixes = ("pred_", "cluster_", "search_", "scaffold_", "egmof_")
+        for i in range(320):
+            write_csv(self.out / f"custom_export_{i:04d}.csv", ["name", "smiles", "score"], [["A", "CCO", "1.0"]])
+        for i in range(300):
+            prefix = known_prefixes[i % len(known_prefixes)]
+            write_csv(self.out / f"{prefix}{i:04d}.csv", ["name", "smiles", "score"], [["A", "CCO", "1.0"]])
+
+        tracked_desc = CountingOrderedDict()
+        tracked_neg = CountingOrderedDict()
+        with (
+            mock.patch.object(sim, "_DESCRIBE_CACHE", tracked_desc),
+            mock.patch.object(sim, "_NON_LIBRARY_CSV_CACHE", tracked_neg),
+        ):
+            # Cold include_orphans=True: should read 10 usable libraries + 320 custom CSVs,
+            # skipping all 300 known-prefix CSVs without opening their headers.
+            with mock.patch.object(sim, "read_library_header", wraps=sim.read_library_header) as cold_spy:
+                cold_res = sim.discover_libraries(self.out, limit=60, include_orphans=True)
+                self.assertEqual(len(cold_res), 10)
+                self.assertEqual(cold_spy.call_count, 10 + 320)
+                self.assertEqual(tracked_desc.clear_calls, 0)
+                self.assertEqual(tracked_neg.clear_calls, 0)
+                # _DESCRIBE_CACHE stores only library metadata (not non-library CSVs)
+                self.assertEqual(len(tracked_desc), 10)
+                self.assertEqual(len(tracked_neg), 320)
+
+            # Warm include_orphans=False and include_orphans=True: 0 header reads and 0 clears
+            with mock.patch.object(sim, "read_library_header", wraps=sim.read_library_header) as warm_spy:
+                res_no_orphans = sim.discover_libraries(self.out, limit=60, include_orphans=False)
+                res_with_orphans = sim.discover_libraries(self.out, limit=60, include_orphans=True)
+                self.assertEqual(len(res_no_orphans), 10)
+                self.assertEqual(len(res_with_orphans), 10)
+                self.assertEqual(warm_spy.call_count, 0)
+                self.assertEqual(tracked_desc.clear_calls, 0)
+                self.assertEqual(tracked_neg.clear_calls, 0)
+
+            # clear_library_description_cache clears both caches
+            sim.clear_library_description_cache()
+            self.assertEqual(len(tracked_desc), 0)
+            self.assertEqual(len(tracked_neg), 0)
+            self.assertEqual(tracked_desc.clear_calls, 1)
+            self.assertEqual(tracked_neg.clear_calls, 1)
+
+    def test_describe_orphaned_library_csv_validates_explicit_prefixed_stem_directly(self):
+        sim.clear_library_description_cache()
+        prefixed_orphan = self.out / "pred_manual_orphan.csv"
+        write_csv(prefixed_orphan, ["name", "smiles", "zao0", "zao1"], [["A", "CCO", "0.1", "0.2"]])
+        # Bulk orphan scan skips known output prefixes
+        self.assertEqual(sim.discover_orphaned_library_csvs(self.out), [])
+        # Direct single-file inspection still validates header intact
+        desc = sim.describe_orphaned_library_csv(prefixed_orphan)
+        self.assertIsNotNone(desc)
+        self.assertEqual(desc["stem"], "pred_manual_orphan")
+        self.assertEqual(desc["health"], "orphaned_csv")
+
+    def test_discover_libraries_retains_older_usable_libraries_ahead_of_65_newer_orphans(self):
+        import os
+
+        sim.clear_library_description_cache()
+        base_t = 1_700_000_000.0
+        # 10 older usable libraries
+        for i in range(10):
+            npy = self.out / f"usable_{i:02d}.npy"
+            csv_p = self.out / f"usable_{i:02d}.csv"
+            npy.write_bytes(b"\x93NUMPY")
+            write_csv(csv_p, ["name", "smiles", "zao0"], [["A", "CCO", "0.1"]])
+            t = base_t + i
+            os.utime(npy, (t, t))
+            os.utime(csv_p, (t, t))
+
+        # 2 newer unpaired .npy files
+        for i in range(2):
+            npy = self.out / f"unpaired_{i:02d}.npy"
+            npy.write_bytes(b"\x93NUMPY")
+            t = base_t + 100 + i
+            os.utime(npy, (t, t))
+
+        # 65 even newer orphaned library CSVs
+        for i in range(65):
+            csv_p = self.out / f"orphan_{i:02d}.csv"
+            write_csv(csv_p, ["name", "smiles", "zao0"], [["A", "CCO", "0.1"]])
+            t = base_t + 200 + i
+            os.utime(csv_p, (t, t))
+
+        items = sim.discover_libraries(self.out, limit=60, include_orphans=True)
+        self.assertEqual(len(items), 60)
+
+        # Tier 0: all 10 usable libraries first, newest-first
+        usable_stems = [it["stem"] for it in items[:10]]
+        self.assertEqual(usable_stems, [f"usable_{i:02d}" for i in range(9, -1, -1)])
+        self.assertTrue(all(it["usable"] for it in items[:10]))
+
+        # Tier 1: 2 unpaired .npy files next, newest-first
+        unpaired_stems = [it["stem"] for it in items[10:12]]
+        self.assertEqual(unpaired_stems, ["unpaired_01", "unpaired_00"])
+        self.assertTrue(all(it["health"] == "unpaired_npy" for it in items[10:12]))
+
+        # Tier 2: 48 newest orphaned CSVs last, newest-first
+        orphan_stems = [it["stem"] for it in items[12:]]
+        self.assertEqual(orphan_stems, [f"orphan_{i:02d}" for i in range(64, 16, -1)])
+        self.assertTrue(all(it["health"] == "orphaned_csv" for it in items[12:]))
+
     def test_pca_helpers_delegate_without_duplicate_svd(self):
         """server.py and wsl_worker.py must delegate to similarity.pca_2d."""
         for rel in ("app/server.py", "app/wsl_worker.py"):

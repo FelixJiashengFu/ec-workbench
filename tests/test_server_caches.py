@@ -881,6 +881,60 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(build_calls, 1)
         self.assertEqual(len(srv._library_inflight_locks), 0)
 
+    def test_best_match_and_outputs_exclude_libraries_skip_orphan_csv_scans(self):
+        out_dir = self.tmp_path / "outputs_scoped_orphans"
+        out_dir.mkdir()
+        base = 1_700_000_500.0
+        self._write_fake_index_library(
+            out_dir,
+            "saved_lib",
+            [("Ethanol", "CCO", 1), ("Propane", "CCC", 1)],
+            base,
+        )
+        # Orphaned library CSV (no matching .npy) + regular non-library CSV
+        (out_dir / "orphan_only.csv").write_text(
+            "name,smiles,zao0,zao1\nA,CCO,0.1,0.2\n",
+            encoding="utf-8",
+        )
+        (out_dir / "custom_report.csv").write_text(
+            "name,smiles,score\nA,CCO,0.9\n",
+            encoding="utf-8",
+        )
+
+        srv = self.server
+        sim = srv.sim
+        sim.clear_library_description_cache()
+
+        with mock.patch.object(srv, "OUTPUTS_DIR", out_dir):
+            with mock.patch.object(
+                sim,
+                "describe_orphaned_library_csv",
+                wraps=sim.describe_orphaned_library_csv,
+            ) as orphan_spy:
+                # 1. best_match_library must not scan orphaned/non-library CSVs
+                best = srv.best_match_library(srv.LibraryMatchRequest(smiles=["CCO"]))
+                self.assertEqual(best["library"], "saved_lib")
+                self.assertEqual(best["matched"], 1)
+                self.assertEqual(orphan_spy.call_count, 0)
+
+                # 2. list_outputs_paginated(exclude_libraries=True) must not scan orphans,
+                #    excludes .npy-backed library files, and keeps orphaned CSVs visible.
+                page = srv.list_outputs_paginated(exclude_libraries=True, limit=50)
+                names = {f["name"] for f in page["files"]}
+                self.assertNotIn("saved_lib.npy", names)
+                self.assertNotIn("saved_lib_index.csv", names)
+                self.assertIn("orphan_only.csv", names)
+                self.assertIn("custom_report.csv", names)
+                self.assertEqual(orphan_spy.call_count, 0)
+
+                # 3. list_libraries still scans and reports orphaned library CSVs
+                libs = srv.list_libraries()
+                stems = {it["stem"]: it for it in libs["libraries"]}
+                self.assertIn("saved_lib", stems)
+                self.assertIn("orphan_only", stems)
+                self.assertEqual(stems["orphan_only"]["health"], "orphaned_csv")
+                self.assertGreater(orphan_spy.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
