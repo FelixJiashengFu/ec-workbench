@@ -29,7 +29,9 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio :is(button.btn),#source button.btn { min-height:35px; padding:7px 15px; font-size:var(--text-base); }
 #studio label { display:inline-flex; align-items:center; gap:6px; }
 .statusline { font-size:var(--text-sm); color:var(--text-secondary); margin:14px 1px; min-height:21px; }
-#status {font-weight:600; color:var(--success);overflow-wrap:anywhere;}
+#status {font-weight:600; color:var(--success);overflow-wrap:anywhere; display:inline-flex; align-items:center; flex-wrap:wrap; gap:8px;}
+#studio .status-action { padding:2px 8px; font-size:var(--text-xs); border-radius:var(--radius-pill); background:var(--glass-strong); color:var(--accent); border:1px solid var(--accent-border); }
+#studio .status-action:enabled:hover { background:var(--accent-soft); }
 #studio .error,#source-status.error { color:var(--danger); }
 #source-status { color:var(--success); font-weight:550; }
 .layout { display:grid; gap:18px; grid-template-columns:minmax(0, 1.85fr) minmax(300px,1fr); align-items:start; }
@@ -39,7 +41,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 .rename-form { display:flex; align-items:center; gap:6px; flex:1; min-width:0; }
 .rename-form .field { flex:1 1 110px; padding:4px 8px; }
 #studio .rename-form button { padding:4px 9px; font-size:var(--text-sm); }
-#studio #delete-row:enabled:hover { color:var(--danger); border-color:var(--danger); }
+#studio #delete-row:enabled:hover,#studio .batch-actions button.quiet-danger:enabled:hover { color:var(--danger); border-color:var(--danger); }
 #counter,#caption,#notice,summary,#studio details p,#context,.legend,#source p,#source small {font-size:var(--text-sm);color:var(--text-secondary);}
 #studio #notice:not(:empty) { color:var(--warn); padding:9px 12px; margin:10px 0; background:var(--amber-soft); border-radius:10px; }
 #studio .qm-notice { font-size:var(--text-sm); color:var(--warn); padding:8px 12px; margin:8px 0 0; background:var(--amber-soft); border-radius:10px; line-height:1.45; }
@@ -103,7 +105,10 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio button.quiet,#studio th button,#studio td button {color:inherit;background:none;border:0;padding:2px;text-align:left;}
 #studio th button[aria-pressed=true] {color:var(--accent);}
 #studio #clear {margin-left:auto;}
-#caption {margin:12px 0 6px;}
+.caption-bar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px 12px; margin:12px 0 6px; }
+#caption { margin:0; }
+.batch-actions { display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; }
+#studio .batch-actions button { padding:3px 9px; font-size:var(--text-xs); border-radius:var(--radius-pill); background:var(--glass-inset); }
 .grid-scroll {overflow:auto;max-height:clamp(290px,43vh,650px);border:1px solid var(--border-default);border-radius:var(--radius-control);}
 #studio table { border-collapse:separate; border-spacing:0; width:100%;font-variant-numeric:tabular-nums;font-size:var(--text-sm); }
 #studio :is(td,th) { padding:6px 8px; text-align:right;white-space:nowrap;border-bottom:1px solid var(--border-default);}
@@ -118,9 +123,14 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio:not(.has-qm) .qcol {display:none;}
 #studio td.qm-gap { color:var(--accent); font-weight:600; }
 #studio .quantum-hint {
-  display:inline-flex; align-items:center; gap:4px; padding:3px 9px; border-radius:8px;
+  display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; padding:3px 9px; border-radius:8px;
   font-size:var(--text-xs); font-weight:600; background:var(--amber-soft); color:var(--warn);
 }
+#studio .quantum-hint-btn {
+  padding:2px 8px; font-size:var(--text-xs); font-weight:600; border-radius:var(--radius-pill);
+  background:var(--glass-strong); color:var(--text-primary); border:1px solid var(--control-border); box-shadow:none;
+}
+#studio .quantum-hint-btn:enabled:hover { color:var(--accent); border-color:var(--accent); }
 #studio footer { position:static;width:100%;margin-top:18px;padding:11px 18px;backdrop-filter:blur(22px);background:var(--glass-strong);box-shadow:var(--glass-shadow-lg); }
 #selected {color:var(--accent);}
 .right {margin-left:auto;}

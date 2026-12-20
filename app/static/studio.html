@@ -30,6 +30,7 @@
         <button id="library" data-en="ZAO neighbors">ZAO 近邻对照</button>
         <button id="demo" data-en="Demo">示例</button>
         <button id="undo" disabled data-en="Undo">撤销</button>
+        <button id="redo" disabled data-en="Redo">重做</button>
       </div>
       <div class="tools">
         <button type="button" id="btn-theme-toggle" class="btn theme-toggle" data-theme-toggle aria-label="切换亮 / 暗主题">
@@ -92,7 +93,14 @@
           <label>QED ≥ <input type="number" id="qed" value="0" step="0.05" min="0" max="1"></label>
           <button id="clear" class="quiet" data-en="Reset">重置</button>
         </div>
-        <div id="caption" role="status"></div>
+        <div class="caption-bar">
+          <div id="caption" role="status"></div>
+          <div class="batch-actions" role="group" aria-label="批量清理" data-aria-en="Batch cleanup">
+            <button type="button" id="remove-invalid" class="quiet-danger" disabled data-en="Remove invalid">移除无效</button>
+            <button type="button" id="remove-duplicates" class="quiet-danger" disabled data-en="Remove duplicates">移除重复</button>
+            <button type="button" id="delete-selected" class="quiet-danger" disabled data-en="Delete selected">删除已选</button>
+          </div>
+        </div>
         <div class="grid-scroll" tabindex="0" role="region" aria-labelledby="caption">
           <table>
             <caption class="sr-only" data-en="Molecules. Click a column heading to sort.">分子列表。点击列名排序。</caption>
