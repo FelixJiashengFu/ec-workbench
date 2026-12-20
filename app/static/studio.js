@@ -293,7 +293,7 @@
     slot.classList.toggle("warning", error === "warning");
   }
   function notifyFilteredOut(hiddenCount, totalCount = hiddenCount, edited = false) {
-    if (!hiddenCount || $("source").open) return;
+    if (!hiddenCount || ($("source").open && !pendingSourceClose)) return;
     const slot = $("status");
     slot.classList.remove("error");
     const msg = edited

@@ -736,6 +736,7 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(start).to_be_disabled()
         self.page.locator("#decimer-close").click()
         self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
         self.page.locator("#decimer-file").set_input_files({
             "name": "c.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
         })

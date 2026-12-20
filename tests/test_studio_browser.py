@@ -2233,6 +2233,7 @@ class StudioBrowserTests(unittest.TestCase):
         clear_qm = self.studio.locator("#clear-qm")
         expect(clear_qm).to_be_visible()
         clear_qm.focus()
+        self.page.once("dialog", lambda dialog: dialog.accept())
         clear_qm.press("Enter")
         expect(clear_qm).to_be_hidden()
         expect(self.studio.locator("#axis-y")).to_be_focused()

@@ -249,6 +249,7 @@ window.ZAO_DECIMER = {
       target = panel;
       config = null;
       reset();
+      $("endpoint").textContent = "";
       status(t("common.loading"));
       dialog.showModal();
       try {
