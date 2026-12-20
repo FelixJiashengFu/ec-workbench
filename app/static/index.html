@@ -1797,9 +1797,16 @@
           <div class="card">
             <div class="card-header-row">
               <h3 data-i18n="system.models_title">已保存预测模型 (models/)</h3>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-open-models-dir" data-i18n="common.open_dir">打开目录</button>
+              <div class="control-row">
+                <span class="inline-loading hidden" id="sys-models-loading" role="status" aria-live="polite">
+                  <span class="btn-spinner" aria-hidden="true"></span>
+                  <span data-i18n="common.loading">加载中…</span>
+                </span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-open-models-dir" data-i18n="common.open_dir">打开目录</button>
+              </div>
             </div>
             <div id="sys-models-orphans" class="sys-orphan-banner hidden" role="status"></div>
+            <div id="sys-models-error" class="sys-inline-error hidden"></div>
             <div class="table-wrap" tabindex="0">
               <table class="data-table">
                 <caption class="sr-only" data-i18n="system.models_table_caption">本地已保存的预测模型列表</caption>
@@ -1827,6 +1834,10 @@
             <div class="card-header-row">
               <h3 data-i18n="system.other_outputs_title">其他输出文件 (outputs/)</h3>
               <div class="sys-outputs-toolbar">
+                <span class="inline-loading hidden" id="sys-outputs-loading" role="status" aria-live="polite">
+                  <span class="btn-spinner" aria-hidden="true"></span>
+                  <span data-i18n="common.loading">加载中…</span>
+                </span>
                 <input
                   type="search"
                   id="sys-outputs-search"
@@ -1839,6 +1850,7 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-open-outputs-dir" data-i18n="common.open_dir">打开目录</button>
               </div>
             </div>
+            <div id="sys-outputs-error" class="sys-inline-error hidden"></div>
             <div class="table-wrap" tabindex="0">
               <table class="data-table">
                 <caption class="sr-only" data-i18n="system.outputs_table_caption">工作台最近生成的输出文件列表</caption>
@@ -1884,6 +1896,7 @@
         />
         <kbd>Esc</kbd>
       </div>
+      <div id="command-palette-status" class="command-palette-status hidden" role="status" aria-live="polite"></div>
       <ul id="command-palette-list" class="command-palette-list" role="listbox"></ul>
       <div id="command-palette-empty" class="command-palette-empty hidden" data-i18n="cmd.empty">没有匹配的面板或操作</div>
       <div class="command-palette-footer">

@@ -506,9 +506,27 @@ code {
 }
 
 .mol-grid.is-loading,
-.history-list.is-loading {
+.history-list.is-loading,
+#sys-models-tbody.is-loading,
+#sys-outputs-tbody.is-loading {
   opacity: 0.58;
   pointer-events: none;
+}
+
+.sys-inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  background: rgba(220, 38, 38, 0.08);
+  color: var(--danger, #dc2626);
+  font-size: 12.5px;
+  line-height: 1.4;
 }
 
 .history-list {
@@ -3278,6 +3296,22 @@ math {
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.command-palette-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-default);
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--bg-subtle, rgba(128, 128, 128, 0.05));
+}
+
+.command-palette-status.is-error {
+  color: var(--danger, #dc2626);
+  background: rgba(220, 38, 38, 0.06);
 }
 
 .command-palette-empty {
