@@ -353,8 +353,14 @@
     host.textContent = t("本机分析 · 手性 Morgan 指纹 · 半径 2 / 2048 位","Local · Chiral Morgan · Radius 2 / 2048 bits");
   }
   let pendingChunkRequest = null;
-  function validSliceMolecules() {
-    return state.rows.filter(r => r.valid).map(({ name, smiles }) => ({ name, smiles }));
+  function currentSliceMolecules() {
+    // A slice update replaces the entire original range. A selection, filter or
+    // failed RDKit parse must never implicitly delete the remaining rows.
+    if (state.items.some(({ smiles }) => !/^[^,\s\x00-\x1f]{1,2048}$/.test(smiles))) {
+      status(t("请先修正无法回传的 SMILES。", "Correct the malformed SMILES before updating this slice."), true);
+      return [];
+    }
+    return state.items.map(({ name, smiles }) => ({ name, smiles }));
   }
   function hasQuantumData() {
     return state.rows.some(r => Number.isFinite(r.qm_gap));
@@ -378,7 +384,7 @@
     if (hasPicked) items.push(t(`${state.picked.size} 条已勾选行`, `${state.picked.size} selected ${state.picked.size === 1 ? "row" : "rows"}`));
     if (hasQm) items.push(t("WaveLens 量化列", "WaveLens QM columns"));
     const listText = items.join(t("、", ", "));
-    const canSave = canPatchOriginSlice(state.originTarget) && validSliceMolecules().length > 0;
+    const canSave = canPatchOriginSlice(state.originTarget) && state.items.length > 0;
     const saveBtn = $("chunk-guard-save");
     if (saveBtn) saveBtn.hidden = !canSave;
     const summaryEl = $("chunk-guard-summary");
@@ -399,7 +405,7 @@
     const req = pendingChunkRequest;
     closeChunkGuard();
     if (!req || !embedded || state.busy) return;
-    const molecules = validSliceMolecules();
+    const molecules = currentSliceMolecules();
     if (!molecules.length) return;
     setDirty(false);
     parent.postMessage({
@@ -839,7 +845,7 @@
     const footer = $("none").closest("footer");
     const footerOpts = { fallbacks: [$("pick"), $("k")], container: footer };
     const sendMode = $("send-mode")?.value;
-    const canSend = sendMode === "patch-slice" ? state.rows.some(r => r.valid) : totalPicked > 0;
+    const canSend = sendMode === "patch-slice" ? state.items.length > 0 : totalPicked > 0;
     $("pick").disabled = state.busy || !wasm || !visibleTotal;
     setDisabled($("download"), state.busy || !totalPicked, footerOpts);
     setDisabled($("send"), state.busy || !canSend, footerOpts);
@@ -2352,8 +2358,7 @@
     const mode = rawMode === "patch-slice" && canPatchOriginSlice()
       ? "patch-slice"
       : (rawMode === "replace" ? "replace" : "append");
-    const picked = chosenMolecules();
-    const molecules = mode === "patch-slice" && !picked.length ? validSliceMolecules() : picked;
+    const molecules = mode === "patch-slice" ? currentSliceMolecules() : chosenMolecules();
     if (state.busy || !molecules.length) return;
     if (mode === "replace" && state.subset) {
       const hiddenCount = hiddenSubsetRowCount();

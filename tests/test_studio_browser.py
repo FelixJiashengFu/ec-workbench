@@ -2485,7 +2485,7 @@ class StudioBrowserTests(unittest.TestCase):
     def test_subset_slice_defaults_to_patch_slice_and_preserves_other_rows(self):
         self.studio.locator("#close").click()
         expect(self.page.locator("#studio-shell")).to_be_hidden()
-        large = "\n".join(f"Mol_{i},CCO" for i in range(1, 251))
+        large = "\n".join("Mol_2,BAD" if i == 2 else f"Mol_{i},CCO" for i in range(1, 251))
         self.draft.fill(large)
         self.page.locator("#btn-studio-encode").click()
         self.page.locator("#studio-entry-slice").click()
@@ -2499,11 +2499,14 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#rename-input").fill("Mol_1_Edited")
         self.studio.locator("#rename-save").click()
         expect(self.studio.locator("#name")).to_have_text("Mol_1_Edited")
+        # A partial selection must not drop the unselected or invalid rows.
+        self.rows.first.get_by_role("checkbox").check()
         self.studio.locator("#send").click()
         expect(self.page.locator("#studio-shell")).to_be_hidden()
         lines = self.draft.input_value().splitlines()
         self.assertEqual(len(lines), 250)
         self.assertEqual(lines[0], "Mol_1_Edited,CCO")
+        self.assertEqual(lines[1], "Mol_2,BAD")
         self.assertEqual(lines[200], "Mol_201,CCO")
         self.assertEqual(lines[-1], "Mol_250,CCO")
 
