@@ -1,10 +1,37 @@
-import { $, t, node, field, button, add, scrollBox, choose, notice, modal, emit, fmt, download, csv, setBusy } from "./ui.mjs";
+import {
+    $,
+    t,
+    node,
+    field,
+    button,
+    add,
+    scrollBox,
+    choose,
+    notice,
+    modal,
+    emit,
+    fmt,
+    download,
+    csv,
+    setBusy,
+    saveShortcutPrefs,
+    announceStatus,
+} from "./ui.mjs";
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
 import { exportObj } from "./surface.mjs";
 
-export function dialogs({ active, other, entries, renderFile, nameStem, frame }) {
+export function dialogs({
+    active,
+    other,
+    entries,
+    renderFile,
+    nameStem,
+    frame,
+    shortcutsEnabled = () => true,
+    onShortcutsToggle,
+}) {
     function exportMenu() {
         const m = active(),
             current = frame();
@@ -273,7 +300,26 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                 "Inspired by WaveCraft’s dual-phase and real-space tools. The browser works independently of Multiwfn. Export Molden for further analysis.",
             ],
         ];
-        for (const [a, b, c, d] of cards) body.append(node("h3", t(a, b)), node("p", t(c, d)));
+        for (const [a, b, c, d] of cards) {
+            body.append(node("h3", t(a, b)), node("p", t(c, d)));
+            if (b === "Keyboard shortcuts") {
+                const toggle = node("input");
+                toggle.type = "checkbox";
+                toggle.id = "shortcuts-enabled";
+                toggle.checked = Boolean(shortcutsEnabled());
+                toggle.onchange = () => {
+                    const enabled = toggle.checked;
+                    saveShortcutPrefs({ enabled });
+                    onShortcutsToggle?.(enabled);
+                    announceStatus(
+                        enabled
+                            ? t("已启用单字符快捷键。", "Single-character shortcuts enabled.")
+                            : t("已禁用单字符快捷键。", "Single-character shortcuts disabled."),
+                    );
+                };
+                body.append(field(t("启用单字符快捷键", "Enable single-character shortcuts"), toggle, { cls: "" }));
+            }
+        }
         body.append(button(t("选择示例", "Choose example"), () => $("examples").click(), "primary"));
     }
     return { exportMenu, send, targets, help };

@@ -68,6 +68,38 @@ export function saveCalcPrefs(patch, storage = defaultStorage()) {
     }
 }
 
+export const SHORTCUT_PREFS_KEY = "zao-wavelens-shortcut-prefs-v1";
+
+function readRawShortcutPrefs(storage) {
+    if (!storage || typeof storage.getItem !== "function") return null;
+    try {
+        const raw = storage.getItem(SHORTCUT_PREFS_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+export function loadShortcutPrefs(storage = defaultStorage()) {
+    const raw = readRawShortcutPrefs(storage);
+    const enabled = raw && typeof raw.enabled === "boolean" ? raw.enabled : true;
+    return { enabled };
+}
+
+export function saveShortcutPrefs(patch, storage = defaultStorage()) {
+    if (!patch || typeof patch !== "object") return;
+    if (!storage || typeof storage.setItem !== "function") return;
+    const next = { ...(readRawShortcutPrefs(storage) || {}) };
+    if ("enabled" in patch && typeof patch.enabled === "boolean") next.enabled = patch.enabled;
+    try {
+        storage.setItem(SHORTCUT_PREFS_KEY, JSON.stringify(next));
+    } catch {
+        // Storage unavailable or quota exceeded; stay in-memory only.
+    }
+}
+
 export function node(tag, text, cls) {
     const el = document.createElement(tag);
     if (text != null) el.textContent = text;
