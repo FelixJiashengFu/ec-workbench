@@ -18,6 +18,30 @@
     return b;
   }
 
+  function isFocusable(el) {
+    if (!el || el.isConnected === false || el.disabled || el.hidden) return false;
+    if (window.ZaoFocus && typeof window.ZaoFocus.isElementVisibleForFocus === "function") {
+      return window.ZaoFocus.isElementVisibleForFocus(el);
+    }
+    return true;
+  }
+
+  function focusEl(el, opts) {
+    if (!el || typeof el.focus !== "function") return false;
+    if (window.ZaoFocus && typeof window.ZaoFocus.focusProgrammatic === "function") {
+      return window.ZaoFocus.focusProgrammatic(el, opts);
+    }
+    if (!el.hasAttribute("tabindex") && el.tabIndex < 0) {
+      el.setAttribute("tabindex", "-1");
+    }
+    try {
+      el.focus(opts);
+    } catch {
+      el.focus();
+    }
+    return document.activeElement === el;
+  }
+
   function modal(id, label, title) {
     const opener = document.activeElement;
     const dialog = node(document.body, "dialog", "sv-dialog");
@@ -27,7 +51,7 @@
     const heading = node(bar, "div");
     node(heading, "span", "eyebrow", label);
     node(heading, "h2", "", title).id = id + "-title";
-    button(bar, t("关闭", "Close"), () => dialog.close());
+    const closeBtn = button(bar, t("关闭", "Close"), () => dialog.close());
     const body = node(dialog, "div", "sv-body");
     const status = node(body, "div", "sv-status", t("正在加载…", "Loading…"));
     status.setAttribute("role", "status");
@@ -49,7 +73,7 @@
       }
     }, { once: true });
     dialog.showModal();
-    return { dialog, body, status, footer, signal: controller.signal };
+    return { dialog, body, status, footer, closeBtn, signal: controller.signal };
   }
 
   async function draw({ smiles = "", name = "", onApply }) {
@@ -365,7 +389,7 @@
   }
 
   async function open3D({ name, smiles, canonical, onQuantum }) {
-    const { dialog, body, status, footer, signal } = modal(
+    const { dialog, body, status, footer, closeBtn, signal } = modal(
       "sv-conformers", "3Dmol.js · ETKDGv3", name || t("三维构象", "3D conformers"),
     );
     const bundlePromise = import("/static/vendor/3dmol-3.0.0.js").catch(() => null);
@@ -384,18 +408,33 @@
     }
     signal.addEventListener("abort", abortActiveRequest, { once: true });
 
+    function guardStatusFocus() {
+      const active = document.activeElement;
+      if (!active || active === status || !status.contains(active)) return null;
+      const stage = body.querySelector(".sv-stage");
+      for (const candidate of [stage, closeBtn, dialog]) {
+        if (candidate && isFocusable(candidate) && focusEl(candidate)) {
+          return candidate;
+        }
+      }
+      return null;
+    }
+
     function setStatusMessage(text) {
+      const moved = guardStatusFocus();
       status.replaceChildren();
       status.textContent = text;
+      return moved;
     }
 
     function setLoadedStatus(data) {
-      setStatusMessage(data.unspecified_stereo
+      return setStatusMessage(data.unspecified_stereo
         ? t("存在未指定的立体化学。三维坐标仅代表一种可能的构型。", "Unspecified stereochemistry. Coordinates represent one possible configuration.")
         : "");
     }
 
     function showErrorStatus(error, failedCount) {
+      guardStatusFocus();
       status.replaceChildren();
       const message = typeof error?.userMessage === "string"
         ? error.userMessage
@@ -403,11 +442,11 @@
       const retryable = error?.retryable === true;
       if (!retryable) {
         status.textContent = message;
-        return;
+        return null;
       }
       node(status, "span", "", message);
       const actions = node(status, "span", "sv-status-actions");
-      button(actions, t("重试", "Retry"), () => {
+      const retryBtn = button(actions, t("重试", "Retry"), () => {
         void loadCount(failedCount);
       });
       if (failedCount > 1) {
@@ -415,6 +454,7 @@
           void loadCount(1);
         });
       }
+      return retryBtn;
     }
 
     async function fetchConformers(count, reqSignal) {
@@ -455,7 +495,7 @@
       mounted = true;
       currentData = data;
       currentCount = count;
-      setLoadedStatus(data);
+      const moved = setLoadedStatus(data);
       const controls = node(body, "div", "sv-controls");
       const stage = node(body, "div", "sv-stage");
       const energy = node(footer, "output", "sv-energy");
@@ -518,6 +558,16 @@
           "WebGL preview unavailable. Download the SDF for coordinates and energies.",
         ));
       }
+      return moved;
+    }
+
+    function focusFirstAvailable(candidates) {
+      for (const candidate of candidates) {
+        if (candidate && isFocusable(candidate) && focusEl(candidate)) {
+          return true;
+        }
+      }
+      return false;
     }
 
     async function loadCount(count) {
@@ -525,10 +575,13 @@
       abortActiveRequest();
       const reqController = new AbortController();
       activeController = reqController;
+      const activeBefore = document.activeElement;
+      const initiatedFromStatus = Boolean(activeBefore && activeBefore !== status && status.contains(activeBefore));
+      let handoffEl = null;
       if (viewerApi) viewerApi.setCountValue(count);
       const cacheHit = conformerCache.has(conformerCacheKey(canonical, smiles, count));
       if (!cacheHit) {
-        setStatusMessage(t("正在本机生成并优化构象…", "Generating and optimizing conformers locally…"));
+        handoffEl = setStatusMessage(t("正在本机生成并优化构象…", "Generating and optimizing conformers locally…"));
       }
       try {
         const conformers = fetchConformers(count, reqController.signal);
@@ -541,18 +594,43 @@
         if (seq !== requestSeq || !dialog.open) return;
         if (activeController === reqController) activeController = null;
         if (!mounted) {
-          mountViewer(data, lib, count);
+          handoffEl = mountViewer(data, lib, count) || handoffEl;
         } else {
           currentData = data;
           currentCount = count;
-          setLoadedStatus(data);
+          handoffEl = setLoadedStatus(data) || handoffEl;
           viewerApi.update(data, count);
+        }
+        if (initiatedFromStatus) {
+          const activeNow = document.activeElement;
+          const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
+          const stillOnHandoff = Boolean(handoffEl && activeNow === handoffEl);
+          if (activeIsBody || stillOnHandoff) {
+            focusFirstAvailable([
+              body.querySelector(".sv-stage"),
+              footer.querySelector("button:not([disabled])"),
+              closeBtn,
+              dialog,
+            ]);
+          }
         }
       } catch (error) {
         if (seq !== requestSeq || !dialog.open || reqController.signal.aborted) return;
         if (activeController === reqController) activeController = null;
         if (viewerApi) viewerApi.setCountValue(currentCount);
-        showErrorStatus(error, count);
+        const retryBtn = showErrorStatus(error, count);
+        if (initiatedFromStatus) {
+          const activeNow = document.activeElement;
+          const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
+          const stillOnHandoff = Boolean(handoffEl && activeNow === handoffEl);
+          if (activeIsBody || stillOnHandoff) {
+            if (retryBtn && isFocusable(retryBtn)) {
+              focusEl(retryBtn);
+            } else if (activeIsBody) {
+              focusFirstAvailable([body.querySelector(".sv-stage"), closeBtn, dialog]);
+            }
+          }
+        }
       }
     }
 

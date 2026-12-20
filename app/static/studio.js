@@ -286,8 +286,20 @@
     button.onclick = run;
     return button;
   }
+  function guardStatusFocus(slot) {
+    const activeEl = document.activeElement;
+    if (!slot || !activeEl || activeEl === slot || !slot.contains(activeEl)) return false;
+    const fallbacks = slot === $("source-status")
+      ? [$("dismiss"), $("lines"), $("keyword"), $("library-filter")]
+      : [$("clear"), $("smarts"), $("find")];
+    for (const candidate of fallbacks) {
+      if (focusElement(candidate)) return true;
+    }
+    return false;
+  }
   function status(text = "", error = false) {
     const slot = ($("source").open && !pendingSourceClose) ? $("source-status") : $("status");
+    guardStatusFocus(slot);
     slot.textContent = text;
     slot.classList.toggle("error", error === true || error === "error");
     slot.classList.toggle("warning", error === "warning");
@@ -295,6 +307,7 @@
   function notifyFilteredOut(hiddenCount, totalCount = hiddenCount, edited = false) {
     if (!hiddenCount || ($("source").open && !pendingSourceClose)) return;
     const slot = $("status");
+    guardStatusFocus(slot);
     slot.classList.remove("error");
     const msg = edited
       ? t("已保留当前筛选，编辑后的结构当前未命中筛选条件。", "Active filters kept; the edited structure is hidden by current filters.")
@@ -1089,7 +1102,21 @@
     const controller = new AbortController();
     inspection = controller;
     const smiles = inspectedSmiles;
-    $("inspect-run").disabled = true;
+    const runBtn = $("inspect-run");
+    const focusIntent =
+      runBtn && window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
+        ? window.ZaoFocus.captureFocusIntent(runBtn, inspector)
+        : null;
+    setDisabled(runBtn, true, { fallbacks: [$("ph-min"), $("inspect-close")], container: inspector });
+    const activeAfterDisable = document.activeElement;
+    const handoffEl =
+      runBtn &&
+      activeAfterDisable &&
+      activeAfterDisable !== runBtn &&
+      activeAfterDisable !== document.body &&
+      activeAfterDisable !== document.documentElement
+        ? activeAfterDisable
+        : null;
     info.textContent = t("正在本机计算…","Calculating locally…");
     try {
       const result = await request("studio/inspect", {smiles, ph_min, ph_max}, {}, false, controller.signal);
@@ -1132,7 +1159,24 @@
     } finally {
       if (inspection === controller) {
         inspection = null;
-        $("inspect-run").disabled = false;
+        setDisabled(runBtn, false);
+        if (inspector.open && focusIntent && focusIntent.hadFocus) {
+          const activeNow = document.activeElement;
+          const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
+          const stillOnHandoff = Boolean(handoffEl && activeNow === handoffEl);
+          if (activeIsBody || stillOnHandoff) {
+            if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
+              window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
+                preferredEl: runBtn,
+                container: inspector,
+                fallbackEl: $("inspect-close") || $("ph-min"),
+                force: true,
+              });
+            } else {
+              focusElement(runBtn);
+            }
+          }
+        }
       }
     }
   };
@@ -2344,7 +2388,7 @@
     state.smarts = "";
     for (const r of state.rows) { r.match = null; r.matched_atoms = []; }
     $("smarts").value = "";
-    $("matches").disabled = true;
+    setDisabled($("matches"), true, { fallbacks: [$("clear"), $("smarts"), $("find")], container: $("studio") });
     $("matches").checked = false;
     status();
     render();
