@@ -946,6 +946,237 @@ class BatchSearchBrowserTests(unittest.TestCase):
         # Zero extra /api/search calls throughout triage
         self.assertEqual(len(self.search_payloads), search_calls_after_run)
 
+    def test_batch_triage_cached_union_and_grouped_pagination_and_selection_counters(self):
+        queries = []
+        for q_idx in range(5):
+            hits = [
+                {
+                    "rank": r + 1,
+                    "index": (q_idx * 10 + r) % 40,
+                    "name": f"Mol_{(q_idx * 10 + r) % 40:02d}",
+                    "smiles": f"C{'C' * (((q_idx * 10 + r) % 6) + 1)}O",
+                    "score": round(0.99 - r * 0.01 - q_idx * 0.001, 4),
+                }
+                for r in range(20)
+            ]
+            queries.append({
+                "query_index": q_idx,
+                "query_name": f"Query_{q_idx + 1}",
+                "query_smiles": "CCO",
+                "query_label": f"Query_{q_idx + 1}",
+                "ok": True,
+                "top_score": round(0.99 - q_idx * 0.001, 4),
+                "hits": hits,
+            })
+        self.search_result = {
+            "ok": True,
+            "batch": True,
+            "library": "demo_lib",
+            "library_size": 1000,
+            "query_is_new": True,
+            "query_count": 5,
+            "returned": 100,
+            "top_score": 0.99,
+            "output_csv_name": "cached_triage.csv",
+            "queries": queries,
+        }
+
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-mode-new").click()
+        self.page.locator("#search-query-smiles").fill("Q1,CCO\nQ2,CCC")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-triage-bar")).to_be_visible()
+
+        # Grouped view pagination (100 hits -> 5 pages of 24)
+        expect(self.page.locator("#search-page-info")).to_contain_text("Page 1 / 5")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        q0_group = self.page.locator('.search-batch-group[data-query-idx="0"]')
+        expect(q0_group.locator(".search-batch-sel-meta")).to_have_text("20/20 selected")
+
+        # Single checkbox toggle and per-query clear/select-all update group selection counters
+        q0_group.locator(".search-hit-check").first.uncheck()
+        expect(q0_group.locator(".search-batch-sel-meta")).to_have_text("19/20 selected")
+        q0_group.locator('[data-query-action="clear"]').click()
+        expect(q0_group.locator(".search-batch-sel-meta")).to_have_text("0/20 selected")
+        q0_group.locator('[data-query-action="select-all"]').click()
+        expect(q0_group.locator(".search-batch-sel-meta")).to_have_text("20/20 selected")
+
+        # Grouped page turn to Page 2 and back
+        self.page.locator("#btn-search-page-next").click()
+        expect(self.page.locator("#search-page-info")).to_contain_text("Page 2 / 5")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        self.page.locator("#btn-search-page-prev").click()
+        expect(self.page.locator("#search-page-info")).to_contain_text("Page 1 / 5")
+
+        # Switch to Union view (40 unique molecules -> 2 pages: 24 + 16)
+        self.page.locator("#search-view-union").click()
+        expect(self.page.locator("#search-page-info")).to_contain_text("Page 1 / 2")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        page1_first = self.page.locator("#search-hit-grid .hit-name").first.text_content()
+
+        # Union page turn to Page 2 (16 cards) and back to Page 1 (same top hit)
+        self.page.locator("#btn-search-page-next").click()
+        expect(self.page.locator("#search-page-info")).to_contain_text("Page 2 / 2")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(16)
+        self.page.locator("#btn-search-page-prev").click()
+        expect(self.page.locator("#search-page-info")).to_contain_text("Page 1 / 2")
+        expect(self.page.locator("#search-hit-grid .hit-name").first).to_have_text(page1_first)
+
+        # Checkbox toggle in union mode updates bridge meta cleanly without group elements
+        self.page.locator("#search-hit-grid .search-hit-check").first.uncheck()
+        expect(self.page.locator("#search-bridge-meta")).to_contain_text("of 100 hit(s) selected")
+
+    def test_batch_triage_debounced_filter_typing_change_flush_and_cache_invalidation(self):
+        svg_a = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle data-batch="A" cx="10" cy="10" r="5"/></svg>'
+        svg_b = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect data-batch="B" x="2" y="2" width="16" height="16"/></svg>'
+
+        batch_a = {
+            "ok": True,
+            "batch": True,
+            "library": "demo_lib",
+            "library_size": 500,
+            "query_is_new": True,
+            "query_count": 3,
+            "returned": 60,
+            "top_score": 0.99,
+            "svg_by_index": {"1": svg_a},
+            "output_csv_name": "batch_a.csv",
+            "queries": [
+                {
+                    "query_index": q_idx,
+                    "query_name": f"BatchA_Q{q_idx}",
+                    "query_smiles": "CCO",
+                    "query_label": f"BatchA_Q{q_idx}",
+                    "ok": True,
+                    "top_score": 0.99,
+                    "hits": [
+                        {
+                            "rank": r + 1,
+                            "index": 1 if (q_idx == 0 and r == 0) else q_idx * 20 + r + 10,
+                            "name": "TargetAlpha" if (q_idx == 0 and r == 0) else f"BatchA_Hit_{q_idx}_{r}",
+                            "smiles": "CCO",
+                            "score": round(0.99 - r * 0.02, 4),
+                        }
+                        for r in range(20)
+                    ],
+                }
+                for q_idx in range(3)
+            ],
+        }
+        batch_b = {
+            "ok": True,
+            "batch": True,
+            "library": "demo_lib",
+            "library_size": 500,
+            "query_is_new": True,
+            "query_count": 2,
+            "returned": 30,
+            "top_score": 0.95,
+            "svg_by_index": {"2": svg_b},
+            "output_csv_name": "batch_b.csv",
+            "queries": [
+                {
+                    "query_index": q_idx,
+                    "query_name": f"BatchB_Q{q_idx}",
+                    "query_smiles": "CCC",
+                    "query_label": f"BatchB_Q{q_idx}",
+                    "ok": True,
+                    "top_score": 0.95,
+                    "hits": [
+                        {
+                            "rank": r + 1,
+                            "index": 2 if (q_idx == 0 and r == 0) else q_idx * 15 + r + 100,
+                            "name": "FreshBeta" if (q_idx == 0 and r == 0) else f"BatchB_Hit_{q_idx}_{r}",
+                            "smiles": "CCC",
+                            "score": round(0.95 - r * 0.02, 4),
+                        }
+                        for r in range(15)
+                    ],
+                }
+                for q_idx in range(2)
+            ],
+        }
+
+        self.search_result = batch_a
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-mode-new").click()
+        self.page.locator("#search-query-smiles").fill("Q1,CCO\nQ2,CCC")
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        expect(self.page.locator('#search-hit-grid svg circle[data-batch="A"]')).to_have_count(1)
+
+        # Track DOM mutations on #search-hit-grid to verify rapid typing debounces to a single render
+        self.page.evaluate(
+            """() => {
+              window.__gridRenders = 0;
+              const grid = document.getElementById('search-hit-grid');
+              window.__gridObserver = new MutationObserver(() => { window.__gridRenders += 1; });
+              window.__gridObserver.observe(grid, { childList: true });
+            }"""
+        )
+
+        # Simulate a burst of rapid input events for "TargetAlpha"
+        sync_card_count = self.page.evaluate(
+            """() => {
+              const input = document.getElementById('search-triage-query');
+              const word = 'TargetAlpha';
+              for (let i = 1; i <= word.length; i++) {
+                input.value = word.slice(0, i);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+              }
+              return document.querySelectorAll('#search-hit-grid .hit-card').length;
+            }"""
+        )
+        # Debounced: grid has not re-rendered synchronously during the burst
+        self.assertEqual(sync_card_count, 24)
+        self.assertEqual(self.page.locator("#search-triage-query").input_value(), "TargetAlpha")
+
+        # After the 150 ms debounce window, exactly one filtered render runs
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(1)
+        expect(self.page.locator("#search-hit-grid .hit-name")).to_have_text("TargetAlpha")
+        self.assertEqual(self.page.evaluate("() => window.__gridRenders"), 1)
+
+        # Clear query and verify `change` flushes min-score immediately without waiting for debounce
+        self.page.evaluate(
+            """() => {
+              const qInput = document.getElementById('search-triage-query');
+              qInput.value = '';
+              qInput.dispatchEvent(new Event('change', { bubbles: true }));
+            }"""
+        )
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+
+        flushed_count = self.page.evaluate(
+            """() => {
+              const minInput = document.getElementById('search-triage-min-score');
+              minInput.value = '0.98';
+              minInput.dispatchEvent(new Event('input', { bubbles: true }));
+              minInput.dispatchEvent(new Event('change', { bubbles: true }));
+              return document.querySelectorAll('#search-hit-grid .hit-card').length;
+            }"""
+        )
+        self.assertEqual(flushed_count, 3)
+
+        # Trigger a pending debounced filter input, then immediately load a new search result (batch_b)
+        self.search_result = batch_b
+        self.page.evaluate(
+            """() => {
+              const qInput = document.getElementById('search-triage-query');
+              qInput.value = 'NonExistentStaleFilter';
+              qInput.dispatchEvent(new Event('input', { bubbles: true }));
+            }"""
+        )
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-hit-grid .hit-name").first).to_have_text("FreshBeta")
+        expect(self.page.locator('#search-hit-grid svg rect[data-batch="B"]')).to_have_count(1)
+        expect(self.page.locator('#search-hit-grid svg circle[data-batch="A"]')).to_have_count(0)
+
+        # Wait past the 150 ms debounce window to ensure the stale timer was canceled and cache invalidated
+        self.page.wait_for_timeout(250)
+        expect(self.page.locator("#search-triage-query")).to_have_value("")
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(24)
+        expect(self.page.locator("#search-hit-grid .hit-name").first).to_have_text("FreshBeta")
+
 
 if __name__ == "__main__":
     unittest.main()
