@@ -4,5 +4,5 @@ contact_links:
     url: https://huggingface.co/syntheticgestalt/zao
     about: 关于 syntheticgestalt/zao 权重、SG-TVAR-1.0 授权与模型本身的问题，请走上游渠道；本仓库只维护工作台。
   - name: 使用与排障文档 / Docs & troubleshooting
-    url: https://github.com/FelixJiashengFu/zao-workbench/tree/main/docs
+    url: https://github.com/FelixJiashengFu/ec-workbench/tree/main/docs
     about: 提交 Issue 前可先查 docs/TROUBLESHOOTING.md 与 docs/API_REFERENCE.md。

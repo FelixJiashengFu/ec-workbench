@@ -7,7 +7,7 @@
 ## 1. 目录地图
 
 ```
-zao-workbench/
+ec-workbench/
 ├── app/
 │   ├── server.py          # FastAPI 后端：路由、任务调度、RDKit 校验、训练/预测
 │   ├── advisor.py         # 硬件推荐、标签分布和数据预检

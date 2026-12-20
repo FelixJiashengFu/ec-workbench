@@ -1,6 +1,6 @@
 # WaveLens · 波函数分析
 
-[在线工作台](https://felixjiashengfu.github.io/zao-workbench/) · [本机 ZAO](http://127.0.0.1:8765/#wavelens) · [English guide](#english-guide) · [验证与重现](#验证与重现)
+[在线工作台](https://felixjiashengfu.github.io/ec-workbench/) · [本机 ZAO](http://127.0.0.1:8765/#wavelens) · [English guide](#english-guide) · [验证与重现](#验证与重现)
 
 ![ZAO 工作台内的波函数分析](screenshots/wavelens-zh.png)
 
@@ -118,7 +118,7 @@ node scripts/verify_wavelens_orca.mjs /path/to/orca
 
 ## English guide
 
-[Open the interactive page](https://felixjiashengfu.github.io/zao-workbench/?lang=en) or choose **WaveLens** in the desktop sidebar with **Alt+0**. The site publishes a restricted list of static assets. It does not connect to a ZAO server, run ZAO inference, collect SMILES or upload input files. The desktop module uses the same browser code plus explicitly requested local operations. Export work before refreshing. The optional PySCF single points include structure and wavefunction data in local History.
+[Open the interactive page](https://felixjiashengfu.github.io/ec-workbench/?lang=en) or choose **WaveLens** in the desktop sidebar with **Alt+0**. The site publishes a restricted list of static assets. It does not connect to a ZAO server, run ZAO inference, collect SMILES or upload input files. The desktop module uses the same browser code plus explicitly requested local operations. Export work before refreshing. The optional PySCF single points include structure and wavefunction data in local History.
 
 - **Explore** the precomputed PBE0/6-31G(d) cases. Compare the two frontier orbitals in synchronized views. In Difference, $|B|^2-|A|^2$ illustrates a single-orbital redistribution. For a difference of independently calculated densities use **B − A** on matched grids. A global sign flip is optional for real MO amplitudes. The code does not register different geometries or extrapolate outside the second grid. Use **Map** to view electrostatic potential on the 0.001 a.u. density surface in the examples. Negative potential is blue. Positive potential is red.
 - **Open** Cube, Molden, FCHK, WFN/WFX, standard completed ORCA/Gaussian text outputs, XYZ, or a WaveLens single-point JSON file. Spherical and Cartesian Gaussian shells through f are supported for conventional Molden/FCHK. AIM primitives through g are supported. Occupied-only data has no inferred virtual orbitals. Keep the orca_2mkl title for correct primitive normalization. Printed energies alone cannot yield 3D orbitals. Coordinates in a Cube with all three negative axis counts are treated as Å. Check scalar units and grid extent.

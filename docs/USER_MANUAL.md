@@ -18,7 +18,7 @@
 
 ## 波函数分析
 
-按 **Alt+0** 或打开[交互版](https://felixjiashengfu.github.io/zao-workbench/)。在分子工作室打开三维构象，选中一个构象后点 **用此构象计算波函数**。第一次可以先用水分子示例验证输入，详见 [WaveLens 使用指南](WAVELENS.md)。这个模块从 v0.10.0 起随工作台提供。使用旧版的读者也可以先体验网页版。
+按 **Alt+0** 或打开[交互版](https://felixjiashengfu.github.io/ec-workbench/)。在分子工作室打开三维构象，选中一个构象后点 **用此构象计算波函数**。第一次可以先用水分子示例验证输入，详见 [WaveLens 使用指南](WAVELENS.md)。这个模块从 v0.10.0 起随工作台提供。使用旧版的读者也可以先体验网页版。
 
 ## 启动工作台
 
@@ -34,7 +34,7 @@
 
 ### 从源码启动
 
-[下载源码](https://github.com/FelixJiashengFu/zao-workbench/releases/latest) 并解压，或克隆仓库。使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 时，先在终端进入包含 `requirements.txt` 和 `app/` 的项目根目录。以下命令供**首次安装**使用，已有环境直接执行对应平台的最后一行。保持终端运行，再打开上面的本机地址。
+[下载源码](https://github.com/FelixJiashengFu/ec-workbench/releases/latest) 并解压，或克隆仓库。使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 时，先在终端进入包含 `requirements.txt` 和 `app/` 的项目根目录。以下命令供**首次安装**使用，已有环境直接执行对应平台的最后一行。保持终端运行，再打开上面的本机地址。
 
 <details>
 <summary>macOS 或 Linux · Bash / Zsh</summary>
@@ -68,7 +68,7 @@ uv pip install --python .venv\Scripts\python.exe --torch-backend=cpu torch -r re
 
 ## 六分子练习
 
-**练习文件**　[studio_demo_6.csv](../examples/data/studio_demo_6.csv)　·　[直接下载 CSV](https://raw.githubusercontent.com/FelixJiashengFu/zao-workbench/main/examples/data/studio_demo_6.csv)
+**练习文件**　[studio_demo_6.csv](../examples/data/studio_demo_6.csv)　·　[直接下载 CSV](https://raw.githubusercontent.com/FelixJiashengFu/ec-workbench/main/examples/data/studio_demo_6.csv)
 
 如果你的源码包中没有这份练习文件，可从上方链接下载，或把下面的内容保存为 UTF-8 编码的 `studio_demo_6.csv`。使用 GitHub 文件预览时，请下载原始文件，避免保存成 HTML。
 

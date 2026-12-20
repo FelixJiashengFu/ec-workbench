@@ -1,5 +1,5 @@
 ZAO WaveLens
-Part of ZAO Workbench · https://github.com/FelixJiashengFu/zao-workbench
+Part of ZAO Workbench · https://github.com/FelixJiashengFu/ec-workbench
 MIT License
 
 Copyright (c) 2026 Jiasheng Fu
@@ -55,5 +55,5 @@ The STO-3G H–Ne parameters are numerical data from Hehre, Stewart and Pople
 (J. Chem. Phys. 51, 2657, 1969), as tabulated by EMSL Basis Set Exchange
 and distributed with PySCF 2.15.0 (pyscf/gto/basis/sto-3g.dat).
 Example wavefunctions are newly generated with PySCF (PBE0/6-31G*).
-See https://github.com/FelixJiashengFu/zao-workbench/blob/main/docs/WAVELENS.md
+See https://github.com/FelixJiashengFu/ec-workbench/blob/main/docs/WAVELENS.md
 for numerical methods, input geometries, citations and limitations.
