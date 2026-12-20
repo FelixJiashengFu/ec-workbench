@@ -1224,7 +1224,6 @@
     function updateUi(meta) {
       const bar = $(barId);
       if (!bar) return;
-      bar.classList.toggle("hidden", meta.total <= pageSize);
       const infoEl = $(infoId);
       if (infoEl) {
         infoEl.textContent = t(infoKey, {
@@ -1233,10 +1232,17 @@
           total: meta.total,
         });
       }
-      const prevBtn = $(prevId);
-      if (prevBtn) prevBtn.disabled = meta.page <= 1;
-      const nextBtn = $(nextId);
-      if (nextBtn) nextBtn.disabled = meta.page >= meta.totalPages;
+      const panel = bar.closest(".tab-panel") || $("main-content");
+      ZaoFocus.syncPaginationControls({
+        bar,
+        hidden: meta.total <= pageSize,
+        prevBtn: $(prevId),
+        nextBtn: $(nextId),
+        prevDisabled: meta.page <= 1,
+        nextDisabled: meta.page >= meta.totalPages,
+        container: bar.closest(".card, .tab-panel") || bar.parentElement,
+        fallbacks: [panel, $("main-content")].filter(Boolean),
+      });
     }
 
     function render(options) {
@@ -5632,11 +5638,14 @@
     if (!el) return;
     const orphans = state.systemOrphanedModels || [];
     if (!orphans.length) {
-      el.classList.add("hidden");
+      ZaoFocus.setElementHidden(el, true, {
+        fallbacks: [$("btn-open-models-dir"), $("panel-system"), $("main-content")].filter(Boolean),
+        container: el.closest(".card") || $("panel-system"),
+      });
       el.innerHTML = "";
       return;
     }
-    el.classList.remove("hidden");
+    ZaoFocus.setElementHidden(el, false);
     const chips = orphans
       .map(
         (o) => `<span class="sys-orphan-chip"><span>${escapeHtml(o.name)}</span><button type="button" class="btn btn-danger-outline btn-sm" data-clean-orphan="${escapeHtml(o.stem)}" data-orphan-file="${escapeHtml(o.name)}">${escapeHtml(t("system.clean_orphan_btn"))}</button></span>`
@@ -5775,16 +5784,22 @@
     const prevBtn = $("sys-outputs-prev");
     const nextBtn = $("sys-outputs-next");
     if (pager && info && prevBtn && nextBtn) {
-      if (page && total > state.systemOutputsLimit) {
-        pager.classList.remove("hidden");
+      const showPager = Boolean(page && total > state.systemOutputsLimit);
+      if (showPager) {
         const from = total ? offset + 1 : 0;
         const to = offset + files.length;
         info.textContent = t("system.outputs_page_info", { from, to, total });
-        prevBtn.disabled = offset <= 0;
-        nextBtn.disabled = !hasMore;
-      } else {
-        pager.classList.add("hidden");
       }
+      ZaoFocus.syncPaginationControls({
+        bar: pager,
+        hidden: !showPager,
+        prevBtn,
+        nextBtn,
+        prevDisabled: offset <= 0,
+        nextDisabled: !hasMore,
+        container: pager.closest(".card") || panel,
+        fallbacks: [$("sys-outputs-search"), $("btn-open-outputs-dir"), panel, $("main-content")].filter(Boolean),
+      });
     }
     state.domSigs.systemOutputs = outputsSig;
   }
@@ -5989,8 +6004,9 @@
     const stem = btn.dataset.cleanOrphan;
     const fileName = btn.dataset.orphanFile || stem;
     if (!stem) return;
-    runPendingAction(
-      btn,
+    const orphansEl = $("sys-models-orphans");
+    ZaoFocus.preserveFocusAcrossUpdate(
+      () => runPendingAction(btn,
       async () => {
         try {
           await apiJson(`/api/models/${encodeURIComponent(stem)}`, { method: "DELETE" });
@@ -6003,6 +6019,12 @@
         }
       },
       { busyKey: "pending.deleting", idleKey: "system.clean_orphan_btn" }
+      ),
+      {
+        triggerEl: btn,
+        container: orphansEl,
+        fallbackEl: $("btn-open-models-dir") || $("panel-system") || $("main-content"),
+      }
     );
   });
 
@@ -11440,7 +11462,7 @@
     showToast(t("decimer.appended", { n: additions.length }));
   }
 
-  function replaceReviewed(target, molecules) {
+  function replaceReviewed(target, molecules, { toastMessage = null } = {}) {
     const importer = { encode: encodeImporter, pred: predictImporter, scaffold: scaffoldImporter, search: searchImporter }[target];
     const textarea = getPanelSmilesTextarea(target);
     if (!textarea) return;
@@ -11461,7 +11483,7 @@
       scheduleSearchPreflight(100);
     }
     saveWorkbenchState();
-    showToast(t("studio.replaced", { n: molecules.length }));
+    showToast(toastMessage || t("studio.replaced", { n: molecules.length }));
   }
 
   // Isolate large editors in a lazy, same-origin page, keeping the current
@@ -11512,7 +11534,7 @@
       openStudioModal({
         target,
         molecules: chunk,
-        subset: { mode: "slice", offset: 0, limit: STUDIO_BATCH_LIMIT, total },
+        subset: { mode: "slice", offset: 0, limit: STUDIO_BATCH_LIMIT, total, originalCount: chunk.length },
         fullMolecules: all,
       });
     } else if (mode === "sample") {
@@ -11734,15 +11756,48 @@
       }
     }
   });
-  function receiveStudio({ target, molecules, mode = "append" }) {
-    if (!studioPanels.includes(target) || !Array.isArray(molecules) || !molecules.length ||
-        molecules.length > STUDIO_BATCH_LIMIT || !molecules.every(m => m && typeof m.name === "string" &&
-        typeof m.smiles === "string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles))) return;
-    const handoffMode = mode === "replace" ? "replace" : "append";
+  function isValidStudioMolecules(molecules) {
+    return Array.isArray(molecules) && molecules.length > 0 && molecules.length <= STUDIO_BATCH_LIMIT &&
+      molecules.every(m => m && typeof m.name === "string" &&
+        typeof m.smiles === "string" && /^[^,\s\x00-\x1f]{1,2048}$/.test(m.smiles));
+  }
+  function patchStudioSlice(molecules, slice = null) {
+    if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return null;
+    const srcSubset = studioSource?.subset?.mode === "slice"
+      ? studioSource.subset
+      : (slice?.mode === "slice" ? slice : null);
+    if (!srcSubset) return null;
+    const offset = Number(srcSubset.offset);
+    const originalCount = Number.isInteger(srcSubset.originalCount)
+      ? srcSubset.originalCount
+      : Math.min(Number(srcSubset.limit) || STUDIO_BATCH_LIMIT, Math.max(0, studioFullMolecules.length - offset));
+    if (!Number.isInteger(offset) || offset < 0 || offset > studioFullMolecules.length) return null;
+    const deleteCount = Math.max(0, Math.min(originalCount, studioFullMolecules.length - offset));
+    const merged = studioFullMolecules.slice();
+    merged.splice(offset, deleteCount, ...molecules.map(m => ({ name: m.name, smiles: m.smiles })));
+    return { merged, offset, deleteCount, insertedCount: molecules.length };
+  }
+  function receiveStudio({ target, molecules, mode = "append", subset = null }) {
+    if (!studioPanels.includes(target) || !isValidStudioMolecules(molecules)) return;
+    const handoffMode = mode === "patch-slice" ? "patch-slice" : (mode === "replace" ? "replace" : "append");
+    const patched = handoffMode === "patch-slice" && studioSource?.target === target
+      ? patchStudioSlice(molecules, subset)
+      : null;
     studioDirty = false;
     studio.close();
-    if (handoffMode === "replace") replaceReviewed(target, molecules);
-    else appendReviewed(target, molecules);
+    if (patched) {
+      replaceReviewed(target, patched.merged, {
+        toastMessage: t("studio.patched_slice", {
+          start: patched.offset + 1,
+          end: patched.offset + patched.insertedCount,
+          total: patched.merged.length,
+        }),
+      });
+    } else if (handoffMode === "replace") {
+      replaceReviewed(target, molecules);
+    } else {
+      appendReviewed(target, molecules);
+    }
     activateTab("tab-btn-" + (target === "pred" ? "train" : target), { focusTarget: "none" });
     if (target === "search" && state.searchMode !== "new") setSearchMode("new", { persist: false });
     getPanelSmilesTextarea(target)?.focus();
@@ -11789,7 +11844,7 @@
     t,
     tx,
     append: appendReviewed,
-    openStudio,
+    openStudio: requestOpenStudio,
     setFieldError,
     clearFieldError,
   });
@@ -11816,12 +11871,32 @@
       studioDirty = Boolean(message.dirty);
     } else if (message?.kind === "studio-chunk") {
       if (!Array.isArray(studioFullMolecules) || !studioFullMolecules.length) return;
-      const total = studioFullMolecules.length;
       const limit = Math.max(1, Math.min(STUDIO_BATCH_LIMIT, Number(message.limit) || STUDIO_BATCH_LIMIT));
-      const requested = Number(message.offset);
-      if (!Number.isInteger(requested) || requested < 0 || requested >= total) return;
+      let requested = Number(message.offset);
+      if (!Number.isInteger(requested) || requested < 0) return;
+      if (message.patch && isValidStudioMolecules(message.patch.molecules) && studioSource?.subset?.mode === "slice") {
+        const patched = patchStudioSlice(message.patch.molecules, message.patch.subset);
+        if (patched) {
+          studioFullMolecules = patched.merged;
+          if (studioSource?.target && studioPanels.includes(studioSource.target)) {
+            replaceReviewed(studioSource.target, studioFullMolecules, {
+              toastMessage: t("studio.patched_slice", {
+                start: patched.offset + 1,
+                end: patched.offset + patched.insertedCount,
+                total: studioFullMolecules.length,
+              }),
+            });
+          }
+          if (requested >= patched.offset + patched.deleteCount) {
+            requested = Math.max(0, requested + (patched.insertedCount - patched.deleteCount));
+          }
+        }
+      }
+      const total = studioFullMolecules.length;
+      if (!total) return;
+      if (requested >= total) requested = Math.max(0, total - limit);
       const chunk = studioFullMolecules.slice(requested, requested + limit);
-      const subset = { mode: "slice", offset: requested, limit, total };
+      const subset = { mode: "slice", offset: requested, limit, total, originalCount: chunk.length };
       studioSource = { ...studioSource, molecules: chunk, subset };
       event.source.postMessage({ kind: "studio-batch", molecules: chunk, subset }, location.origin);
     } else if (message?.kind === "studio-quantum") {
@@ -13875,9 +13950,6 @@
     if (pauseToggle && typeof state.workflowChain.pauseBetweenSteps === "boolean") {
       pauseToggle.checked = state.workflowChain.pauseBetweenSteps;
     }
-    if (pauseToggleWrap) {
-      pauseToggleWrap.classList.toggle("hidden", isCompleted);
-    }
 
     if (badgeEl) {
       if (isPaused) {
@@ -13940,6 +14012,9 @@
     }
     if (cancelBtn && !isRunning) {
       ZaoFocus.setElementHidden(cancelBtn, true, { fallbacks: chainButtonFallbacks });
+    }
+    if (pauseToggleWrap) {
+      ZaoFocus.setElementHidden(pauseToggleWrap, isCompleted, { fallbacks: chainButtonFallbacks });
     }
 
     if (stepsEl) {
@@ -15923,16 +15998,32 @@
     const prevBtn = $("search-mol-prev");
     const nextBtn = $("search-mol-next");
     if (!summaryEl || !prevBtn || !nextBtn) return;
+    const pager = $("search-mol-pager");
+    const panel = $("panel-search");
+    const container = pager?.closest(".card, .form-group") || panel;
+    const fallbacks = [$("search-query-index"), $("search-query-filter"), panel, $("main-content")].filter(Boolean);
     if (state.molPending) {
       summaryEl.textContent = t("common.loading");
-      prevBtn.disabled = true;
-      nextBtn.disabled = true;
+      ZaoFocus.syncPaginationControls({
+        prevBtn,
+        nextBtn,
+        prevDisabled: true,
+        nextDisabled: true,
+        container,
+        fallbacks,
+      });
       return;
     }
     if (!data) {
       summaryEl.textContent = "";
-      prevBtn.disabled = true;
-      nextBtn.disabled = true;
+      ZaoFocus.syncPaginationControls({
+        prevBtn,
+        nextBtn,
+        prevDisabled: true,
+        nextDisabled: true,
+        container,
+        fallbacks,
+      });
       return;
     }
     const total = Number(data.total ?? data.molecules.length);
@@ -15949,8 +16040,14 @@
         ? t("search.mol_summary_filtered", { start, end, filtered, total })
         : t("search.mol_summary", { start, end, total });
     }
-    prevBtn.disabled = offset <= 0;
-    nextBtn.disabled = !data.has_more;
+    ZaoFocus.syncPaginationControls({
+      prevBtn,
+      nextBtn,
+      prevDisabled: offset <= 0,
+      nextDisabled: !data.has_more,
+      container,
+      fallbacks,
+    });
   }
 
   function renderLibraryMolecules(data) {
@@ -16621,7 +16718,6 @@
   function updateSearchPaginationBar({ page, totalPages, total, pageSize }) {
     const bar = $("search-pagination");
     if (!bar) return;
-    bar.classList.toggle("hidden", total <= pageSize);
     const infoEl = $("search-page-info");
     if (infoEl) {
       infoEl.textContent = t("search.page_info_cards", {
@@ -16630,10 +16726,17 @@
         total,
       });
     }
-    const prevBtn = $("btn-search-page-prev");
-    if (prevBtn) prevBtn.disabled = page <= 1;
-    const nextBtn = $("btn-search-page-next");
-    if (nextBtn) nextBtn.disabled = page >= totalPages;
+    const panel = $("panel-search");
+    ZaoFocus.syncPaginationControls({
+      bar,
+      hidden: total <= pageSize,
+      prevBtn: $("btn-search-page-prev"),
+      nextBtn: $("btn-search-page-next"),
+      prevDisabled: page <= 1,
+      nextDisabled: page >= totalPages,
+      container: bar.closest(".card") || panel,
+      fallbacks: [panel, $("main-content")].filter(Boolean),
+    });
   }
 
   function updateBatchQuerySelectionCounters() {
@@ -17021,14 +17124,25 @@
     if (toggleBtn) {
       const qIdx = Number(toggleBtn.dataset.queryToggle);
       if (Number.isFinite(qIdx)) {
-        clearSearchTriageFilterTimer();
-        if (state.searchTriage.collapsedQueries.has(qIdx)) {
-          state.searchTriage.collapsedQueries.delete(qIdx);
-        } else {
-          state.searchTriage.collapsedQueries.add(qIdx);
-        }
-        searchTriageCollapsedVersion += 1;
-        renderSearchResultsView();
+        const gridEl = $("search-hit-grid");
+        ZaoFocus.preserveFocusAcrossUpdate(
+          () => {
+            clearSearchTriageFilterTimer();
+            if (state.searchTriage.collapsedQueries.has(qIdx)) {
+              state.searchTriage.collapsedQueries.delete(qIdx);
+            } else {
+              state.searchTriage.collapsedQueries.add(qIdx);
+            }
+            searchTriageCollapsedVersion += 1;
+            renderSearchResultsView();
+          },
+          {
+            triggerEl: toggleBtn,
+            container: gridEl,
+            fallbackEl: $("panel-search") || $("main-content"),
+            resolveTarget: () => gridEl?.querySelector(`button[data-query-toggle="${qIdx}"]`) || null,
+          }
+        );
       }
       return;
     }
@@ -20640,18 +20754,24 @@
     const pagEl = $("history-pagination");
     if (pagEl) {
       const showPag = total > 0;
-      pagEl.classList.toggle("hidden", !showPag);
       if (showPag) {
         const start = offset + 1;
         const end = Math.min(offset + data.records.length, total);
         $("history-page-info").textContent = data.records.length
           ? t("history.page_info", { start, end, total })
           : t("history.page_empty");
-        const prevBtn = $("btn-history-prev");
-        const nextBtn = $("btn-history-next");
-        if (prevBtn) prevBtn.disabled = offset <= 0;
-        if (nextBtn) nextBtn.disabled = offset + limit >= total;
       }
+      const panel = $("panel-history");
+      ZaoFocus.syncPaginationControls({
+        bar: pagEl,
+        hidden: !showPag,
+        prevBtn: $("btn-history-prev"),
+        nextBtn: $("btn-history-next"),
+        prevDisabled: offset <= 0,
+        nextDisabled: offset + limit >= total,
+        container: pagEl.closest(".card") || panel,
+        fallbacks: [$("history-search-input"), panel, $("main-content")].filter(Boolean),
+      });
     }
     updateHistoryCompareBar();
   }

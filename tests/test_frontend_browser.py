@@ -306,8 +306,7 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(last_input).to_have_attribute("aria-invalid", "true")
         expect(last_input).to_have_attribute("aria-describedby", last_check_id)
         choose = rows.first.get_by_role("checkbox")
-        expect(choose).not_to_be_checked()
-        choose.check()
+        expect(choose).to_be_checked()
         editor = rows.first.locator('input[type="text"]')
         first_check_id = rows.first.locator(".decimer-check").get_attribute("id")
         self.assertTrue(first_check_id)
@@ -505,7 +504,8 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(self.page.locator("#decimer-start")).to_be_disabled()
         self.assertEqual(self.uploads, [])
 
-        # Check consent, then paste a PNG screenshot: consent must clear for the new file.
+        # Check consent, then paste a PNG screenshot: consent persists for the same endpoint
+        # in the current session, while upload still waits for an explicit Start click.
         self.page.locator("#decimer-consent").check()
         expect(self.page.locator("#decimer-start")).to_be_enabled()
         self.page.evaluate("""() => {
@@ -516,12 +516,11 @@ class FrontendBrowserTests(unittest.TestCase):
             document.dispatchEvent(ev);
         }""")
         expect(self.page.locator("#decimer-picked")).to_contain_text("8 B")
-        expect(self.page.locator("#decimer-consent")).not_to_be_checked()
-        expect(self.page.locator("#decimer-start")).to_be_disabled()
+        expect(self.page.locator("#decimer-consent")).to_be_checked()
+        expect(self.page.locator("#decimer-start")).to_be_enabled()
         self.assertEqual(self.uploads, [])
 
-        # Confirm consent and upload the pasted PNG bytes.
-        self.page.locator("#decimer-consent").check()
+        # Upload the pasted PNG bytes only when clicking Send & Recognize.
         self.page.locator("#decimer-start").click()
         expect(self.page.locator("#decimer-results .decimer-row")).to_have_count(2)
         self.assertEqual(len(self.uploads), 1)
@@ -623,12 +622,263 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-scaffold").click()
         rows = self._start_decimer("scaffold")
         expect(rows).to_have_count(2)
-        expect(self.page.locator("#decimer-studio")).to_be_disabled()
-        self.page.locator("#decimer-select-high").click()
         expect(self.page.locator("#decimer-studio")).to_be_enabled()
+        rows.first.locator(".decimer-name-input").fill("StudioBenzoic")
         self.page.locator("#decimer-studio").click()
         expect(self.page.locator("#decimer-dialog")).to_be_hidden()
-        expect(self.page.locator("#scaffold-smiles-input")).to_have_value("DECIMER_p1_1,OC(=O)c1ccccc1")
+        expect(self.page.locator("#scaffold-smiles-input")).to_have_value("StudioBenzoic,OC(=O)c1ccccc1")
+
+    def test_decimer_preview_thumbnail_pdf_badge_and_object_url_revocation(self):
+        self._mock_decimer()
+        self.page.evaluate("""() => {
+            window.__createdUrls = [];
+            window.__revokedUrls = [];
+            const origCreate = URL.createObjectURL.bind(URL);
+            const origRevoke = URL.revokeObjectURL.bind(URL);
+            URL.createObjectURL = (blob) => {
+                const url = origCreate(blob);
+                window.__createdUrls.push(url);
+                return url;
+            };
+            URL.revokeObjectURL = (url) => {
+                window.__revokedUrls.push(url);
+                return origRevoke(url);
+            };
+        }""")
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+
+        png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        self.page.evaluate("""(b64) => {
+            const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const dt = new DataTransfer();
+            dt.items.add(new File([bytes], "mol1.png", { type: "image/png" }));
+            document.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+        }""", png_b64)
+        thumb = self.page.locator("#decimer-preview img.decimer-preview-thumb")
+        expect(thumb).to_be_visible()
+        self.assertGreater(thumb.evaluate("el => el.naturalWidth"), 0)
+        thumb_box = thumb.bounding_box()
+        privacy_box = self.page.locator('#decimer-upload [data-i18n="decimer.privacy"]').bounding_box()
+        self.assertIsNotNone(thumb_box)
+        self.assertIsNotNone(privacy_box)
+        self.assertLess(thumb_box["y"], privacy_box["y"])
+        self.assertEqual(self.page.evaluate("window.__createdUrls.length"), 1)
+        self.assertEqual(self.page.evaluate("window.__revokedUrls.length"), 0)
+
+        # Replacing with a PDF revokes the image object URL and renders a compact PDF badge.
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "patent.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(thumb).to_have_count(0)
+        badge = self.page.locator("#decimer-preview .decimer-file-badge")
+        expect(badge).to_be_visible()
+        expect(badge).to_contain_text("PDF")
+        expect(badge).to_contain_text("patent.pdf")
+        self.assertEqual(
+            self.page.evaluate("window.__revokedUrls"),
+            self.page.evaluate("window.__createdUrls"),
+        )
+
+        # Dropping another PNG and closing the dialog revokes the new object URL.
+        self.page.evaluate("""(b64) => {
+            const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+            const dt = new DataTransfer();
+            dt.items.add(new File([bytes], "mol2.png", { type: "image/png" }));
+            document.getElementById("decimer-dropzone").dispatchEvent(
+                new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt })
+            );
+        }""", png_b64)
+        expect(thumb).to_be_visible()
+        self.assertEqual(self.page.evaluate("window.__createdUrls.length"), 2)
+        self.page.locator("#decimer-close").click()
+        expect(self.page.locator("#decimer-dialog")).to_be_hidden()
+        self.assertEqual(
+            self.page.evaluate("window.__revokedUrls"),
+            self.page.evaluate("window.__createdUrls"),
+        )
+
+    def test_decimer_sticky_consent_resets_on_uncheck_and_endpoint_change(self):
+        self._mock_decimer()
+        current_endpoint = [self.endpoint]
+        self.page.route("**/api/decimer/status", lambda route: route.fulfill(json={
+            "available": True, "endpoint": current_endpoint[0], "reason": None,
+            "max_bytes": 100 * 1024**2, "build_command": "",
+        }))
+
+        # First file: consent starts unchecked, checking persists in sessionStorage for endpoint A.
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "a.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        consent = self.page.locator("#decimer-consent")
+        start = self.page.locator("#decimer-start")
+        expect(consent).not_to_be_checked()
+        expect(start).to_be_disabled()
+        consent.check()
+        expect(start).to_be_enabled()
+        self.assertEqual(self.uploads, [])
+
+        # Closing and reopening for the same endpoint keeps consent checked on the next file.
+        self.page.locator("#decimer-close").click()
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "b.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(consent).to_be_checked()
+        expect(start).to_be_enabled()
+        self.assertEqual(self.uploads, [])
+
+        # Unchecking clears persisted consent.
+        consent.uncheck()
+        expect(start).to_be_disabled()
+        self.page.locator("#decimer-close").click()
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "c.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(consent).not_to_be_checked()
+        consent.check()
+        self.page.locator("#decimer-close").click()
+
+        # Changing config.endpoint clears stored consent.
+        current_endpoint[0] = "http://127.0.0.1:9999"
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text("http://127.0.0.1:9999")
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "d.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        expect(consent).not_to_be_checked()
+        expect(start).to_be_disabled()
+
+    def test_decimer_multipage_duplicates_page_filter_and_inline_naming(self):
+        self._mock_decimer()
+        canon_map = {"CCO": "CCO", "OCC": "CCO", "CC(=O)O": "CC(=O)O", "c1ccccc1": "c1ccccc1", "CCC": "CCC"}
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {
+                    "smiles": smi,
+                    "canonical_smiles": canon_map.get(smi, smi),
+                    "eligible": True,
+                    "reason": "OK",
+                    "svg": "",
+                }
+                for smi in payload["smiles"]
+            ],
+        })
+        self.decimer_event = {
+            "type": "done", "pages": 2, "pages_processed": 2, "truncated": False, "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {"index": 0, "page": 1, "smiles": "CCO", "confidence": 0.96,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 1, "page": 1, "smiles": "CC(=O)O", "confidence": 0.65,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 0, "page": 2, "smiles": "OCC", "confidence": 0.94,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 1, "page": 2, "smiles": "c1ccccc1", "confidence": 0.92,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+            ],
+        }
+        draft = self.page.locator("#encode-smiles-input")
+        draft.fill("Ethanol,CO")
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(4)
+
+        # Clean high-confidence non-duplicate rows (0 and 3) are auto-checked; flagged (1) and duplicate (2) are unchecked.
+        expect(rows.nth(0).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(2).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(3).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(2).locator(".decimer-dup-badge")).to_contain_text("Page 1 · Structure 1")
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(2)")
+
+        # Page filter composes with Flagged only and updates counts & empty state.
+        page_filter = self.page.locator("#decimer-page-filter")
+        flagged_btn = self.page.locator("#decimer-filter-flagged")
+        filter_empty = self.page.locator("#decimer-filter-empty")
+        expect(page_filter).to_be_visible()
+        page_filter.select_option("2")
+        expect(rows.nth(0)).to_be_hidden()
+        expect(rows.nth(1)).to_be_hidden()
+        expect(rows.nth(2)).to_be_visible()
+        expect(rows.nth(3)).to_be_visible()
+        expect(flagged_btn).to_contain_text("(0)")
+        flagged_btn.click()
+        expect(rows.nth(2)).to_be_hidden()
+        expect(rows.nth(3)).to_be_hidden()
+        expect(filter_empty).to_be_visible()
+        expect(filter_empty).to_contain_text("No flagged structures on page 2.")
+        page_filter.select_option("1")
+        expect(filter_empty).to_be_hidden()
+        expect(rows.nth(0)).to_be_hidden()
+        expect(rows.nth(1)).to_be_visible()
+        flagged_btn.click()
+        page_filter.select_option("all")
+
+        # Editing the duplicate row's SMILES recomputes duplicate badges and auto-checks the edited row.
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            rows.nth(2).locator(".decimer-smiles-input").fill("CCC")
+        expect(rows.nth(2).locator(".decimer-dup-badge")).to_have_count(0)
+        expect(rows.nth(2).get_by_role("checkbox")).to_be_checked()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(3)")
+
+        # Inline names forward to appendReviewed (with collision suffixing and blank fallback to default ID).
+        rows.nth(0).locator(".decimer-name-input").fill("Ethanol")
+        rows.nth(3).locator(".decimer-name-input").fill("   ")
+        self.page.locator("#decimer-apply").click()
+        expect(draft).to_have_value("Ethanol,CO\nEthanol_2,CCO\nDECIMER_p2_1,CCC\nDECIMER_p2_2,c1ccccc1")
+
+    def test_decimer_edit_in_2d_opens_openchemlib_syncs_row_and_restores_focus(self):
+        self._mock_decimer()
+        # Allow local static vendor bundle for offline OpenChemLib 2D editor.
+        static_dir = Path(__file__).resolve().parents[1] / "app" / "static"
+        self.context.route(
+            "**/static/vendor/openchemlib-9.26.0.js",
+            lambda route: route.fulfill(path=static_dir / "vendor" / "openchemlib-9.26.0.js"),
+        )
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(2)
+        edit_btn = rows.first.locator(".decimer-edit-2d")
+        edit_btn.focus()
+        edit_btn.click()
+
+        sv_dialog = self.page.locator("#sv-draw")
+        expect(sv_dialog).to_be_visible()
+        smiles_input = sv_dialog.get_by_role("textbox", name="SMILES")
+        name_input = sv_dialog.get_by_role("textbox", name="Molecule name")
+        expect(smiles_input).to_be_enabled(timeout=15000)
+        expect(smiles_input).to_have_value("OC(=O)c1ccccc1")
+        expect(name_input).to_have_value("DECIMER_p1_1")
+
+        name_input.fill("RepairedAcid")
+        smiles_input.fill("CCN")
+        smiles_input.press("Enter")
+        apply_btn = sv_dialog.get_by_role("button", name="Use structure")
+        expect(apply_btn).to_be_enabled()
+        with self.page.expect_response(
+            lambda r: r.url.endswith("/api/inspect") and "CCN" in r.request.post_data_json["smiles"]
+        ):
+            apply_btn.click()
+
+        expect(sv_dialog).to_have_count(0)
+        expect(self.page.locator("#decimer-dialog")).to_be_visible()
+        expect(edit_btn).to_be_focused()
+        expect(rows.first.locator(".decimer-name-input")).to_have_value("RepairedAcid")
+        expect(rows.first.locator(".decimer-smiles-input")).to_have_value("CCN")
+        expect(rows.first.get_by_role("checkbox")).to_be_checked()
+
+        # Re-open and press Escape: only #sv-draw closes and focus returns to the triggering Edit in 2D button.
+        edit_btn.click()
+        expect(sv_dialog).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(sv_dialog).to_have_count(0)
+        expect(self.page.locator("#decimer-dialog")).to_be_visible()
+        expect(edit_btn).to_be_focused()
 
     def test_library_switch_blocks_a_stale_query_and_replay_loads_exact_page(self):
         self.page.locator("#tab-btn-search").click()
@@ -3299,6 +3549,330 @@ class FrontendBrowserTests(unittest.TestCase):
                     if info is not None:
                         self.assertEqual(info["alpha"], 1.0, f"{theme} {key} background not opaque: {info}")
                         self.assertGreaterEqual(info["zIndex"], 1, f"{theme} {key} missing z-index: {info}")
+
+    def test_pagination_focus_boundaries_and_background_refresh_guard(self):
+        p = self.page
+        # 1. System outputs pagination (#sys-outputs-next -> #sys-outputs-prev) + background refresh guard.
+        outputs_page_calls = []
+
+        def handle_outputs(route):
+            url = urlsplit(route.request.url)
+            offset = int(parse_qs(url.query).get("offset", ["0"])[0])
+            limit = int(parse_qs(url.query).get("limit", ["20"])[0])
+            outputs_page_calls.append(offset)
+            total = limit + 2
+            if offset == 0:
+                files = [{"name": f"out_{i}.csv", "size_kb": 1, "mtime": "2026-01-01"} for i in range(limit)]
+                return route.fulfill(json={"files": files, "total": total, "offset": 0, "has_more": True})
+            files = [{"name": f"out_{i}.csv", "size_kb": 1, "mtime": "2026-01-01"} for i in range(limit, total)]
+            return route.fulfill(json={"files": files, "total": total, "offset": offset, "has_more": False})
+
+        p.route("**/api/outputs*", handle_outputs)
+        p.route("**/api/models", lambda route: route.fulfill(json={"models": [], "orphaned_files": []}))
+        p.locator("#tab-btn-system").click()
+        expect(p.locator("#sys-outputs-pager")).to_be_visible()
+        expect(p.locator("#sys-outputs-next")).to_be_enabled()
+        expect(p.locator("#sys-outputs-prev")).to_be_disabled()
+
+        p.locator("#sys-outputs-next").focus()
+        expect(p.locator("#sys-outputs-next")).to_be_focused()
+        p.keyboard.press("Enter")
+        expect(p.locator("#sys-outputs-next")).to_be_disabled()
+        expect(p.locator("#sys-outputs-prev")).to_be_enabled()
+        expect(p.locator("#sys-outputs-prev")).to_be_focused()
+
+        # Going back to page 1 disables #sys-outputs-prev and moves focus back to #sys-outputs-next.
+        p.keyboard.press("Enter")
+        expect(p.locator("#sys-outputs-prev")).to_be_disabled()
+        expect(p.locator("#sys-outputs-next")).to_be_enabled()
+        expect(p.locator("#sys-outputs-next")).to_be_focused()
+
+        # Background refresh while focused elsewhere must NOT steal focus.
+        p.locator("#sys-outputs-search").focus()
+        expect(p.locator("#sys-outputs-search")).to_be_focused()
+        p.evaluate(
+            """() => window.ZaoFocus.syncPaginationControls({
+                bar: document.getElementById('sys-outputs-pager'),
+                hidden: true,
+                prevBtn: document.getElementById('sys-outputs-prev'),
+                nextBtn: document.getElementById('sys-outputs-next'),
+                prevDisabled: true,
+                nextDisabled: true,
+                fallbacks: [document.getElementById('btn-open-outputs-dir')],
+            })"""
+        )
+        expect(p.locator("#sys-outputs-search")).to_be_focused()
+
+        # 2. History pagination (#btn-history-next -> #btn-history-prev).
+        def handle_history(route):
+            url = urlsplit(route.request.url)
+            offset = int(parse_qs(url.query).get("offset", ["0"])[0])
+            limit = int(parse_qs(url.query).get("limit", ["20"])[0])
+            total = limit + 2
+            count = limit if offset == 0 else 2
+            recs = [
+                {
+                    "job_id": f"job_{offset + i}",
+                    "kind": "encode",
+                    "status": "done",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "runtime_sec": 1.0,
+                    "summary": f"Job {offset + i}",
+                }
+                for i in range(count)
+            ]
+            stats = {"total": total, "by_status": {"done": total}, "by_kind": {"encode": total}, "total_runtime_sec": total}
+            return route.fulfill(json={"stats": stats, "records": recs, "total": total, "offset": offset, "limit": limit})
+
+        p.route("**/api/history*", handle_history)
+        p.locator("#tab-btn-history").click()
+        expect(p.locator("#history-pagination")).to_be_visible()
+        expect(p.locator("#btn-history-next")).to_be_enabled()
+        p.locator("#btn-history-next").focus()
+        expect(p.locator("#btn-history-next")).to_be_focused()
+        p.keyboard.press("Enter")
+        expect(p.locator("#btn-history-next")).to_be_disabled()
+        expect(p.locator("#btn-history-prev")).to_be_enabled()
+        expect(p.locator("#btn-history-prev")).to_be_focused()
+
+        # 3. Molecule pager (#search-mol-next -> sibling or container fallback, never BODY).
+        p.locator("#tab-btn-search").click()
+        expect(p.locator("#search-mol-next")).to_be_enabled()
+        p.locator("#search-mol-next").focus()
+        expect(p.locator("#search-mol-next")).to_be_focused()
+        p.keyboard.press("Enter")
+        expect(p.locator("#search-query-index")).to_have_value("200")
+        active_tag = p.evaluate("document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 4. Search results pagination (#btn-search-page-next -> #btn-search-page-prev)
+        #    and createPaginationController (#btn-encode-next -> #btn-encode-prev).
+        search_result = {
+            "library": "first",
+            "batch": False,
+            "query_name": "Q1",
+            "query_smiles": "CCO",
+            "top_k": 25,
+            "hits": [
+                {"rank": i + 1, "name": f"Mol {i + 1}", "smiles": "CCO", "score": 0.99 - i * 0.01, "ok": True}
+                for i in range(25)
+            ],
+        }
+        encode_result = {
+            "count": 105,
+            "n_total": 105,
+            "valid_count": 105,
+            "nan_count": 0,
+            "dim": 2,
+            "elapsed_sec": 0.4,
+            "peak_vram_mib": 128,
+            "engine": "local",
+            "conformer_backend": "rdkit",
+            "output_npy_name": "enc_test.npy",
+            "output_csv_name": "enc_test.csv",
+            "rows": [
+                {"index": i, "name": f"Row {i + 1}", "smiles": "CCO", "ok": True, "norm": 1.0, "preview": [0.1, 0.2, 0.3, 0.4]}
+                for i in range(105)
+            ],
+        }
+        p.evaluate(
+            """([searchRes, encodeRes]) => new Promise((resolve, reject) => {
+                const req = indexedDB.open('zao-workbench-snapshots', 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains('snapshots')) {
+                        req.result.createObjectStore('snapshots');
+                    }
+                };
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const tx = db.transaction('snapshots', 'readwrite');
+                    tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: searchRes }, 'searchResult');
+                    tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: encodeRes }, 'encodeResult');
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = () => reject(tx.error);
+                };
+                req.onerror = () => reject(req.error);
+            })""",
+            [search_result, encode_result],
+        )
+        p.reload()
+        expect(p.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # Encode pagination (createPaginationController): 105 rows with TABLE_PAGE_SIZE 100 -> 2 pages.
+        p.locator("#tab-btn-encode").click()
+        expect(p.locator("#encode-pagination")).to_be_visible()
+        expect(p.locator("#btn-encode-next")).to_be_enabled()
+        p.locator("#btn-encode-next").focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#btn-encode-next")).to_be_disabled()
+        expect(p.locator("#btn-encode-prev")).to_be_enabled()
+        expect(p.locator("#btn-encode-prev")).to_be_focused()
+
+        # Search results pagination: 25 hits with SEARCH_DEFAULT_PAGE_SIZE 24 -> 2 pages; advance to last page.
+        p.locator("#tab-btn-search").click()
+        expect(p.locator("#search-pagination")).to_be_visible()
+        expect(p.locator("#btn-search-page-next")).to_be_enabled()
+        p.locator("#btn-search-page-next").focus()
+        p.keyboard.press("Enter")
+        expect(p.locator("#btn-search-page-next")).to_be_disabled()
+        expect(p.locator("#btn-search-page-prev")).to_be_enabled()
+        expect(p.locator("#btn-search-page-prev")).to_be_focused()
+
+    def test_dynamic_list_and_banner_focus_preservation(self):
+        p = self.page
+        # 1. Orphan models cleanup: focus moves to next orphan chip, then to #panel-system fallback when banner hides.
+        orphans = [
+            {"stem": "orphan_a", "name": "orphan_a.joblib"},
+            {"stem": "orphan_b", "name": "orphan_b.joblib"},
+        ]
+
+        def handle_models(route):
+            if route.request.method == "DELETE":
+                stem = route.request.url.rstrip("/").split("/")[-1]
+                orphans[:] = [o for o in orphans if o["stem"] != stem]
+                return route.fulfill(json={"removed": True})
+            return route.fulfill(json={"models": [], "orphaned_files": list(orphans)})
+
+        p.route(re.compile(r".*/api/models(/.*)?$"), handle_models)
+        p.route("**/api/outputs*", lambda route: route.fulfill(json={"files": [], "total": 0, "offset": 0, "has_more": False}))
+        p.locator("#tab-btn-system").click()
+        expect(p.locator("#sys-models-orphans")).to_be_visible()
+        first_clean = p.locator('#sys-models-orphans button[data-clean-orphan="orphan_a"]')
+        expect(first_clean).to_be_visible()
+        first_clean.focus()
+        expect(first_clean).to_be_focused()
+        p.keyboard.press("Enter")
+
+        second_clean = p.locator('#sys-models-orphans button[data-clean-orphan="orphan_b"]')
+        expect(second_clean).to_be_visible()
+        expect(second_clean).to_be_focused()
+
+        # Cleaning the last orphan hides #sys-models-orphans and moves focus to a visible fallback in #panel-system.
+        p.keyboard.press("Enter")
+        expect(p.locator("#sys-models-orphans")).to_be_hidden()
+        active_info = p.evaluate(
+            """() => ({
+                id: document.activeElement?.id || '',
+                tag: document.activeElement?.tagName || '',
+                inSystem: Boolean(document.getElementById('panel-system')?.contains(document.activeElement)),
+            })"""
+        )
+        self.assertNotEqual(active_info["tag"], "BODY")
+        self.assertTrue(active_info["inSystem"], f"expected focus inside #panel-system, got {active_info}")
+
+        # 2. Batch search query group toggle keeps focus on the same button[data-query-toggle].
+        batch_search_result = {
+            "library": "first",
+            "batch": True,
+            "top_k": 2,
+            "queries": [
+                {
+                    "query_index": 0,
+                    "query_name": "Query A",
+                    "query_smiles": "CCO",
+                    "ok": True,
+                    "top_score": 0.95,
+                    "hits": [{"rank": 1, "name": "Hit A1", "smiles": "CCO", "score": 0.95, "ok": True}],
+                },
+                {
+                    "query_index": 1,
+                    "query_name": "Query B",
+                    "query_smiles": "CCC",
+                    "ok": True,
+                    "top_score": 0.88,
+                    "hits": [{"rank": 1, "name": "Hit B1", "smiles": "CCC", "score": 0.88, "ok": True}],
+                },
+            ],
+        }
+        p.evaluate(
+            """(res) => new Promise((resolve, reject) => {
+                const req = indexedDB.open('zao-workbench-snapshots', 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains('snapshots')) {
+                        req.result.createObjectStore('snapshots');
+                    }
+                };
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const tx = db.transaction('snapshots', 'readwrite');
+                    tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: res }, 'searchResult');
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = () => reject(tx.error);
+                };
+                req.onerror = () => reject(req.error);
+            })""",
+            batch_search_result,
+        )
+        p.reload()
+        expect(p.locator("#zao-version-pill")).to_have_text("v0.6.0")
+        p.locator("#tab-btn-search").click()
+        toggle_q1 = p.locator('#search-hit-grid button[data-query-toggle="1"]')
+        expect(toggle_q1).to_be_visible()
+        expect(toggle_q1).to_have_attribute("aria-expanded", "true")
+        toggle_q1.focus()
+        expect(toggle_q1).to_be_focused()
+        p.keyboard.press("Enter")
+        expect(toggle_q1).to_have_attribute("aria-expanded", "false")
+        expect(toggle_q1).to_be_focused()
+
+        # 3. Workflow chain completion while #chain-pause-toggle has focus moves focus to visible chain button.
+        running_chain = {
+            "chainId": "chain_complete_focus",
+            "steps": [{"target": "cluster", "payload": {"library": "first", "validCount": 4}}],
+            "currentIndex": 0,
+            "waitingForSlot": None,
+            "activeJobId": "job_chain_done",
+            "pendingSubmission": False,
+            "status": "running",
+            "pauseBetweenSteps": False,
+            "stepResults": [],
+        }
+        job_status = {"done": False}
+
+        def handle_chain_job(route):
+            if not job_status["done"]:
+                return route.fulfill(json={"job_id": "job_chain_done", "kind": "cluster", "status": "running", "progress": 0.5, "logs": []})
+            return route.fulfill(
+                json={
+                    "job_id": "job_chain_done",
+                    "kind": "cluster",
+                    "status": "done",
+                    "progress": 1.0,
+                    "logs": [],
+                    "result": {"n_clusters": 1, "clusters": [], "points": []},
+                }
+            )
+
+        p.route("**/api/jobs/job_chain_done", handle_chain_job)
+        p.evaluate(
+            """(snap) => new Promise((resolve, reject) => {
+                const req = indexedDB.open('zao-workbench-snapshots', 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains('snapshots')) {
+                        req.result.createObjectStore('snapshots');
+                    }
+                };
+                req.onsuccess = () => {
+                    const db = req.result;
+                    const tx = db.transaction('snapshots', 'readwrite');
+                    tx.objectStore('snapshots').put({ updatedAt: Date.now(), data: snap }, 'workflowChain');
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = () => reject(tx.error);
+                };
+                req.onerror = () => reject(req.error);
+            })""",
+            running_chain,
+        )
+        p.reload()
+        expect(p.locator("#workflow-chain-banner")).to_be_visible()
+        expect(p.locator("#chain-pause-toggle-wrap")).to_be_visible()
+        p.locator("#chain-pause-toggle").focus()
+        expect(p.locator("#chain-pause-toggle")).to_be_focused()
+
+        job_status["done"] = True
+        expect(p.locator("#chain-pause-toggle-wrap")).to_be_hidden()
+        expect(p.locator("#btn-dismiss-chain")).to_be_visible()
+        expect(p.locator("#btn-dismiss-chain")).to_be_focused()
 
 
 if __name__ == "__main__":

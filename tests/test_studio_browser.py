@@ -1,6 +1,7 @@
 """Exercise the real Studio iframe, Rust WebAssembly and panel handoffs offline."""
 
 import csv
+import os
 import re
 import shutil
 import unittest
@@ -96,7 +97,9 @@ class StudioBrowserTests(unittest.TestCase):
         self.analyze_hook = None
         self.analyze_route_hook = None
         self.draw_hook = None
+        self.match_hook = None
         self.lookup_hook = None
+        self.presets_hook = None
         self.neighbors_override = None
         self.libraries_override = None
         self.library_mol_hook = None
@@ -166,6 +169,8 @@ class StudioBrowserTests(unittest.TestCase):
         if path == "/api/studio/match":
             payload = req.post_data_json
             self.matches.append(payload)
+            if self.match_hook is not None:
+                return self.match_hook(route, payload)
             return route.fulfill(json=match_fixture(payload))
         if path == "/api/studio/lookup":
             payload = req.post_data_json
@@ -224,7 +229,11 @@ class StudioBrowserTests(unittest.TestCase):
                     {"index": 2, "name": "Aspirin", "smiles": "CCO", "cosine": 0.88},
                 ]
             return route.fulfill(json={"library": lib, "valid_count": 59, "molecules": mols})
-        if path in ("/api/presets", "/api/egmof/status"):
+        if path == "/api/presets":
+            if self.presets_hook is not None:
+                return self.presets_hook(route)
+            return route.fulfill(json={})
+        if path == "/api/egmof/status":
             return route.fulfill(json={})
         return route.fulfill(status=404, json={"detail": "Not mocked"})
 
@@ -1133,6 +1142,39 @@ class StudioBrowserTests(unittest.TestCase):
         ]
         held_requests = []
         hold_next_fetch = False
+        fail_next_fetch = False
+
+        axe_candidates = [
+            os.environ.get("AXE_CORE_PATH", ""),
+            str(STATIC.parents[1] / "node_modules" / "axe-core" / "axe.min.js"),
+        ]
+        axe_path = next((Path(p) for p in axe_candidates if p and Path(p).is_file()), None)
+        axe_source = axe_path.read_text(encoding="utf-8") if axe_path else None
+        axe_loaded = False
+
+        def assert_listbox_children_valid(label):
+            non_option = listbox.evaluate(
+                """el => Array.from(el.children)
+                    .filter(c => c.getAttribute('role') !== 'option' && c.getAttribute('role') !== 'group')
+                    .map(c => c.outerHTML)"""
+            )
+            self.assertEqual(non_option, [], f"{label}: unexpected non-option children in #library-molecules: {non_option}")
+            nonlocal axe_loaded
+            if not axe_source:
+                return
+            studio_frame = self.page.locator("#studio-frame").element_handle().content_frame()
+            if not axe_loaded:
+                studio_frame.add_script_tag(content=axe_source)
+                axe_loaded = True
+            violations = studio_frame.evaluate(
+                """async () => {
+                    const res = await window.axe.run("#source-library", {
+                        runOnly: { type: "rule", values: ["aria-required-children"] },
+                    });
+                    return res.violations.map(v => ({ id: v.id, nodes: v.nodes.length }));
+                }"""
+            )
+            self.assertEqual(violations, [], f"{label}: axe-core aria-required-children violations: {violations}")
 
         def build_page(stem, q, offset, limit):
             total = 120 if stem == "demo_lib" else 12
@@ -1158,6 +1200,10 @@ class StudioBrowserTests(unittest.TestCase):
             }
 
         def mol_hook(route, stem, q, offset, limit):
+            nonlocal fail_next_fetch
+            if fail_next_fetch:
+                fail_next_fetch = False
+                return route.fulfill(status=500, json={"detail": "Library index unavailable"})
             payload = build_page(stem, q, offset, limit)
             if hold_next_fetch:
                 held_requests.append((route, payload))
@@ -1167,8 +1213,13 @@ class StudioBrowserTests(unittest.TestCase):
         self.library_mol_hook = mol_hook
         self.studio.locator("#library").click()
         listbox = self.studio.locator("#library-molecules")
+        picker_status = self.studio.locator("#library-molecules-status")
         rows = listbox.locator('.library-mol-row[role="option"]')
         expect(rows).to_have_count(50)
+        expect(listbox).to_be_visible()
+        expect(picker_status).to_be_hidden()
+        expect(picker_status).to_have_text("")
+        assert_listbox_children_valid("initial load")
 
         # Roving tabindex: exactly one option has tabindex="0", all other 49 have tabindex="-1".
         expect(listbox.locator('[role="option"][tabindex="0"]')).to_have_count(1)
@@ -1219,6 +1270,12 @@ class StudioBrowserTests(unittest.TestCase):
         hold_next_fetch = True
         self.page.keyboard.press("Enter")
         expect(listbox).to_have_attribute("aria-busy", "true")
+        expect(listbox).to_be_hidden()
+        expect(picker_status).to_be_visible()
+        expect(picker_status).to_have_attribute("role", "status")
+        expect(picker_status).to_have_attribute("aria-live", "polite")
+        expect(picker_status).to_have_text("Loading molecules…")
+        assert_listbox_children_valid("loading")
         expect(self.studio.locator("#library-next")).to_be_disabled()
         active_during_load = self.studio.locator(":root").evaluate(
             "() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id || '' })"
@@ -1230,6 +1287,9 @@ class StudioBrowserTests(unittest.TestCase):
         route, payload = held_requests.pop()
         route.fulfill(json=payload)
         expect(rows).to_have_count(50)
+        expect(listbox).to_be_visible()
+        expect(picker_status).to_be_hidden()
+        expect(picker_status).to_have_text("")
         expect(listbox).not_to_have_attribute("aria-busy", "true")
         expect(self.studio.locator("#library-next")).to_be_enabled()
         expect(self.studio.locator("#library-prev")).to_be_enabled()
@@ -1267,20 +1327,66 @@ class StudioBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Tab")
         expect(self.studio.locator("#limit")).to_be_focused()
 
-        # Filtering to zero matches keeps focus on #library-filter and disables #compare cleanly.
+        # Filtering to zero matches keeps focus on #library-filter, disables #compare,
+        # and renders the empty message outside #library-molecules.
         filter_input.focus()
         filter_input.fill("NoSuchMolecule")
         filter_input.press("Enter")
         expect(rows).to_have_count(0)
+        expect(listbox).to_be_hidden()
+        expect(picker_status).to_be_visible()
+        expect(picker_status).to_have_attribute("role", "status")
+        expect(picker_status).to_have_attribute("aria-live", "polite")
+        expect(picker_status).to_have_text("No matching library molecules.")
+        assert_listbox_children_valid("empty search")
         expect(filter_input).to_be_focused()
         expect(self.studio.locator("#compare")).to_be_disabled()
 
-        # Switching #libraries keeps focus on #libraries throughout reload.
+        # Fetch error renders outside #library-molecules without double live-region announcement.
+        fail_next_fetch = True
+        filter_input.fill("TriggerError")
+        filter_input.press("Enter")
+        expect(rows).to_have_count(0)
+        expect(listbox).to_be_hidden()
+        expect(listbox).not_to_have_attribute("aria-busy", "true")
+        expect(picker_status).to_be_visible()
+        expect(picker_status).to_have_text("Library index unavailable")
+        expect(picker_status).to_have_attribute("aria-live", "off")
+        self.assertIsNone(picker_status.evaluate("el => el.getAttribute('role')"))
+        expect(self.studio.locator("#source-status")).to_have_text("Library index unavailable")
+        assert_listbox_children_valid("fetch error")
+
+        # Switching #libraries recovers cleanly and keeps focus on #libraries throughout reload.
         lib_select = self.studio.locator("#libraries")
         lib_select.focus()
         lib_select.select_option("second_lib")
         expect(rows).to_have_count(12)
+        expect(listbox).to_be_visible()
+        expect(picker_status).to_be_hidden()
+        expect(picker_status).to_have_text("")
+        expect(picker_status).to_have_attribute("role", "status")
+        expect(picker_status).to_have_attribute("aria-live", "polite")
+        assert_listbox_children_valid("recovered switch")
         expect(lib_select).to_be_focused()
+
+        # Aborting an in-flight load via dialog dismiss clears aria-busy and unhides #library-molecules.
+        hold_next_fetch = True
+        filter_input.fill("SecondMol_1")
+        filter_input.press("Enter")
+        expect(listbox).to_have_attribute("aria-busy", "true")
+        expect(listbox).to_be_hidden()
+        expect(picker_status).to_be_visible()
+        self.assertEqual(len(held_requests), 1)
+        self.studio.locator("#dismiss").click()
+        expect(listbox).not_to_have_attribute("aria-busy", "true")
+        self.assertFalse(listbox.evaluate("el => el.hidden"))
+        self.assertTrue(picker_status.evaluate("el => el.hidden"))
+        hold_next_fetch = False
+        held_route, held_payload = held_requests.pop()
+        try:
+            held_route.fulfill(json=held_payload)
+        except Error:
+            pass
 
     def test_source_catalog_add_buttons_handoff_focus_without_dropping_to_body(self):
         self.lookup_hits = [
@@ -1357,13 +1463,50 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.studio.locator("#preset-has-qm")).to_have_attribute("aria-pressed", "true")
         expect(self.rows).to_have_count(4)
 
-        # Clicking #clear-qm hides QM columns, clears Has QM, and resets QM sort to index order.
+        # Clicking #clear-qm shows confirmation; Cancel leaves QM columns and axes untouched.
+        dialogs = []
+        decision = {"accept": False}
+
+        def on_dialog(dialog):
+            dialogs.append(dialog.message)
+            if decision["accept"]:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self.page.on("dialog", on_dialog)
+        expect(self.studio.locator("#axis-y")).to_have_value("qm_gap")
         self.studio.locator("#clear-qm").click()
+        self.assertEqual(len(dialogs), 1)
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol").first).to_be_visible()
+        expect(self.studio.locator("#axis-y")).to_have_value("qm_gap")
+
+        # Confirming #clear-qm hides QM columns, clears Has QM, and resets QM sort to index order.
+        decision["accept"] = True
+        self.studio.locator("#clear-qm").click()
+        self.assertEqual(len(dialogs), 2)
         expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
         expect(self.studio.locator("th.qcol").first).to_be_hidden()
         expect(gap_btn).to_have_attribute("aria-pressed", "false")
         expect(self.rows).to_have_count(5)
         expect(self.rows.nth(0)).to_contain_text("Seed")
+        expect(self.studio.locator("#undo")).to_be_enabled()
+
+        # Undoing restores all QM columns, values, Has QM preset, sort order, and #axis-y.
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("th.qcol").first).to_be_visible()
+        expect(self.studio.locator("#axis-y")).to_have_value("qm_gap")
+        expect(self.studio.locator("#preset-has-qm")).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(4)
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(0)).to_have_text("6.25")
+        expect(self.studio.locator("#redo")).to_be_enabled()
+
+        # Redoing clears QM columns again.
+        self.studio.locator("#redo").click()
+        expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.rows).to_have_count(5)
 
     def test_scaffold_search_pivots_presets_and_wavelens_eligibility_hints(self):
         # Load a richer batch exercising scaffolds, drug-like filters, and all WaveLens client-side rules.
@@ -1783,3 +1926,768 @@ class StudioBrowserTests(unittest.TestCase):
         self.page.evaluate('() => window.ZAO_I18N.setLang("en", false)')
         self.assertEqual(self.page.title(), "ZAO · 分子工作室")
 
+
+    def test_edit_draw_and_import_preserve_filters_sort_and_picked_with_hidden_reset_note(self):
+        # Activate Unique filter, sort by MW descending, and pick Ring + Near.
+        self.studio.locator("#unique").check()
+        mw_sort = self.studio.locator('th button[data-sort="mw"]')
+        mw_sort.click()
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        self.rows.filter(has_text="Ring").get_by_role("checkbox").check()
+        self.rows.filter(has_text="Near").get_by_role("checkbox").check()
+        expect(self.studio.locator("#selected")).to_contain_text("Selected 2")
+
+        # 1. Edit active molecule (Ring) via sketch(true) -> filters, sort, and picked stay intact.
+        self.rows.filter(has_text="Ring").click()
+        self.studio.locator("#edit").click()
+        dialog = self.studio.locator("#sv-draw")
+        smiles_box = dialog.get_by_role("textbox", name="SMILES", exact=True)
+        expect(smiles_box).to_be_enabled(timeout=15000)
+        smiles_box.fill("c1ccncc1")
+        smiles_box.press("Enter")
+        apply_btn = dialog.get_by_role("button", name="Use structure")
+        expect(apply_btn).to_be_enabled()
+        apply_btn.click()
+        expect(dialog).to_have_count(0)
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Near").get_by_role("checkbox")).to_be_checked()
+
+        # 2. Import via #load-input while #find filter is active -> filters & picked stay intact,
+        # and hidden imported molecule shows status note with quick Reset filters button.
+        self.studio.locator("#find").fill("Ring")
+        expect(self.rows).to_have_count(1)
+        self.studio.locator("#input").click()
+        self.studio.locator("#lines").fill("Acetone,CC(=O)C")
+        self.studio.locator("#load-input").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(self.studio.locator("#find")).to_have_value("Ring")
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.studio.locator("#selected")).to_contain_text("Selected 2")
+        expect(self.studio.locator("#status")).to_contain_text("hidden by current filters")
+        reset_btn = self.studio.locator("#status button.status-action")
+        expect(reset_btn).to_be_visible()
+
+        # 3. Draw a new molecule via sketch(false) -> preserves filters, sort, and picked.
+        self.studio.locator("#draw").click()
+        dialog = self.studio.locator("#sv-draw")
+        name_box = dialog.get_by_role("textbox", name="Molecule name", exact=True)
+        smiles_box = dialog.get_by_role("textbox", name="SMILES", exact=True)
+        expect(smiles_box).to_be_enabled(timeout=15000)
+        name_box.fill("Methanol")
+        smiles_box.fill("CO")
+        smiles_box.press("Enter")
+        apply_btn = dialog.get_by_role("button", name="Use structure")
+        expect(apply_btn).to_be_enabled()
+        apply_btn.click()
+        expect(dialog).to_have_count(0)
+        expect(self.studio.locator("#find")).to_have_value("Ring")
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        expect(self.studio.locator("#selected")).to_contain_text("Selected 2")
+
+        # Clicking the inline Reset filters button clears filters and reveals all 7 rows.
+        self.studio.locator("#status button.status-action").click()
+        expect(self.studio.locator("#find")).to_have_value("")
+        expect(self.rows).to_have_count(7)
+        expect(self.rows.filter(has_text="Acetone")).to_have_count(1)
+        expect(self.rows.filter(has_text="Methanol")).to_have_count(1)
+
+    def test_batch_cleanup_remove_invalid_duplicates_and_selected_with_undo_redo(self):
+        remove_invalid = self.studio.locator("#remove-invalid")
+        remove_dups = self.studio.locator("#remove-duplicates")
+        delete_selected = self.studio.locator("#delete-selected")
+
+        expect(remove_invalid).to_be_enabled()
+        expect(remove_dups).to_be_enabled()
+        expect(delete_selected).to_be_disabled()
+        expect(self.studio.locator("#caption")).to_contain_text("Invalid 1")
+        expect(self.studio.locator("#caption")).to_contain_text("Duplicates 1")
+
+        # 1. Remove invalid via keyboard Enter -> disables #remove-invalid without dropping focus to BODY.
+        remove_invalid.focus()
+        remove_invalid.press("Enter")
+        expect(self.rows).to_have_count(4)
+        expect(self.rows.filter(has_text="Broken")).to_have_count(0)
+        expect(remove_invalid).to_be_disabled()
+        expect(self.studio.locator("#caption")).to_contain_text("Invalid 0")
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 2. Remove duplicates in one click.
+        remove_dups.click()
+        expect(self.rows).to_have_count(3)
+        expect(self.rows.filter(has_text="Repeat")).to_have_count(0)
+        expect(remove_dups).to_be_disabled()
+        expect(self.studio.locator("#caption")).to_contain_text("Duplicates 0")
+
+        # 3. Select Seed and Ring, then Delete selected -> leaves only Near, remaps ref and active.
+        self.rows.filter(has_text="Seed").get_by_role("checkbox").check()
+        self.rows.filter(has_text="Ring").get_by_role("checkbox").check()
+        expect(delete_selected).to_be_enabled()
+        delete_selected.click()
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("◆ Near")
+        expect(delete_selected).to_be_disabled()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 0 / 1")
+
+        # 4. Undo 3 times restores exact prior states step-by-step.
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(3)
+        expect(self.studio.locator("#selected")).to_have_text("Selected 2 / 3")
+        expect(self.studio.locator("#redo")).to_be_enabled()
+
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(4)
+        expect(self.rows.filter(has_text="Repeat")).to_have_count(1)
+
+        self.studio.locator("#undo").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="Broken")).to_have_count(1)
+        expect(self.studio.locator("#undo")).to_be_disabled()
+
+        # 5. Redo 3 times re-applies all three batch cleanups.
+        self.studio.locator("#redo").click()
+        expect(self.rows).to_have_count(4)
+        self.studio.locator("#redo").click()
+        expect(self.rows).to_have_count(3)
+        self.studio.locator("#redo").click()
+        expect(self.rows).to_have_count(1)
+        expect(self.studio.locator("#redo")).to_be_disabled()
+
+        # 6. Undo once, then make a new mutation (inline rename) -> clears redoStack.
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#redo")).to_be_enabled()
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("SeedV2")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#redo")).to_be_disabled()
+
+    def test_undo_redo_shortcuts_restore_filter_preset_scaffold_sort_and_ignore_inputs(self):
+        # Enrich rows with scaffolds so we can test scaffold filter snapshot restoration too.
+        self.analyze_hook = lambda req: {
+            "rows": [
+                {
+                    **row,
+                    "scaffold": "c1ccccc1" if row["name"] in ("Seed", "Ring") else "",
+                }
+                for row in analysis_fixture(req)["rows"]
+            ]
+        }
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Seed", smiles: "CCO" },
+                    { name: "Repeat", smiles: "OCC" },
+                    { name: "Near", smiles: "CCN" },
+                    { name: "Ring", smiles: "c1ccccc1" },
+                    { name: "Broken", smiles: "BAD" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(5)
+
+        # Configure filters, preset, scaffold filter, and sort order.
+        self.studio.locator("#unique").check()
+        self.studio.locator("#preset-wavelens").click()
+        self.studio.locator("#strings").get_by_role("button", name="Filter scaffold", exact=True).click()
+        mw_sort = self.studio.locator('th button[data-sort="mw"]')
+        mw_sort.click()
+        expect(self.rows).to_have_count(2)
+        expect(self.studio.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+
+        # Rename active row (Seed) (pushes snapshot with all filters, preset, scaffold, sort).
+        expect(self.studio.locator("#name")).to_have_text("Seed")
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("SeedRenamed")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#name")).to_have_text("SeedRenamed")
+
+        # Change filters and sort after the mutation.
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#unique")).not_to_be_checked()
+        expect(self.studio.locator("#preset-wavelens")).to_have_attribute("aria-pressed", "false")
+
+        # Pressing Ctrl+Z inside #find input must NOT trigger Studio undo.
+        find_input = self.studio.locator("#find")
+        find_input.focus()
+        self.page.keyboard.press("Control+z")
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#undo")).to_be_enabled()
+
+        # Pressing Ctrl+Z while a <dialog> is open must NOT trigger Studio undo.
+        self.studio.locator("#input").click()
+        expect(self.studio.locator("#source")).to_be_visible()
+        self.studio.locator("#dismiss").focus()
+        self.page.keyboard.press("Control+z")
+        expect(self.studio.locator("#undo")).to_be_enabled()
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+
+        # Focus a non-input control and press Ctrl+Z -> restores name AND filter/preset/scaffold/sort!
+        self.studio.locator("#draw").focus()
+        self.page.keyboard.press("Control+z")
+        expect(self.studio.locator("#unique")).to_be_checked()
+        expect(self.studio.locator("#preset-wavelens")).to_have_attribute("aria-pressed", "true")
+        expect(self.studio.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+        expect(mw_sort).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(2)
+        expect(self.studio.locator("#name")).to_have_text("Seed")
+
+        # Press Ctrl+Shift+Z -> redoes rename and restores cleared filters from before undo.
+        self.page.keyboard.press("Control+Shift+Z")
+        expect(self.rows).to_have_count(5)
+        expect(self.studio.locator("#unique")).not_to_be_checked()
+        expect(self.rows.filter(has_text="SeedRenamed")).to_have_count(1)
+
+        # Undo again, then test Ctrl+Y for redo.
+        self.page.keyboard.press("Control+z")
+        expect(self.rows).to_have_count(2)
+        self.page.keyboard.press("Control+y")
+        expect(self.rows).to_have_count(5)
+        expect(self.rows.filter(has_text="SeedRenamed")).to_have_count(1)
+
+    def test_wavelens_quantum_hint_deselect_ineligible_and_trim_to_12(self):
+        # Load 15 valid molecules: 13 eligible + 2 ineligible (unspecified stereo & unsupported Br).
+        def fifteen_rows(req):
+            rows = []
+            for i, item in enumerate(req["molecules"]):
+                is_stereo = i == 1
+                is_br = i == 2
+                rows.append({
+                    **item,
+                    "index": i,
+                    "valid": True,
+                    "canonical": item["smiles"],
+                    "formula": "C5H4BrN" if is_br else "C2H6O",
+                    "inchi": "",
+                    "inchikey": f"K{i}",
+                    "charge": 0,
+                    "mw": 46 + i,
+                    "exact_mass": 46 + i,
+                    "logp": 0.5 + i * 0.1,
+                    "tpsa": 20,
+                    "hbd": 1,
+                    "hba": 1,
+                    "rotors": 0,
+                    "fsp3": 1,
+                    "heavy_atoms": 3,
+                    "scaffold": "",
+                    "unspecified_stereo": 1 if is_stereo else 0,
+                    "alerts": [],
+                    "lipinski_violations": 0,
+                    "qed": 0.6,
+                    "similarity": None,
+                    "bits": [i + 1],
+                    "duplicate_of": None,
+                    "match": None,
+                    "matched_atoms": [],
+                    "svg": "",
+                })
+            return {"rows": rows}
+
+        self.analyze_hook = fifteen_rows
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            const molecules = Array.from({ length: 15 }, (_, i) => ({
+                name: i === 1 ? "ChiralBad" : i === 2 ? "BromoBad" : `Clean_${i + 1}`,
+                smiles: i === 2 ? "Brc1ccncc1" : "C".repeat(i + 1) + "O",
+            }));
+            frame.contentWindow.postMessage({ kind: "studio-batch", molecules }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(15)
+
+        # 1. Select 1 eligible + 2 ineligible -> Deselect ineligible removes only the 2 failing rows.
+        self.rows.filter(has_text="Clean_1").first.get_by_role("checkbox").check()
+        self.rows.filter(has_text="ChiralBad").get_by_role("checkbox").check()
+        self.rows.filter(has_text="BromoBad").get_by_role("checkbox").check()
+        hint = self.studio.locator("#quantum-hint")
+        expect(hint).to_be_visible()
+        deselect_btn = self.studio.locator("#deselect-ineligible")
+        expect(deselect_btn).to_be_visible()
+        expect(self.studio.locator("#trim-wavelens")).to_have_count(0)
+
+        deselect_btn.focus()
+        deselect_btn.press("Enter")
+        expect(hint).to_be_hidden()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 1 / 15")
+        expect(self.rows.filter(has_text="Clean_1").first.get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="ChiralBad").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.rows.filter(has_text="BromoBad").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.studio.locator("#quantum-batch")).to_be_enabled()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 2. Select all 15 rows -> #quantum-batch disabled, both Deselect ineligible & Trim to 12 shown.
+        self.studio.locator("#all").check()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 15 / 15")
+        expect(self.studio.locator("#quantum-batch")).to_be_disabled()
+        expect(hint).to_be_visible()
+        expect(self.studio.locator("#deselect-ineligible")).to_be_visible()
+        trim_btn = self.studio.locator("#trim-wavelens")
+        expect(trim_btn).to_be_visible()
+
+        # Clicking Trim to 12 trims selection to 12 eligible rows and enables #quantum-batch.
+        trim_btn.focus()
+        trim_btn.press("Enter")
+        expect(self.studio.locator("#selected")).to_have_text("Selected 12 / 15")
+        expect(hint).to_be_hidden()
+        expect(self.studio.locator("#quantum-batch")).to_be_enabled()
+        expect(self.rows.filter(has_text="ChiralBad").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.rows.filter(has_text="BromoBad").get_by_role("checkbox")).not_to_be_checked()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+    def test_clear_qm_and_scaffold_buttons_preserve_keyboard_focus(self):
+        # 1. Clearing QM columns via keyboard on #clear-qm moves focus to #axis-y (never BODY).
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_gap: 5.42, qm_homo: -6.78, qm_lumo: -1.36, qm_source: "PBE0 / 6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+        clear_qm = self.studio.locator("#clear-qm")
+        expect(clear_qm).to_be_visible()
+        clear_qm.focus()
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        clear_qm.press("Enter")
+        expect(clear_qm).to_be_hidden()
+        expect(self.studio.locator("#axis-y")).to_be_focused()
+        active_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(active_tag, "BODY")
+
+        # 2. Load a batch with Murcko scaffolds + an acyclic row to verify #strings rebuild focus preservation.
+        self.analyze_hook = lambda req: {
+            "rows": [
+                {
+                    "index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "valid": True,
+                    "canonical": "CC(=O)Oc1ccccc1C(=O)O", "formula": "C9H8O4", "inchi": "InChI=1",
+                    "inchikey": "KEY0", "charge": 0, "mw": 180.16, "exact_mass": 180.04, "logp": 1.31,
+                    "tpsa": 63.6, "hbd": 1, "hba": 4, "rotors": 3, "fsp3": 0.11, "heavy_atoms": 13,
+                    "scaffold": "c1ccccc1", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.55, "similarity": None, "bits": [0, 1], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+                {
+                    "index": 1, "name": "Ethanol", "smiles": "CCO", "valid": True,
+                    "canonical": "CCO", "formula": "C2H6O", "inchi": "InChI=2",
+                    "inchikey": "KEY1", "charge": 0, "mw": 46.07, "exact_mass": 46.04, "logp": -0.31,
+                    "tpsa": 20.2, "hbd": 1, "hba": 1, "rotors": 0, "fsp3": 1.0, "heavy_atoms": 3,
+                    "scaffold": "", "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.40, "similarity": None, "bits": [2, 3], "duplicate_of": None,
+                    "match": None, "matched_atoms": [], "svg": "",
+                },
+            ]
+        }
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Aspirin", smiles: "CC(=O)Oc1ccccc1C(=O)O" },
+                    { name: "Ethanol", smiles: "CCO" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(2)
+
+        # Filter scaffold toggles synchronously and keeps focus on the rebuilt Filter scaffold button.
+        filter_btn = self.studio.locator('#strings [data-string-action="scaffold-filter"]')
+        expect(filter_btn).to_be_visible()
+        filter_btn.focus()
+        filter_btn.press("Enter")
+        expect(self.rows).to_have_count(1)
+        expect(filter_btn).to_have_attribute("aria-pressed", "true")
+        expect(filter_btn).to_be_focused()
+
+        filter_btn.press("Space")
+        expect(self.rows).to_have_count(2)
+        expect(filter_btn).to_have_attribute("aria-pressed", "false")
+        expect(filter_btn).to_be_focused()
+
+        # Match SMARTS runs async rescan(), keeps focus off BODY during busy, and restores to rebuilt Match SMARTS button.
+        held_match = []
+
+        def hold_match(route, payload):
+            held_match.append((route, payload))
+
+        self.match_hook = hold_match
+        match_btn = self.studio.locator('#strings [data-string-action="scaffold-match"]')
+        match_btn.focus()
+        match_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        busy_tag = self.studio.locator(":root").evaluate("() => document.activeElement?.tagName")
+        self.assertNotEqual(busy_tag, "BODY")
+        expect(match_btn).to_be_focused()
+
+        route, _ = held_match.pop()
+        route.fulfill(json={"rows": [
+            {"index": 0, "match": True, "matched_atoms": [0]},
+            {"index": 1, "match": False, "matched_atoms": []},
+        ]})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.rows).to_have_count(1)
+        expect(match_btn).to_be_focused()
+
+        # If Match SMARTS switches active row to one without a scaffold, focus falls back inside detail (never BODY).
+        match_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        route, _ = held_match.pop()
+        self.match_hook = None
+        route.fulfill(json={"rows": [
+            {"index": 0, "match": False, "matched_atoms": []},
+            {"index": 1, "match": True, "matched_atoms": [0]},
+        ]})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.rows).to_have_count(1)
+        expect(self.studio.locator("#name")).to_have_text("Ethanol")
+        expect(match_btn).to_have_count(0)
+        fallback_info = self.studio.locator(":root").evaluate("""() => ({
+            tag: document.activeElement?.tagName || "",
+            inDetail: Boolean(document.activeElement?.closest?.(".detail")),
+        })""")
+        self.assertNotEqual(fallback_info["tag"], "BODY")
+        self.assertTrue(fallback_info["inDetail"])
+
+    def test_async_task_triggers_handoff_and_restore_focus_without_stealing_user_navigation(self):
+        self.page.on("dialog", lambda d: d.accept())
+        # 1. #demo -> hands off focus during busy, restores to #demo on completion.
+        demo_presets = {
+            "encode_presets": {
+                "classic_drugs": {
+                    "items": [
+                        {"name": "DemoEthanol", "smiles": "CCO"},
+                        {"name": "DemoAmine", "smiles": "CCN"},
+                    ]
+                }
+            }
+        }
+        held_presets = []
+        self.presets_hook = lambda route: held_presets.append(route)
+        demo_btn = self.studio.locator("#demo")
+        demo_btn.focus()
+        demo_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(demo_btn).to_be_disabled()
+        busy_active = self.studio.locator(":root").evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
+        self.assertNotEqual(busy_active["tag"], "BODY")
+        self.assertIn(busy_active["id"], ("btn-theme-toggle", "close"))
+
+        self.assertEqual(len(held_presets), 1)
+        held_presets.pop().fulfill(json=demo_presets)
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(demo_btn).to_be_enabled()
+        expect(demo_btn).to_be_focused()
+
+        # If user moves focus manually during #demo task, do not steal focus back.
+        demo_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        self.studio.locator("#find").focus()
+        expect(self.studio.locator("#find")).to_be_focused()
+        self.assertEqual(len(held_presets), 1)
+        held_presets.pop().fulfill(json=demo_presets)
+        self.presets_hook = None
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#find")).to_be_focused()
+
+        # 2. #search button[type="submit"] -> hands off to #smarts during busy, restores on completion.
+        held_match = []
+        self.match_hook = lambda route, payload: held_match.append((route, payload))
+        self.studio.locator("#smarts").fill("[#7]")
+        search_btn = self.studio.locator('#search button[type="submit"]')
+        search_btn.focus()
+        search_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(search_btn).to_be_disabled()
+        expect(self.studio.locator("#smarts")).to_be_focused()
+
+        route, payload = held_match.pop()
+        route.fulfill(json=match_fixture(payload))
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(search_btn).to_be_enabled()
+        expect(search_btn).to_be_focused()
+
+        # Manual focus move during #search submit is preserved.
+        search_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        self.studio.locator("#find").focus()
+        expect(self.studio.locator("#find")).to_be_focused()
+        route, payload = held_match.pop()
+        self.match_hook = None
+        route.fulfill(json=match_fixture(payload))
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#find")).to_be_focused()
+
+        # 3. #lookup-form button -> hands off to #keyword during busy, restores on completion.
+        held_lookup = []
+        self.lookup_hook = lambda route, payload: held_lookup.append((route, payload))
+        self.studio.locator("#catalog").focus()
+        self.studio.locator("#catalog").press("Enter")
+        self.studio.locator("#keyword").fill("CHEMBL25")
+        lookup_btn = self.studio.locator("#lookup-form button")
+        lookup_btn.focus()
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(lookup_btn).to_be_disabled()
+        expect(self.studio.locator("#keyword")).to_be_focused()
+
+        route, _ = held_lookup.pop()
+        route.fulfill(json={"molecules": self.lookup_hits})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(lookup_btn).to_be_enabled()
+        expect(lookup_btn).to_be_focused()
+
+        # Manual focus move during #lookup-form submit is preserved.
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        self.studio.locator("#provider").focus()
+        expect(self.studio.locator("#provider")).to_be_focused()
+        route, _ = held_lookup.pop()
+        self.lookup_hook = None
+        route.fulfill(json={"molecules": self.lookup_hits})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#provider")).to_be_focused()
+
+        # Dismissing #source returns focus to #catalog.
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(self.studio.locator("#catalog")).to_be_focused()
+
+    def test_source_dialog_load_input_and_compare_restore_focus_to_enabled_opener(self):
+        # 1. #load-input inside #source -> stays off BODY during busy, closes #source after busy resets, focuses #input.
+        held_analyze = []
+        self.analyze_route_hook = lambda route, payload: held_analyze.append((route, payload))
+        input_opener = self.studio.locator("#input")
+        input_opener.focus()
+        input_opener.press("Enter")
+        expect(self.studio.locator("#source")).to_be_visible()
+        self.studio.locator("#lines").fill("Acetone,CC(=O)C")
+        load_btn = self.studio.locator("#load-input")
+        load_btn.focus()
+        load_btn.press("Enter")
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(load_btn).to_be_disabled()
+        expect(input_opener).to_be_disabled()
+        expect(self.studio.locator("#lines")).to_be_focused()
+
+        route, payload = held_analyze.pop()
+        self.analyze_route_hook = None
+        route.fulfill(json=analysis_fixture(payload))
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(input_opener).to_be_enabled()
+        expect(input_opener).to_be_focused()
+        expect(self.studio.locator("#lines")).to_have_value("")
+
+        # 2. #compare inside #source -> closes #source after busy resets and focuses #library.
+        self.page.on("dialog", lambda d: d.accept())
+        lib_opener = self.studio.locator("#library")
+        lib_opener.focus()
+        lib_opener.press("Enter")
+        expect(self.studio.locator("#source")).to_be_visible()
+        expect(self.studio.locator("#library-molecules .library-mol-row")).to_have_count(50)
+        compare_btn = self.studio.locator("#compare")
+        expect(compare_btn).to_be_enabled()
+        compare_btn.focus()
+        compare_btn.press("Enter")
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(lib_opener).to_be_enabled()
+        expect(lib_opener).to_be_focused()
+
+    def test_subset_slice_defaults_to_patch_slice_and_preserves_other_rows(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        large = "\n".join("Mol_2,BAD" if i == 2 else f"Mol_{i},CCO" for i in range(1, 251))
+        self.draft.fill(large)
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-slice").click()
+        expect(self.rows).to_have_count(200)
+        expect(self.studio.locator("#send-mode")).to_have_value("patch-slice")
+        expect(self.studio.locator("#send")).to_have_text("Update slice")
+        expect(self.studio.locator("#send")).to_be_enabled()
+
+        # Rename Mol_1 and send back via default patch-slice mode without losing rows 201-250.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("Mol_1_Edited")
+        self.studio.locator("#rename-save").click()
+        expect(self.studio.locator("#name")).to_have_text("Mol_1_Edited")
+        # A partial selection must not drop the unselected or invalid rows.
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        lines = self.draft.input_value().splitlines()
+        self.assertEqual(len(lines), 250)
+        self.assertEqual(lines[0], "Mol_1_Edited,CCO")
+        self.assertEqual(lines[1], "Mol_2,BAD")
+        self.assertEqual(lines[200], "Mol_201,CCO")
+        self.assertEqual(lines[-1], "Mol_250,CCO")
+
+        # Switching to full replace while subset is active requires confirmation stating hidden rows.
+        dialogs = []
+        decision = {"accept": False}
+
+        def on_dialog(dialog):
+            dialogs.append(dialog.message)
+            if decision["accept"]:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self.page.on("dialog", on_dialog)
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-slice").click()
+        expect(self.rows).to_have_count(200)
+        self.studio.locator("#send-mode").select_option("replace")
+        expect(self.studio.locator("#send")).to_have_text("Replace panel")
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#send").click()
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("50", dialogs[0])
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        self.assertEqual(len(self.draft.input_value().splitlines()), 250)
+
+        decision["accept"] = True
+        self.studio.locator("#send").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        self.assertEqual(self.draft.input_value().splitlines(), ["Mol_1_Edited,CCO"])
+
+    def test_subset_sample_and_empty_default_to_append_and_confirm_replace(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        large = "\n".join(f"Mol_{i},CCO" for i in range(1, 251))
+        self.draft.fill(large)
+
+        dialogs = []
+        self.page.on("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
+
+        # 1) Uniform sample defaults to append and confirms replace with 50 hidden rows.
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-sample").click()
+        expect(self.rows).to_have_count(200)
+        expect(self.studio.locator("#send-mode")).to_have_value("append")
+        expect(self.studio.locator('#send-mode option[value="patch-slice"]')).to_be_disabled()
+        self.studio.locator("#send-mode").select_option("replace")
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#send").click()
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("50", dialogs[0])
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+
+        # 2) Empty canvas defaults to append and confirms replace with 250 hidden rows.
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-empty").click()
+        expect(self.rows).to_have_count(0)
+        expect(self.studio.locator("#send-mode")).to_have_value("append")
+        expect(self.studio.locator('#send-mode option[value="patch-slice"]')).to_be_disabled()
+        self.studio.locator("#input").click()
+        self.studio.locator("#lines").fill("Fresh,CCN")
+        self.studio.locator("#load-input").click()
+        expect(self.rows).to_have_count(1)
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#send-mode").select_option("replace")
+        self.studio.locator("#send").click()
+        self.assertEqual(len(dialogs), 2)
+        self.assertIn("250", dialogs[1])
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        self.assertEqual(len(self.draft.input_value().splitlines()), 250)
+
+    def test_chunk_navigation_guard_prompts_for_dirty_picked_and_qm(self):
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+        large = "\n".join(f"Mol_{i},CCO" for i in range(1, 251))
+        self.draft.fill(large)
+        self.page.locator("#btn-studio-encode").click()
+        self.page.locator("#studio-entry-slice").click()
+        expect(self.rows).to_have_count(200)
+
+        guard = self.studio.locator("#chunk-guard")
+
+        # 1) Selection triggers chunk guard; Cancel preserves selection and stays on slice 1.
+        self.rows.first.get_by_role("checkbox").check()
+        self.studio.locator("#chunk-next").click()
+        expect(guard).to_be_visible()
+        expect(self.studio.locator("#chunk-guard-summary")).to_contain_text("1 selected row")
+        self.studio.locator("#chunk-guard-cancel").click()
+        expect(guard).to_be_hidden()
+        expect(self.rows.first.get_by_role("checkbox")).to_be_checked()
+        expect(self.studio.locator("#context")).to_contain_text("Rows 1–200 of 250")
+        self.studio.locator("#none").click()
+
+        # 2) Attached WaveLens QM columns trigger chunk guard; Cancel keeps QM columns intact.
+        self.page.evaluate("""() => {
+          document.getElementById("studio-frame").contentWindow.postMessage({
+            kind: "studio-properties",
+            rows: [{ smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" }],
+          }, location.origin);
+        }""")
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        self.studio.locator("#chunk-next").click()
+        expect(guard).to_be_visible()
+        expect(self.studio.locator("#chunk-guard-summary")).to_contain_text("QM")
+        self.studio.locator("#chunk-guard-cancel").click()
+        expect(guard).to_be_hidden()
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        self.studio.locator("#clear-qm").click()
+
+        # 3) Dirty edit + Save slice & continue persists edits to panel and loads rows 201-250.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("Mol_1_Saved")
+        self.studio.locator("#rename-save").click()
+        self.studio.locator("#chunk-next").click()
+        expect(guard).to_be_visible()
+        expect(self.studio.locator("#chunk-guard-save")).to_be_visible()
+        self.studio.locator("#chunk-guard-save").click()
+        expect(guard).to_be_hidden()
+        expect(self.rows).to_have_count(50)
+        expect(self.studio.locator("#context")).to_contain_text("Rows 201–250 of 250")
+        saved_lines = self.draft.input_value().splitlines()
+        self.assertEqual(len(saved_lines), 250)
+        self.assertEqual(saved_lines[0], "Mol_1_Saved,CCO")
+        self.assertEqual(saved_lines[200], "Mol_201,CCO")
+
+        # 4) Dirty edit + Discard & continue returns to slice 1 without overwriting Mol_201.
+        self.studio.locator("#rename").click()
+        self.studio.locator("#rename-input").fill("Mol_201_Discarded")
+        self.studio.locator("#rename-save").click()
+        self.studio.locator("#chunk-prev").click()
+        expect(guard).to_be_visible()
+        self.studio.locator("#chunk-guard-discard").click()
+        expect(guard).to_be_hidden()
+        expect(self.rows).to_have_count(200)
+        expect(self.rows.first).to_contain_text("Mol_1_Saved")
+        self.assertEqual(self.draft.input_value().splitlines()[200], "Mol_201,CCO")
+
+    def test_partial_wavelens_writeback_warns_unmatched_count(self):
+        self.page.evaluate("""() => {
+          document.getElementById("studio-frame").contentWindow.postMessage({
+            kind: "studio-properties",
+            rows: [
+              { smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" },
+              { smiles: "CCN", qm_homo: -6.5, qm_lumo: 2.1, qm_gap: 8.6, qm_source: "PBE0/6-31g*" },
+              { smiles: "CCCC", qm_homo: -8.0, qm_lumo: 3.0, qm_gap: 11.0, qm_source: "PBE0/6-31g*" },
+              { smiles: "O", qm_homo: -7.9, qm_lumo: 2.5, qm_gap: 10.4, qm_source: "PBE0/6-31g*" },
+            ],
+          }, location.origin);
+        }""")
+        status_el = self.studio.locator("#status")
+        expect(status_el).to_have_class(re.compile(r"\bwarning\b"))
+        expect(status_el).to_contain_text("2 matched")
+        expect(status_el).to_contain_text("2 returned rows did not match")
+        expect(self.rows.filter(has_text="Seed").locator("td.qm-gap")).to_have_text("9.40")
+        expect(self.rows.filter(has_text="Near").locator("td.qm-gap")).to_have_text("8.60")
+        expect(self.rows.filter(has_text="Ring").locator("td.qm-gap")).to_have_text("—")
