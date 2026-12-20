@@ -49,6 +49,39 @@ class StudioWorkerModuleTests(unittest.TestCase):
         with self.assertRaises(EOFError):
             studio_worker.read_request(truncated)
 
+    def test_worker_dispatches_largest_fragment_and_validates_batch(self):
+        from app import studio_worker
+
+        with self.assertRaises(studio_worker.InputError):
+            studio_worker._worker("largest_fragment", json.dumps({"molecules": []}).encode())
+
+        captured = []
+
+        def fake_largest_fragment(batch):
+            captured.append([(m.name, m.smiles) for m in batch.molecules])
+            return {
+                "rows": [
+                    {
+                        "index": 0,
+                        "name": batch.molecules[0].name,
+                        "smiles": "CCN",
+                        "canonical": "CCN",
+                        "valid": True,
+                        "changed": True,
+                    }
+                ]
+            }
+
+        with mock.patch.object(studio_worker, "_largest_fragment", side_effect=fake_largest_fragment):
+            raw = studio_worker._worker(
+                "largest_fragment",
+                json.dumps({"molecules": [{"name": "AmineHCl", "smiles": "CCN.Cl"}]}).encode(),
+            )
+        self.assertEqual(captured, [[("AmineHCl", "CCN.Cl")]])
+        parsed = json.loads(raw.decode("utf-8"))
+        self.assertEqual(parsed["rows"][0]["smiles"], "CCN")
+        self.assertTrue(parsed["rows"][0]["changed"])
+
 
 @unittest.skipUnless(HAS_STUDIO, "needs FastAPI, python-multipart and RDKit")
 class StudioChemistryTests(unittest.TestCase):
@@ -181,6 +214,38 @@ class StudioChemistryTests(unittest.TestCase):
         self.assertIn("disconnected", salt["reasons"])
         self.assertFalse(invalid["eligible"])
         self.assertIn("invalid_smiles", invalid["reasons"])
+
+    def test_largest_fragment_strips_counterions_without_mutating_import_behavior(self):
+        # Default analysis preserves counterions untouched.
+        analyzed_salt = self.analyze("CCN.Cl", draw=False)[0]
+        self.assertTrue(analyzed_salt["valid"])
+        self.assertIn(".", analyzed_salt["canonical"])
+
+        # Explicit largest-fragment operation extracts the organic fragment and preserves charge/singlets.
+        req = self.studio.Batch(
+            molecules=[
+                {"name": "AmineHCl", "smiles": "CCN.Cl"},
+                {"name": "SodiumSalt", "smiles": "CC(=O)Oc1ccccc1C(=O)[O-].[Na+]"},
+                {"name": "Ethanol", "smiles": "CCO"},
+                {"name": "Invalid", "smiles": "C1"},
+            ]
+        )
+        rows = self.studio._largest_fragment(req)["rows"]
+        self.assertEqual(len(rows), 4)
+        amine, sodium, ethanol, invalid = rows
+        self.assertTrue(amine["valid"])
+        self.assertTrue(amine["changed"])
+        self.assertEqual(amine["smiles"], "CCN")
+        self.assertNotIn(".", amine["canonical"])
+        self.assertTrue(sodium["valid"])
+        self.assertTrue(sodium["changed"])
+        self.assertNotIn(".", sodium["canonical"])
+        self.assertIn("[O-]", sodium["canonical"])
+        self.assertTrue(ethanol["valid"])
+        self.assertFalse(ethanol["changed"])
+        self.assertEqual(ethanol["smiles"], "CCO")
+        self.assertFalse(invalid["valid"])
+        self.assertTrue(invalid["error"])
 
     def test_match_skips_properties_fingerprints_and_drawing(self):
         req = self.studio.MatchRequest(
@@ -426,6 +491,12 @@ class StudioChemistryTests(unittest.TestCase):
             self.assertEqual(len(matched.json()["rows"][0]["matched_atoms"]), 6)
             for invalid in ({"molecules": [], "smarts": "C"}, {**batch, "smarts": ""}, {**batch, "smarts": "["}):
                 self.assertEqual(client.post("match", json=invalid).status_code, 422)
+            stripped = client.post("largest-fragment", json={"molecules": [{"name": "Salt", "smiles": "CCN.Cl"}]})
+            self.assertEqual(stripped.status_code, 200)
+            self.assertEqual(stripped.headers["cache-control"], "no-store")
+            self.assertEqual(stripped.json()["rows"][0]["smiles"], "CCN")
+            self.assertTrue(stripped.json()["rows"][0]["changed"])
+            self.assertEqual(client.post("largest-fragment", json={"molecules": []}).status_code, 422)
             generated = client.post("conformers", json={"smiles": "CCO", "count": 1})
             self.assertEqual(generated.json()["conformers"][0]["relative_energy"], 0.0)
             exported = client.post("export", json=batch)

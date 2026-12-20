@@ -20,6 +20,7 @@
 | `POST` | `/api/studio/analyze` | 描述符、重复、SMARTS 与指纹 | `{rows}` |
 | `POST` | `/api/studio/draw` | 单个分子的 2D 结构 SVG（支持可选 SMARTS 高亮） | `{svg, match, matched_atoms}` |
 | `POST` | `/api/studio/match` | 批量 SMARTS 子结构匹配（不计算描述符、指纹或 SVG） | `{rows}` |
+| `POST` | `/api/studio/largest-fragment` | 显式提取 RDKit 最大有机片段（移除游离反离子） | `{rows}` |
 | `POST` | `/api/studio/inspect` | 天然同位素峰与指定 pH 下的候选质子化状态 | `{formula, ph_min, ph_max, peaks, variants}` |
 | `POST` | `/api/studio/conformers` | ETKDGv3 本机构象 | `{method, energy_unit, seed, canonical, charge, radical_electrons, unspecified_stereo, conformers}` |
 | `GET` | `/api/quantum/status` | 本机 PySCF 解释器与可选参数 | `{configured, methods, bases, max_atoms, max_electrons, timeout}` |

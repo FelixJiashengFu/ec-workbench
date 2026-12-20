@@ -507,6 +507,44 @@ def _preflight(request: Any) -> dict:
     return {"basis": basis, "rows": rows}
 
 
+def _largest_fragment(request: Any) -> dict:
+    from rdkit import Chem
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+
+    chooser = rdMolStandardize.LargestFragmentChooser(preferOrganic=True)
+    rows = []
+    for index, item in enumerate(request.molecules):
+        row: dict[str, Any] = {
+            "index": index,
+            "name": item.name,
+            "smiles": item.smiles,
+            "valid": False,
+            "changed": False,
+        }
+        try:
+            source = _parse(item.smiles)
+            original = Chem.MolToSmiles(source, isomericSmiles=True)
+            if len(Chem.GetMolFrags(source)) > 1:
+                largest = _check_mol(chooser.choose(source))
+                stripped = Chem.MolToSmiles(largest, isomericSmiles=True)
+            else:
+                stripped = original
+            if len(stripped) > MAX_SMILES:
+                raise InputError("SMILES too long.")
+            row.update(
+                valid=True,
+                smiles=stripped,
+                canonical=stripped,
+                changed=stripped != original,
+            )
+        except InputError as exc:
+            row["error"] = str(exc)
+        except (ValueError, RuntimeError, OverflowError):
+            row["error"] = "RDKit could not process this molecule."
+        rows.append(row)
+    return {"rows": rows}
+
+
 def _export(request: Any) -> str:
     from rdkit import Chem
     from rdkit.Chem import rdDepictor
@@ -680,6 +718,8 @@ def _worker(operation: str, data: bytes) -> bytes:
         result = _inspect_chemistry(_load_json_object(data))
     elif operation == "preflight":
         result = _preflight(_parse_preflight(data))
+    elif operation == "largest_fragment":
+        result = _largest_fragment(_parse_batch(data))
     elif operation == "export":
         return _export(_parse_batch(data)).encode("utf-8")
     elif operation in FORMATS:

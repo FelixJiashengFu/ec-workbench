@@ -36,6 +36,7 @@ from app.studio_worker import (
     _drawing,
     _export,
     _import,
+    _largest_fragment,
     _pains,
     _parse,
     _preflight,
@@ -340,6 +341,11 @@ def inspect_chemistry(request: InspectionRequest) -> Response:
 @router.post("/preflight")
 def preflight(request: PreflightRequest) -> Response:
     return _run("preflight", request.model_dump_json().encode())
+
+
+@router.post("/largest-fragment")
+def largest_fragment(request: Batch) -> Response:
+    return _run("largest_fragment", request.model_dump_json().encode())
 
 
 @router.post("/export")

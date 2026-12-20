@@ -198,6 +198,50 @@
     }
     return issues;
   }
+  const WAVELENS_ISSUE_ORDER = ["disconnected", "non_neutral", "unspecified_stereo", "unsupported_element", "atom_limit"];
+  const WAVELENS_ISSUE_META = {
+    disconnected: {
+      label: () => t("含反离子/多组分", "Disconnected salt"),
+      batch: count => t(`${count} 含反离子`, `${count} ${count === 1 ? "salt" : "salts"}`),
+    },
+    non_neutral: {
+      label: () => t("非电中性", "Non-neutral charge"),
+      batch: count => t(`${count} 非电中性`, `${count} non-neutral`),
+    },
+    unspecified_stereo: {
+      label: () => t("手性未指定", "Unspecified stereocenter"),
+      batch: count => t(`${count} 手性未指定`, `${count} unspecified stereo`),
+    },
+    unsupported_element: {
+      label: () => t("含 H–Ar 外元素", "Element outside H-Ar"),
+      batch: count => t(`${count} 含 H–Ar 外元素`, `${count} outside H-Ar`),
+    },
+    atom_limit: {
+      label: () => t("超过 48 原子", "Over 48 atoms"),
+      batch: count => t(`${count} 超过 48 原子`, `${count} over 48 atoms`),
+    },
+  };
+  function wavelensIssueLabel(code) {
+    return WAVELENS_ISSUE_META[code]?.label() || code;
+  }
+  function formatWavelensIssues(issues) {
+    return issues.filter(code => code !== "invalid").map(wavelensIssueLabel).join(t("、", ", "));
+  }
+  function summarizeWavelensIssues(rows) {
+    const counts = new Map();
+    for (const r of rows) {
+      for (const code of wavelensIssues(r)) {
+        if (!Object.hasOwn(WAVELENS_ISSUE_META, code)) continue;
+        counts.set(code, (counts.get(code) || 0) + 1);
+      }
+    }
+    const parts = [];
+    for (const code of WAVELENS_ISSUE_ORDER) {
+      const count = counts.get(code) || 0;
+      if (count > 0) parts.push(WAVELENS_ISSUE_META[code].batch(count));
+    }
+    return parts.join(t("、", ", "));
+  }
   function syncQuantumAxes() {
     const available = state.rows.some(row=>Number.isFinite(row.qm_gap));
     $("studio").classList.toggle("has-qm", available);
@@ -482,6 +526,7 @@
         : null;
     const triggerStringAction =
       triggerEl?.closest?.("#strings [data-string-action]")?.dataset.stringAction || "";
+    const triggerId = triggerEl?.id || "";
     const triggerContainer =
       triggerEl?.closest?.("form, header, dialog, .detail, .axes, footer, #studio") || $("studio");
     const focusIntent =
@@ -525,9 +570,17 @@
         const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
         const stillOnHandoff = Boolean(handoffEl && activeNow === handoffEl);
         if (activeIsBody || stillOnHandoff) {
-          const preferredEl = triggerStringAction
+          let preferredEl = triggerStringAction
             ? $("strings")?.querySelector(`[data-string-action="${CSS.escape(triggerStringAction)}"]`) || null
             : null;
+          if (!preferredEl && triggerId === "keep-largest-fragment") {
+            preferredEl = $("keep-largest-fragment") || $("quantum") || $("edit");
+          } else if (!preferredEl && triggerId === "keep-largest-fragment-batch") {
+            preferredEl = $("keep-largest-fragment-batch")
+              || (!$("quantum-batch").disabled ? $("quantum-batch") : null)
+              || ($("deselect-ineligible") && !$("deselect-ineligible").disabled ? $("deselect-ineligible") : null)
+              || (!$("none").disabled ? $("none") : $("pick"));
+          }
           if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
             window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
               preferredEl,
@@ -744,12 +797,15 @@
     }
     return true;
   }
-  function tags(r) {
+  function nonQmTags(r) {
     if (!r.valid) return [t("无效","Invalid")];
     return [r.duplicate_of != null ? t("重复","Duplicate") + " #" + (r.duplicate_of + 1) : "",
       r.alerts.length ? "PAINS" : "", r.unspecified_stereo ? t("手性待定","Stereo?") : "",
-      r.lipinski_violations ? "Ro5 ×" + r.lipinski_violations : "",
-      wavelensIssues(r).length ? t("量化受限","QM?") : ""].filter(Boolean);
+      r.lipinski_violations ? "Ro5 ×" + r.lipinski_violations : ""].filter(Boolean);
+  }
+  function tags(r) {
+    if (!r.valid) return [t("无效","Invalid")];
+    return [...nonQmTags(r), wavelensIssues(r).length ? t("量化受限","QM?") : ""].filter(Boolean);
   }
   function visibleRows() {
     const text = $("find").value.trim().toLowerCase();
@@ -851,6 +907,8 @@
     const visiblePicked = visibleValid.filter(r => state.picked.has(r.index)).length;
     const ineligibleRows = pickedRows.filter(r => wavelensIssues(r).length > 0);
     const ineligible = ineligibleRows.length;
+    const saltRows = ineligibleRows.filter(r => wavelensIssues(r).includes("disconnected"));
+    const breakdown = ineligible > 0 ? summarizeWavelensIssues(ineligibleRows) : "";
     $("all").disabled = state.busy || !visibleTotal;
     $("all").checked = visibleTotal > 0 && visibleTotal === visiblePicked;
     $("all").indeterminate = visiblePicked > 0 && visiblePicked < visibleTotal;
@@ -868,8 +926,8 @@
     setDisabled($("quantum-batch"), state.busy || !totalPicked || totalPicked > 12, footerOpts);
     $("quantum-batch").title = ineligible > 0
       ? t(
-          `勾选 1–12 个分子 · PySCF（${ineligible} 条可能未通过 WaveLens 预检）`,
-          `Select 1–12 molecules · PySCF (${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight)`
+          `勾选 1–12 个分子 · PySCF（${ineligible} 条可能未通过 WaveLens 预检${breakdown ? "：" + breakdown : ""}）`,
+          `Select 1–12 molecules · PySCF (${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight${breakdown ? ": " + breakdown : ""})`
         )
       : t("勾选 1–12 个分子 · PySCF","Select 1–12 molecules · PySCF");
     const hintEl = $("quantum-hint");
@@ -880,13 +938,26 @@
       if (showHint) {
         const hintText = ineligible > 0 && totalPicked > 12
           ? t(
-              `⚠ 已选 ${totalPicked} 条（上限 12），其中 ${ineligible} 条可能未通过 WaveLens 预检`,
-              `⚠ ${totalPicked} selected (limit 12); ${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight`
+              `⚠ 已选 ${totalPicked} 条（上限 12），其中 ${ineligible} 条可能未通过 WaveLens 预检${breakdown ? `（${breakdown}）` : ""}`,
+              `⚠ ${totalPicked} selected (limit 12); ${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight${breakdown ? ` (${breakdown})` : ""}`
             )
           : ineligible > 0
-            ? t(`⚠ ${ineligible} 条可能未通过 WaveLens 预检`, `⚠ ${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight`)
+            ? t(
+                `⚠ ${ineligible} 条可能未通过 WaveLens 预检${breakdown ? `（${breakdown}）` : ""}`,
+                `⚠ ${ineligible} ${ineligible === 1 ? "row" : "rows"} may fail WaveLens preflight${breakdown ? ` (${breakdown})` : ""}`
+              )
             : t(`⚠ 批量量化上限 12 条（当前已选 ${totalPicked} 条）`, `⚠ Batch limit is 12 (${totalPicked} selected)`);
         const children = [node("span", hintText)];
+        if (saltRows.length > 0) {
+          const stripBtn = action(t("保留最大片段", "Keep largest fragment"), () => {
+            if (state.busy) return;
+            stripCounterions(saltRows.map(r => r.index));
+          });
+          stripBtn.id = "keep-largest-fragment-batch";
+          stripBtn.className = "quantum-hint-btn";
+          stripBtn.disabled = state.busy;
+          children.push(stripBtn);
+        }
         if (ineligible > 0) {
           const deselectBtn = action(t("取消勾选不合规项", "Deselect ineligible"), () => {
             if (state.busy) return;
@@ -1010,7 +1081,20 @@
         td.className = key === "qm_gap" ? "qcol qm-gap" : "qcol";
         td.textContent = num(r[key], 2);
       }
-      tr.insertCell().textContent = tags(r).join(" · ");
+      const notesCell = tr.insertCell();
+      const baseTags = nonQmTags(r);
+      const qmIssues = r.valid ? wavelensIssues(r) : [];
+      if (qmIssues.length) {
+        if (baseTags.length) notesCell.append(baseTags.join(" · ") + " · ");
+        const reasonText = formatWavelensIssues(qmIssues);
+        const qmLabel = t("量化受限", "QM?");
+        const qmTag = node("abbr", qmLabel, "qm-tag");
+        qmTag.title = t(`WaveLens 预检受限：${reasonText}`, `WaveLens blockers: ${reasonText}`);
+        qmTag.setAttribute("aria-label", `${qmLabel}: ${reasonText}`);
+        notesCell.append(qmTag);
+      } else {
+        notesCell.textContent = baseTags.join(" · ");
+      }
       fragment.append(tr);
     }
     $("rows").replaceChildren(fragment);
@@ -1514,6 +1598,19 @@
       fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
       container: detailTools,
     });
+    const qmIssues = r?.valid ? wavelensIssues(r) : [];
+    const quantumBtn = $("quantum");
+    if (quantumBtn) {
+      const hasQmIssues = qmIssues.length > 0;
+      quantumBtn.classList.toggle("has-warning", hasQmIssues);
+      quantumBtn.textContent = hasQmIssues ? t("⚠ 波函数分析", "⚠ WaveLens") : t("波函数分析", "WaveLens");
+      quantumBtn.title = hasQmIssues
+        ? t(
+            `可能未通过 WaveLens 预检：${formatWavelensIssues(qmIssues)}（仍可点击查看预检详情）`,
+            `May fail WaveLens preflight: ${formatWavelensIssues(qmIssues)} (click to inspect preflight)`
+          )
+        : t("发送至 WaveLens 进行波函数分析", "Open in WaveLens for wavefunction analysis");
+    }
     const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
     const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
     setDisabled($("reference"), state.busy || !(canPivotLibrary || canSetLocalRef), {
@@ -1600,7 +1697,24 @@
         showDrawLoading();
       }
     }
-    $("notice").textContent = [...tags(r),...r.alerts].join(" · ");
+    const noticeParts = [...nonQmTags(r), ...r.alerts];
+    if (qmIssues.length) {
+      noticeParts.push(t("WaveLens 预检受限：", "WaveLens: ") + formatWavelensIssues(qmIssues));
+    }
+    const noticeEl = $("notice");
+    if (noticeParts.length) {
+      noticeEl.append(node("span", noticeParts.join(" · "), "notice-text"));
+      if (qmIssues.includes("disconnected")) {
+        const stripBtn = action(t("保留最大片段", "Keep largest fragment"), () => {
+          if (state.busy) return;
+          stripCounterions([r.index]);
+        });
+        stripBtn.id = "keep-largest-fragment";
+        stripBtn.className = "notice-action-btn";
+        stripBtn.disabled = state.busy;
+        noticeEl.append(stripBtn);
+      }
+    }
     for (const [key,val] of [
       [t("分子式","Formula"),r.formula],["MW",num(r.mw)],["cLogP",num(r.logp)],
       ["TPSA / Å²",num(r.tpsa)],["HBD / HBA",r.hbd+" / "+r.hba],["QED",num(r.qed,3)],
@@ -2365,6 +2479,76 @@
     if ($("rename") && !$("rename").disabled) $("rename").focus();
     status(t("已重命名。", "Renamed."));
   });
+  function stripCounterions(indices) {
+    if (state.busy) return;
+    const targetIndices = [...new Set(indices)].filter(i => {
+      const r = state.rows[i];
+      return r?.valid && wavelensIssues(r).includes("disconnected");
+    });
+    if (!targetIndices.length) return;
+    if (state.library && !confirm(t(
+      "移除反离子后将退出近邻对照并保留当前结构，是否继续？",
+      "Keeping the largest fragment exits the ZAO comparison and keeps these structures. Continue?"
+    ))) {
+      status();
+      return;
+    }
+    task(async () => {
+      const molecules = targetIndices.map(i => ({
+        name: state.rows[i].name,
+        smiles: state.rows[i].canonical || state.rows[i].smiles,
+      }));
+      const { rows: strippedRows } = await request("studio/largest-fragment", { molecules });
+      if (!Array.isArray(strippedRows) || strippedRows.length !== targetIndices.length) {
+        throw new Error(t("返回的分子数不一致。", "Molecule count mismatch."));
+      }
+      sourceTask?.signal.throwIfAborted();
+      const nextItems = state.items.map(item => ({ ...item }));
+      const changedIndices = new Set();
+      for (let k = 0; k < targetIndices.length; k++) {
+        const idx = targetIndices[k];
+        const res = strippedRows[k];
+        if (res?.valid && res.changed && typeof res.smiles === "string" && res.smiles) {
+          nextItems[idx] = { ...nextItems[idx], smiles: res.smiles };
+          changedIndices.add(idx);
+        }
+      }
+      if (!changedIndices.size) {
+        status(t("未发现可移除的游离反离子。", "No disconnected counterions were stripped."), "warning");
+        return;
+      }
+      const savedQm = new Map();
+      for (const r of state.rows) {
+        if (!changedIndices.has(r.index) && Number.isFinite(r.qm_gap)) {
+          const qm = {};
+          for (const key of quantumFields) qm[key] = r[key];
+          savedQm.set(r.index, qm);
+        }
+      }
+      await analyze(nextItems, {
+        active: state.active,
+        ref: state.ref ?? 0,
+        pattern: state.smarts,
+        subset: state.subset,
+        preserveFilters: true,
+        preservePicked: true,
+        recordUndo: true,
+        markDirty: true,
+      });
+      if (savedQm.size) {
+        for (const [idx, qm] of savedQm) {
+          if (state.rows[idx]?.valid) Object.assign(state.rows[idx], qm);
+        }
+        syncQuantumAxes();
+        render();
+      }
+      const count = changedIndices.size;
+      status(t(
+        `已为 ${count} 条结构保留最大片段（可撤销）。`,
+        `Kept largest fragment for ${count} ${count === 1 ? "row" : "rows"} (undoable).`
+      ));
+    });
+  }
   function deleteRows(indices, statusMessage) {
     if (state.busy) return false;
     const toDelete = new Set([...indices].filter(i => Number.isInteger(i) && i >= 0 && i < state.rows.length));
