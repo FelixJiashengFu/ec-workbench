@@ -61,12 +61,16 @@ class StaticErrorRecoveryAndNextStepTests(unittest.TestCase):
             "function classifyJobFailure(",
             "function executeRecoveryAction(",
             "function showJobRecoveryBanner(",
+            "function handleJobSubmitFailure(",
+            "function completeRecoveryCleanAction(",
+            "function selectHistoryJobInList(",
             "function renderJobRecoveryBanner(",
             "function clearJobRecoveryBanner(",
             "function evaluateSmartNextStep(",
             "function renderSmartNextStepBar(",
         ):
             self.assertIn(symbol, self.js)
+        self.assertIn('"recovery.applied_smiles"', self.i18n)
         for category in ("memory_oom", "wsl2_engine", "invalid_smiles", "cv_folds", "missing_model", "unknown"):
             self.assertIn(f'"{category}"', self.js)
         for selector in (".job-recovery-banner", ".next-step-banner", ".is-recommended-next-step"):
@@ -96,6 +100,9 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         self.page.set_default_timeout(6000)
         self.errors: list[str] = []
         self.job_responses: dict[str, list[tuple[int, dict]]] = {}
+        self.submit_errors: dict[str, tuple[int, dict]] = {}
+        self.history_records: list[dict] = []
+        self.history_logs: dict[str, list[str]] = {}
         self.post_counts: dict[str, int] = {}
         self.saved_models: list[dict] = [
             {
@@ -196,10 +203,40 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
             return
 
         if path == "/api/history":
+            by_status: dict[str, int] = {}
+            by_kind: dict[str, int] = {}
+            for rec in self.history_records:
+                st = rec.get("status") or "done"
+                kd = rec.get("kind") or "encode"
+                by_status[st] = by_status.get(st, 0) + 1
+                by_kind[kd] = by_kind.get(kd, 0) + 1
             route.fulfill(
                 status=200,
                 content_type="application/json",
-                body=json.dumps({"records": [], "total": 0}),
+                body=json.dumps(
+                    {
+                        "records": self.history_records,
+                        "total": len(self.history_records),
+                        "offset": 0,
+                        "limit": 50,
+                        "stats": {
+                            "total": len(self.history_records),
+                            "by_status": by_status,
+                            "by_kind": by_kind,
+                            "total_runtime_sec": 12.5,
+                        },
+                    }
+                ),
+            )
+            return
+
+        if path.startswith("/api/history/") and path.endswith("/logs"):
+            job_id = path.removeprefix("/api/history/").removesuffix("/logs")
+            lines = self.history_logs.get(job_id, [])
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"job_id": job_id, "logs": lines}),
             )
             return
 
@@ -315,6 +352,10 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
             return
 
         if path in ("/api/encode", "/api/train", "/api/predict", "/api/egmof/generate", "/api/egmof/build-cif", "/api/search", "/api/cluster"):
+            if path in self.submit_errors:
+                status_code, err_payload = self.submit_errors[path]
+                route.fulfill(status=status_code, content_type="application/json", body=json.dumps(err_payload))
+                return
             prefix = path.removeprefix("/api/").replace("/", "_")
             job_id = self._next_job_id(prefix)
             route.fulfill(status=200, content_type="application/json", body=json.dumps({"job_id": job_id}))
@@ -652,6 +693,258 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         cluster_btn.click()
         expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
         expect(self.page.locator("#cluster-library")).to_have_value("demo_lib")
+
+    def test_synchronous_submit_errors_render_inline_recovery_across_all_seven_panels(self):
+        # 1. Encode synchronous 500 OOM
+        self.submit_errors["/api/encode"] = (500, {"detail": "CUDA out of memory while initializing encoder"})
+        self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        self.page.click("#btn-run-encode")
+        enc_banner = self.page.locator("#encode-recovery-banner")
+        expect(enc_banner).to_be_visible()
+        expect(enc_banner).to_have_attribute("data-recovery-category", "memory_oom")
+        expect(enc_banner.locator('[data-recovery-action="apply_hardware"]')).to_be_visible()
+        expect(self.page.locator("#encode-log-box")).to_contain_text("CUDA out of memory")
+
+        # 2. Train synchronous 400 CV folds
+        self.submit_errors["/api/train"] = (400, {"detail": "Cannot have number of splits n_splits=5 greater than samples"})
+        self.page.click("#tab-btn-train")
+        self.page.click("#btn-load-esol-demo")
+        self.page.click("#btn-run-train")
+        train_banner = self.page.locator("#train-recovery-banner")
+        expect(train_banner).to_be_visible()
+        expect(train_banner).to_have_attribute("data-recovery-category", "cv_folds")
+        expect(train_banner.locator('[data-recovery-action="adjust_cv"]')).to_be_visible()
+
+        # 3. Predict synchronous 404 missing model
+        self.submit_errors["/api/predict"] = (404, {"detail": "Model not found: esol_model.joblib"})
+        self.page.fill("#pred-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        self.page.click("#btn-run-predict")
+        pred_banner = self.page.locator("#predict-recovery-banner")
+        expect(pred_banner).to_be_visible()
+        expect(pred_banner).to_have_attribute("data-recovery-category", "missing_model")
+        expect(pred_banner.locator('[data-recovery-action="refresh_models"]')).to_be_visible()
+
+        # 4. Search synchronous 400 invalid SMILES (progress card must stay visible!)
+        self.submit_errors["/api/search"] = (400, {"detail": "Invalid SMILES query submitted"})
+        self.page.click("#tab-btn-search")
+        self.page.click("#search-mode-new")
+        self.page.fill("#search-query-smiles", "CC(=O)Oc1ccccc1C(=O)O")
+        self.page.click("#btn-run-search")
+        expect(self.page.locator("#search-progress-card")).to_be_visible()
+        search_banner = self.page.locator("#search-recovery-banner")
+        expect(search_banner).to_be_visible()
+        expect(search_banner).to_have_attribute("data-recovery-category", "invalid_smiles")
+        expect(self.page.locator("#search-log-box")).to_contain_text("Invalid SMILES query submitted")
+        self.page.locator("#search-progress-card").scroll_into_view_if_needed()
+        self.page.screenshot(path="/tmp/search-submit-recovery.png", full_page=False)
+
+        # 5. Cluster synchronous 500 OOM (progress card must stay visible!)
+        self.submit_errors["/api/cluster"] = (500, {"detail": "MemoryError: out of memory allocating distance matrix"})
+        self.page.click("#tab-btn-cluster")
+        self.page.click("#btn-run-cluster")
+        expect(self.page.locator("#cluster-progress-card")).to_be_visible()
+        cluster_banner = self.page.locator("#cluster-recovery-banner")
+        expect(cluster_banner).to_be_visible()
+        expect(cluster_banner).to_have_attribute("data-recovery-category", "memory_oom")
+        expect(cluster_banner.locator('[data-recovery-action="apply_hardware"]')).to_be_visible()
+        expect(self.page.locator("#cluster-log-box")).to_contain_text("MemoryError")
+
+        # 6. EGMOF Generate synchronous 500 OOM
+        self.submit_errors["/api/egmof/generate"] = (500, {"detail": "CUDA out of memory launching egmof-rs"})
+        self.page.click("#tab-btn-egmof")
+        self.page.click("#btn-run-egmof-gen")
+        egmof_gen_banner = self.page.locator("#egmof-gen-recovery-banner")
+        expect(egmof_gen_banner).to_be_visible()
+        expect(egmof_gen_banner).to_have_attribute("data-recovery-category", "memory_oom")
+
+        # 7. EGMOF CIF Build synchronous 500 error (populate MOFs first)
+        self.submit_errors.pop("/api/egmof/generate", None)
+        self.job_responses["egmof_generate-1"] = [
+            (
+                200,
+                {
+                    "job_id": "egmof_generate-1",
+                    "status": "done",
+                    "logs": ["Generated 1 MOF"],
+                    "result": {
+                        "mofs": [
+                            {
+                                "index": 0,
+                                "filename": "pcu+N1+E1",
+                                "topology": "pcu",
+                                "node": "N1",
+                                "edge": "E1",
+                                "wmse": 0.1,
+                                "pred_value": 25.0,
+                            }
+                        ],
+                        "total_gen_sec": 0.5,
+                        "passed": 1,
+                        "total": 1,
+                    },
+                },
+            )
+        ]
+        self.page.click("#btn-run-egmof-gen")
+        expect(self.page.locator("#egmof-mof-results")).to_be_visible()
+
+        self.submit_errors["/api/egmof/build-cif"] = (500, {"detail": "CIF builder queue rejected request"})
+        self.page.click("#btn-egmof-build-cif")
+        egmof_cif_banner = self.page.locator("#egmof-cif-recovery-banner")
+        expect(egmof_cif_banner).to_be_visible()
+        expect(egmof_cif_banner).to_have_attribute("data-recovery-category", "unknown")
+        expect(self.page.locator("#egmof-cif-log-box")).to_contain_text("CIF builder queue rejected request")
+
+    def test_paused_workflow_chain_classifies_from_subprocess_logs_only(self):
+        self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        self.page.fill("#enc-batch", "64")
+        self.page.fill("#enc-chunk", "500")
+        self.job_responses["encode-1"] = [
+            (
+                200,
+                {
+                    "job_id": "encode-1",
+                    "status": "error",
+                    "error": "Subprocess exited with code 1",
+                    "logs": [
+                        "[10:00:01] Launching encoder subprocess...",
+                        "[10:00:03] RuntimeError: CUDA out of memory. Tried to allocate 1.50 GiB.",
+                    ],
+                },
+            )
+        ]
+        self.page.keyboard.press("Control+k")
+        self.page.fill("#command-palette-input", "Encode -> Similarity Search")
+        self.page.locator("#command-palette-list [role='option']", has_text="Encode -> Similarity Search").first.click()
+
+        chain_banner = self.page.locator("#workflow-chain-banner")
+        expect(chain_banner).to_be_visible()
+        expect(chain_banner).to_have_class("workflow-chain-banner is-paused")
+        rem_btn = self.page.locator("#btn-chain-remediate")
+        expect(rem_btn).to_be_visible()
+        expect(rem_btn).to_have_text("Apply Safe Hardware Settings")
+        expect(rem_btn).to_have_attribute("data-recovery-category", "memory_oom")
+
+    def test_clean_smiles_recovery_updates_applied_note_and_focuses_retry(self):
+        # 1. Inline panel recovery banner flow
+        self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O\nBadMol,NOT_A_SMILES")
+        self.job_responses["encode-1"] = [
+            (
+                200,
+                {
+                    "job_id": "encode-1",
+                    "status": "error",
+                    "error": "Invalid SMILES detected in batch",
+                    "logs": ["SMILES parse failure"],
+                },
+            )
+        ]
+        self.page.click("#btn-run-encode")
+
+        banner = self.page.locator("#encode-recovery-banner")
+        expect(banner).to_be_visible()
+        expect(banner).to_have_attribute("data-recovery-category", "invalid_smiles")
+        banner.locator('[data-recovery-action="clean_smiles"]').click()
+
+        confirm_btn = self.page.locator("#clean-preview-confirm")
+        expect(confirm_btn).to_be_visible()
+        confirm_btn.click()
+
+        expect(banner).to_have_class("job-recovery-banner is-applied")
+        expect(banner.locator(".job-recovery-applied-note")).to_be_visible()
+        expect(banner.locator(".job-recovery-applied-note")).to_contain_text("Cleaned invalid SMILES")
+        expect(banner.locator('[data-recovery-action="retry_job"]')).to_be_focused()
+
+        # 2. Workflow chain remediation flow focuses #btn-retry-chain
+        self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O\nBadMol,NOT_A_SMILES")
+        self.job_responses["encode-2"] = [
+            (
+                200,
+                {
+                    "job_id": "encode-2",
+                    "status": "error",
+                    "error": "Subprocess exited with code 1",
+                    "logs": ["[10:01:00] ValueError: Invalid SMILES: NOT_A_SMILES"],
+                },
+            )
+        ]
+        self.page.keyboard.press("Control+k")
+        self.page.fill("#command-palette-input", "Encode -> Similarity Search")
+        self.page.locator("#command-palette-list [role='option']", has_text="Encode -> Similarity Search").first.click()
+
+        rem_btn = self.page.locator("#btn-chain-remediate")
+        expect(rem_btn).to_be_visible()
+        expect(rem_btn).to_have_attribute("data-recovery-action", "clean_smiles")
+        rem_btn.click()
+
+        expect(confirm_btn).to_be_visible()
+        confirm_btn.click()
+
+        expect(banner).to_have_class("job-recovery-banner is-applied")
+        expect(self.page.locator("#btn-retry-chain")).to_be_focused()
+
+    def test_open_logs_selects_failed_job_in_history_or_focuses_inline_log_box(self):
+        # 1. Submit-time failure (no job_id) focuses the inline panel log box without leaving the panel
+        self.submit_errors["/api/search"] = (500, {"detail": "Backend search worker unreachable"})
+        self.page.click("#tab-btn-search")
+        self.page.click("#search-mode-new")
+        self.page.fill("#search-query-smiles", "CC(=O)Oc1ccccc1C(=O)O")
+        self.page.click("#btn-run-search")
+
+        search_banner = self.page.locator("#search-recovery-banner")
+        expect(search_banner).to_be_visible()
+        search_banner.locator('[data-recovery-action="open_logs"]').click()
+        expect(self.page.locator("#panel-search")).to_have_class("tab-panel active")
+        expect(self.page.locator("#search-log-box")).to_be_focused()
+
+        # 2. Failed job with job_id opens History and selects, highlights, and expands the failed job
+        self.submit_errors.pop("/api/search", None)
+        self.history_records = [
+            {
+                "job_id": "encode-other",
+                "kind": "encode",
+                "status": "done",
+                "finished_text": "2026-12-19 09:50",
+                "duration_sec": 2.1,
+                "summary": {"valid": "4/4"},
+                "params": {},
+                "outputs": [],
+                "has_logs": True,
+            },
+            {
+                "job_id": "encode-1",
+                "kind": "encode",
+                "status": "error",
+                "finished_text": "2026-12-19 10:00",
+                "duration_sec": 3.4,
+                "summary": {},
+                "params": {},
+                "outputs": [],
+                "error": "Unexpected worker crash",
+                "has_logs": True,
+            },
+        ]
+        self.history_logs["encode-1"] = ["[10:00:01] Starting encode", "[10:00:04] Crash trace line"]
+        self.page.click("#tab-btn-encode")
+        self.page.fill("#encode-smiles-input", "Aspirin,CC(=O)Oc1ccccc1C(=O)O")
+        self.job_responses["encode-1"] = [
+            (200, {"job_id": "encode-1", "status": "error", "error": "Unexpected worker crash", "logs": ["Crash trace line"]})
+        ]
+        self.page.click("#btn-run-encode")
+
+        enc_banner = self.page.locator("#encode-recovery-banner")
+        expect(enc_banner).to_be_visible()
+        enc_banner.locator('[data-recovery-action="open_logs"]').click()
+
+        expect(self.page.locator("#panel-history")).to_have_class("tab-panel active")
+        target_item = self.page.locator('.history-item[data-id="encode-1"]')
+        expect(target_item).to_be_visible()
+        expect(target_item).to_have_class("history-item is-highlighted")
+        expect(target_item).to_have_attribute("aria-current", "true")
+        expect(target_item.locator("details.history-details")).to_have_attribute("open", "")
+        expect(target_item.locator('[data-logs-panel="encode-1"]')).to_be_visible()
+        expect(target_item.locator(".history-log-pre")).to_contain_text("Crash trace line")
+        self.page.screenshot(path="/tmp/history-highlighted-job.png", full_page=False)
 
 
 if __name__ == "__main__":
