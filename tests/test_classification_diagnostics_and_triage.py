@@ -136,6 +136,8 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
         self.best_match_handler = None
         self.train_job_result: dict | None = None
         self.predict_job_result: dict | None = None
+        self.history_items: list[dict] = []
+        self.history_results: dict[str, dict] = {}
         self.page.on("pageerror", lambda err: self.errors.append(str(err)))
         self.page.route("http://workbench.test/**", self.route)
         self.page.goto("http://workbench.test/")
@@ -343,7 +345,35 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
             )
             return
         if path == "/api/history":
-            route.fulfill(status=200, content_type="application/json", body=json.dumps({"items": []}))
+            by_kind: dict[str, int] = {}
+            by_status: dict[str, int] = {}
+            for item in self.history_items:
+                by_kind[item["kind"]] = by_kind.get(item["kind"], 0) + 1
+                by_status[item["status"]] = by_status.get(item["status"], 0) + 1
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "records": self.history_items,
+                    "stats": {
+                        "total": len(self.history_items),
+                        "by_kind": by_kind,
+                        "by_status": by_status,
+                        "total_runtime_sec": 0.0,
+                    },
+                    "total": len(self.history_items),
+                    "offset": 0,
+                    "limit": 50,
+                }),
+            )
+            return
+        if path.startswith("/api/history/") and path.endswith("/result"):
+            job_id = path[len("/api/history/"):-len("/result")]
+            payload = self.history_results.get(job_id)
+            if payload is None:
+                route.fulfill(status=404, content_type="application/json", body=json.dumps({"detail": "not found"}))
+            else:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
             return
         if path == "/api/presets":
             route.fulfill(
@@ -634,6 +664,190 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
         self.page.locator("#pred-filter-error").select_option("errors_only")
         names_mis = self.page.locator("#pred-result-tbody tr td:nth-child(3)").all_inner_texts()
         self.assertEqual(names_mis, ["Wrong1"])
+
+    def test_predict_triage_reset_controls_and_new_run_or_history_clear(self):
+        self.page.locator("#pred-smiles-input").fill("CCO\nCCC\nCCN\nc1ccccc1")
+
+        # Run A: 105 regression holdout rows (spans 2 pages; TABLE_PAGE_SIZE=100)
+        run_a_rows = [
+            {
+                "index": i,
+                "name": f"A{i + 1}",
+                "smiles": "CCO" if i % 2 == 0 else "CCC",
+                "prediction": round(1.0 + i * 0.1, 2) if i != 0 else "NaN",
+                "actual": 1.0,
+                "residual": round(i * 0.1, 2) if i != 0 else "",
+                "applicability": "in_domain" if i % 2 == 0 else "novel_scaffold",
+            }
+            for i in range(105)
+        ]
+        self.predict_job_result = {
+            "ok": True,
+            "engine": "windows",
+            "elapsed_sec": 0.2,
+            "output_csv_name": "pred_run_a.csv",
+            "target_col": "logS",
+            "task_type": "regression",
+            "n_evaluated": 104,
+            "metrics": {"r2": 0.85, "rmse": 0.5, "mae": 0.4},
+            "rows": run_a_rows,
+        }
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#btn-pred-reset-filters")).to_be_disabled()
+        expect(self.page.locator("#pred-active-filter-count")).to_be_hidden()
+
+        # Navigate to page 2, then apply all 8 triage filters
+        self.page.locator("#btn-pred-next").click()
+        expect(self.page.locator("#pred-page-info")).to_contain_text("2 / 2")
+
+        self.page.locator("#pred-sort-select").select_option("pred_desc")
+        self.page.locator("#pred-filter-exclude-nan").check()
+        self.page.locator("#pred-filter-error").select_option("errors_only")
+        self.page.locator("#pred-filter-resid-min").fill("0.2")
+        self.page.locator("#pred-filter-applicability").select_option("in_domain")
+        self.page.locator("#pred-filter-min").fill("1.0")
+        self.page.locator("#pred-filter-max").fill("12.0")
+        self.page.locator("#pred-filter-top-n").fill("5")
+
+        expect(self.page.locator("#btn-pred-reset-filters")).to_be_enabled()
+        expect(self.page.locator("#pred-active-filter-count")).to_be_visible()
+        expect(self.page.locator("#pred-active-filter-count")).to_have_text("8 active")
+
+        # Language switch preserves active filters and localizes button + active count indicator
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#btn-pred-reset-filters")).to_have_text("重置筛选")
+        expect(self.page.locator("#pred-active-filter-count")).to_have_text("已启用 8 项筛选")
+        expect(self.page.locator("#pred-sort-select")).to_have_value("pred_desc")
+        expect(self.page.locator("#pred-filter-exclude-nan")).to_be_checked()
+        expect(self.page.locator("#pred-filter-min")).to_have_value("1.0")
+        expect(self.page.locator("#pred-filter-max")).to_have_value("12.0")
+        expect(self.page.locator("#pred-filter-top-n")).to_have_value("5")
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#btn-pred-reset-filters")).to_have_text("Reset filters")
+        expect(self.page.locator("#pred-active-filter-count")).to_have_text("8 active")
+
+        # Toolbar Reset filters clears all 8 controls, resets pagination to page 1, and restores all rows
+        self.page.locator("#btn-pred-reset-filters").click()
+        expect(self.page.locator("#pred-sort-select")).to_have_value("raw")
+        expect(self.page.locator("#pred-filter-exclude-nan")).not_to_be_checked()
+        expect(self.page.locator("#pred-filter-error")).to_have_value("all")
+        expect(self.page.locator("#pred-filter-resid-min")).to_have_value("")
+        expect(self.page.locator("#pred-filter-applicability")).to_have_value("all")
+        expect(self.page.locator("#pred-filter-min")).to_have_value("")
+        expect(self.page.locator("#pred-filter-max")).to_have_value("")
+        expect(self.page.locator("#pred-filter-top-n")).to_have_value("")
+        expect(self.page.locator("#btn-pred-reset-filters")).to_be_disabled()
+        expect(self.page.locator("#pred-active-filter-count")).to_be_hidden()
+        expect(self.page.locator("#pred-page-info")).to_contain_text("1 / 2")
+        expect(self.page.locator("#pred-bridge-meta")).to_contain_text("105 of 105")
+
+        # Filter until zero rows match -> inline Reset filters button appears and restores full table
+        self.page.locator("#pred-filter-min").fill("999")
+        inline_reset = self.page.locator('#pred-result-tbody [data-action="reset-predict-filters"]')
+        expect(inline_reset).to_be_visible()
+        expect(inline_reset).to_have_text("Reset filters")
+        expect(self.page.locator("#pred-bridge-meta")).to_contain_text("0 of 0")
+
+        inline_reset.click()
+        expect(self.page.locator("#pred-filter-min")).to_have_value("")
+        expect(self.page.locator("#btn-pred-reset-filters")).to_be_disabled()
+        expect(self.page.locator("#pred-bridge-meta")).to_contain_text("105 of 105")
+
+        # Apply strict filters on Run A, then run Run B -> all 8 controls reset and full Run B rows are visible
+        self.page.locator("#pred-sort-select").select_option("pred_desc")
+        self.page.locator("#pred-filter-exclude-nan").check()
+        self.page.locator("#pred-filter-error").select_option("errors_only")
+        self.page.locator("#pred-filter-resid-min").fill("2.0")
+        self.page.locator("#pred-filter-applicability").select_option("novel_only")
+        self.page.locator("#pred-filter-min").fill("50")
+        self.page.locator("#pred-filter-max").fill("100")
+        self.page.locator("#pred-filter-top-n").fill("1")
+
+        self.predict_job_result = {
+            "ok": True,
+            "engine": "windows",
+            "elapsed_sec": 0.2,
+            "output_csv_name": "pred_run_b.csv",
+            "target_col": "pIC50",
+            "task_type": "regression",
+            "n_evaluated": 3,
+            "metrics": {"r2": 0.91, "rmse": 0.2, "mae": 0.15},
+            "rows": [
+                {"index": 0, "name": "B1", "smiles": "CCO", "prediction": 0.5, "actual": 0.4, "residual": 0.1, "applicability": "in_domain"},
+                {"index": 1, "name": "B2", "smiles": "CCC", "prediction": 0.8, "actual": 0.9, "residual": -0.1, "applicability": "in_domain"},
+                {"index": 2, "name": "B3", "smiles": "CCN", "prediction": 1.2, "actual": 1.0, "residual": 0.2, "applicability": "novel_scaffold"},
+            ],
+        }
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-bridge-meta")).to_contain_text("3 of 3")
+        expect(self.page.locator("#pred-sort-select")).to_have_value("raw")
+        expect(self.page.locator("#pred-filter-exclude-nan")).not_to_be_checked()
+        expect(self.page.locator("#pred-filter-error")).to_have_value("all")
+        expect(self.page.locator("#pred-filter-resid-min")).to_have_value("")
+        expect(self.page.locator("#pred-filter-applicability")).to_have_value("all")
+        expect(self.page.locator("#pred-filter-min")).to_have_value("")
+        expect(self.page.locator("#pred-filter-max")).to_have_value("")
+        expect(self.page.locator("#pred-filter-top-n")).to_have_value("")
+        expect(self.page.locator("#btn-pred-reset-filters")).to_be_disabled()
+        expect(self.page.locator("#pred-active-filter-count")).to_be_hidden()
+
+        # Verify downstream handoff (sendPredictTo -> Encode) receives all 3 unfiltered rows of Run B
+        self.page.locator("#btn-pred-to-encode").click()
+        expect(self.page.locator("#panel-encode")).to_be_visible()
+        enc_val = self.page.locator("#encode-smiles-input").input_value()
+        self.assertIn("B1,CCO", enc_val)
+        self.assertIn("B2,CCC", enc_val)
+        self.assertIn("B3,CCN", enc_val)
+
+        # Go back to Train/Predict, set filters on Run B, then reopen Run C from History -> resets all 8 controls
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-filter-min").fill("9.9")
+        self.page.locator("#pred-filter-top-n").fill("1")
+        self.page.locator("#pred-filter-exclude-nan").check()
+        expect(self.page.locator("#pred-bridge-meta")).to_contain_text("0 of 0")
+
+        self.history_items = [
+            {
+                "job_id": "hist_pred_c",
+                "kind": "predict",
+                "status": "done",
+                "created_at": "2026-12-15 11:00:00",
+                "summary": {"model": "demo_model"},
+                "params": {},
+                "outputs": [],
+            }
+        ]
+        self.history_results["hist_pred_c"] = {
+            "kind": "predict",
+            "result": {
+                "ok": True,
+                "engine": "windows",
+                "elapsed_sec": 0.1,
+                "output_csv_name": "pred_run_c.csv",
+                "rows": [
+                    {"index": 0, "name": "C1", "smiles": "CCO", "prediction": -1.5, "applicability": "in_domain"},
+                    {"index": 1, "name": "C2", "smiles": "CCN", "prediction": -0.5, "applicability": "in_domain"},
+                ],
+            },
+        }
+        self.page.locator("#tab-btn-history").click()
+        summary = self.page.locator("#history-list details summary").first
+        expect(summary).to_be_visible()
+        summary.click()
+        view_btn = self.page.locator('[data-view-result="hist_pred_c"]')
+        expect(view_btn).to_be_visible()
+        view_btn.click()
+
+        expect(self.page.locator("#panel-train")).to_be_visible()
+        expect(self.page.locator("#pred-bridge-meta")).to_contain_text("2 of 2")
+        expect(self.page.locator("#pred-filter-min")).to_have_value("")
+        expect(self.page.locator("#pred-filter-top-n")).to_have_value("")
+        expect(self.page.locator("#pred-filter-exclude-nan")).not_to_be_checked()
+        expect(self.page.locator("#btn-pred-reset-filters")).to_be_disabled()
+        expect(self.page.locator("#pred-active-filter-count")).to_be_hidden()
+        names_c = self.page.locator("#pred-result-tbody tr td:nth-child(3)").all_inner_texts()
+        self.assertEqual(names_c, ["C1", "C2"])
 
 
 if __name__ == "__main__":

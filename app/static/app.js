@@ -10573,30 +10573,50 @@
     res._predMetaReady = true;
   }
 
+  function readPredictFilterState() {
+    return {
+      sortMode: $("pred-sort-select")?.value || "raw",
+      excludeNaN: Boolean($("pred-filter-exclude-nan")?.checked),
+      applicabilityFilter: $("pred-filter-applicability")?.value || "all",
+      errorFilter: $("pred-filter-error")?.value || "all",
+      rawResidMin: ($("pred-filter-resid-min")?.value ?? "").trim(),
+      rawMin: ($("pred-filter-min")?.value ?? "").trim(),
+      rawMax: ($("pred-filter-max")?.value ?? "").trim(),
+      rawTopN: ($("pred-filter-top-n")?.value ?? "").trim(),
+    };
+  }
+
+  function isPredictVisibleCacheCurrent(rows, filters = readPredictFilterState()) {
+    return Boolean(
+      predictVisibleCache &&
+      predictVisibleCache.rowsRef === rows &&
+      predictVisibleCache.sortMode === filters.sortMode &&
+      predictVisibleCache.excludeNaN === filters.excludeNaN &&
+      predictVisibleCache.applicabilityFilter === filters.applicabilityFilter &&
+      predictVisibleCache.errorFilter === filters.errorFilter &&
+      predictVisibleCache.rawResidMin === filters.rawResidMin &&
+      predictVisibleCache.rawMin === filters.rawMin &&
+      predictVisibleCache.rawMax === filters.rawMax &&
+      predictVisibleCache.rawTopN === filters.rawTopN
+    );
+  }
+
   function getVisiblePredictRows() {
     const res = state.lastPredictResult;
     const rows = res?.rows || [];
-    const sortMode = $("pred-sort-select")?.value || "raw";
-    const excludeNaN = Boolean($("pred-filter-exclude-nan")?.checked);
-    const applicabilityFilter = $("pred-filter-applicability")?.value || "all";
-    const errorFilter = $("pred-filter-error")?.value || "all";
-    const rawResidMin = ($("pred-filter-resid-min")?.value ?? "").trim();
-    const rawMin = ($("pred-filter-min")?.value ?? "").trim();
-    const rawMax = ($("pred-filter-max")?.value ?? "").trim();
-    const rawTopN = ($("pred-filter-top-n")?.value ?? "").trim();
+    const filters = readPredictFilterState();
+    const {
+      sortMode,
+      excludeNaN,
+      applicabilityFilter,
+      errorFilter,
+      rawResidMin,
+      rawMin,
+      rawMax,
+      rawTopN,
+    } = filters;
 
-    if (
-      predictVisibleCache &&
-      predictVisibleCache.rowsRef === rows &&
-      predictVisibleCache.sortMode === sortMode &&
-      predictVisibleCache.excludeNaN === excludeNaN &&
-      predictVisibleCache.applicabilityFilter === applicabilityFilter &&
-      predictVisibleCache.errorFilter === errorFilter &&
-      predictVisibleCache.rawResidMin === rawResidMin &&
-      predictVisibleCache.rawMin === rawMin &&
-      predictVisibleCache.rawMax === rawMax &&
-      predictVisibleCache.rawTopN === rawTopN
-    ) {
+    if (isPredictVisibleCacheCurrent(rows, filters)) {
       return predictVisibleCache.visibleRows;
     }
 
@@ -10798,6 +10818,68 @@
     return `<span class="badge badge-muted" data-applicability="unknown">${escapeHtml(t("predict.applicability_badge_unknown"))}</span>`;
   }
 
+  function countActivePredictFilters() {
+    let count = 0;
+    const sortVal = $("pred-sort-select")?.value || "raw";
+    if (sortVal !== "raw") count++;
+    if ($("pred-filter-exclude-nan")?.checked) count++;
+    const errorVal = $("pred-filter-error")?.value || "all";
+    if (errorVal !== "all") count++;
+    if (($("pred-filter-resid-min")?.value ?? "").trim() !== "") count++;
+    const appVal = $("pred-filter-applicability")?.value || "all";
+    if (appVal !== "all") count++;
+    if (($("pred-filter-min")?.value ?? "").trim() !== "") count++;
+    if (($("pred-filter-max")?.value ?? "").trim() !== "") count++;
+    if (($("pred-filter-top-n")?.value ?? "").trim() !== "") count++;
+    return count;
+  }
+
+  function updatePredictFilterResetUi() {
+    const count = countActivePredictFilters();
+    const resetBtn = $("btn-pred-reset-filters");
+    if (resetBtn) {
+      resetBtn.disabled = count === 0;
+    }
+    const countEl = $("pred-active-filter-count");
+    if (countEl) {
+      countEl.classList.toggle("hidden", count === 0);
+      countEl.textContent = count > 0 ? t("predict.active_filters_count", { n: count }) : "";
+    }
+  }
+
+  function resetPredictTriage({ redraw = false, announce = true } = {}) {
+    if (state.predictFilterTimer) {
+      clearTimeout(state.predictFilterTimer);
+      state.predictFilterTimer = null;
+    }
+    predictVisibleCache = null;
+
+    const sortEl = $("pred-sort-select");
+    if (sortEl) sortEl.value = "raw";
+    const excludeNanEl = $("pred-filter-exclude-nan");
+    if (excludeNanEl) excludeNanEl.checked = false;
+    const errorEl = $("pred-filter-error");
+    if (errorEl) errorEl.value = "all";
+    const residMinEl = $("pred-filter-resid-min");
+    if (residMinEl) residMinEl.value = "";
+    const appEl = $("pred-filter-applicability");
+    if (appEl) appEl.value = "all";
+    const minEl = $("pred-filter-min");
+    if (minEl) minEl.value = "";
+    const maxEl = $("pred-filter-max");
+    if (maxEl) maxEl.value = "";
+    const topNEl = $("pred-filter-top-n");
+    if (topNEl) topNEl.value = "";
+
+    updatePredictFilterResetUi();
+    scheduleSaveWorkbenchState();
+
+    if (redraw && state.lastPredictResult) {
+      predPager.reset();
+      renderPredictTable({ announce });
+    }
+  }
+
   function drawPredictTable({ slice, items: visibleRows }, { announce = true, announceSort = false } = {}) {
     const sortMode = $("pred-sort-select")?.value || "raw";
     const isResidSort = sortMode === "resid_abs_desc" || sortMode === "resid_abs_asc";
@@ -10832,7 +10914,11 @@
     }
     const tbody = $("pred-result-tbody");
     if (!visibleRows.length) {
-      tbody.innerHTML = `<tr><td colspan="${hasHoldout ? 8 : 6}" class="muted-text" style="text-align:center;padding:16px;">${escapeHtml(t("predict.empty_filtered"))}</td></tr>`;
+      const hasActiveFilters = countActivePredictFilters() > 0;
+      const resetBtnHtml = hasActiveFilters
+        ? ` <button type="button" class="btn btn-secondary btn-sm pred-empty-reset-btn" data-action="reset-predict-filters">${escapeHtml(t("predict.reset_filters"))}</button>`
+        : "";
+      tbody.innerHTML = `<tr><td colspan="${hasHoldout ? 8 : 6}" class="muted-text pred-empty-filtered-cell"><div class="pred-empty-filtered-wrap"><span>${escapeHtml(t("predict.empty_filtered"))}</span>${resetBtnHtml}</div></td></tr>`;
     } else {
       tbody.innerHTML = slice
         .map((r) => {
@@ -10865,6 +10951,7 @@
     }
 
 
+    updatePredictFilterResetUi();
     updatePredictSelectionUi(visibleRows, { announce, announceSort });
   }
 
@@ -10878,12 +10965,16 @@
     ensurePredictRowMeta(res);
     if (isNewResult) {
       predictVisibleCache = null;
-      const appFilterEl = $("pred-filter-applicability");
-      const hasKnownApplicability = (res?.rows || []).some(
-        (r) => r.applicability && r.applicability !== "unknown"
-      );
-      if (appFilterEl && !hasKnownApplicability) {
-        appFilterEl.value = "all";
+      if (!preserveSelection) {
+        resetPredictTriage();
+      } else {
+        const appFilterEl = $("pred-filter-applicability");
+        const hasKnownApplicability = (res?.rows || []).some(
+          (r) => r.applicability && r.applicability !== "unknown"
+        );
+        if (appFilterEl && !hasKnownApplicability) {
+          appFilterEl.value = "all";
+        }
       }
     }
     if (persist) saveSnapshot("predictResult", res);
@@ -11000,11 +11091,22 @@
   }
 
   function applyPredictFilterNow(event) {
+    const hadPendingTimer = Boolean(state.predictFilterTimer);
     if (state.predictFilterTimer) {
       clearTimeout(state.predictFilterTimer);
       state.predictFilterTimer = null;
     }
+    updatePredictFilterResetUi();
     if (!state.lastPredictResult) return;
+    if (
+      !hadPendingTimer &&
+      event?.type === "change" &&
+      event?.target?.tagName === "INPUT" &&
+      event?.target?.type !== "checkbox" &&
+      isPredictVisibleCacheCurrent(state.lastPredictResult.rows || [])
+    ) {
+      return;
+    }
     predPager.reset();
     renderPredictTable({ announce: true, announceSort: event?.target.id === "pred-sort-select" });
   }
@@ -11015,6 +11117,7 @@
   ["pred-filter-min", "pred-filter-max", "pred-filter-top-n", "pred-filter-resid-min"].forEach((id) => {
     const el = $(id);
     el?.addEventListener("input", () => {
+      updatePredictFilterResetUi();
       if (!state.lastPredictResult) return;
       if (state.predictFilterTimer) {
         clearTimeout(state.predictFilterTimer);
@@ -11034,6 +11137,17 @@
       }
     });
     el?.addEventListener("change", applyPredictFilterNow);
+  });
+
+  $("btn-pred-reset-filters")?.addEventListener("click", () => {
+    resetPredictTriage({ redraw: true });
+  });
+
+  $("pred-result-tbody").addEventListener("click", (e) => {
+    const resetBtn = e.target.closest('[data-action="reset-predict-filters"]');
+    if (!resetBtn) return;
+    resetPredictTriage({ redraw: true });
+    $("pred-sort-select")?.focus();
   });
 
   $("pred-result-tbody").addEventListener("change", (e) => {
@@ -21063,7 +21177,11 @@
         renderTrainDatasetStatus({ refreshMatch: false });
       }
       if (state.lastTrainResult) renderTrainResults(state.lastTrainResult, { persist: false });
-      if (state.lastPredictResult) renderPredictResults(state.lastPredictResult, { preserveSelection: true, resetPage: false, persist: false });
+      if (state.lastPredictResult) {
+        renderPredictResults(state.lastPredictResult, { preserveSelection: true, resetPage: false, persist: false });
+      } else {
+        updatePredictFilterResetUi();
+      }
     } else if (panelId === "panel-scaffold") {
       updateScaffoldParamLabel();
       renderScaffoldRecommendations();
@@ -22531,6 +22649,7 @@
 
   async function init() {
     restoreWorkbenchState();
+    updatePredictFilterResetUi();
     wirePersistenceListeners();
     if (location.hash === "#wavelens") showLens();
     if (location.hash === "#wavelens-import") {
