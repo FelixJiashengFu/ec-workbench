@@ -169,10 +169,11 @@ test("worker transfers mesh buffers without detaching cached grids and regenerat
         assert.equal(render1.meshes.length, 1);
         assert.equal(render1.meshes[0].length, 2);
         const tInfo = lastTransfers.get(2);
-        assert.equal(tInfo.transferList.length, 8);
-        assert.ok(tInfo.gridBuffer instanceof ArrayBuffer);
-        assert.equal(tInfo.transferList.includes(tInfo.gridBuffer), false);
-        assert.ok(tInfo.gridBuffer.byteLength > 0);
+        // Each unmapped mesh carries vertices, normals and faces. Empty colors stay put.
+        assert.equal(tInfo.transferList.length, 6);
+        assert.ok(render1.meshes[0].every((mesh) => mesh.colors.length === 0));
+        // 3D renders never clone the cached voxels. Only slice views need them.
+        assert.equal(tInfo.gridBuffer, null);
         // Transferred mesh buffers were detached in the worker by structuredClone.
         for (const buf of tInfo.transferList) {
             assert.equal(buf.byteLength, 0);
@@ -215,6 +216,10 @@ test("worker transfers mesh buffers without detaching cached grids and regenerat
             align: false,
             squared: false,
         });
+        const sliceInfo = lastTransfers.get(5);
+        assert.ok(sliceInfo.gridBuffer instanceof ArrayBuffer);
+        assert.equal(sliceInfo.transferList.includes(sliceInfo.gridBuffer), false);
+        assert.ok(sliceInfo.gridBuffer.byteLength > 0);
         const sliceObj = await send({ id: 6, op: "obj", renderId: 5 });
         assert.equal(await sliceObj.text(), "# ZAO WaveLens · Angstrom\n");
     } finally {

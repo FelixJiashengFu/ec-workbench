@@ -2507,4 +2507,3 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
         expect(wl.locator("#dialog textarea")).to_have_value(re.compile(r"O\s+"))
         wl.locator("#dismiss").click()
-

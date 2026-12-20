@@ -235,6 +235,7 @@ test("worker caches stats and ordered pairs, omits 3D values, transfers mesh buf
     assert.equal(cubeText, baselineCube);
     assert.equal(objText, baselineObj);
 
-    // 8. Worker no longer handles op="obj".
-    await assert.rejects(() => harness.call("obj", { renderId: finalRender.id }), /Unsupported operation/);
+    // The worker can regenerate an identical OBJ for clients without a retained mesh.
+    const fallback = await harness.call("obj", { renderId: finalRender.id });
+    assert.equal(await fallback.value.text(), objText);
 });
