@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import re
+import shutil
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlsplit
+
+try:
+    from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
+except ImportError:
+    PlaywrightError = Exception
+    expect = None
+    sync_playwright = None
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "app" / "static"
@@ -506,6 +515,363 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         chain_body = chain_match.group(0)
         self.assertIn("ZaoFocus.setElementHidden(pauseToggleWrap, isCompleted, { fallbacks: chainButtonFallbacks })", chain_body)
         self.assertNotIn('pauseToggleWrap.classList.toggle("hidden", isCompleted)', chain_body)
+
+    def test_studio_async_flows_use_zao_focus_handoff_guards(self) -> None:
+        studio_js = (STATIC / "studio.js").read_text(encoding="utf-8")
+        studio_viewer_js = (STATIC / "studio-viewer.js").read_text(encoding="utf-8")
+
+        # Flow 1: #inspect-form onsubmit captures focus intent, disables via setDisabled, and restores in finally.
+        inspect_match = re.search(
+            r'\$\("inspect-form"\)\.onsubmit\s*=\s*async\s+event\s*=>\s*\{.*?\n  \};',
+            studio_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(inspect_match, "missing #inspect-form onsubmit handler in studio.js")
+        inspect_body = inspect_match.group(0)
+        self.assertIn("window.ZaoFocus.captureFocusIntent(runBtn, inspector)", inspect_body)
+        self.assertIn('setDisabled(runBtn, true, { fallbacks: [$("ph-min"), $("inspect-close")], container: inspector })', inspect_body)
+        self.assertIn("setDisabled(runBtn, false)", inspect_body)
+        self.assertIn("window.ZaoFocus.restoreFocusFromIntent(focusIntent", inspect_body)
+        self.assertNotIn('$("inspect-run").disabled = true', inspect_body)
+
+        # Flow 2: status() guards focus inside slot before overwriting slot.textContent.
+        status_match = re.search(r"function status\(text = \"\", error = false\)\s*\{.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(status_match, "missing status() in studio.js")
+        status_body = status_match.group(0)
+        self.assertIn("guardStatusFocus(slot)", status_body)
+        self.assertLess(status_body.index("guardStatusFocus(slot)"), status_body.index("slot.textContent = text"))
+        self.assertIn('[$("clear"), $("smarts"), $("find")]', studio_js)
+
+        # Flow 3 & 4: studio-viewer.js guards status.replaceChildren() and every window.ZaoFocus access.
+        set_status_match = re.search(
+            r"function setStatusMessage\(text\)\s*\{.*?\n    \}",
+            studio_viewer_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(set_status_match, "missing setStatusMessage() in studio-viewer.js")
+        set_status_body = set_status_match.group(0)
+        self.assertIn("guardStatusFocus()", set_status_body)
+        self.assertLess(set_status_body.index("guardStatusFocus()"), set_status_body.index("status.replaceChildren()"))
+        self.assertIn("window.ZaoFocus.focusProgrammatic", studio_viewer_js)
+        self.assertIn("window.ZaoFocus.isElementVisibleForFocus", studio_viewer_js)
+        # Every window.ZaoFocus.<fn> call in studio-viewer.js must sit inside a window.ZaoFocus guard.
+        lines = studio_viewer_js.splitlines()
+        for idx, line in enumerate(lines):
+            if "window.ZaoFocus." in line:
+                window_context = "\n".join(lines[max(0, idx - 2) : idx + 1])
+                self.assertIn("window.ZaoFocus &&", window_context, f"unguarded window.ZaoFocus call: {line.strip()}")
+
+
+def _synthetic_conformer(distance: float, energy: float) -> dict:
+    block = (
+        "\n     Fixture        3D\n\n  2  1  0  0  0  0  0  0  0  0999 V2000\n"
+        "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        f"{distance:10.4f}    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "  1  2  1  0\nM  END\n"
+    )
+    return {"molblock": block, "energy": energy, "relative_energy": energy, "converged": energy == 0}
+
+
+@unittest.skipUnless(sync_playwright, "optional Playwright browser checks")
+class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        executable = shutil.which("chromium") or shutil.which("chromium-browser")
+        try:
+            cls.browser = pw.chromium.launch(
+                executable_path=executable,
+                headless=True,
+                args=["--no-sandbox", "--enable-unsafe-swiftshader"],
+            )
+        except PlaywrightError as exc:
+            raise unittest.SkipTest(f"Playwright Chromium unavailable: {exc}") from exc
+        cls.addClassCleanup(cls.browser.close)
+
+    def _open_studio_page(self):
+        page = self.browser.new_page(viewport={"width": 1280, "height": 900})
+        self.addCleanup(page.close)
+        errors: list[str] = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        self.addCleanup(lambda: self.assertEqual(errors, []))
+
+        def analyze_payload(req_json: dict) -> dict:
+            rows = []
+            smarts = req_json.get("smarts")
+            for i, item in enumerate(req_json["molecules"]):
+                smi = item["smiles"]
+                matched = ("N" in smi) if smarts else None
+                rows.append({
+                    **item,
+                    "index": i,
+                    "valid": True,
+                    "canonical": smi,
+                    "formula": "C2H6O",
+                    "inchi": "",
+                    "inchikey": "",
+                    "charge": 0,
+                    "mw": 46 + i,
+                    "exact_mass": 46 + i,
+                    "logp": 0.5,
+                    "tpsa": 20,
+                    "hbd": 1,
+                    "hba": 1,
+                    "rotors": 0,
+                    "fsp3": 1,
+                    "heavy_atoms": 3,
+                    "scaffold": "",
+                    "unspecified_stereo": 0,
+                    "alerts": [],
+                    "lipinski_violations": 0,
+                    "qed": 0.5,
+                    "similarity": None,
+                    "bits": [0, 1],
+                    "duplicate_of": None,
+                    "match": matched,
+                    "matched_atoms": [0] if matched else [],
+                    "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
+                })
+            return {"rows": rows}
+
+        def serve(route):
+            url = urlsplit(route.request.url)
+            path = url.path
+            if path == "/studio":
+                return route.fulfill(path=STATIC / "studio.html")
+            if path == "/static/space.wasm":
+                return route.fulfill(path=STATIC / "space.wasm", content_type="application/wasm")
+            if path.startswith("/static/"):
+                return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+            if path == "/api/studio/analyze":
+                return route.fulfill(json=analyze_payload(route.request.post_data_json))
+            if path == "/api/studio/draw":
+                return route.fulfill(json={
+                    "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+                    "match": None,
+                    "matched_atoms": [],
+                })
+            if path == "/api/studio/match":
+                req = route.request.post_data_json
+                rows = [
+                    {"index": i, "match": "N" in m["smiles"], "matched_atoms": [0] if "N" in m["smiles"] else []}
+                    for i, m in enumerate(req["molecules"])
+                ]
+                return route.fulfill(json={"rows": rows})
+            if path == "/api/presets":
+                return route.fulfill(json={
+                    "encode_presets": {
+                        "classic_drugs": {
+                            "items": [
+                                {"name": "Ethanol", "smiles": "CCO"},
+                                {"name": "Ethylamine", "smiles": "CCN"},
+                            ],
+                        },
+                    },
+                })
+            errors.append(route.request.url)
+            return route.abort()
+
+        page.route("**/*", serve)
+        page.goto("http://studio.test/studio?lang=en")
+        page.locator("#input").click()
+        expect(page.locator("#source")).to_be_visible()
+        page.locator("#lines").fill("Ethanol,CCO\nEthylamine,CCN")
+        page.locator("#load-input").click()
+        expect(page.locator("#source")).to_be_hidden()
+        expect(page.locator("#rows tr")).to_have_count(2)
+        expect(page.locator("#studio")).to_have_attribute("aria-busy", "false")
+        return page
+
+    def test_inspector_run_handoff_and_restore_respects_user_focus(self) -> None:
+        page = self._open_studio_page()
+        held_routes = []
+
+        def handle_inspect(route):
+            held_routes.append(route)
+
+        page.route("**/api/studio/inspect", handle_inspect)
+        page.locator("#inspect").click()
+        expect(page.locator("#chem-inspector")).to_be_visible()
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_routes), 1)
+        held_routes.pop().fulfill(json={
+            "formula": "C2H6O",
+            "ph_min": 6.4,
+            "ph_max": 8.4,
+            "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
+            "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
+        })
+        expect(page.locator("#inspect-peaks")).to_contain_text("46.041865")
+
+        # Activate #inspect-run with Enter while request is in flight.
+        run_btn = page.locator("#inspect-run")
+        run_btn.focus()
+        run_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_routes), 1)
+        expect(run_btn).to_be_disabled()
+        active_during = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inDialog: Boolean(document.getElementById("chem-inspector")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_during["inDialog"], active_during)
+        self.assertNotEqual(active_during["tag"], "BODY")
+        self.assertEqual(active_during["id"], "ph-min")
+
+        held_routes.pop().fulfill(json={
+            "formula": "C2H6O",
+            "ph_min": 6.4,
+            "ph_max": 8.4,
+            "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
+            "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
+        })
+        expect(run_btn).to_be_enabled()
+        expect(run_btn).to_be_focused()
+
+        # If user manually moves focus to #inspect-close while calculating, focus must not be stolen.
+        run_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        page.locator("#inspect-close").focus()
+        expect(page.locator("#inspect-close")).to_be_focused()
+        held_routes.pop().fulfill(json={
+            "formula": "C2H6O",
+            "ph_min": 6.4,
+            "ph_max": 8.4,
+            "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
+            "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
+        })
+        expect(run_btn).to_be_enabled()
+        expect(page.locator("#inspect-close")).to_be_focused()
+
+    def test_status_action_reset_filters_moves_focus_to_filter_toolbar(self) -> None:
+        page = self._open_studio_page()
+        page.locator("#smarts").fill("[#7]")
+        page.locator('#search button[type="submit"]').click()
+        expect(page.locator("#matches")).to_be_enabled()
+        expect(page.locator("#rows tr")).to_have_count(1)
+
+        # Import a non-matching molecule while SMARTS filter is active to trigger #status .status-action.
+        page.locator("#input").click()
+        expect(page.locator("#source")).to_be_visible()
+        page.locator("#lines").fill("Propane,CCC")
+        page.locator("#load-input").click()
+        expect(page.locator("#source")).to_be_hidden()
+
+        reset_action = page.locator("#status .status-action")
+        expect(reset_action).to_be_visible()
+        reset_action.focus()
+        expect(reset_action).to_be_focused()
+        reset_action.press("Enter")
+
+        expect(page.locator("#status .status-action")).to_have_count(0)
+        expect(page.locator("#rows tr")).to_have_count(3)
+        active = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+        })""")
+        self.assertNotEqual(active["tag"], "BODY")
+        self.assertIn(active["id"], ("clear", "smarts", "find"))
+
+    def test_3d_viewer_retry_handoff_and_standalone_fallback(self) -> None:
+        for with_focus_js in (True, False):
+            with self.subTest(with_focus_js=with_focus_js):
+                page = self.browser.new_page(viewport={"width": 420, "height": 860})
+                self.addCleanup(page.close)
+                errors: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                self.addCleanup(lambda errs=errors: self.assertEqual(errs, []))
+
+                held = []
+                mode = {"step": 0}
+                payload = {"method": "MMFF94s", "conformers": [_synthetic_conformer(1.42, 0)]}
+
+                def serve(route):
+                    url = route.request.url
+                    if url == "http://viewer.test/":
+                        focus_tag = '<script src="/static/focus.js"></script>' if with_focus_js else ""
+                        return route.fulfill(
+                            content_type="text/html",
+                            body=f"""<!doctype html><html lang="en"><meta charset="utf-8">
+                            <link rel="stylesheet" href="/static/studio-viewer.css">
+                            {focus_tag}
+                            <script src="/static/studio-viewer.js"></script><body></body></html>""",
+                        )
+                    if url.startswith("http://viewer.test/static/"):
+                        return route.fulfill(path=STATIC / url.split("/static/")[1])
+                    if url == "http://viewer.test/api/studio/conformers":
+                        step = mode["step"]
+                        mode["step"] += 1
+                        if step == 0:
+                            if with_focus_js:
+                                return route.fulfill(status=429, json={"detail": "Busy, retry shortly."})
+                            return route.abort()
+                        held.append(route)
+                        return None
+                    errors.append(url)
+                    return route.abort()
+
+                page.route("**/*", serve)
+                page.goto("http://viewer.test/")
+                self.assertEqual(page.evaluate("Boolean(window.ZaoFocus)"), with_focus_js)
+
+                page.evaluate("void StudioViewer.open3D({smiles:'CO',name:'FocusTest'})")
+                dialog = page.locator("#sv-conformers")
+                retry_btn = page.locator(".sv-status-actions button", has_text="Retry")
+                expect(retry_btn).to_be_visible()
+
+                # Activate Retry via Enter while second error is held in flight.
+                retry_btn.focus()
+                retry_btn.press("Enter")
+                for _ in range(100):
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
+                self.assertEqual(len(held), 1)
+                active_loading = page.evaluate("""() => ({
+                    tag: document.activeElement?.tagName || "",
+                    text: document.activeElement?.textContent || "",
+                    inDialog: Boolean(document.getElementById("sv-conformers")?.contains(document.activeElement)),
+                })""")
+                self.assertTrue(active_loading["inDialog"], active_loading)
+                self.assertNotEqual(active_loading["tag"], "BODY")
+
+                # Second failure: focus returns to the new Retry button.
+                held.pop().fulfill(status=429, json={"detail": "Still busy."})
+                expect(retry_btn).to_be_visible()
+                expect(retry_btn).to_be_focused()
+
+                # Activate Try 1 conformer via Enter while success is held in flight.
+                try_one_btn = page.locator(".sv-status-actions button", has_text="Try 1 conformer")
+                expect(try_one_btn).to_be_visible()
+                try_one_btn.focus()
+                try_one_btn.press("Enter")
+                for _ in range(100):
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
+                self.assertEqual(len(held), 1)
+                self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+                self.assertNotEqual(page.evaluate("document.activeElement?.tagName"), "BODY")
+
+                # Success: focus moves to the mounted 3D viewer stage.
+                held.pop().fulfill(json=payload)
+                stage = page.locator(".sv-stage")
+                expect(stage).to_be_visible(timeout=15000)
+                expect(stage).to_be_focused()
+                self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+                page.keyboard.press("Escape")
+                expect(dialog).to_have_count(0)
 
 
 if __name__ == "__main__":
