@@ -2117,7 +2117,13 @@
     </div>
 
     <div id="decimer-footer" class="decimer-actions hidden">
-      <button type="button" id="decimer-reset" class="btn btn-secondary" data-i18n="decimer.reset">换个文件</button>
+      <div class="decimer-footer-secondary">
+        <button type="button" id="decimer-reset" class="btn btn-secondary" data-i18n="decimer.reset">换个文件</button>
+        <div id="decimer-selection-summary" class="decimer-selection-summary hidden">
+          <span id="decimer-selection-count" class="muted-text decimer-selection-count" role="status" aria-live="polite" aria-atomic="true"></span>
+          <button type="button" id="decimer-clear-all" class="btn btn-secondary btn-sm decimer-clear-all" disabled data-i18n="decimer.clear_all">清空全部</button>
+        </div>
+      </div>
       <div class="decimer-footer-primary">
         <button type="button" id="decimer-studio" class="btn btn-secondary" disabled data-i18n="decimer.send_studio">发送到分子工作室</button>
         <button type="button" id="decimer-apply" class="btn btn-primary" disabled></button>

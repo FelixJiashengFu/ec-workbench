@@ -833,6 +833,181 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.locator("#decimer-apply").click()
         expect(draft).to_have_value("Ethanol,CO\nEthanol_2,CCO\nDECIMER_p2_1,CCC\nDECIMER_p2_2,c1ccccc1")
 
+    def test_decimer_scoped_visible_batch_selection_and_hidden_selection_summary(self):
+        self._mock_decimer()
+        canon_map = {
+            "CCO": "CCO",
+            "OCC": "CCO",
+            "CC(=O)O": "CC(=O)O",
+            "c1ccccc1": "c1ccccc1",
+            "[Na+].[Cl-]": "[Cl-].[Na+]",
+            "CCC": "CCC",
+        }
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {
+                    "smiles": smi,
+                    "canonical_smiles": canon_map.get(smi, smi),
+                    "eligible": smi != "[Na+].[Cl-]",
+                    "reason": "OK" if smi != "[Na+].[Cl-]" else "Unsupported element",
+                    "svg": "",
+                }
+                for smi in payload["smiles"]
+            ],
+        })
+        self.decimer_event = {
+            "type": "done", "pages": 2, "pages_processed": 2, "truncated": False, "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {"index": 0, "page": 1, "smiles": "CCO", "confidence": 0.96,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 1, "page": 1, "smiles": "CC(=O)O", "confidence": 0.65,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 0, "page": 2, "smiles": "OCC", "confidence": 0.95,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 1, "page": 2, "smiles": "c1ccccc1", "confidence": 0.92,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 2, "page": 2, "smiles": "[Na+].[Cl-]", "confidence": 0.95,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 3, "page": 2, "smiles": "CCC", "confidence": 0.60,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+            ],
+        }
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(6)
+
+        summary = self.page.locator("#decimer-selection-summary")
+        summary_count = self.page.locator("#decimer-selection-count")
+        clear_all_btn = self.page.locator("#decimer-clear-all")
+        select_valid_btn = self.page.locator("#decimer-select-valid")
+        select_high_btn = self.page.locator("#decimer-select-high")
+        clear_sel_btn = self.page.locator("#decimer-clear-selection")
+        page_filter = self.page.locator("#decimer-page-filter")
+        flagged_btn = self.page.locator("#decimer-filter-flagged")
+        apply_btn = self.page.locator("#decimer-apply")
+
+        # Initial auto-selection: clean non-duplicate eligible rows (0 and 3) checked; no hidden selections yet.
+        expect(rows.nth(0).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(2).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(3).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(4).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(5).get_by_role("checkbox")).not_to_be_checked()
+        expect(summary).to_be_hidden()
+
+        # Check row 1 on page 1 manually -> 2 selected on page 1, 1 on page 2 (total 3).
+        rows.nth(1).get_by_role("checkbox").check()
+        expect(apply_btn).to_contain_text("(3)")
+
+        # Filter to page 2: footer immediately displays total and visible selected counts + Clear all.
+        page_filter.select_option("2")
+        expect(summary).to_be_visible()
+        expect(summary_count).to_have_text("Selected 3 (1 / 4 visible)")
+        expect(clear_all_btn).to_be_visible()
+        expect(clear_all_btn).to_be_enabled()
+
+        # Select high-confidence on page 2: only row 3 qualifies (excludes duplicate row 2 and warning row 4);
+        # page 1 rows 0 and 1 stay checked.
+        select_high_btn.click()
+        expect(rows.nth(2).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(3).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(4).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(5).get_by_role("checkbox")).not_to_be_checked()
+        expect(summary_count).to_have_text("Selected 3 (1 / 4 visible)")
+        expect(apply_btn).to_contain_text("(3)")
+
+        # Select all valid on page 2: selects all 4 visible rows while keeping page 1 intact (total 6).
+        select_valid_btn.click()
+        expect(rows.nth(2).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(3).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(4).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(5).get_by_role("checkbox")).to_be_checked()
+        expect(summary_count).to_have_text("Selected 6 (4 / 4 visible)")
+        expect(apply_btn).to_contain_text("(6)")
+
+        # Clear selection on page 2: clears only visible page 2 rows; page 1 rows 0 and 1 remain checked.
+        clear_sel_btn.click()
+        expect(rows.nth(2).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(3).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(4).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(5).get_by_role("checkbox")).not_to_be_checked()
+        expect(clear_sel_btn).to_be_disabled()
+        expect(summary_count).to_have_text("Selected 2 (0 / 4 visible)")
+        expect(apply_btn).to_be_enabled()
+        expect(apply_btn).to_contain_text("(2)")
+
+        # Manual per-row override still allows checking a duplicate row on page 2.
+        rows.nth(2).get_by_role("checkbox").check()
+        expect(summary_count).to_have_text("Selected 3 (1 / 4 visible)")
+
+        # Filter to Flagged only on page 2: only warning row 4 and low-conf row 5 are visible.
+        # Select high-confidence and Clear selection must both disable even though hidden rows satisfy them.
+        flagged_btn.click()
+        expect(select_valid_btn).to_be_enabled()
+        expect(select_high_btn).to_be_disabled()
+        expect(clear_sel_btn).to_be_disabled()
+        expect(summary_count).to_have_text("Selected 3 (0 / 2 visible)")
+
+        # Activating Clear all via keyboard clears all pages and preserves focus via ZaoFocus.
+        clear_all_btn.focus()
+        expect(clear_all_btn).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(summary).to_be_hidden()
+        expect(clear_all_btn).to_be_disabled()
+        expect(apply_btn).to_be_disabled()
+        active_id = self.page.evaluate("document.activeElement?.id || document.activeElement?.tagName")
+        self.assertNotEqual(active_id, "BODY")
+        self.assertIn(active_id, ("decimer-reset", "decimer-select-valid", "decimer-filter-flagged", "decimer-page-filter", "decimer-close"))
+
+        # Confirm page 1 rows are now unchecked after Clear all.
+        flagged_btn.click()
+        page_filter.select_option("1")
+        expect(rows.nth(0).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+
+    def test_decimer_edit_to_duplicate_stays_unchecked_with_badge(self):
+        self._mock_decimer()
+        canon_map = {"CCO": "CCO", "OCC": "CCO", "CCC": "CCC"}
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {
+                    "smiles": smi,
+                    "canonical_smiles": canon_map.get(smi, smi),
+                    "eligible": True,
+                    "reason": "OK",
+                    "svg": "",
+                }
+                for smi in payload["smiles"]
+            ],
+        })
+        self.decimer_event = {
+            "type": "done", "pages": 1, "pages_processed": 1, "truncated": False, "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {"index": 0, "page": 1, "smiles": "CCO", "confidence": 0.96,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 1, "page": 1, "smiles": "CCC", "confidence": 0.65,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+            ],
+        }
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(2)
+        expect(rows.nth(0).get_by_role("checkbox")).to_be_checked()
+        expect(rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+
+        # Editing row 1 into a canonical duplicate of row 0 shows its duplicate badge and leaves it unchecked.
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            rows.nth(1).locator(".decimer-smiles-input").fill("OCC")
+        expect(rows.nth(1).locator(".decimer-dup-badge")).to_contain_text("Page 1 · Structure 1")
+        expect(rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(1)")
+
+        # Chemist can still manually check the duplicate row if desired.
+        rows.nth(1).get_by_role("checkbox").check()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(2)")
+
     def test_decimer_edit_in_2d_opens_openchemlib_syncs_row_and_restores_focus(self):
         self._mock_decimer()
         # Allow local static vendor bundle for offline OpenChemLib 2D editor.
