@@ -1,6 +1,7 @@
 """Exercise the real Studio iframe, Rust WebAssembly and panel handoffs offline."""
 
 import csv
+import os
 import re
 import shutil
 import unittest
@@ -1133,6 +1134,39 @@ class StudioBrowserTests(unittest.TestCase):
         ]
         held_requests = []
         hold_next_fetch = False
+        fail_next_fetch = False
+
+        axe_candidates = [
+            os.environ.get("AXE_CORE_PATH", ""),
+            str(STATIC.parents[1] / "node_modules" / "axe-core" / "axe.min.js"),
+        ]
+        axe_path = next((Path(p) for p in axe_candidates if p and Path(p).is_file()), None)
+        axe_source = axe_path.read_text(encoding="utf-8") if axe_path else None
+        axe_loaded = False
+
+        def assert_listbox_children_valid(label):
+            non_option = listbox.evaluate(
+                """el => Array.from(el.children)
+                    .filter(c => c.getAttribute('role') !== 'option' && c.getAttribute('role') !== 'group')
+                    .map(c => c.outerHTML)"""
+            )
+            self.assertEqual(non_option, [], f"{label}: unexpected non-option children in #library-molecules: {non_option}")
+            nonlocal axe_loaded
+            if not axe_source:
+                return
+            studio_frame = self.page.locator("#studio-frame").element_handle().content_frame()
+            if not axe_loaded:
+                studio_frame.add_script_tag(content=axe_source)
+                axe_loaded = True
+            violations = studio_frame.evaluate(
+                """async () => {
+                    const res = await window.axe.run("#source-library", {
+                        runOnly: { type: "rule", values: ["aria-required-children"] },
+                    });
+                    return res.violations.map(v => ({ id: v.id, nodes: v.nodes.length }));
+                }"""
+            )
+            self.assertEqual(violations, [], f"{label}: axe-core aria-required-children violations: {violations}")
 
         def build_page(stem, q, offset, limit):
             total = 120 if stem == "demo_lib" else 12
@@ -1158,6 +1192,10 @@ class StudioBrowserTests(unittest.TestCase):
             }
 
         def mol_hook(route, stem, q, offset, limit):
+            nonlocal fail_next_fetch
+            if fail_next_fetch:
+                fail_next_fetch = False
+                return route.fulfill(status=500, json={"detail": "Library index unavailable"})
             payload = build_page(stem, q, offset, limit)
             if hold_next_fetch:
                 held_requests.append((route, payload))
@@ -1167,8 +1205,13 @@ class StudioBrowserTests(unittest.TestCase):
         self.library_mol_hook = mol_hook
         self.studio.locator("#library").click()
         listbox = self.studio.locator("#library-molecules")
+        picker_status = self.studio.locator("#library-molecules-status")
         rows = listbox.locator('.library-mol-row[role="option"]')
         expect(rows).to_have_count(50)
+        expect(listbox).to_be_visible()
+        expect(picker_status).to_be_hidden()
+        expect(picker_status).to_have_text("")
+        assert_listbox_children_valid("initial load")
 
         # Roving tabindex: exactly one option has tabindex="0", all other 49 have tabindex="-1".
         expect(listbox.locator('[role="option"][tabindex="0"]')).to_have_count(1)
@@ -1219,6 +1262,12 @@ class StudioBrowserTests(unittest.TestCase):
         hold_next_fetch = True
         self.page.keyboard.press("Enter")
         expect(listbox).to_have_attribute("aria-busy", "true")
+        expect(listbox).to_be_hidden()
+        expect(picker_status).to_be_visible()
+        expect(picker_status).to_have_attribute("role", "status")
+        expect(picker_status).to_have_attribute("aria-live", "polite")
+        expect(picker_status).to_have_text("Loading molecules…")
+        assert_listbox_children_valid("loading")
         expect(self.studio.locator("#library-next")).to_be_disabled()
         active_during_load = self.studio.locator(":root").evaluate(
             "() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id || '' })"
@@ -1230,6 +1279,9 @@ class StudioBrowserTests(unittest.TestCase):
         route, payload = held_requests.pop()
         route.fulfill(json=payload)
         expect(rows).to_have_count(50)
+        expect(listbox).to_be_visible()
+        expect(picker_status).to_be_hidden()
+        expect(picker_status).to_have_text("")
         expect(listbox).not_to_have_attribute("aria-busy", "true")
         expect(self.studio.locator("#library-next")).to_be_enabled()
         expect(self.studio.locator("#library-prev")).to_be_enabled()
@@ -1267,20 +1319,66 @@ class StudioBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Tab")
         expect(self.studio.locator("#limit")).to_be_focused()
 
-        # Filtering to zero matches keeps focus on #library-filter and disables #compare cleanly.
+        # Filtering to zero matches keeps focus on #library-filter, disables #compare,
+        # and renders the empty message outside #library-molecules.
         filter_input.focus()
         filter_input.fill("NoSuchMolecule")
         filter_input.press("Enter")
         expect(rows).to_have_count(0)
+        expect(listbox).to_be_hidden()
+        expect(picker_status).to_be_visible()
+        expect(picker_status).to_have_attribute("role", "status")
+        expect(picker_status).to_have_attribute("aria-live", "polite")
+        expect(picker_status).to_have_text("No matching library molecules.")
+        assert_listbox_children_valid("empty search")
         expect(filter_input).to_be_focused()
         expect(self.studio.locator("#compare")).to_be_disabled()
 
-        # Switching #libraries keeps focus on #libraries throughout reload.
+        # Fetch error renders outside #library-molecules without double live-region announcement.
+        fail_next_fetch = True
+        filter_input.fill("TriggerError")
+        filter_input.press("Enter")
+        expect(rows).to_have_count(0)
+        expect(listbox).to_be_hidden()
+        expect(listbox).not_to_have_attribute("aria-busy", "true")
+        expect(picker_status).to_be_visible()
+        expect(picker_status).to_have_text("Library index unavailable")
+        expect(picker_status).to_have_attribute("aria-live", "off")
+        self.assertIsNone(picker_status.evaluate("el => el.getAttribute('role')"))
+        expect(self.studio.locator("#source-status")).to_have_text("Library index unavailable")
+        assert_listbox_children_valid("fetch error")
+
+        # Switching #libraries recovers cleanly and keeps focus on #libraries throughout reload.
         lib_select = self.studio.locator("#libraries")
         lib_select.focus()
         lib_select.select_option("second_lib")
         expect(rows).to_have_count(12)
+        expect(listbox).to_be_visible()
+        expect(picker_status).to_be_hidden()
+        expect(picker_status).to_have_text("")
+        expect(picker_status).to_have_attribute("role", "status")
+        expect(picker_status).to_have_attribute("aria-live", "polite")
+        assert_listbox_children_valid("recovered switch")
         expect(lib_select).to_be_focused()
+
+        # Aborting an in-flight load via dialog dismiss clears aria-busy and unhides #library-molecules.
+        hold_next_fetch = True
+        filter_input.fill("SecondMol_1")
+        filter_input.press("Enter")
+        expect(listbox).to_have_attribute("aria-busy", "true")
+        expect(listbox).to_be_hidden()
+        expect(picker_status).to_be_visible()
+        self.assertEqual(len(held_requests), 1)
+        self.studio.locator("#dismiss").click()
+        expect(listbox).not_to_have_attribute("aria-busy", "true")
+        self.assertFalse(listbox.evaluate("el => el.hidden"))
+        self.assertTrue(picker_status.evaluate("el => el.hidden"))
+        hold_next_fetch = False
+        held_route, held_payload = held_requests.pop()
+        try:
+            held_route.fulfill(json=held_payload)
+        except Error:
+            pass
 
     def test_source_catalog_add_buttons_handoff_focus_without_dropping_to_body(self):
         self.lookup_hits = [
