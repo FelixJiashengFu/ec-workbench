@@ -162,6 +162,96 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows).to_have_count(5)
         expect(self.draft).to_have_value(DRAFT)
 
+    def test_inspector_variant_copy_preserves_label_in_name_and_updates_status(self):
+        def inspect(route):
+            data = route.request.post_data_json
+            route.fulfill(json={
+                "formula": "C2H4O2", "ph_min": data["ph_min"], "ph_max": data["ph_max"],
+                "peaks": [{"nominal": 60, "mass": 60.021129, "intensity": 100}],
+                "variants": [
+                    {"smiles": "CC(=O)O", "formula": "C2H4O2", "charge": 0},
+                    {"smiles": "CC(=O)[O-]", "formula": "C2H3O2-", "charge": -1},
+                ],
+            })
+
+        self.page.route("**/api/studio/inspect", inspect)
+
+        cases = [
+            ("en", "Copy", "Copy candidate ", "Copied candidate ", "Select and copy the SMILES manually."),
+            ("zh", "复制", "复制候选结构 ", "已复制候选结构 ", "请手动选择并复制 SMILES。"),
+        ]
+        for lang, btn_text, aria_prefix, status_prefix, error_text in cases:
+            with self.subTest(lang=lang):
+                if lang == "zh":
+                    self.page.goto("http://workbench.test/?lang=zh")
+                    expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+                    self.page.locator("#encode-smiles-input").fill(DRAFT)
+                    self.page.locator("#btn-studio-encode").click()
+                    expect(self.studio.locator("#rows tr")).to_have_count(5)
+
+                st = self.studio
+                st.locator("#inspect").click()
+                buttons = st.locator("#inspect-variants button")
+                expect(buttons).to_have_count(2)
+
+                # Install clipboard spy inside the Studio iframe.
+                st.locator("body").evaluate(
+                    """() => {
+                      window.__copied = [];
+                      window.__failClipboard = false;
+                      Object.defineProperty(navigator, 'clipboard', {
+                        configurable: true,
+                        value: {
+                          writeText: async (text) => {
+                            if (window.__failClipboard) throw new Error('blocked');
+                            window.__copied.push(text);
+                          },
+                        },
+                      });
+                    }"""
+                )
+
+                first = buttons.nth(0)
+                second = buttons.nth(1)
+                expect(first).to_have_text(btn_text)
+                expect(first).to_have_attribute("aria-label", f"{aria_prefix}1")
+                expect(second).to_have_text(btn_text)
+                expect(second).to_have_attribute("aria-label", f"{aria_prefix}2")
+
+                # Click first candidate: visible text stays contained in aria-label and status updates.
+                first.click()
+                expect(first).to_have_text(btn_text)
+                expect(first).to_have_attribute("aria-label", f"{aria_prefix}1")
+                self.assertIn(first.inner_text().strip().lower(), first.get_attribute("aria-label").lower())
+                status_el = st.locator("#inspect-status")
+                expect(status_el).to_have_attribute("role", "status")
+                expect(status_el).to_have_text(f"{status_prefix}1")
+                raw_first = status_el.evaluate("el => el.textContent")
+
+                # Repeated click on same candidate mutates status text so live regions re-announce.
+                first.click()
+                expect(status_el).to_have_text(f"{status_prefix}1")
+                raw_repeat = status_el.evaluate("el => el.textContent")
+                self.assertNotEqual(raw_first, raw_repeat)
+
+                # Click second candidate.
+                second.click()
+                expect(second).to_have_text(btn_text)
+                expect(second).to_have_attribute("aria-label", f"{aria_prefix}2")
+                self.assertIn(second.inner_text().strip().lower(), second.get_attribute("aria-label").lower())
+                expect(status_el).to_have_text(f"{status_prefix}2")
+                self.assertEqual(
+                    st.locator("body").evaluate("() => window.__copied"),
+                    ["CC(=O)O", "CC(=O)O", "CC(=O)[O-]"],
+                )
+
+                # Clipboard failure still announces manual fallback.
+                st.locator("body").evaluate("() => { window.__failClipboard = true; }")
+                first.click()
+                expect(status_el).to_have_text(error_text)
+
+                self.page.keyboard.press("Escape")
+
     def tearDown(self):
         self.assertEqual(self.errors, [])
 

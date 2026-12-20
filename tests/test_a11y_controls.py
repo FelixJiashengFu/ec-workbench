@@ -170,6 +170,27 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         self.assertIn('"studio.frame_title": "ZAO 分子工作室"', self.i18n)
         self.assertIn('"studio.frame_title": "ZAO Molecular Studio"', self.i18n)
 
+    def test_inspector_variant_copy_preserves_label_in_name_and_announces_status(self):
+        parser = _AttrsByIdParser()
+        parser.feed(self.studio_html)
+        inspect_status = parser.by_id.get("inspect-status")
+        self.assertIsNotNone(inspect_status, "#inspect-status not found in studio.html")
+        self.assertEqual(inspect_status.get("role"), "status")
+
+        loop_match = re.search(
+            r'const variants = \$\("inspect-variants"\);(.*?)info\.textContent = result\.formula',
+            self.studio_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(loop_match, "#inspect-variants loop not found in studio.js")
+        block = loop_match.group(1)
+        self.assertIn("const idx = variants.children.length + 1;", block)
+        self.assertIn('copy.setAttribute("aria-label", t("复制候选结构 ","Copy candidate ") + idx);', block)
+        self.assertNotIn("copy.textContent =", block)
+        self.assertIn('t("已复制候选结构 ","Copied candidate ") + idx', block)
+        self.assertIn("info.textContent =", block)
+        self.assertIn('t("请手动选择并复制 SMILES。","Select and copy the SMILES manually.")', block)
+
 
 if __name__ == "__main__":
     unittest.main()
