@@ -503,8 +503,24 @@ class PaginationCanvasGuardBrowserTests(unittest.TestCase):
         large_calls = self.page.evaluate("() => window.__largeEncodeCalls")
         self.assertEqual(large_calls, 0)
         saved = self.page.evaluate("() => JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')")
-        self.assertTrue(saved.get("draftInputsOmitted"))
+        self.assertFalse(saved.get("draftInputsOmitted"))
         self.assertNotIn("encode-smiles-input", saved.get("textareas", {}))
+        self.assertIn("encode-smiles-input", saved.get("spilledTextareas", []))
+
+        # Exceeding the 10 MB IndexedDB snapshot cap marks draftInputsOmitted without calling TextEncoder
+        self.page.evaluate(
+            """() => {
+              const el = document.getElementById("encode-smiles-input");
+              el.value = "C".repeat(10 * 1024 * 1024 + 16);
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+            }"""
+        )
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.page.evaluate("() => window.__largeEncodeCalls"), 0)
+        saved_over = self.page.evaluate("() => JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')")
+        self.assertTrue(saved_over.get("draftInputsOmitted"))
+        self.assertNotIn("encode-smiles-input", saved_over.get("textareas", {}))
+        self.assertNotIn("encode-smiles-input", saved_over.get("spilledTextareas", []))
 
     def test_search_single_and_batch_pagination_cross_page_selection_and_lang_switch(self):
         # 1. Single-query search with 60 hits (3 pages: 24, 24, 12)

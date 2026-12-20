@@ -141,6 +141,8 @@
     draftInputsOmitted: false,
     snapshotStorageAvailable: true,
     snapshotOmittedKeys: new Set(),
+    spilledTextareaIds: new Set(),
+    pendingSpilledTextareas: new Set(),
     sessionJustReset: false,
     savedPredModel: null,
     savedTrainLibrary: null,
@@ -190,6 +192,7 @@
 
   const STATE_STORAGE_KEY = "zao-workbench-state";
   const MAX_TEXTAREA_BYTES = 200 * 1024;
+  const DRAFT_SPILLOVER_PREFIX = "draft:";
   const SNAPSHOT_DB_NAME = "zao-workbench-snapshots";
   const SNAPSHOT_DB_VERSION = 1;
   const SNAPSHOT_STORE_NAME = "snapshots";
@@ -240,7 +243,6 @@
     "egmof-cap-mode",
     "search-library",
     "search-query-index",
-    "search-query-smiles",
     "search-topk",
     "search-min-score",
     "cluster-library",
@@ -266,7 +268,9 @@
     "pred-smiles-input",
     "scaffold-smiles-input",
     "egmof-mof-input",
+    "search-query-smiles",
   ];
+  const PERSISTED_TEXTAREA_ID_SET = new Set(PERSISTED_TEXTAREA_IDS);
 
   const $ = (id) => document.getElementById(id);
   const t = (key, vars) => (window.ZAO_I18N ? window.ZAO_I18N.t(key, vars) : key);
@@ -1966,7 +1970,7 @@
   const PANEL_SNAPSHOT_KEYS = {
     "panel-encode": ["encodeResult"],
     "panel-train": ["trainDataset", "trainResult", "predictResult", "predictHoldout"],
-    "panel-scaffold": ["scaffoldResult"],
+    "panel-scaffold": ["scaffoldResult", "scaffoldTargets"],
     "panel-search": ["searchResult"],
     "panel-cluster": ["clusterResult"],
     "panel-egmof": ["egmofResult"],
@@ -2694,6 +2698,17 @@
     saveSnapshot("predictHoldout", snap);
   }
 
+  function saveScaffoldTargetsSnapshot() {
+    const snap = typeof scaffoldImporter?.exportTargetSnapshot === "function"
+      ? scaffoldImporter.exportTargetSnapshot()
+      : null;
+    if (!snap) {
+      saveSnapshot("scaffoldTargets", null);
+      return;
+    }
+    saveSnapshot("scaffoldTargets", snap);
+  }
+
   function saveEgmofSnapshot() {
     if (!state.egmofExtracted && (!state.egmofMofs || !state.egmofMofs.length)) {
       saveSnapshot("egmofResult", null);
@@ -2739,6 +2754,37 @@
       }
     }
     return reset;
+  }
+
+  const spilledTextareaValues = new Map();
+
+  function draftSpilloverKey(id) {
+    return DRAFT_SPILLOVER_PREFIX + id;
+  }
+
+  function canUseSnapshotStorage() {
+    if (!state.snapshotStorageAvailable) return false;
+    try {
+      return typeof indexedDB !== "undefined" && indexedDB !== null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isDraftWithinSnapshotLimit(val) {
+    if (typeof val !== "string") return false;
+    const maxRawBytes = MAX_SNAPSHOT_BYTES - 2;
+    if (val.length > maxRawBytes) return false;
+    if (val.length * 3 <= maxRawBytes) return true;
+    return utf8ByteLength(val) <= maxRawBytes;
+  }
+
+  function isQuotaExceededError(err) {
+    if (!err) return false;
+    if (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED") {
+      return true;
+    }
+    return err.code === 22 || err.code === 1014;
   }
 
   function readWorkbenchState() {
@@ -2798,25 +2844,52 @@
       if (el) checks[id] = Boolean(el.checked);
     });
     const textareas = {};
+    const spilledTextareas = [];
+    const spillWrites = new Map();
+    const spillDeletes = new Set();
     let textareaBytes = 0;
     let draftInputsOmitted = false;
+    const idbAvailable = canUseSnapshotStorage();
+
+    const queueSpillOrOmit = (id, val) => {
+      if (idbAvailable && isDraftWithinSnapshotLimit(val)) {
+        if (!spilledTextareas.includes(id)) spilledTextareas.push(id);
+        spillWrites.set(id, val);
+        spillDeletes.delete(id);
+      } else {
+        draftInputsOmitted = true;
+        spillWrites.delete(id);
+        if (state.spilledTextareaIds.has(id)) {
+          spillDeletes.add(id);
+        }
+      }
+    };
+
     PERSISTED_TEXTAREA_IDS.forEach((id) => {
       const el = $(id);
       if (!el) return;
       const val = el.value || "";
+      if (!val && state.pendingSpilledTextareas.has(id)) {
+        if (!spilledTextareas.includes(id)) spilledTextareas.push(id);
+        return;
+      }
       const remainingBytes = MAX_TEXTAREA_BYTES - textareaBytes;
       if (val.length > remainingBytes) {
-        draftInputsOmitted = true;
+        queueSpillOrOmit(id, val);
         return;
       }
       const bytes = utf8ByteLength(val);
       if (bytes <= remainingBytes) {
         textareas[id] = val;
         textareaBytes += bytes;
+        if (state.spilledTextareaIds.has(id)) {
+          spillDeletes.add(id);
+        }
       } else {
-        draftInputsOmitted = true;
+        queueSpillOrOmit(id, val);
       }
     });
+
     const payload = {
       activeTab: activeBtn ? activeBtn.id : "tab-btn-encode",
       engine: state.engine,
@@ -2824,16 +2897,74 @@
       fields,
       checks,
       textareas,
+      spilledTextareas,
       draftInputsOmitted,
       wavelens: state.wavelensSnapshot || null,
     };
+
+    let savedOk = false;
     try {
       localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(payload));
+      savedOk = true;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        const inlineEntries = Object.entries(textareas);
+        const hasInlineContent = inlineEntries.some(([, val]) => Boolean(val));
+        if (hasInlineContent) {
+          payload.textareas = {};
+          inlineEntries.forEach(([id, val]) => {
+            if (!val) return;
+            queueSpillOrOmit(id, val);
+          });
+          payload.spilledTextareas = spilledTextareas;
+          payload.draftInputsOmitted = draftInputsOmitted;
+          try {
+            localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(payload));
+            savedOk = true;
+          } catch (retryErr) {
+            if (!isQuotaExceededError(retryErr)) {
+              state.storageAvailable = false;
+            } else {
+              draftInputsOmitted = true;
+            }
+          }
+        } else {
+          draftInputsOmitted = true;
+        }
+      } else {
+        state.storageAvailable = false;
+      }
+    }
+
+    if (savedOk) {
       state.storageAvailable = true;
       state.draftInputsOmitted = draftInputsOmitted;
-    } catch (_) {
-      state.storageAvailable = false;
+    } else if (draftInputsOmitted) {
+      state.draftInputsOmitted = true;
     }
+
+    spillDeletes.forEach((id) => {
+      state.spilledTextareaIds.delete(id);
+      spilledTextareaValues.delete(id);
+      saveSnapshot(draftSpilloverKey(id), null);
+    });
+    spillWrites.forEach((val, id) => {
+      state.spilledTextareaIds.add(id);
+      if (spilledTextareaValues.get(id) === val) return;
+      spilledTextareaValues.set(id, val);
+      const key = draftSpilloverKey(id);
+      saveSnapshot(key, val).then((ok) => {
+        if (!ok && state.spilledTextareaIds.has(id) && spilledTextareaValues.get(id) === val) {
+          spilledTextareaValues.delete(id);
+          if (state.snapshotOmittedKeys.has(key) || !state.snapshotStorageAvailable) {
+            state.spilledTextareaIds.delete(id);
+            state.draftInputsOmitted = true;
+            updateSessionStatusIndicator();
+          }
+        }
+      });
+    });
+
     updateSessionStatusIndicator();
   }
 
@@ -2925,11 +3056,23 @@
         }
       });
     }
-    if (saved.textareas && typeof saved.textareas === "object") {
-      PERSISTED_TEXTAREA_IDS.forEach((id) => {
-        const el = $(id);
-        if (el && typeof saved.textareas[id] === "string") {
-          el.value = saved.textareas[id];
+    state.spilledTextareaIds.clear();
+    state.pendingSpilledTextareas.clear();
+    spilledTextareaValues.clear();
+    PERSISTED_TEXTAREA_IDS.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      if (saved.textareas && typeof saved.textareas === "object" && typeof saved.textareas[id] === "string") {
+        el.value = saved.textareas[id];
+      } else if (saved.fields && typeof saved.fields === "object" && typeof saved.fields[id] === "string") {
+        el.value = saved.fields[id];
+      }
+    });
+    if (Array.isArray(saved.spilledTextareas)) {
+      saved.spilledTextareas.forEach((id) => {
+        if (typeof id === "string" && PERSISTED_TEXTAREA_ID_SET.has(id)) {
+          state.spilledTextareaIds.add(id);
+          state.pendingSpilledTextareas.add(id);
         }
       });
     }
@@ -2960,7 +3103,12 @@
     });
     PERSISTED_TEXTAREA_IDS.forEach((id) => {
       const el = $(id);
-      if (el) el.addEventListener("input", scheduleSaveWorkbenchState);
+      if (el) {
+        el.addEventListener("input", () => {
+          state.pendingSpilledTextareas.delete(id);
+          scheduleSaveWorkbenchState();
+        });
+      }
     });
   }
 
@@ -6405,6 +6553,9 @@
     state.hasSavedSession = false;
     state.draftInputsOmitted = false;
     state.snapshotOmittedKeys.clear();
+    state.spilledTextareaIds.clear();
+    state.pendingSpilledTextareas.clear();
+    spilledTextareaValues.clear();
     state.savedPredModel = null;
     state.savedTrainLibrary = null;
     state.savedPredictLibrary = null;
@@ -11405,6 +11556,7 @@
     onApplied: () => {
       clearCleanUndo("scaffold");
       scheduleScaffoldPreflight(100);
+      saveScaffoldTargetsSnapshot();
     },
   });
 
@@ -11464,6 +11616,10 @@
       updatePredictLibraryMatch();
       schedulePredictPreflight(100);
     }
+    if (target === "scaffold") {
+      saveScaffoldTargetsSnapshot();
+      scheduleScaffoldPreflight(100);
+    }
     if (target === "search") {
       if (state.searchMode !== "new") setSearchMode("new", { persist: false });
       state.searchQueryValidation = null;
@@ -11487,6 +11643,10 @@
       savePredictHoldoutSnapshot();
       updatePredictLibraryMatch();
       schedulePredictPreflight(100);
+    }
+    if (target === "scaffold") {
+      saveScaffoldTargetsSnapshot();
+      scheduleScaffoldPreflight(100);
     }
     if (target === "search") {
       if (state.searchMode !== "new") setSearchMode("new", { persist: false });
@@ -12128,6 +12288,7 @@
     $("scaffold-smiles-input").value = formatMoleculeLines(state.presets.scaffold_preset);
     clearFieldError($("scaffold-smiles-input"));
     scaffoldImporter.reset();
+    saveScaffoldTargetsSnapshot();
     saveWorkbenchState();
     scheduleScaffoldPreflight(0);
     showToast(t("scaffold.preset_toast"));
@@ -12991,6 +13152,7 @@
     const snap = state.cleanSnapshots.scaffold;
     if (!snap) return;
     restoreLabeledRows($("scaffold-smiles-input"), scaffoldImporter, snap);
+    saveScaffoldTargetsSnapshot();
     scheduleScaffoldPreflight(0);
     state.cleanSnapshots.scaffold = null;
     renderCleanUndoBar("scaffold");
@@ -13083,6 +13245,7 @@
       pendingCleanFocusIntents.scaffold = null;
       return;
     }
+    saveScaffoldTargetsSnapshot();
     const summaryVars = {
       removed: rdkitInvalid.length,
       remain: smiles.length - rdkitInvalid.length,
@@ -15536,6 +15699,7 @@
       if (payload.targetCol && Array.isArray(payload.targets) && payload.targets.length === molecules.length) {
         scaffoldImporter.restoreTargets(payload.targetCol, payload.targets);
       }
+      saveScaffoldTargetsSnapshot();
       scheduleScaffoldPreflight(100);
       activateTab("tab-btn-scaffold", { focusTarget: "panel" });
       if (!payload.silent) {
@@ -22550,6 +22714,7 @@
       const entries = [];
       if (queueSnap.running) entries.push(queueSnap.running);
       if (Array.isArray(queueSnap.queued)) entries.push(...queueSnap.queued);
+      if (Array.isArray(queueSnap.background)) entries.push(...queueSnap.background);
       entries.forEach((item) => {
         if (!item?.job_id || !item.kind) return;
         const slot = normalizeJobSlot(item.kind);
@@ -22664,6 +22829,19 @@
       if (snapshots.scaffoldResult && !activeJobIds.scaffold && !state.lastScaffoldResult) {
         renderScaffoldResults(snapshots.scaffoldResult, { persist: false });
       }
+      const st = snapshots.scaffoldTargets;
+      if (
+        st &&
+        typeof st === "object" &&
+        typeof st.targetCol === "string" &&
+        st.targetCol &&
+        Array.isArray(st.entries) &&
+        st.entries.length &&
+        !scaffoldImporter.exportTargetSnapshot()
+      ) {
+        const values = st.entries.map((entry) => (Array.isArray(entry) && entry.length >= 2 ? entry[1] : ""));
+        scaffoldImporter.restoreTargets(st.targetCol, values, st.entries);
+      }
       return;
     }
 
@@ -22753,6 +22931,48 @@
     return task;
   }
 
+  async function hydrateSpilledTextareas({ prefetchedPromise = null } = {}) {
+    if (!state.pendingSpilledTextareas.size) return;
+    const ids = Array.from(state.pendingSpilledTextareas);
+    const keys = ids.map((id) => draftSpilloverKey(id));
+    let snapshots = null;
+    try {
+      snapshots = prefetchedPromise ? await prefetchedPromise : await loadSnapshotsByKeys(keys);
+    } catch (_) {
+      snapshots = null;
+    }
+    const restoredIds = [];
+    ids.forEach((id) => {
+      if (!state.pendingSpilledTextareas.has(id)) return;
+      state.pendingSpilledTextareas.delete(id);
+      const val = snapshots && typeof snapshots === "object" ? snapshots[draftSpilloverKey(id)] : null;
+      if (typeof val !== "string" || !val) {
+        state.spilledTextareaIds.delete(id);
+        return;
+      }
+      const el = $(id);
+      if (!el || el.value) return;
+      el.value = val;
+      spilledTextareaValues.set(id, val);
+      restoredIds.push(id);
+    });
+    if (restoredIds.includes("encode-smiles-input")) {
+      if (activePanelId() === "panel-encode") {
+        dirtyTabs.preflight.delete("panel-encode");
+        runInspect();
+      } else {
+        dirtyTabs.preflight.add("panel-encode");
+      }
+    }
+    if (restoredIds.includes("pred-smiles-input")) {
+      renderPredictHoldoutBadge();
+      updatePredictLibraryMatch();
+    }
+    if (restoredIds.includes("search-query-smiles")) {
+      updateSearchQueryCount();
+    }
+  }
+
   async function hydrateSnapshots({ prefetchedPanelId = null, prefetchedPromise = null } = {}) {
     snapshotHydrationReady = true;
     const currentPanelId = activePanelId();
@@ -22826,6 +23046,10 @@
     const initialSnapshotRead = initialSnapshotKeys.length
       ? loadSnapshotsByKeys(initialSnapshotKeys).catch(() => null)
       : null;
+    const spilledDraftKeys = Array.from(state.pendingSpilledTextareas).map((id) => draftSpilloverKey(id));
+    const spilledDraftRead = spilledDraftKeys.length
+      ? loadSnapshotsByKeys(spilledDraftKeys).catch(() => null)
+      : null;
     const workflowChainTask = hydrateWorkflowChain();
     let queueTask = Promise.resolve();
     if (!document.hidden && !state.isShutdown) {
@@ -22835,6 +23059,7 @@
 
     await Promise.allSettled([workflowChainTask, queueTask]);
     await reattachActiveJobs(state.lastQueue);
+    await hydrateSpilledTextareas({ prefetchedPromise: spilledDraftRead });
     await hydrateSnapshots({
       prefetchedPanelId: initialPanelId,
       prefetchedPromise: initialSnapshotRead,

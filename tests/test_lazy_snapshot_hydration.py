@@ -208,6 +208,7 @@ class LazySnapshotStaticTests(unittest.TestCase):
             "predictResult",
             "predictHoldout",
             "scaffoldResult",
+            "scaffoldTargets",
             "searchResult",
             "clusterResult",
             "egmofResult",
@@ -393,6 +394,7 @@ class LazySnapshotHydrationBrowserTests(unittest.TestCase):
             "predictResult",
             "predictHoldout",
             "scaffoldResult",
+            "scaffoldTargets",
             "searchResult",
             "clusterResult",
             "egmofResult",
@@ -433,16 +435,16 @@ class LazySnapshotHydrationBrowserTests(unittest.TestCase):
         self.assertEqual(page.evaluate("() => window.__idbSpy.getKeys"), [])
 
         # Each remaining snapshot-backed tab hydrates once on first activation
-        for tab_id, expected_key, result_id in (
-            ("#tab-btn-scaffold", "scaffoldResult", "scaffold-results"),
-            ("#tab-btn-search", "searchResult", "search-results"),
-            ("#tab-btn-cluster", "clusterResult", "cluster-results"),
-            ("#tab-btn-egmof", "egmofResult", "egmof-linker-results"),
+        for tab_id, expected_keys, result_id in (
+            ("#tab-btn-scaffold", ["scaffoldResult", "scaffoldTargets"], "scaffold-results"),
+            ("#tab-btn-search", ["searchResult"], "search-results"),
+            ("#tab-btn-cluster", ["clusterResult"], "cluster-results"),
+            ("#tab-btn-egmof", ["egmofResult"], "egmof-linker-results"),
         ):
             page.evaluate("() => { window.__idbSpy.getKeys = []; }")
             page.click(tab_id)
             page.wait_for_function(f"() => !document.getElementById('{result_id}').classList.contains('hidden')")
-            self.assertEqual(page.evaluate("() => window.__idbSpy.getKeys"), [expected_key])
+            self.assertCountEqual(page.evaluate("() => window.__idbSpy.getKeys"), expected_keys)
             # Revisit performs no extra IDB read
             page.evaluate("() => { window.__idbSpy.getKeys = []; }")
             page.click("#tab-btn-encode")
@@ -973,6 +975,305 @@ class LazySnapshotHydrationBrowserTests(unittest.TestCase):
         page.wait_for_timeout(120)
 
         self.assertEqual(recorded_posts, [])
+        self.assertEqual(errors, [])
+
+    def test_scaffold_targets_persist_and_restore_for_stratified_split_after_reload(self):
+        scaffold_requests = []
+
+        def handle_parse_csv(route):
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "columns": ["name", "smiles", "bandgap"],
+                    "smiles_col": "smiles",
+                    "target_candidates": ["bandgap"],
+                    "row_count": 3,
+                    "rows": [
+                        {"name": "m1", "smiles": "c1ccccc1", "bandgap": "1.2"},
+                        {"name": "m2", "smiles": "CCO", "bandgap": "2.4"},
+                        {"name": "m3", "smiles": "CC(=O)O", "bandgap": "3.6"},
+                    ],
+                }),
+            )
+
+        def handle_scaffold(route):
+            body = json.loads(route.request.post_data or "{}")
+            scaffold_requests.append(body)
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "total_molecules": len(body.get("smiles") or []),
+                    "unique_scaffolds": 2,
+                    "max_cluster_count": 2,
+                    "max_cluster_pct": 66.7,
+                    "output_csv_name": "scaf_strat.csv",
+                    "top_scaffolds": [],
+                    "rows": [
+                        {"index": 0, "name": "m1", "smiles": "c1ccccc1", "scaffold": "c1ccccc1", "split": "train", "group_size": 1},
+                        {"index": 1, "name": "m2", "smiles": "CCO", "scaffold": "", "split": "train", "group_size": 2},
+                        {"index": 2, "name": "m3", "smiles": "CC(=O)O", "scaffold": "", "split": "test", "group_size": 2},
+                    ],
+                }),
+            )
+
+        def handle_presets(route):
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "presets": [],
+                    "scaffold_preset": [{"name": "preset_1", "smiles": "c1ccccc1"}],
+                }),
+            )
+
+        page = self._new_page(extra_routes={
+            "/api/parse-csv": handle_parse_csv,
+            "/api/scaffold": handle_scaffold,
+            "/api/presets": handle_presets,
+        })
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto("http://workbench.test/", wait_until="load")
+        page.click("#tab-btn-scaffold")
+
+        page.set_input_files(
+            "#scaffold-file-input",
+            {
+                "name": "scaf_targets.csv",
+                "mimeType": "text/csv",
+                "buffer": b"name,smiles,bandgap\nm1,c1ccccc1,1.2\nm2,CCO,2.4\nm3,CC(=O)O,3.6\n",
+            },
+        )
+        page.wait_for_function("() => document.getElementById('scaffold-smiles-input').value.includes('c1ccccc1')")
+        page.check("#scaf-stratify")
+        page.wait_for_timeout(350)
+
+        # Reload and run stratified scaffold split without re-importing CSV
+        page.reload(wait_until="load")
+        page.wait_for_function("() => document.getElementById('panel-scaffold').classList.contains('active')")
+        page.wait_for_timeout(200)
+        self.assertTrue(page.evaluate("() => document.getElementById('scaf-stratify').checked"))
+        page.click("#btn-run-scaffold")
+        page.wait_for_function("() => !document.getElementById('scaffold-results').classList.contains('hidden')")
+
+        self.assertEqual(len(scaffold_requests), 1)
+        self.assertTrue(scaffold_requests[0]["stratify_targets"])
+        self.assertEqual(scaffold_requests[0]["target_col"], "bandgap")
+        self.assertEqual(scaffold_requests[0]["targets"], ["1.2", "2.4", "3.6"])
+
+        # Loading scaffold preset resets importer and clears scaffoldTargets snapshot in IndexedDB
+        page.click("#btn-load-scaffold-preset")
+        page.wait_for_timeout(350)
+        has_scaffold_targets = page.evaluate(
+            """async () => {
+                const db = await new Promise((res, rej) => {
+                    const r = indexedDB.open("zao-workbench-snapshots", 1);
+                    r.onsuccess = () => res(r.result);
+                    r.onerror = () => rej(r.error);
+                });
+                const val = await new Promise((res, rej) => {
+                    const tx = db.transaction("snapshots", "readonly");
+                    const req = tx.objectStore("snapshots").get("scaffoldTargets");
+                    req.onsuccess = () => res(req.result ?? null);
+                    req.onerror = () => rej(req.error);
+                });
+                db.close();
+                return val !== null;
+            }"""
+        )
+        self.assertFalse(has_scaffold_targets)
+        self.assertEqual(errors, [])
+
+    def test_large_search_query_smiles_spills_to_idb_restores_and_clears_stale_entry(self):
+        # Generate a ~500 KB SMILES batch
+        batch_lines = [f"c1ccccc1 Mol_{i:05d}" for i in range(28000)]
+        batch_text = "\n".join(batch_lines)
+        self.assertGreater(len(batch_text), 450 * 1024)
+        self.assertLess(len(batch_text), 1024 * 1024)
+
+        page = self._new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto("http://workbench.test/", wait_until="load")
+        page.click("#tab-btn-search")
+        page.click("#search-mode-new")
+
+        page.evaluate(
+            """(text) => {
+                const el = document.getElementById("search-query-smiles");
+                el.value = text;
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+            }""",
+            batch_text,
+        )
+        page.wait_for_function(
+            """() => {
+                const s = JSON.parse(localStorage.getItem("zao-workbench-state") || "{}");
+                return Array.isArray(s.spilledTextareas) && s.spilledTextareas.includes("search-query-smiles");
+            }"""
+        )
+        page.wait_for_timeout(300)
+
+        saved_state = page.evaluate("() => JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')")
+        status_key = page.evaluate("() => document.getElementById('session-save-text').dataset.i18n")
+        self.assertNotIn("search-query-smiles", saved_state.get("fields", {}))
+        self.assertNotIn("search-query-smiles", saved_state.get("textareas", {}))
+        self.assertIn("search-query-smiles", saved_state.get("spilledTextareas", []))
+        self.assertFalse(saved_state.get("draftInputsOmitted"))
+        self.assertEqual(status_key, "session.saved")
+
+        # Reload and verify full 500 KB batch restores from IndexedDB
+        page.reload(wait_until="load")
+        page.wait_for_function("() => document.getElementById('search-query-smiles').value.length > 450000")
+        restored = page.evaluate("() => document.getElementById('search-query-smiles').value")
+        self.assertEqual(restored, batch_text)
+
+        # Shrink below 200 KB -> moves back to localStorage and deletes stale IDB draft entry
+        page.evaluate(
+            """() => {
+                const el = document.getElementById("search-query-smiles");
+                el.value = "CCO ethanol";
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+            }"""
+        )
+        page.wait_for_function(
+            """() => {
+                const s = JSON.parse(localStorage.getItem("zao-workbench-state") || "{}");
+                return s.textareas && s.textareas["search-query-smiles"] === "CCO ethanol";
+            }"""
+        )
+        page.wait_for_timeout(300)
+        shrunk_state = page.evaluate("() => JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')")
+        self.assertEqual(shrunk_state.get("textareas", {}).get("search-query-smiles"), "CCO ethanol")
+        self.assertNotIn("search-query-smiles", shrunk_state.get("spilledTextareas", []))
+        has_stale_idb = page.evaluate(
+            """async () => {
+                const db = await new Promise((res, rej) => {
+                    const r = indexedDB.open("zao-workbench-snapshots", 1);
+                    r.onsuccess = () => res(r.result);
+                    r.onerror = () => rej(r.error);
+                });
+                const val = await new Promise((res, rej) => {
+                    const tx = db.transaction("snapshots", "readonly");
+                    const req = tx.objectStore("snapshots").get("draft:search-query-smiles");
+                    req.onsuccess = () => res(req.result ?? null);
+                    req.onerror = () => rej(req.error);
+                });
+                db.close();
+                return val !== null;
+            }"""
+        )
+        self.assertFalse(has_stale_idb)
+        self.assertEqual(errors, [])
+
+    def test_quota_exceeded_retries_without_inline_textareas_and_preserves_autosave(self):
+        page = self._new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto("http://workbench.test/", wait_until="load")
+
+        # Simulate QuotaExceededError when localStorage payload includes inline textarea text
+        page.evaluate(
+            """() => {
+                window.__quotaAttempts = 0;
+                const origSetItem = Storage.prototype.setItem;
+                Storage.prototype.setItem = function(key, value) {
+                    if (key === "zao-workbench-state" && typeof value === "string") {
+                        window.__quotaAttempts += 1;
+                        const parsed = JSON.parse(value);
+                        if (parsed.textareas && Object.values(parsed.textareas).some((v) => v && v.length > 0)) {
+                            throw new DOMException("Simulated quota exceeded", "QuotaExceededError");
+                        }
+                    }
+                    return origSetItem.apply(this, arguments);
+                };
+                document.getElementById("enc-prefix").value = "quota_preserved_prefix";
+                const el = document.getElementById("encode-smiles-input");
+                el.value = "c1ccccc1 benzene\\nCCO ethanol";
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+            }"""
+        )
+        page.wait_for_function(
+            """() => {
+                const s = JSON.parse(localStorage.getItem("zao-workbench-state") || "{}");
+                return s.fields && s.fields["enc-prefix"] === "quota_preserved_prefix";
+            }"""
+        )
+        page.wait_for_timeout(300)
+
+        after_quota = page.evaluate(
+            """() => ({
+                attempts: window.__quotaAttempts,
+                statusKey: document.getElementById("session-save-text").dataset.i18n,
+                saved: JSON.parse(localStorage.getItem("zao-workbench-state") || "{}"),
+            })"""
+        )
+        self.assertGreaterEqual(after_quota["attempts"], 2)
+        self.assertEqual(after_quota["statusKey"], "session.saved")
+        self.assertEqual(after_quota["saved"].get("fields", {}).get("enc-prefix"), "quota_preserved_prefix")
+        self.assertEqual(after_quota["saved"].get("textareas"), {})
+        self.assertIn("encode-smiles-input", after_quota["saved"].get("spilledTextareas", []))
+        self.assertFalse(after_quota["saved"].get("draftInputsOmitted"))
+
+        # Reload and confirm both settings and spilled textarea restore
+        page.reload(wait_until="load")
+        page.wait_for_function("() => document.getElementById('encode-smiles-input').value.includes('benzene')")
+        self.assertEqual(page.evaluate("() => document.getElementById('enc-prefix').value"), "quota_preserved_prefix")
+        self.assertEqual(
+            page.evaluate("() => document.getElementById('encode-smiles-input').value"),
+            "c1ccccc1 benzene\nCCO ethanol",
+        )
+        self.assertEqual(errors, [])
+
+    def test_reattach_active_jobs_includes_queue_background_entries(self):
+        fetched_jobs = []
+
+        def handle_queue(route):
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "running": None,
+                    "queued": [],
+                    "background": [
+                        {
+                            "job_id": "job-bg-cif-1",
+                            "kind": "egmof_build_cif",
+                            "label": "Build MOF CIF",
+                            "job_status": "running",
+                            "progress": {"percent": 50},
+                        }
+                    ],
+                }),
+            )
+
+        def handle_bg_job(route):
+            fetched_jobs.append("job-bg-cif-1")
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "job-bg-cif-1",
+                    "kind": "egmof_build_cif",
+                    "status": "running",
+                    "logs": ["Building CIF in background..."],
+                    "progress": {"percent": 50},
+                }),
+            )
+
+        page = self._new_page(extra_routes={
+            "/api/queue": handle_queue,
+            "/api/jobs/job-bg-cif-1": handle_bg_job,
+        })
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto("http://workbench.test/", wait_until="load")
+        page.wait_for_function(
+            "() => !document.getElementById('egmof-cif-progress-wrap').classList.contains('hidden')"
+        )
+        self.assertIn("job-bg-cif-1", fetched_jobs)
         self.assertEqual(errors, [])
 
 
