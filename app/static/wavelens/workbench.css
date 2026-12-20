@@ -881,7 +881,7 @@ label > span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  pointer-events: none;
+  pointer-events: auto;
   z-index: 3;
 }
 .scroll {
