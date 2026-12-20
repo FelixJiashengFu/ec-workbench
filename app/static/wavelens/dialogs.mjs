@@ -2,6 +2,7 @@ import { $, t, node, field, button, add, scrollBox, choose, notice, modal, emit,
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
+import { exportObj } from "./surface.mjs";
 
 export function dialogs({ active, other, entries, renderFile, nameStem, frame }) {
     function exportMenu() {
@@ -37,8 +38,8 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                 download(name + ".cube", await renderFile("cube")),
             );
             if (current.meshes[0].length)
-                action(t("等值面 · 双窗时为 A", "Surface · A in split view"), "OBJ / Å", async () =>
-                    download(name + ".obj", await renderFile("obj")),
+                action(t("等值面 · 双窗时为 A", "Surface · A in split view"), "OBJ / Å", () =>
+                    download(name + ".obj", exportObj(current.meshes[0])),
                 );
         }
         if (m.format === "WaveLens") {
@@ -111,7 +112,7 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                             triangles: faces.length / 3,
                         })),
                     ),
-                    caveats: $("analysis-note").textContent,
+                    caveats: $("analysis-note").dataset.noteText || $("analysis-note").textContent,
                 };
                 download(name + "-analysis.json", JSON.stringify(report, null, 2), "application/json");
             });
@@ -240,6 +241,12 @@ export function dialogs({ active, other, entries, renderFile, nameStem, frame })
                 "3D & measurement",
                 "拖动旋转、滚轮缩放，聚焦视图后可用方向键、加减号和 Home。点选 A 图的 2、3 或 4 个原子，分别测量距离、键角或二面角。",
                 "Drag or use arrow keys to rotate. Zoom with the wheel or +/−. Home resets. Pick 2–4 atoms in A for distance, angle or torsion.",
+            ],
+            [
+                "快捷键",
+                "Keyboard shortcuts",
+                "按 [ 与 ] 在当前自旋通道中切换上一条 / 下一条轨道，H 与 L 跳转到 HOMO / LUMO，1–5 切换已启用的显示模式，A 自动适配等值面阈值。焦点位于输入框、下拉框或弹窗内时不触发。",
+                "Press [ and ] to step orbitals in the active spin channel, H and L to jump to HOMO and LUMO, 1–5 to switch enabled display modes, and A to auto-fit the isovalue. Ignored inside inputs, selects, or open dialogs.",
             ],
             [
                 "符号与单位",

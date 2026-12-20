@@ -150,7 +150,7 @@ def _import_server_with_stubs(*, include_starlette_gzip: bool = False):
         return server, _FakeGZipMiddleware
     finally:
         for name in list(sys.modules):
-            if name not in before_modules:
+            if name.startswith("app.") and name not in before_modules:
                 sys.modules.pop(name, None)
         for name, orig in saved.items():
             if orig is None:
@@ -402,6 +402,16 @@ class TestServerOptimizations(unittest.TestCase):
         self.assertEqual(hasattr(app_pkg, "server"), before_has_server)
         self.assertIs(getattr(app_pkg, "server", None), before_server_attr)
         self.assertIs(sys.modules.get("app.server"), before_sys_server)
+
+    def test_import_server_with_stubs_restores_app_package_attrs(self):
+        app_pkg = sys.modules["app"]
+        had_server = hasattr(app_pkg, "server")
+        orig_server = getattr(app_pkg, "server", None)
+
+        stub_server, _ = _import_server_with_stubs(include_starlette_gzip=False)
+        self.assertIsNot(stub_server, orig_server)
+        self.assertEqual(hasattr(app_pkg, "server"), had_server)
+        self.assertIs(getattr(app_pkg, "server", None), orig_server)
 
 
 class TestDoctorStaticAssets(unittest.TestCase):

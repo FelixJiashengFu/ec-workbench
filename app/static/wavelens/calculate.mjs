@@ -19,6 +19,8 @@ import {
     announceAlert,
     setBusy,
     isBusy,
+    loadCalcPrefs,
+    saveCalcPrefs,
 } from "./ui.mjs";
 import { check, BOHR, symbols, xyz } from "./model.mjs";
 import { readXYZ } from "./formats.mjs";
@@ -235,17 +237,24 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             setBusy($("cancel-job"), false);
         }
     };
-    async function open(source = null) {
+    async function open(source = null, options = null) {
         if (source?.batch) return batch.review(source.batch);
+        const fromHandoff = Boolean(source && (source.smiles != null || source.conformers != null));
+        const forceEsp = Boolean(source?.esp || options?.esp);
+        const prefs = loadCalcPrefs({ local });
         const m = active();
         const body = modal(t("分子单点计算", "Molecular single point"));
         const name = control("input", null, source?.name || title(m) || "Molecule");
         name.type = "text";
         name.maxLength = 128;
+        let nameEdited = false;
+        name.oninput = () => {
+            nameEdited = Boolean(name.value.trim());
+        };
         const xyzField = control(
             "textarea",
             null,
-            source ? "" : m?.atoms.length ? xyz(m.atoms, title(m)) : "",
+            fromHandoff ? "" : m?.atoms.length ? xyz(m.atoms, title(m)) : "",
         );
         xyzField.rows = 5;
         xyzField.spellcheck = false;
@@ -255,22 +264,22 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 arr.map((x) => [x, x]),
                 v,
             );
-        const method = choice(["HF", "PBE0", "B3LYP"], local ? "PBE0" : "HF");
-        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], local ? "6-31g*" : "sto-3g");
+        const method = choice(["HF", "PBE0", "B3LYP"], prefs.method);
+        const basis = choice(["sto-3g", "6-31g*", "def2-svp"], prefs.basis);
         const charge = choice(
             [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5],
-            source ? 0 : (m?.meta.charge ?? 0),
+            fromHandoff ? 0 : (m?.meta.charge ?? 0),
         );
         const mult = choice(
             [1, 2, 3, 4, 5, 6, 7],
-            source ? 1 : (m?.meta.multiplicity ?? 1),
+            fromHandoff ? 1 : (m?.meta.multiplicity ?? 1),
         );
         const smiles = control("input", null, source?.smiles ?? m?.meta.smiles ?? "");
         smiles.type = "text";
         smiles.placeholder = "SMILES";
         smiles.maxLength = 2048;
-        let associated = source ? "" : m?.meta.smiles || "",
-            geometry = source ? "" : m?.meta.geometry || "Cartesian · Å";
+        let associated = fromHandoff ? "" : m?.meta.smiles || "",
+            geometry = fromHandoff ? "" : m?.meta.geometry || "Cartesian · Å";
         let curConformers = null;
         const conformer = control("select", [], 0);
         const conformerField = field(t("构象", "Conformer"), conformer);
@@ -287,10 +296,11 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         if (local) modes.unshift(["local", t("本机 PySCF", "Desktop PySCF")]);
         const cachedStatus = local ? peekQuantumStatus() : null;
         let pyscfState = !local ? "unavailable" : cachedStatus ? (cachedStatus.configured ? "ready" : "unavailable") : "checking";
-        const initialEngine = local && pyscfState !== "unavailable" ? "local" : "browser";
+        let initialEngine = forceEsp && local && pyscfState !== "unavailable" ? "local" : prefs.engine;
+        if (initialEngine === "local" && (!local || pyscfState === "unavailable")) initialEngine = "browser";
         const engine = control("select", modes, initialEngine);
-        let lastLocalMethod = method.value,
-            lastLocalBasis = basis.value;
+        let lastLocalMethod = prefs.method,
+            lastLocalBasis = prefs.basis;
         const state = node("p");
         const advisor = node("div", null, "advisor");
         advisor.id = "calc-advisor";
@@ -298,6 +308,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         let lastAdvisorAnnouncement = "";
         const esp = node("input");
         esp.type = "checkbox";
+        esp.checked = forceEsp ? true : prefs.esp;
+        esp.onchange = () => saveCalcPrefs({ esp: esp.checked });
         const espChoice = add(
             node("label"),
             esp,
@@ -342,6 +354,25 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 for (const w of cap.warnings) lines.push(t(w.zh, w.en));
             }
             const actions = node("div", null, "actions");
+            if (cap.suggestedMultiplicity != null) {
+                const nextMult = cap.suggestedMultiplicity;
+                lines.push(
+                    t(
+                        `可改用最低有效自旋多重度 M=${nextMult}。`,
+                        `Set the lowest valid spin multiplicity (M=${nextMult}).`,
+                    ),
+                );
+                actions.append(
+                    button(t(`改用 M=${nextMult}`, `Set M = ${nextMult}`), () => {
+                        mult.value = String(nextMult);
+                        focusControl(mult) || focusControl(engine);
+                        preview();
+                        if (advisor.hidden) {
+                            announceStatus(t(`已设置自旋多重度为 M=${nextMult}。`, `Multiplicity set to M=${nextMult}.`));
+                        }
+                    }),
+                );
+            }
             if (cap.smallerBasisSuggestion && engine.value === "local") {
                 const target = cap.smallerBasisSuggestion;
                 lines.push(
@@ -353,8 +384,31 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t(`改用 ${target}`, `Use ${target}`), () => {
                         basis.value = lastLocalBasis = target;
+                        saveCalcPrefs({ basis: target });
                         focusControl(basis) || focusControl(engine);
                         preview();
+                        if (advisor.hidden) {
+                            announceStatus(t(`已改用基组 ${target}。`, `Basis set to ${target}.`));
+                        }
+                    }),
+                );
+            } else if (cap.largerBasisSuggestion && engine.value === "local") {
+                const target = cap.largerBasisSuggestion;
+                lines.push(
+                    t(
+                        `可改用较大基组 ${target}（${cap.aoByBasis[target]} AO）以提供空轨道。`,
+                        `Try the larger ${target} basis (${cap.aoByBasis[target]} AOs) to provide virtual orbitals.`,
+                    ),
+                );
+                actions.append(
+                    button(t(`改用 ${target}`, `Use ${target}`), () => {
+                        basis.value = lastLocalBasis = target;
+                        saveCalcPrefs({ basis: target });
+                        focusControl(basis) || focusControl(engine);
+                        preview();
+                        if (advisor.hidden) {
+                            announceStatus(t(`已改用基组 ${target}。`, `Basis set to ${target}.`));
+                        }
                     }),
                 );
             } else if (cap.recommendedEngine === "local") {
@@ -367,6 +421,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t("切换到本机 PySCF", "Switch to Desktop PySCF"), () => {
                         engine.value = "local";
+                        saveCalcPrefs({ engine: "local" });
                         focusControl(engine);
                         configure();
                     }),
@@ -381,6 +436,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 actions.append(
                     button(t("切换到浏览器 RHF", "Switch to Browser RHF"), () => {
                         engine.value = "browser";
+                        saveCalcPrefs({ engine: "browser" });
                         focusControl(engine);
                         configure();
                     }),
@@ -483,13 +539,22 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             run.disabled = !cap.canSubmit;
             renderAdvisor(cap);
         }
-        engine.onchange = configure;
+        engine.onchange = () => {
+            saveCalcPrefs({ engine: engine.value });
+            configure();
+        };
         method.onchange = () => {
-            if (engine.value !== "browser") lastLocalMethod = method.value;
+            if (engine.value !== "browser") {
+                lastLocalMethod = method.value;
+                saveCalcPrefs({ method: method.value });
+            }
             preview();
         };
         basis.onchange = () => {
-            if (engine.value !== "browser") lastLocalBasis = basis.value;
+            if (engine.value !== "browser") {
+                lastLocalBasis = basis.value;
+                saveCalcPrefs({ basis: basis.value });
+            }
             preview();
         };
         charge.onchange = mult.onchange = preview;
@@ -562,12 +627,17 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             );
             preview();
         };
+        smiles.addEventListener("keydown", (e) => {
+            if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            if (!isBusy(embed) && !embed.disabled) embed.click();
+        });
         smiles.oninput = () => {
             associated = "";
             geometry = "Cartesian · Å";
             conformerField.hidden = true;
             xyzField.value = "";
-            name.value = "Molecule";
+            if (!nameEdited) name.value = "Molecule";
             preview();
             details.textContent = t("请重新生成构象，或直接粘贴 XYZ。", "Rebuild conformers or paste XYZ below.");
         };
@@ -688,6 +758,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                     .catch((e) => {
                         if (!engine.isConnected) return;
                         pyscfState = "unavailable";
+                        if (engine.value === "local") engine.value = "browser";
                         configure();
                         status.textContent = e.message;
                     });

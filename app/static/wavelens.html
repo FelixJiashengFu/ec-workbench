@@ -158,7 +158,7 @@
               <progress id="busy-progress" max="100" value="0" aria-labelledby="busy-text" hidden></progress>
               <button id="cancel-render" type="button" hidden data-en="Cancel">取消</button>
             </div>
-            <span class="stage-message" id="stage-note" hidden></span>
+            <div class="stage-message" id="stage-note" hidden></div>
             <div class="stage-footer">
               <div id="legend"></div>
               <span id="grid-info"></span>
@@ -206,12 +206,20 @@
               <span data-en="Map B onto surface A · scale ±">把 B 映射到 A 表面 · 色标 ±</span>
               <input id="map-limit" type="number" step="any" value="0.04" min="0" aria-label="色标" data-i18n-aria-label="Scale" />
             </div>
+            <div id="map-esp-notice" class="note map-esp-notice" hidden>
+              <span data-en="This dataset has no ESP grid. Recompute with ESP to map electrostatic potential onto electron density.">当前数据不含静电势（ESP）网格；如需把静电势映射到电子密度表面，请勾选 ESP 重新计算。</span>
+              <button type="button" id="map-compute-esp" data-en="Compute with ESP">勾选 ESP 计算</button>
+            </div>
             <div class="inline" id="iso-options">
               <label class="grow"
                 ><span data-en="Isovalue">等值</span
                 ><input type="range" id="iso" min="-4" max="0" step=".01" value="-1.35"
               /></label>
               <input type="number" id="iso-value" aria-label="等值数值" data-i18n-aria-label="Isovalue" min="0" step="any" value=".045" />
+              <span id="iso-lock" class="iso-lock" hidden>
+                <span class="iso-lock-badge" data-en="Locked">已锁定</span>
+                <button id="iso-auto" type="button" class="quiet" data-en="Auto">自动</button>
+              </span>
               <label class="grow"
                 ><span data-en="Opacity">不透明度</span
                 ><input type="range" id="opacity" min="10" max="100" value="78" /><output id="opacity-value"
@@ -361,6 +369,8 @@
         <h2 id="dialog-title"></h2>
         <button class="icon" id="dismiss" aria-label="关闭" data-i18n-aria-label="Close"><i data-icon="close"></i></button>
       </div>
+      <div id="wl-dialog-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="wl-dialog-alert-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
       <div id="dialog-body"></div>
     </dialog>
     <script type="module" src="./wavelens/start.mjs"></script>

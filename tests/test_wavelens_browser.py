@@ -179,9 +179,41 @@ class WaveLensBrowserTests(BrowserCase):
 
     def test_no_horizontal_page_overflow_and_recoverable_errors(self):
         p = self.page
+
+        def assert_no_320_header_overlap(locale: str):
+            p.set_viewport_size({"width": 320, "height": 568})
+            self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), 320)
+            rects = p.evaluate(
+                """() => {
+                    const pick = (sel) => {
+                        const r = document.querySelector(sel).getBoundingClientRect();
+                        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                    };
+                    return {
+                        brand: pick(".top .brand"),
+                        help: pick("#help"),
+                        theme: pick("#theme"),
+                        lang: pick("#lang"),
+                    };
+                }"""
+            )
+            brand = rects["brand"]
+            for name in ("help", "theme", "lang"):
+                btn = rects[name]
+                overlap_x = min(brand["right"], btn["right"]) - max(brand["left"], btn["left"])
+                overlap_y = min(brand["bottom"], btn["bottom"]) - max(brand["top"], btn["top"])
+                self.assertFalse(
+                    overlap_x > 0 and overlap_y > 0,
+                    f"{locale}: #{name} {btn} overlaps .brand {brand}",
+                )
+            self.assertGreaterEqual(rects["help"]["width"], 34, rects["help"])
+            self.assertGreaterEqual(rects["help"]["height"], 34, rects["help"])
+
         for width in (320, 390, 768, 1024, 1440):
             p.set_viewport_size({"width": width, "height": 810})
             self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), width)
+        assert_no_320_header_overlap("en")
+        p.set_viewport_size({"width": 1440, "height": 810})
         p.locator("#files").set_input_files({"name": "bad.cube", "mimeType": "text/plain", "buffer": b"truncated"})
         expect(p.locator("#notice")).to_contain_text("bad.cube")
         expect(p.locator("#system option:checked")).to_have_text("1,3-Butadiene")
@@ -189,6 +221,8 @@ class WaveLensBrowserTests(BrowserCase):
         p.locator("#lang").click()
         expect(p.locator("#formula")).to_be_visible()
         expect(p.locator("#system option:checked")).to_have_text("1,3-丁二烯")
+        assert_no_320_header_overlap("zh-CN")
+        p.set_viewport_size({"width": 1440, "height": 810})
         # The initial preview is temporary. Explicit choices survive a new visit.
         self.assertIsNone(p.evaluate("localStorage.getItem('zao-theme')"))
         expect(p.locator("#stage")).to_have_class(re.compile(r"\bpaper\b"))
@@ -767,15 +801,18 @@ class WaveLensBrowserTests(BrowserCase):
         for sel, expected_role, expected_live in (
             ("#wl-status-announcer", "status", "polite"),
             ("#wl-alert-announcer", "alert", "assertive"),
+            ("#dialog > #wl-dialog-status-announcer", "status", "polite"),
+            ("#dialog > #wl-dialog-alert-announcer", "alert", "assertive"),
         ):
             el = p.locator(sel)
             expect(el).to_have_count(1)
             expect(el).to_have_attribute("role", expected_role)
             expect(el).to_have_attribute("aria-live", expected_live)
             expect(el).to_have_attribute("aria-atomic", "true")
-            info = el.evaluate("e => ({ hidden: e.hidden, display: getComputedStyle(e).display })")
+            info = el.evaluate("e => ({ hidden: e.hidden, display: getComputedStyle(e).display, inBody: Boolean(e.closest('#dialog-body')) })")
             self.assertFalse(info["hidden"])
             self.assertNotEqual(info["display"], "none")
+            self.assertFalse(info["inBody"])
 
         # 2. Visual containers that toggle hidden or wrap buttons do not carry live roles.
         for sel in ("#notice", "#job", "#busy", "#stage-note", "#analysis-note", "#batch-status"):
@@ -862,6 +899,68 @@ class WaveLensBrowserTests(BrowserCase):
         eval_msgs = [m for m in log if m.startswith("Evaluating")]
         self.assertLessEqual(len(eval_msgs), 5, f"Expected throttled quartile announcements, got: {log}")
         self.assertTrue(any("Cancelling" in m or "Render cancelled" in m for m in log), log)
+
+        # 6. Opening <dialog id="dialog"> via showModal() exposes dialog-scoped announcers in the AX tree,
+        #    routes modal parse errors to #wl-dialog-alert-announcer, clears on Escape/#dismiss, and restores routing.
+        alert_before_modal = p.locator("#wl-alert-announcer").text_content() or ""
+        p.locator("#compute").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        cdp = p.context.new_cdp_session(p)
+        try:
+            doc = cdp.send("DOM.getDocument", {"depth": -1})["root"]
+            ax_nodes = cdp.send("Accessibility.getFullAXTree")["nodes"]
+            ax_by_backend = {n["backendDOMNodeId"]: n for n in ax_nodes if "backendDOMNodeId" in n}
+
+            def ax_info(selector):
+                node_id = cdp.send("DOM.querySelector", {"nodeId": doc["nodeId"], "selector": selector})["nodeId"]
+                backend_id = cdp.send("DOM.describeNode", {"nodeId": node_id})["node"]["backendNodeId"]
+                ax = ax_by_backend.get(backend_id)
+                if ax is None:
+                    partial = cdp.send(
+                        "Accessibility.getPartialAXTree",
+                        {"backendNodeId": backend_id, "fetchRelatives": False},
+                    ).get("nodes", [])
+                    ax = partial[0] if partial else {}
+                return {"role": ax.get("role", {}).get("value"), "ignored": ax.get("ignored")}
+
+            dlg_status_ax = ax_info("#wl-dialog-status-announcer")
+            dlg_alert_ax = ax_info("#wl-dialog-alert-announcer")
+            body_status_ax = ax_info("#wl-status-announcer")
+            body_alert_ax = ax_info("#wl-alert-announcer")
+            self.assertEqual(dlg_status_ax["role"], "status", dlg_status_ax)
+            self.assertFalse(dlg_status_ax["ignored"], dlg_status_ax)
+            self.assertEqual(dlg_alert_ax["role"], "alert", dlg_alert_ax)
+            self.assertFalse(dlg_alert_ax["ignored"], dlg_alert_ax)
+            self.assertTrue(body_status_ax["ignored"], body_status_ax)
+            self.assertTrue(body_alert_ax["ignored"], body_alert_ax)
+        finally:
+            cdp.detach()
+
+        # Invalid XYZ text writes parse error to #wl-dialog-alert-announcer while #wl-alert-announcer stays untouched.
+        p.locator("#dialog textarea").fill("not a valid xyz block\n")
+        expect(p.locator("#wl-dialog-alert-announcer")).not_to_have_text("")
+        self.assertEqual(p.locator("#wl-alert-announcer").text_content() or "", alert_before_modal)
+
+        # Escape dismissal clears dialog announcers.
+        p.keyboard.press("Escape")
+        expect(p.locator("#dialog")).to_be_hidden()
+        expect(p.locator("#wl-dialog-status-announcer")).to_have_text("")
+        expect(p.locator("#wl-dialog-alert-announcer")).to_have_text("")
+
+        # Re-opening and clicking #dismiss also clears dialog announcers, and subsequent notices route to body-level.
+        p.locator("#compute").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        p.locator("#dialog textarea").fill("still invalid xyz\n")
+        expect(p.locator("#wl-dialog-alert-announcer")).not_to_have_text("")
+        p.locator("#dismiss").click()
+        expect(p.locator("#dialog")).to_be_hidden()
+        expect(p.locator("#wl-dialog-status-announcer")).to_have_text("")
+        expect(p.locator("#wl-dialog-alert-announcer")).to_have_text("")
+        p.locator("#files").set_input_files({"name": "bad2.cube", "mimeType": "text/plain", "buffer": b"truncated"})
+        expect(p.locator("#wl-alert-announcer")).to_contain_text("bad2.cube")
+        expect(p.locator("#wl-dialog-alert-announcer")).to_have_text("")
+        p.locator("#notice button").click()
+        expect(p.locator("#notice")).to_be_hidden()
 
     def test_localized_aria_labels_across_language_toggles(self):
         p = self.page
@@ -1244,6 +1343,37 @@ class WaveLensBrowserTests(BrowserCase):
         bare_row = p.locator("#ledger tbody tr").filter(has_text="bare.xyz")
         expect(bare_row.locator(".row-compare")).to_be_disabled()
 
+        # WCAG 2.2 SC 2.5.3 Label in Name: every Compare button aria-label starts with its visible text
+        # and unrestricted spin rows keep the system name + (α)/(β) suffix in both en and zh-CN
+        def check_compare_aria_labels(expected_label):
+            rows = p.evaluate(
+                """() => [...document.querySelectorAll("#ledger tbody tr")].map(tr => {
+                    const btn = tr.querySelector(".row-compare");
+                    return {
+                        name: tr.children[0].textContent.trim(),
+                        spin: tr.children[2].textContent.trim(),
+                        text: btn ? btn.textContent.trim() : "",
+                        aria: btn ? btn.getAttribute("aria-label") || "" : "",
+                    };
+                })"""
+            )
+            self.assertGreater(len(rows), 0)
+            spin_rows = [r for r in rows if r["spin"] in ("α", "β")]
+            self.assertEqual({r["spin"] for r in spin_rows}, {"α", "β"})
+            for r in rows:
+                self.assertEqual(r["text"], expected_label)
+                self.assertTrue(r["aria"].startswith(r["text"]), r)
+                self.assertIn(r["name"], r["aria"])
+                if r["spin"] in ("α", "β"):
+                    self.assertIn(f"({r['spin']})", r["aria"])
+
+        check_compare_aria_labels("Compare")
+        p.locator("#lang").click()
+        expect(p.locator("#ledger tbody .row-compare").first).to_have_text("对照")
+        check_compare_aria_labels("对照")
+        p.locator("#lang").click()
+        expect(p.locator("#ledger tbody .row-compare").first).to_have_text("Compare")
+
         # Set sticky style + Population tab + LUMO on A, then click Compare on Pyridine row
         p.locator("#resolution").select_option("40")
         self.ready()
@@ -1265,6 +1395,230 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#field-b option:checked")).to_contain_text("LUMO")
         expect(p.locator("#style")).to_have_value("stick")
         expect(p.locator('[data-panel="charges"]')).to_have_attribute("aria-selected", "true")
+
+    def test_sticky_isovalue_lock_indicator_and_auto_reset(self):
+        p = self.page
+        p.locator("#resolution").select_option("40")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+
+        # Locking #iso-value displays the bilingual lock badge and Auto button
+        p.locator("#iso-value").fill("0.02")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_visible()
+        expect(p.locator(".iso-lock-badge")).to_have_text("Locked")
+        expect(p.locator("#iso-auto")).to_have_text("Auto")
+
+        # Bilingual toggle updates badge and button
+        p.locator("#lang").click()
+        expect(p.locator(".iso-lock-badge")).to_have_text("已锁定")
+        expect(p.locator("#iso-auto")).to_have_text("自动")
+        p.locator("#lang").click()
+        expect(p.locator(".iso-lock-badge")).to_have_text("Locked")
+
+        # Switching orbitals via #energy-list preserves locked isovalue
+        other_orbital = p.locator('#energy-list button[aria-pressed="false"]').first
+        other_orbital.click()
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Switching orbitals via #field-a preserves locked isovalue
+        lumo_val = p.evaluate(
+            """() => [...document.getElementById("field-a").options].find(o => o.textContent.startsWith("LUMO"))?.value"""
+        )
+        p.locator("#field-a").select_option(lumo_val)
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Swapping A and B with matching fieldKind preserves locked isovalue
+        self.mode("split")
+        p.locator("#swap").click()
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        expect(p.locator("#iso-lock")).to_be_visible()
+        self.mode("single")
+
+        # Switching spin channel on unrestricted Triplet oxygen preserves locked isovalue
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Triplet oxygen").click()
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        p.locator("#spin").select_option("β")
+        self.ready()
+        expect(p.locator("#iso-value")).to_have_value("0.02")
+        expect(p.locator("#iso-lock")).to_be_visible()
+
+        # Switching to a different field kind (rho) clears isoLocked and recalculates
+        p.locator("#field-a").select_option("rho")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+        self.assertNotEqual(p.locator("#iso-value").input_value(), "0.02")
+
+        # Re-lock and click Auto button -> clears lock, recalculates, and announces reset
+        p.locator("#iso-value").fill("0.02")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_visible()
+        p.locator("#iso-auto").click()
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+        self.assertNotEqual(p.locator("#iso-value").input_value(), "0.02")
+
+    def test_interactive_dos_shortcuts_and_inline_recovery(self):
+        p = self.page
+        p.locator("#resolution").select_option("40")
+        self.ready()
+
+        # 1. Interactive DOS ticks: active marker, hover tooltip, click and keyboard Enter selection
+        active_tick = p.locator('#dos g.dos-tick[aria-pressed="true"]')
+        expect(active_tick).to_have_count(1)
+        expect(active_tick.locator(".dos-active-marker")).to_have_count(1)
+
+        inactive_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').first
+        target_idx = inactive_tick.get_attribute("data-mo-index")
+        self.assertIsNotNone(target_idx)
+        inactive_tick.hover()
+        tooltip = p.locator("#dos .dos-tooltip")
+        expect(tooltip).to_be_visible()
+        expect(tooltip).to_contain_text("eV")
+        expect(tooltip).to_contain_text("occ.")
+        inactive_tick.click()
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(target_idx)
+        expect(p.locator(f'#dos g.dos-tick[data-mo-index="{target_idx}"]')).to_have_attribute("aria-pressed", "true")
+
+        # Keyboard Enter on another DOS tick selects it and preserves focus
+        next_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').last
+        next_idx = next_tick.get_attribute("data-mo-index")
+        next_tick.focus()
+        p.keyboard.press("Enter")
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(next_idx)
+        self.assertEqual(
+            p.evaluate("() => document.activeElement?.getAttribute('data-mo-index')"),
+            next_idx,
+        )
+
+        # 2. Global keyboard shortcuts: H, L, [, ], 1-5, A, plus guards in inputs and dialogs
+        p.locator("#canvas-a").focus()
+        p.keyboard.press("h")
+        self.ready()
+        expect(p.locator("#field-a option:checked")).to_contain_text("HOMO")
+        homo_val = p.locator("#field-a").input_value()
+
+        p.keyboard.press("l")
+        self.ready()
+        expect(p.locator("#field-a option:checked")).to_contain_text("LUMO")
+        lumo_val = p.locator("#field-a").input_value()
+
+        p.keyboard.press("[")
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(homo_val)
+
+        p.keyboard.press("]")
+        self.ready()
+        expect(p.locator("#field-a")).to_have_value(lumo_val)
+
+        # Mode shortcuts 1-5
+        p.keyboard.press("2")
+        self.ready()
+        expect(p.locator('[data-mode="split"]')).to_have_attribute("aria-pressed", "true")
+
+        # DOS tick assigns to B when #assign is B
+        p.locator("#assign").select_option("B")
+        b_tick = p.locator('#dos g.dos-tick[aria-pressed="false"]').first
+        b_idx = b_tick.get_attribute("data-mo-index")
+        b_tick.click()
+        self.ready()
+        expect(p.locator("#field-b")).to_have_value(b_idx)
+        p.locator("#assign").select_option("A")
+
+        p.keyboard.press("4")
+        self.ready()
+        expect(p.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true")
+        p.keyboard.press("1")
+        self.ready()
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+
+        # Shortcut A auto-fits locked isovalue
+        p.locator("#iso-value").fill("0.02")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_visible()
+        p.locator("#canvas-a").focus()
+        p.keyboard.press("a")
+        self.ready()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+
+        # Shortcuts ignored inside form inputs and open #dialog
+        p.locator("#iso-value").focus()
+        p.keyboard.press("2")
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+
+        p.locator("#help").click()
+        expect(p.locator("#dialog")).to_be_visible()
+        expect(p.locator("#dialog-body")).to_contain_text("Keyboard shortcuts")
+        p.keyboard.press("2")
+        expect(p.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true")
+        p.locator("#dismiss").click()
+        expect(p.locator("#dialog")).not_to_be_visible()
+
+        # 3. Empty-isosurface inline Auto-fit isovalue recovery button in #analysis-note
+        p.locator("#iso-value").fill("5")
+        p.locator("#iso-value").dispatch_event("change")
+        self.ready()
+        note = p.locator("#analysis-note")
+        expect(note).to_be_visible()
+        fit_btn = note.get_by_role("button", name="Auto-fit isovalue")
+        expect(fit_btn).to_be_visible()
+        fit_btn.click()
+        self.ready()
+        expect(note).to_be_hidden()
+        expect(p.locator("#iso-lock")).to_be_hidden()
+        expect(p.locator("#reads")).to_contain_text("Å²")
+
+        # 4. Diff-mode grid mismatch inline recovery buttons in #stage-note
+        p.locator("#examples").click()
+        p.locator("#dialog-body button").filter(has_text="Water").click()
+        self.ready()
+        butadiene_id = p.evaluate(
+            """() => [...document.getElementById("system-b").options].find(o => o.textContent === "1,3-Butadiene")?.value"""
+        )
+        self.assertIsNotNone(butadiene_id)
+        self.mode("split")
+        p.locator("#system-b").select_option(butadiene_id)
+        self.ready()
+
+        # Enter diff mode without interpolation -> grid mismatch error + two recovery buttons
+        p.locator('[data-mode="diff"]').click()
+        expect(p.locator("#busy")).to_be_hidden(timeout=30000)
+        stage_note = p.locator("#stage-note")
+        expect(stage_note).to_be_visible()
+        expect(stage_note).to_contain_text("Grid mismatch")
+        interp_btn = stage_note.get_by_role("button", name="Enable interpolation")
+        compare_btn = stage_note.get_by_role("button", name="Switch to Compare")
+        expect(interp_btn).to_be_visible()
+        expect(compare_btn).to_be_visible()
+
+        # Switch to Compare resolves blank stage in one click
+        compare_btn.click()
+        self.ready()
+        expect(p.locator('[data-mode="split"]')).to_have_attribute("aria-pressed", "true")
+        expect(stage_note).to_be_hidden()
+
+        # Trigger diff mismatch again and click Enable interpolation -> resolves in one click
+        p.locator('[data-mode="diff"]').click()
+        expect(p.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(stage_note).to_be_visible()
+        stage_note.get_by_role("button", name="Enable interpolation").click()
+        self.ready()
+        expect(p.locator("#interpolate")).to_be_checked()
+        expect(stage_note).to_be_hidden()
+        expect(p.locator("#reads")).to_contain_text("Positive")
+
 
 
 class WaveLensStudioTests(BrowserCase):
@@ -1329,6 +1683,28 @@ class WaveLensStudioTests(BrowserCase):
                             "ao_count": 56,
                             "ao_by_basis": {"sto-3g": 23, "6-31g*": 56, "def2-svp": 68},
                             "reasons": ["unspecified_stereo"],
+                            "error": None,
+                        }
+                    )
+                elif smi == "CCCCCCCCCCCCCCCCCCCC":
+                    ao_map = {"sto-3g": 180, "6-31g*": 420, "def2-svp": 460}
+                    ao_count = ao_map.get(basis, 420)
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smi,
+                            "canonical": smi,
+                            "eligible": ao_count <= 400,
+                            "atoms": 42,
+                            "electrons": 150,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_count,
+                            "ao_by_basis": ao_map,
+                            "reasons": [] if ao_count <= 400 else ["ao_limit"],
                             "error": None,
                         }
                     )
@@ -1746,7 +2122,7 @@ class WaveLensStudioTests(BrowserCase):
         wl.locator("#dialog textarea").fill(c8_xyz)
         switch_btn = wl.locator("#calc-advisor button").filter(has_text="Switch to Desktop PySCF")
         expect(switch_btn).to_be_visible()
-        expect(wl.locator("#wl-status-announcer")).to_contain_text("Desktop PySCF")
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("Desktop PySCF")
         switch_btn.focus()
         p.keyboard.press("Enter")
         expect(engine_sel).to_have_value("local")
@@ -1759,6 +2135,7 @@ class WaveLensStudioTests(BrowserCase):
         wl.locator("#dialog textarea").fill(b30_xyz)
         use_sto_btn = wl.locator("#calc-advisor button").filter(has_text="Use sto-3g")
         expect(use_sto_btn).to_be_visible()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("sto-3g")
         use_sto_btn.focus()
         p.keyboard.press("Enter")
         expect(basis_sel).to_have_value("sto-3g")
@@ -1766,6 +2143,8 @@ class WaveLensStudioTests(BrowserCase):
         self.assertEqual(active_basis["tag"], "SELECT", active_basis)
         self.assertEqual(active_basis["label"], "Basis", active_basis)
         wl.locator("#dismiss").click()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_have_text("")
+        expect(wl.locator("#wl-dialog-alert-announcer")).to_have_text("")
 
         # 2. Batch preflight: #batch-hint has no role="status", and #clear-inactive-batch restores focus to #start-batch.
         wl.locator("#examples").click()
@@ -1793,6 +2172,29 @@ class WaveLensStudioTests(BrowserCase):
         active_after_clear = frame.evaluate("() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id })")
         self.assertEqual(active_after_clear["id"], "start-batch", active_after_clear)
         wl.locator("#dismiss").click()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_have_text("")
+
+        # 2b. Batch review with ready rows + smaller-basis warning writes ONE combined announcement to #wl-dialog-status-announcer.
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("Water,O\nLargeChain,CCCCCCCCCCCCCCCCCCCC")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        use_basis_btn = wl.locator("#batch-use-basis")
+        expect(use_basis_btn).to_be_visible(timeout=60000)
+        expect(wl.locator("#start-batch")).to_be_enabled()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("1 ready, 1 skipped")
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("400 AOs")
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("sto-3g")
+        use_basis_btn.click()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_contain_text("2 ready")
+        wl.locator("#dismiss").click()
+        expect(wl.locator("#wl-dialog-status-announcer")).to_have_text("")
 
         # 3. Batch run updates #batch-status in place without collapsing <details> or dropping focus,
         #    and wl-settings removing #plot-in-studio + Dismiss button both restore focus cleanly.
@@ -1970,3 +2372,140 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
         expect(wl.locator("#system option:checked")).to_have_text("Water")
         self.assertGreaterEqual(frame.evaluate("() => window.__batchRenderCount"), 1)
+
+    def test_calc_prefs_smiles_ux_advisor_fixes_batch_esp_and_map_guidance(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # Open WaveLens tab directly
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        frame = p.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+
+        # 1. Open single-point dialog, change method, basis, engine, and esp, then verify persistence after reload
+        wl.locator("#compute").click()
+        run = wl.get_by_role("button", name="Run PySCF")
+        expect(run).to_be_enabled(timeout=60000)
+        wl.locator('#dialog select[aria-label="Method"]').select_option("B3LYP")
+        wl.locator('#dialog select[aria-label="Basis"]').select_option("def2-svp")
+        wl.locator('#dialog input[type="checkbox"]').check()
+        wl.locator("#dismiss").click()
+
+        # Reload host page and reopen WaveLens dialog -> exact settings restored
+        p.reload()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        wl.locator("#compute").click()
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value("B3LYP")
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value("def2-svp")
+        expect(wl.locator('#dialog select[aria-label="Engine"]')).to_have_value("local")
+        expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
+
+        # 2. Custom molecule name survives SMILES edit, and pressing Enter builds conformers
+        name_input = wl.locator('#dialog input[aria-label="Name"]')
+        smiles_input = wl.locator('#dialog input[aria-label="SMILES"]')
+        name_input.fill("My Custom Water")
+        smiles_input.fill("O")
+        expect(name_input).to_have_value("My Custom Water")
+        smiles_input.press("Enter")
+        expect(wl.locator('#dialog select[aria-label="Conformer"]')).to_be_visible(timeout=30000)
+        expect(name_input).to_have_value("My Custom Water")
+        expect(wl.locator("#dialog textarea")).to_have_value(re.compile("My Custom Water"))
+
+        # 3. Advisor quick fix for spin_mismatch (OH radical: 9 e-, M=1 -> Set M = 2)
+        wl.locator("#dialog textarea").fill("2\nOH\nO 0 0 0\nH 0.97 0 0\n")
+        mult_sel = wl.locator('#dialog select[aria-label="Multiplicity"]')
+        mult_sel.select_option("1")
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_disabled()
+        fix_mult = wl.locator("#calc-advisor button").filter(has_text="Set M = 2")
+        expect(fix_mult).to_be_visible()
+        expect(wl.locator("#calc-advisor")).not_to_contain_text("ORCA")
+        fix_mult.click()
+        expect(mult_sel).to_have_value("2")
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled()
+        active_mult = p.frame(name=None, url=re.compile(r"/static/wavelens\.html")).evaluate(
+            "() => document.activeElement?.getAttribute('aria-label')"
+        )
+        self.assertEqual(active_mult, "Multiplicity")
+
+        # 4. Advisor quick fix for no_virtual_orbitals (He on sto-3g -> Use 6-31g*)
+        basis_sel = wl.locator('#dialog select[aria-label="Basis"]')
+        basis_sel.select_option("sto-3g")
+        mult_sel.select_option("1")
+        wl.locator("#dialog textarea").fill("1\nHelium\nHe 0 0 0\n")
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_disabled()
+        fix_basis = wl.locator("#calc-advisor button").filter(has_text="Use 6-31g*")
+        expect(fix_basis).to_be_visible()
+        expect(wl.locator("#calc-advisor")).not_to_contain_text("ORCA")
+        fix_basis.click()
+        expect(basis_sel).to_have_value("6-31g*")
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled()
+        active_basis = p.frame(name=None, url=re.compile(r"/static/wavelens\.html")).evaluate(
+            "() => document.activeElement?.getAttribute('aria-label')"
+        )
+        self.assertEqual(active_basis, "Basis")
+        expect(wl.locator("#wl-status-announcer")).to_contain_text("6-31g*")
+        wl.locator("#dismiss").click()
+
+        # 5. Batch review restores persisted method, basis, esp and sends esp in quantum/calculate payload
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("WaterBatch,O")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(1)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#dialog").get_by_label("Method")).to_have_value("B3LYP")
+        expect(wl.locator("#dialog").get_by_label("Basis")).to_have_value("6-31g*")
+        expect(wl.locator("#batch-esp")).to_be_checked()
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#plot-in-studio")).to_be_visible(timeout=60000)
+        self.assertEqual(len(self.submitted), 1)
+        self.assertIs(self.submitted[0].get("esp"), True)
+        self.assertEqual(self.submitted[0].get("method"), "B3LYP")
+        self.assertEqual(self.submitted[0].get("basis"), "6-31g*")
+
+        # 6. Map mode on an ESP-less dataset shows notice without overwriting field-a/field-b and opens ESP-checked dialog
+        wl.locator("#files").set_input_files(
+            {
+                "name": "no_esp_water.xyz",
+                "mimeType": "text/plain",
+                "buffer": b"3\nWater\nO 0 0 0\nH -.75695 .58588 0\nH .75695 .58588 0\n",
+            }
+        )
+        expect(wl.locator("#system option:checked")).to_have_text("no_esp_water.xyz")
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        # Run a quick browser RHF (which produces orbitals without ESP)
+        wl.locator("#compute").click()
+        wl.locator('#dialog select[aria-label="Engine"]').select_option("browser")
+        wl.get_by_role("button", name="Run in browser").click()
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("RHF"), timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        # Uncheck saved ESP preference first so we prove Map's "Compute with ESP" forces it checked
+        wl.locator("#compute").click()
+        wl.locator('#dialog select[aria-label="Engine"]').select_option("local")
+        wl.locator('#dialog input[type="checkbox"]').uncheck()
+        wl.locator("#dismiss").click()
+
+        before_a = wl.locator("#field-a").input_value()
+        before_b = wl.locator("#field-b").input_value()
+        wl.locator('[data-mode="map"]').click()
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#map-esp-notice")).to_be_visible()
+        expect(wl.locator("#map-esp-notice")).to_contain_text("no ESP grid")
+        # User's field-a and field-b choices were not overwritten
+        expect(wl.locator("#field-a")).to_have_value(before_a)
+        expect(wl.locator("#field-b")).to_have_value(before_b)
+
+        # Clicking Compute with ESP opens dialog with active molecule pre-filled and ESP checked
+        wl.locator("#map-compute-esp").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator('#dialog select[aria-label="Engine"]')).to_have_value("local")
+        expect(wl.locator('#dialog input[type="checkbox"]')).to_be_checked()
+        expect(wl.locator("#dialog textarea")).to_have_value(re.compile(r"O\s+"))
+        wl.locator("#dismiss").click()
