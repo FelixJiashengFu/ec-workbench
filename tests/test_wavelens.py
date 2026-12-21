@@ -133,8 +133,8 @@ class QuantumContractTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_frontier_orbital_metrics_and_batch_schema(self):
-        from app import quantum_worker, schemas
+    def test_frontier_orbital_metrics(self):
+        from app import quantum_worker
 
         # Restricted closed-shell: HOMO = -0.30 Ha, LUMO = +0.10 Ha -> gap = 0.40 Ha
         metrics = quantum_worker._frontier_orbital_metrics(
@@ -158,6 +158,13 @@ class QuantumContractTests(unittest.TestCase):
 
         # Missing virtual orbitals returns empty dict gracefully
         self.assertEqual(quantum_worker._frontier_orbital_metrics([-0.5], [2.0], spin=0), {})
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("fastapi") and importlib.util.find_spec("pydantic"),
+        "requires fastapi and pydantic",
+    )
+    def test_quantum_request_batch_schema(self):
+        from app import schemas
 
         # QuantumRequest accepts optional batch_id / batch_label and preserves defaults
         req_default = schemas.QuantumRequest(**WATER)
