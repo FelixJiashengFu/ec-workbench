@@ -89,6 +89,40 @@ class BrowserCase(unittest.TestCase):
         self.assertEqual(self.issues, [])
         self.assertTrue(all(url.startswith(self.base) for url in self.requests), self.requests)
 
+    def _assert_all_regions_named(self, context: str, page=None):
+        target = page or self.page
+        unnamed = target.evaluate(
+            """() => {
+                const failures = [];
+                for (const el of document.querySelectorAll('[role="region"]')) {
+                    const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+                    const labelledBy = (el.getAttribute("aria-labelledby") || "").trim();
+                    let hasValidLabelledBy = false;
+                    if (labelledBy) {
+                        const ids = labelledBy.split(/\\s+/);
+                        hasValidLabelledBy = ids.every((id) => {
+                            const ref = document.getElementById(id);
+                            if (!ref) return false;
+                            return Boolean(
+                                (ref.textContent || "").trim() || (ref.getAttribute("aria-label") || "").trim()
+                            );
+                        });
+                    }
+                    if (!ariaLabel && !hasValidLabelledBy) {
+                        failures.push({
+                            tag: el.tagName,
+                            id: el.id || "",
+                            className: el.className || "",
+                            ariaLabel: el.getAttribute("aria-label"),
+                            ariaLabelledBy: el.getAttribute("aria-labelledby"),
+                        });
+                    }
+                }
+                return failures;
+            }"""
+        )
+        self.assertEqual(unnamed, [], f"{context}: unnamed role='region' elements found: {unnamed}")
+
 
 class WaveLensBrowserTests(BrowserCase):
     def setUp(self):
@@ -1322,6 +1356,50 @@ class WaveLensBrowserTests(BrowserCase):
         self.assertNotEqual(before_probe, p.locator("#probe").text_content())
 
         # 6. Bilingual switch updates localized ARIA attributes, captions, scroll labels, and hints
+        self._assert_all_regions_named("en:main")
+        p.evaluate("() => { document.getElementById('batch-send').hidden = false; document.getElementById('batch-send').click(); }")
+        expect(p.locator("#dialog")).to_be_visible()
+        en_confirm = p.locator("#targets-overwrite-confirm")
+        expect(en_confirm).to_have_attribute("role", "region")
+        en_confirm_label = (en_confirm.get_attribute("aria-label") or "").strip()
+        self.assertTrue(en_confirm_label, "en: #targets-overwrite-confirm missing aria-label")
+        self.assertNotRegex(en_confirm_label, r"[\u4e00-\u9fff]")
+        self._assert_all_regions_named("en:targets-dialog")
+        p.locator("#dismiss").click()
+        expect(p.locator("#dialog")).to_be_hidden()
+
+        # scrollBox omits role="region" when label is omitted or blank, and sets both when provided.
+        scrollbox_audit = p.evaluate(
+            """async () => {
+                const { scrollBox } = await import("./wavelens/ui.mjs");
+                const unlabeled = scrollBox(null);
+                const blank = scrollBox(null, "   ");
+                const labeled = scrollBox(null, "Preview table");
+                return {
+                    unlabeled: {
+                        role: unlabeled.getAttribute("role"),
+                        ariaLabel: unlabeled.getAttribute("aria-label"),
+                        tabIndex: unlabeled.tabIndex,
+                    },
+                    blank: {
+                        role: blank.getAttribute("role"),
+                        ariaLabel: blank.getAttribute("aria-label"),
+                    },
+                    labeled: {
+                        role: labeled.getAttribute("role"),
+                        ariaLabel: labeled.getAttribute("aria-label"),
+                    },
+                };
+            }"""
+        )
+        self.assertIsNone(scrollbox_audit["unlabeled"]["role"])
+        self.assertIsNone(scrollbox_audit["unlabeled"]["ariaLabel"])
+        self.assertEqual(scrollbox_audit["unlabeled"]["tabIndex"], 0)
+        self.assertIsNone(scrollbox_audit["blank"]["role"])
+        self.assertIsNone(scrollbox_audit["blank"]["ariaLabel"])
+        self.assertEqual(scrollbox_audit["labeled"]["role"], "region")
+        self.assertEqual(scrollbox_audit["labeled"]["ariaLabel"], "Preview table")
+
         p.locator("#lang").click()
         expect(p.locator("#canvas-a")).to_have_attribute("aria-roledescription", "三维分子模型查看器")
         expect(p.locator("#canvas-b")).to_have_attribute("aria-roledescription", "三维分子模型查看器")
@@ -1334,6 +1412,17 @@ class WaveLensBrowserTests(BrowserCase):
         expect(p.locator("#charges h2")).to_have_text("布居电荷")
         expect(p.locator("#charges .scroll").first).to_have_attribute("aria-label", "原子电荷表")
         expect(p.locator("#charges table caption.sr-only").first).to_have_text("Mulliken 与 Löwdin 原子电荷")
+        self._assert_all_regions_named("zh-CN:main")
+        p.evaluate("() => { document.getElementById('batch-send').hidden = false; document.getElementById('batch-send').click(); }")
+        expect(p.locator("#dialog")).to_be_visible()
+        zh_confirm = p.locator("#targets-overwrite-confirm")
+        expect(zh_confirm).to_have_attribute("role", "region")
+        zh_confirm_label = (zh_confirm.get_attribute("aria-label") or "").strip()
+        self.assertTrue(zh_confirm_label, "zh-CN: #targets-overwrite-confirm missing aria-label")
+        self.assertRegex(zh_confirm_label, r"[\u4e00-\u9fff]")
+        self._assert_all_regions_named("zh-CN:targets-dialog")
+        p.locator("#dismiss").click()
+        expect(p.locator("#dialog")).to_be_hidden()
 
     def test_sticky_view_preferences_semantic_fields_and_swap(self):
         p = self.page

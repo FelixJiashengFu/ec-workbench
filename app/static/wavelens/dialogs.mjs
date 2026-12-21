@@ -220,6 +220,10 @@ export function dialogs({
         const confirmBox = node("div", null, "advisor warn");
         confirmBox.id = "targets-overwrite-confirm";
         confirmBox.setAttribute("role", "region");
+        confirmBox.setAttribute(
+            "aria-label",
+            t("覆盖建模数据集确认", "Confirm training dataset overwrite"),
+        );
         confirmBox.hidden = true;
         const confirmMessage = t(
             "建模面板中已有数据集。继续将用所选量化结果替换当前建模数据。",
