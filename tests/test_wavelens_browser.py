@@ -2513,6 +2513,7 @@ class WaveLensStudioTests(BrowserCase):
         self.assertEqual(self.submitted[0]["smiles"], "O")
 
         # Now load 5 examples into WaveLens (total 6) and open a 12-row batch (6 + 12 = 18 > 16)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
         p.locator("#tab-btn-wavelens").click()

@@ -548,6 +548,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(st.locator("#rows tr")).to_have_count(2, timeout=60000)
         expect(st.locator("#axis-y")).to_have_value("qm_gap", timeout=60000)
         expect(st.locator("#plot .plot-point[data-index]")).to_have_count(2)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
 
@@ -561,7 +562,9 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(st.locator("#rows tr")).to_have_count(1, timeout=60000)
         expect(st.locator("#axis-y")).to_have_value("qm_gap", timeout=60000)
         expect(st.locator("#plot .plot-point[data-index]")).to_have_count(1)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
 
     def test_result_bar_handoff_to_studio_guards_parked_session(self):
         p, st, wl = self.page, self.studio, self.lens
@@ -743,6 +746,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#plot-in-studio").click()
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#plot .plot-point[data-index]")).to_have_count(3, timeout=30000)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
 
@@ -993,6 +997,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#plot-single-studio").click()
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#target")).to_have_value("scaffold", timeout=15000)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
 
@@ -1043,6 +1048,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#plot-single-studio").click()
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#target")).to_have_value("pred", timeout=15000)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
 
@@ -1099,6 +1105,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#plot-single-studio").click()
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#target")).to_have_value("search", timeout=15000)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
 
@@ -1148,6 +1155,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#plot-single-studio").click()
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#target")).to_have_value("encode", timeout=15000)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
 
@@ -1157,6 +1165,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#plot-single-studio").click()
         expect(p.locator("#studio-shell")).to_be_visible()
         expect(st.locator("#target")).to_have_value("encode", timeout=15000)
+        p.once("dialog", lambda d: d.accept())
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
 
