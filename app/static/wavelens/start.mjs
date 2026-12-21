@@ -63,6 +63,7 @@ let worker,
     shortcutsEnabled = loadShortcutPrefs().enabled,
     trainHasData = false,
     bootDone = false,
+    defaultSamplePromise = null,
     restoringSnapshot = false,
     snapshotDirty = false,
     snapshotTimer = null,
@@ -1368,9 +1369,9 @@ function bind() {
     });
     calcRef = calc;
     function loadDefaultSample() {
-        if (bootDone || active() || entries().length > 0) return;
+        if (bootDone || active() || entries().length > 0) return defaultSamplePromise;
         bootDone = true;
-        sample("butadiene", false)
+        defaultSamplePromise = sample("butadiene", false)
             .then((m) => {
                 if (!active()) activate(m);
                 else {
@@ -1382,6 +1383,7 @@ function bind() {
                 notice(e.message);
                 setStageBusy(null);
             });
+        return defaultSamplePromise;
     }
     async function restoreFromSnapshot(rawSnapshot) {
         const snap = normalizeSnapshot(rawSnapshot);
@@ -1511,6 +1513,48 @@ function bind() {
                         }
                     } else if (msg.kind === "wl-job") {
                         calc.watch(msg.job, { showLogs: Boolean(msg.showLogs) });
+                    } else if (msg.kind === "wl-command") {
+                        if (msg.command === "calculate") {
+                            if ($("dialog").open) $("dialog").close();
+                            await calc.open();
+                        } else if (msg.command === "mode" && VALID_MODES.has(msg.mode)) {
+                            if (!active() && defaultSamplePromise) {
+                                await defaultSamplePromise;
+                            }
+                            if ($("dialog").open) $("dialog").close();
+                            const cur = active();
+                            const grid = available(cur);
+                            const canMulti = Boolean(grid && other() && available(other()));
+                            const btn = document.querySelector(`[data-mode="${msg.mode}"]`);
+                            if (msg.mode === "slice" && (!grid || !btn || btn.disabled)) {
+                                notice(
+                                    t(
+                                        "当前体系没有可用于二维切片的网格或波函数数据。",
+                                        "The active system has no volumetric grid or basis data for Slice mode.",
+                                    ),
+                                );
+                            } else if (["split", "diff", "map"].includes(msg.mode) && (!canMulti || !btn || btn.disabled)) {
+                                notice(
+                                    t(
+                                        "切换到双窗对照、差分场或表面映射需要至少两个可用的场或数据集。",
+                                        "Compare, Difference, and Map modes require at least two available fields or datasets.",
+                                    ),
+                                );
+                            } else if (btn && !btn.disabled) {
+                                notice();
+                                btn.click();
+                            }
+                        } else if (
+                            msg.command === "sample" &&
+                            typeof msg.sample === "string" &&
+                            Object.hasOwn(samples, msg.sample)
+                        ) {
+                            bootDone = true;
+                            if ($("dialog").open) $("dialog").close();
+                            notice();
+                            await sample(msg.sample, true);
+                            markSnapshotDirty();
+                        }
                     }
                 })
                 .catch((err) => {
@@ -1545,6 +1589,15 @@ function bind() {
         ) {
             e.preventDefault();
             emit({ kind: "wl-shortcut", action: "palette" });
+            return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "Enter") {
+            e.preventDefault();
+            if (embedded && local) {
+                emit({ kind: "wl-shortcut", action: "run" });
+            } else {
+                $("compute")?.click();
+            }
             return;
         }
         const target = e.target;

@@ -236,6 +236,88 @@ class HistorySearchPaginationSidecarTests(unittest.TestCase):
         self.assertIsNone(history.load_log_sidecar(self.jobs, "log_c"))
         self.assertFalse(orphan.exists())
 
+    def test_project_record_quantum_projects_name_and_smiles_without_cloning_replay(self):
+        from unittest import mock
+
+        legacy_atoms = [["O", 0.0, 0.0, 0.0], ["H", 0.757, 0.586, 0.0], ["H", -0.757, 0.586, 0.0]]
+        rec_legacy = history.build_record(
+            "q_legacy",
+            "quantum",
+            "done",
+            params={"method": "B3LYP", "basis": "6-31g*", "atoms": 3, "electrons": 10},
+            summary={"model": "RKS", "method": "B3LYP", "basis": "6-31g*"},
+            replay={
+                "name": "Water",
+                "smiles": "O",
+                "atoms": legacy_atoms,
+                "method": "B3LYP",
+                "basis": "6-31g*",
+            },
+        )
+        rec_new = history.build_record(
+            "q_new",
+            "quantum",
+            "done",
+            params={"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "method": "PBE0", "basis": "def2-svp"},
+            summary={"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "model": "RKS", "method": "PBE0", "basis": "def2-svp"},
+            replay={
+                "name": "OtherName",
+                "smiles": "C",
+                "atoms": legacy_atoms,
+                "method": "PBE0",
+                "basis": "def2-svp",
+            },
+        )
+        for idx, rec in enumerate((rec_legacy, rec_new)):
+            history.save_record(self.jobs, rec)
+            p = history.history_dir(self.jobs) / f"{rec['job_id']}.json"
+            os.utime(p, (1_700_000_100 + idx, 1_700_000_100 + idx))
+
+        # Warm the cache first
+        history.query_records_with_stats(self.jobs, limit=50)
+
+        cloned_values = []
+        orig_clone = history._clone_json_value
+
+        def spy_clone(val):
+            cloned_values.append(val)
+            return orig_clone(val)
+
+        with mock.patch.object(history, "_clone_json_value", side_effect=spy_clone):
+            slim_recs, _stats, total = history.query_records_with_stats(
+                self.jobs, limit=50, include_replay=False
+            )
+
+        self.assertEqual(total, 2)
+        by_id = {r["job_id"]: r for r in slim_recs}
+        for r in slim_recs:
+            self.assertNotIn("replay", r)
+            self.assertTrue(r["has_replay"])
+
+        # Legacy record gets name and smiles projected from replay into params
+        self.assertEqual(by_id["q_legacy"]["params"]["name"], "Water")
+        self.assertEqual(by_id["q_legacy"]["params"]["smiles"], "O")
+        # Newer record preserves params values instead of overwriting from replay
+        self.assertEqual(by_id["q_new"]["params"]["name"], "Aspirin")
+        self.assertEqual(by_id["q_new"]["params"]["smiles"], "CC(=O)Oc1ccccc1C(=O)O")
+
+        # Bulk replay dict and Cartesian atoms array must never be cloned
+        self.assertFalse(
+            any(isinstance(v, dict) and "atoms" in v and isinstance(v["atoms"], list) for v in cloned_values),
+            "quantum replay dict must not be cloned when include_replay=False",
+        )
+        self.assertFalse(
+            any(isinstance(v, list) and v == legacy_atoms for v in cloned_values),
+            "quantum replay atoms array must not be cloned when include_replay=False",
+        )
+
+        # Mutating projected params must not leak into cached records
+        by_id["q_legacy"]["params"]["name"] = "Mutated"
+        full_recs, _, _ = history.query_records_with_stats(self.jobs, limit=50, include_replay=True)
+        full_by_id = {r["job_id"]: r for r in full_recs}
+        self.assertNotIn("name", full_by_id["q_legacy"]["params"])
+        self.assertEqual(full_by_id["q_legacy"]["replay"]["name"], "Water")
+
 
 @unittest.skipUnless(HAS_FASTAPI, "fastapi not installed")
 class BackendHistoryAndModelEndpointTests(unittest.TestCase):
@@ -691,6 +773,25 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
         )
         self.assertEqual(cif_summary, {"成功": "2 / 3"})
         self.assertEqual(cif_outputs, [{"folder": "outputs", "name": "egmof_cifs_1.zip"}])
+
+        q_summary, q_outputs = self.server.summarize_result(
+            "quantum",
+            {
+                "name": "Aspirin",
+                "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                "model": "RKS",
+                "method": "B3LYP",
+                "basis": "6-31g*",
+                "electrons": 94,
+                "energy": -648.12,
+            },
+        )
+        self.assertEqual(q_summary["name"], "Aspirin")
+        self.assertEqual(q_summary["smiles"], "CC(=O)Oc1ccccc1C(=O)O")
+        self.assertEqual(q_summary["model"], "RKS")
+        self.assertEqual(q_summary["method"], "B3LYP")
+        self.assertEqual(q_summary["basis"], "6-31g*")
+        self.assertEqual(q_outputs, [])
 
     def test_get_history_result_completeness_check_and_legacy_fallback(self):
         from fastapi import HTTPException

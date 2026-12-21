@@ -700,6 +700,18 @@ def _project_record(record: dict[str, Any], *, include_replay: bool = True) -> d
         if key == "replay":
             continue
         projected[key] = value if type(value) in _JSON_SCALAR_TYPES else _clone_json_value(value)
+    if record.get("kind") == "quantum":
+        replay = record.get("replay")
+        if isinstance(replay, dict):
+            params = projected.get("params")
+            if not isinstance(params, dict):
+                params = {}
+                projected["params"] = params
+            for field in ("name", "smiles"):
+                if not params.get(field):
+                    val = replay.get(field)
+                    if isinstance(val, str) and val:
+                        params[field] = val
     projected["has_replay"] = _record_has_replay(record)
     return projected
 

@@ -860,7 +860,11 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
             "峰值显存": f"{res.get('peak_vram_mib', 0)} MiB",
         }
     elif kind == "quantum":
-        summary = {key: res[key] for key in ("model", "method", "basis", "electrons", "energy", "s2") if key in res}
+        summary = {
+            key: res[key]
+            for key in ("name", "smiles", "model", "method", "basis", "electrons", "energy", "s2")
+            if key in res and res[key] not in (None, "")
+        }
     elif kind == "train":
         metrics = res.get("metrics") or res.get("cv_scores") or {}
         summary = {"任务类型": res.get("task_type"), "样本数": res.get("n_samples")}
@@ -5147,7 +5151,8 @@ def quantum_calculate(req: QuantumRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if quantum.interpreter() is None:
         raise HTTPException(status_code=503, detail="PySCF is not configured. See docs/WAVELENS.md.")
-    params = {"method": req.method, "basis": req.basis, "atoms": len(req.atoms), "electrons": electrons,
+    params = {"name": req.name, "smiles": req.smiles, "method": req.method, "basis": req.basis,
+              "atoms": len(req.atoms), "electrons": electrons,
               "charge": req.charge, "multiplicity": req.multiplicity, "esp": req.esp}
     replay = {
         "name": req.name,
