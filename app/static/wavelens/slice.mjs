@@ -1,4 +1,4 @@
-import { $, t, fmt, short, csv } from "./ui.mjs";
+import { $, t, fmt, short, csv, notice, download, setBusy, isBusy } from "./ui.mjs";
 import { BOHR, dot, norm } from "./model.mjs";
 import { offset, position } from "./field.mjs";
 
@@ -105,7 +105,7 @@ export function slice(grid, reset = true) {
     draw();
 }
 
-export function initSlice() {
+export function initSlice({ exportSliceCsv } = {}) {
     window.addEventListener("wavelens-stage-change", () => {
         if (current) draw();
     });
@@ -128,21 +128,40 @@ export function initSlice() {
             paint(current.x + step[0], current.y + step[1]);
         }
     };
-    $("slice-csv").onclick = () => {
+    $("slice-csv").onclick = async () => {
+        const btn = $("slice-csv");
+        if (!current || isBusy(btn)) return;
         const { nx, ny } = current;
-        if (nx * ny > 500000)
-            return alert(
+        if (nx * ny > 500000) {
+            notice(
                 t(
                     "单层导出上限为 50 万点，请用 Cube 导出完整网格。",
                     "Over 500k samples. Export the Cube grid instead.",
                 ),
             );
+            return;
+        }
+        const plane = $("plane").value;
+        const layer = Number($("layer").value);
+        const filename = "WaveLens-" + plane + "-" + $("layer-value").textContent.split("/")[0] + ".csv";
+        if (exportSliceCsv) {
+            setBusy(btn, true);
+            try {
+                const blob = await exportSliceCsv({ plane, layer });
+                download(filename, blob, "text/csv;charset=utf-8");
+            } catch (e) {
+                notice(e.message || String(e));
+            } finally {
+                setBusy(btn, false);
+            }
+            return;
+        }
         const rows = [["i", "j", "layer", "x_A", "y_A", "z_A", "value"]];
         for (let j = 0; j < ny; j++)
             for (let i = 0; i < nx; i++) {
                 const p = point(i, j);
-                rows.push([i + 1, j + 1, +$("layer").value + 1, ...p.r, p.value]);
+                rows.push([i + 1, j + 1, layer + 1, ...p.r, p.value]);
             }
-        csv("WaveLens-" + $("plane").value + "-" + $("layer-value").textContent.split("/")[0] + ".csv", rows);
+        csv(filename, rows);
     };
 }

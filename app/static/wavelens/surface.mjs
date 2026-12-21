@@ -16,8 +16,13 @@ const INITIAL_VERTS = 1024;
 const INITIAL_FACES = 2048;
 const INITIAL_CORNERS = 1024;
 
-export function isosurfaces(grid, levels, mapping = null) {
-    if (!levels.length) return [];
+function cancelledError() {
+    const err = new Error("Render cancelled · 已取消计算");
+    err.cancelled = true;
+    return err;
+}
+
+function createIsosurfaceContext(grid, levels, mapping = null) {
     for (const level of levels) {
         check(Number.isFinite(level) && level !== 0, "Choose a positive isovalue · 等值须为正数");
     }
@@ -248,7 +253,7 @@ export function isosurfaces(grid, levels, mapping = null) {
     const outside = new Int32Array(4);
     const numStates = states.length;
 
-    for (let x = 0; x < nx1; x++) {
+    function processSlice(x) {
         const xOff = x * p0;
         for (let y = 0; y < ny1; y++) {
             const xyOff = xOff + y * p1;
@@ -370,38 +375,74 @@ export function isosurfaces(grid, levels, mapping = null) {
         }
     }
 
-    // Even an enclosing surface lying wholly *outside* the box is not a measurable volume.
-    let unclipped = 0;
-    for (let s = 0; s < numStates; s++) if (!states[s].clipped) unclipped++;
-    for (let i = 0; i < nx && unclipped > 0; i++) {
-        const iOff = i * p0;
-        const onI = i === 0 || i === nx1;
-        for (let j = 0; j < ny && unclipped > 0; j++) {
-            const ijOff = iOff + j * p1;
-            const step = onI || j === 0 || j === ny1 ? 1 : nz1;
-            for (let k = 0; k < nz && unclipped > 0; k += step) {
-                const val = v[ijOff + k];
-                for (let s = 0; s < numStates; s++) {
-                    const st = states[s];
-                    if (!st.clipped && (val - st.level) * st.phase >= 0) {
-                        st.clipped = true;
-                        unclipped--;
+    function finalize() {
+        // Even an enclosing surface lying wholly *outside* the box is not a measurable volume.
+        let unclipped = 0;
+        for (let s = 0; s < numStates; s++) if (!states[s].clipped) unclipped++;
+        for (let i = 0; i < nx && unclipped > 0; i++) {
+            const iOff = i * p0;
+            const onI = i === 0 || i === nx1;
+            for (let j = 0; j < ny && unclipped > 0; j++) {
+                const ijOff = iOff + j * p1;
+                const step = onI || j === 0 || j === ny1 ? 1 : nz1;
+                for (let k = 0; k < nz && unclipped > 0; k += step) {
+                    const val = v[ijOff + k];
+                    for (let s = 0; s < numStates; s++) {
+                        const st = states[s];
+                        if (!st.clipped && (val - st.level) * st.phase >= 0) {
+                            st.clipped = true;
+                            unclipped--;
+                        }
                     }
                 }
             }
         }
+
+        return states.map((st) => ({
+            level: st.level,
+            vertices: st.verts.slice(0, st.vertCount * 3),
+            normals: st.normals.slice(0, st.vertCount * 3),
+            faces: st.faces.slice(0, st.faceLen),
+            colors: st.colors ? st.colors.slice(0, st.vertCount) : new Float64Array(0),
+            area: st.area,
+            volume: st.clipped || !st.faceLen ? null : Math.abs(st.vol6) / 6,
+            clipped: st.clipped,
+        }));
     }
 
-    return states.map((st) => ({
-        level: st.level,
-        vertices: st.verts.slice(0, st.vertCount * 3),
-        normals: st.normals.slice(0, st.vertCount * 3),
-        faces: st.faces.slice(0, st.faceLen),
-        colors: st.colors ? st.colors.slice(0, st.vertCount) : new Float64Array(0),
-        area: st.area,
-        volume: st.clipped || !st.faceLen ? null : Math.abs(st.vol6) / 6,
-        clipped: st.clipped,
-    }));
+    return { nx1, processSlice, finalize };
+}
+
+export function isosurfaces(grid, levels, mapping = null) {
+    if (!levels.length) return [];
+    const ctx = createIsosurfaceContext(grid, levels, mapping);
+    for (let x = 0; x < ctx.nx1; x++) ctx.processSlice(x);
+    return ctx.finalize();
+}
+
+export async function isosurfacesAsync(
+    grid,
+    levels,
+    mapping = null,
+    { report = () => {}, cancelled = () => false, yieldTurn = () => new Promise((r) => setTimeout(r, 0)) } = {},
+) {
+    if (cancelled()) throw cancelledError();
+    if (!levels.length) {
+        report(1);
+        return [];
+    }
+    const ctx = createIsosurfaceContext(grid, levels, mapping);
+    for (let x = 0; x < ctx.nx1; x++) {
+        if (!(x % 8)) {
+            if (x > 0) await yieldTurn();
+            if (cancelled()) throw cancelledError();
+            report(x / ctx.nx1);
+        }
+        ctx.processSlice(x);
+    }
+    if (cancelled()) throw cancelledError();
+    report(1);
+    return ctx.finalize();
 }
 
 export function isosurface(grid, level, mapping = null) {

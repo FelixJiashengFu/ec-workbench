@@ -1,15 +1,77 @@
-import { MAX_BYTES, check, describe } from "./model.mjs";
+import { BOHR, MAX_BYTES, check, describe } from "./model.mjs";
 import { parseFile } from "./formats.mjs";
-import { GridCache, evaluateAsync, onGrid, pair, stats, subtract } from "./field.mjs";
-import { isosurfaces, exportObj } from "./surface.mjs";
+import { GridCache, evaluateAsync, offset, onGridAsync, pair, position, stats, subtract } from "./field.mjs";
+import { isosurfacesAsync, exportObj } from "./surface.mjs";
 import { writeCube } from "./cube.mjs";
 
-function extractMeshes(g, summary, iso, mapping = null) {
+const SLICE_AXES = { XY: [0, 1, 2], YZ: [1, 2, 0], XZ: [0, 2, 1] };
+const MAX_SLICE_CSV_SAMPLES = 500000;
+const MESH_PROGRESS_MIN_VOXELS = 128 * 1024;
+
+export function csvCell(x) {
+    let value = String(x ?? "");
+    if (typeof x === "string" && /^\s*[-+=@\t\r]/.test(x)) value = "'" + value;
+    return '"' + value.replaceAll('"', '""') + '"';
+}
+
+export async function formatSliceCsv(
+    grid,
+    plane,
+    layer,
+    { yieldTurn = () => new Promise((r) => setTimeout(r, 0)) } = {},
+) {
+    const axes = SLICE_AXES[plane];
+    check(axes, "Invalid slice plane · 无效切片平面");
+    const [a, b, c] = axes;
+    const layerIndex = Number(layer);
+    check(
+        Number.isInteger(layerIndex) && layerIndex >= 0 && layerIndex < grid.dims[c],
+        "Invalid slice layer · 无效切片层号",
+    );
+    const nx = grid.dims[a];
+    const ny = grid.dims[b];
+    check(
+        nx * ny <= MAX_SLICE_CSV_SAMPLES,
+        "Over 500k samples. Export the Cube grid instead. · 单层导出上限为 50 万点，请用 Cube 导出完整网格。",
+    );
+    const header = ["i", "j", "layer", "x_A", "y_A", "z_A", "value"].map(csvCell).join(",");
+    const chunks = ["\ufeff" + header + "\r\n"];
+    const indices = [0, 0, 0];
+    indices[c] = layerIndex;
+    const layer1 = layerIndex + 1;
+    let lines = [];
+    for (let j = 0; j < ny; j++) {
+        if (j > 0 && !(j % 32)) {
+            if (lines.length) {
+                chunks.push(lines.join("\r\n") + "\r\n");
+                lines = [];
+            }
+            await yieldTurn();
+        }
+        indices[b] = j;
+        for (let i = 0; i < nx; i++) {
+            indices[a] = i;
+            const value = grid.values[offset(grid, indices[0], indices[1], indices[2])];
+            const r = position(grid, indices[0], indices[1], indices[2]);
+            lines.push(
+                [i + 1, j + 1, layer1, r[0] * BOHR, r[1] * BOHR, r[2] * BOHR, value].map(csvCell).join(","),
+            );
+        }
+    }
+    if (lines.length) chunks.push(lines.join("\r\n") + "\r\n");
+    return new Blob(chunks, { type: "text/csv;charset=utf-8" });
+}
+
+async function extractMeshesAsync(g, summary, iso, mapping = null, hooks = {}) {
     const levels = [];
     if (summary.max >= iso) levels.push(iso);
     if (summary.min <= -iso) levels.push(-iso);
-    if (!levels.length) return [];
-    return isosurfaces(g, levels, mapping).filter((m) => m.faces.length);
+    if (!levels.length) {
+        hooks.report?.(1);
+        return [];
+    }
+    const surfaces = await isosurfacesAsync(g, levels, mapping, hooks);
+    return surfaces.filter((m) => m.faces.length);
 }
 
 export function collectTransferables(value) {
@@ -90,17 +152,43 @@ export function createWorkerHandler({ postMessage, crypto: cryptoImpl, statsFn =
     async function render(req) {
         const { a, b, mode, resolution, interpolate, align, squared, id } = req;
         const needSecond = mode !== "single" && mode !== "slice";
+        const isSlice = mode === "slice";
+        const isDiff = mode === "diff";
+        const evalSpan = isSlice ? 1 : isDiff ? 0.6 : 0.75;
+        const resampleBase = 0.6;
+        const resampleSpan = 0.2;
+        const meshBase = isDiff ? 0.8 : 0.75;
+        const meshSpan = 1 - meshBase;
         const keyA = cacheKey(a, resolution);
         const keyB = needSecond ? cacheKey(b, resolution) : null;
-        const bothUncached = needSecond && keyA !== keyB && !cache.has(keyA) && !cache.has(keyB);
-        const first = await field(a, resolution, id, (r) => (bothUncached ? r * 0.5 : r));
-        const second = needSecond ? await field(b, resolution, id, (r) => (bothUncached ? 0.5 + r * 0.5 : r)) : null;
+        const needEvalA = !cache.has(keyA);
+        const needEvalB = needSecond && keyA !== keyB && !cache.has(keyB);
+        const bothUncached = needEvalA && needEvalB;
+        let emittedProgress = false;
+        const emitRatio = (ratio) => {
+            emittedProgress = true;
+            if (!isCancelled(id)) postMessage({ id, ratio });
+        };
+        const first = await field(a, resolution, id, (r) => {
+            emittedProgress = true;
+            return bothUncached ? r * (evalSpan * 0.5) : r * evalSpan;
+        });
+        const second = needSecond
+            ? await field(b, resolution, id, (r) => {
+                  emittedProgress = true;
+                  return bothUncached ? evalSpan * 0.5 + r * (evalSpan * 0.5) : r * evalSpan;
+              })
+            : null;
         throwIfCancelled(id);
         let fields = [first],
             comparison = null;
         if (mode === "split") fields.push(second);
-        if (mode === "diff") {
-            const aligned = onGrid(first, second, interpolate);
+        if (isDiff) {
+            const aligned = await onGridAsync(first, second, interpolate, {
+                report: (r) => emitRatio(resampleBase + r * resampleSpan),
+                cancelled: () => isCancelled(id),
+            });
+            throwIfCancelled(id);
             const delta = subtract(first, aligned, squared, align);
             comparison = { ...delta.overlap, sign: delta.sign, resampled: !!aligned.resampled };
             fields = [delta];
@@ -125,18 +213,32 @@ export function createWorkerHandler({ postMessage, crypto: cryptoImpl, statsFn =
         }
         check(Number.isFinite(iso) && iso > 0, "Invalid isovalue · 等值须为有限正数");
         throwIfCancelled(id);
-        const meshes = fields.map((g, i) =>
-            mode === "slice" ? [] : extractMeshes(g, summaries[i], iso, mode === "map" ? second : null),
-        );
+        const meshes = [];
+        for (let i = 0; i < fields.length; i++) {
+            throwIfCancelled(id);
+            if (isSlice) {
+                meshes.push([]);
+                continue;
+            }
+            const start = meshBase + (i / fields.length) * meshSpan;
+            const span = meshSpan / fields.length;
+            const reportMeshProgress = emittedProgress || fields[i].values.length >= MESH_PROGRESS_MIN_VOXELS;
+            meshes.push(
+                await extractMeshesAsync(fields[i], summaries[i], iso, mode === "map" ? second : null, {
+                    report: reportMeshProgress ? (r) => emitRatio(start + r * span) : () => {},
+                    cancelled: () => isCancelled(id),
+                }),
+            );
+        }
         throwIfCancelled(id);
-        result = { id, fields, summaries, iso, mode, a, b };
+        result = { id, fields, summaries, iso, mode, a, b, objCache: new Map() };
         // Send voxel values only for slice mode; 3D views need only grid metadata and transferred meshes.
         const grids = fields.map(({ dims, origin, axes, kind, values }, i) => ({
             dims,
             origin,
             axes,
             kind,
-            values: mode === "slice" && i === 0 ? values : null,
+            values: isSlice && i === 0 ? values : null,
         }));
         return { id, grids, summaries, comparison, meshes, iso };
     }
@@ -182,9 +284,17 @@ export function createWorkerHandler({ postMessage, crypto: cryptoImpl, statsFn =
             return new Blob([writeCube(result.fields[idx], mol.atoms, req.label)]);
         }
         if (req.op === "obj") {
+            if (result.objCache.has(idx)) return result.objCache.get(idx);
             const surfaces =
-                result.mode === "slice" ? [] : extractMeshes(result.fields[idx], result.summaries[idx], result.iso);
-            return new Blob([exportObj(surfaces)]);
+                result.mode === "slice"
+                    ? []
+                    : await extractMeshesAsync(result.fields[idx], result.summaries[idx], result.iso);
+            const blob = new Blob([exportObj(surfaces)], { type: "text/plain;charset=utf-8" });
+            result.objCache.set(idx, blob);
+            return blob;
+        }
+        if (req.op === "slice_csv") {
+            return formatSliceCsv(result.fields[idx], req.plane, req.layer);
         }
         throw new Error("Unsupported operation");
     }

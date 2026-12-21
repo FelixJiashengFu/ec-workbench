@@ -20,7 +20,6 @@ import {
 import { EV, frontier, xyz, norm, symbols } from "./model.mjs";
 import { title, method, table } from "./inspect.mjs";
 import { savePicture } from "./viewer.mjs";
-import { exportObj } from "./surface.mjs";
 
 export function dialogs({
     active,
@@ -71,23 +70,23 @@ export function dialogs({
                     download(name + ".cube", await renderFile("cube", 0)),
                 );
                 if (current.meshes[0]?.length)
-                    action(t("等值面 A", "Surface A"), "OBJ / Å", () =>
-                        download(name + ".obj", exportObj(current.meshes[0])),
+                    action(t("等值面 A", "Surface A"), "OBJ / Å", async () =>
+                        download(name + ".obj", await renderFile("obj", 0)),
                     );
                 action(t("场 B", "Field B"), "Gaussian CUBE", async () =>
                     download(nameB + ".cube", await renderFile("cube", 1)),
                 );
                 if (current.meshes[1]?.length)
-                    action(t("等值面 B", "Surface B"), "OBJ / Å", () =>
-                        download(nameB + ".obj", exportObj(current.meshes[1])),
+                    action(t("等值面 B", "Surface B"), "OBJ / Å", async () =>
+                        download(nameB + ".obj", await renderFile("obj", 1)),
                     );
             } else {
                 action(t("当前场", "Current field"), "Gaussian CUBE", async () =>
                     download(name + ".cube", await renderFile("cube", 0)),
                 );
                 if (current.meshes[0]?.length)
-                    action(t("等值面", "Surface"), "OBJ / Å", () =>
-                        download(name + ".obj", exportObj(current.meshes[0])),
+                    action(t("等值面", "Surface"), "OBJ / Å", async () =>
+                        download(name + ".obj", await renderFile("obj", 0)),
                     );
             }
         }

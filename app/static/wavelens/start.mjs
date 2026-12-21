@@ -53,6 +53,7 @@ let worker,
     cancelling = false,
     activeRenderRpcId = null,
     isoTimer = null,
+    mapLimitTimer = null,
     busyState = null,
     lastBusyKind = null,
     lastBusyQuartile = -1,
@@ -70,6 +71,7 @@ let worker,
     lastBatchResults = [];
 const VALID_MODES = new Set(["single", "split", "diff", "slice", "map"]);
 const ISO_DEBOUNCE_MS = 120;
+const MAP_LIMIT_DEBOUNCE_MS = 50;
 const pending = new Map(),
     items = new Map();
 const entries = () => [...items.values()];
@@ -83,6 +85,12 @@ function cancelIsoDebounce() {
     if (isoTimer !== null) {
         clearTimeout(isoTimer);
         isoTimer = null;
+    }
+}
+function cancelMapLimitDebounce() {
+    if (mapLimitTimer !== null) {
+        clearTimeout(mapLimitTimer);
+        mapLimitTimer = null;
     }
 }
 function shouldKeepIso(prevKind, nextKind) {
@@ -1083,6 +1091,7 @@ async function render() {
 }
 function schedule(auto = false, { silent = false } = {}) {
     cancelIsoDebounce();
+    cancelMapLimitDebounce();
     if (auto) {
         iso = null;
         isoLocked = false;
@@ -1103,6 +1112,7 @@ function cancelRender() {
     if (isBusy($("cancel-render"))) return;
     if (!rendering && isoTimer === null) return;
     cancelIsoDebounce();
+    cancelMapLimitDebounce();
     rerun = false;
     turn++;
     if (rendering) {
@@ -1122,6 +1132,10 @@ async function renderFile(type, fieldIndex = 0) {
     const captionText = $(fieldIndex === 1 ? "caption-b" : "caption-a").textContent;
     const label = title(m) + " " + captionText;
     return rpc(type, { renderId: frame.id, label, fieldIndex });
+}
+async function exportSliceCsv({ plane, layer }) {
+    check(frame && !rendering, t("等待计算完成", "Wait for calculation"));
+    return rpc("slice_csv", { renderId: frame.id, plane, layer, fieldIndex: 0 });
 }
 function setLanguage(lang) {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
@@ -1143,7 +1157,7 @@ function setLanguage(lang) {
     }
 }
 function bind() {
-    initSlice();
+    initSlice({ exportSliceCsv });
     initViewer();
     const ui = dialogs({
         active,
@@ -1314,6 +1328,7 @@ function bind() {
         const extremum = Math.max(Math.abs(mapRange.min), Math.abs(mapRange.max));
         if (!Number.isFinite(extremum) || extremum <= 0) return;
         const limit = Number(extremum.toPrecision(3));
+        cancelMapLimitDebounce();
         $("map-limit").value = String(limit);
         caption();
         updateAppearance({ recolor: true });
@@ -1347,7 +1362,17 @@ function bind() {
             $("opacity-value").textContent = $("opacity").value + "%";
             if (!frame || rendering) return;
             if (id === "style" || id === "map-limit") caption();
-            if (mode !== "slice") updateAppearance({ recolor: id === "map-limit" });
+            if (mode === "slice") return;
+            if (id === "map-limit") {
+                cancelMapLimitDebounce();
+                mapLimitTimer = setTimeout(() => {
+                    mapLimitTimer = null;
+                    if (!frame || rendering || mode === "slice" || !(+$("map-limit").value > 0)) return;
+                    updateAppearance({ recolor: true });
+                }, MAP_LIMIT_DEBOUNCE_MS);
+                return;
+            }
+            updateAppearance({ recolor: false });
         };
     $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
     const calc = calculation({

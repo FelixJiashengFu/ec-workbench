@@ -209,6 +209,44 @@ export function onGrid(a, b, allow) {
     return { ...a, values, kind: b.kind, resampled: true };
 }
 
+export async function onGridAsync(
+    a,
+    b,
+    allow,
+    { report = () => {}, cancelled = () => false, yieldTurn = () => new Promise((r) => setTimeout(r, 0)) } = {},
+) {
+    if (cancelled()) throw cancelledError();
+    if (sameGrid(a, b)) {
+        report(1);
+        return b;
+    }
+    check(
+        allow,
+        "Grid mismatch. Enable interpolation only for the same coordinate frame. · 网格不匹配，仅在坐标系一致时允许插值。",
+    );
+    const f = sampler(b),
+        values = new Float64Array(a.values.length);
+    const [nx, ny, nz] = a.dims;
+    let n = 0;
+    for (let i = 0; i < nx; i++) {
+        if (!(i % 8)) {
+            if (i > 0) await yieldTurn();
+            if (cancelled()) throw cancelledError();
+            report(i / nx);
+        }
+        for (let j = 0; j < ny; j++) {
+            for (let k = 0; k < nz; k++) {
+                const v = f(position(a, i, j, k));
+                check(v !== null, "B does not cover grid A. No extrapolation. · B 未覆盖 A，已拒绝外推。");
+                values[n++] = v;
+            }
+        }
+    }
+    if (cancelled()) throw cancelledError();
+    report(1);
+    return { ...a, values, kind: b.kind, resampled: true };
+}
+
 // Tensor-product trapezoidal weights, including shear via |det A|. Applied to
 // the full grid, independently of isovalue, display opacity or triangle count.
 function quadrature(g, fn) {
