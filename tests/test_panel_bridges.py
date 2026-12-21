@@ -769,6 +769,8 @@ class PanelBridgeBrowserTests(unittest.TestCase):
 
         self.page.locator("#tab-btn-train").click()
         self.page.locator("#btn-pred-to-cluster").click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_visible()
+        self.page.locator("#recipe-review-confirm").click()
         expect(self.page.locator("#panel-encode")).to_be_visible()
         expect(self.page.locator("#enc-prefix")).to_have_value("predict_cluster")
         expect(self.page.locator("#encode-smiles-input")).to_have_value("MolTop,COc1ccc2cc(C(C)C(=O)O)ccc2c1")

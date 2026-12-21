@@ -2168,6 +2168,31 @@
     </div>
   </template>
 
+  <dialog id="recipe-review-dialog" class="recipe-review-dialog" aria-labelledby="recipe-review-title" aria-describedby="recipe-review-summary">
+    <form method="dialog" class="recipe-review-inner" id="recipe-review-form">
+      <div class="recipe-review-header">
+        <div>
+          <div class="eyebrow" data-i18n="chain.review_eyebrow">工作流配方 · 运行前确认</div>
+          <h2 id="recipe-review-title" data-i18n="chain.review_title">确认工作流配方参数</h2>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="recipe-review-close" data-i18n="common.close">关闭</button>
+      </div>
+      <p id="recipe-review-summary" class="recipe-review-summary"></p>
+      <div id="recipe-review-warnings" class="recipe-review-warnings hidden" role="status" aria-live="polite"></div>
+      <div id="recipe-review-steps" class="recipe-review-steps"></div>
+      <div class="recipe-review-footer">
+        <label class="recipe-review-pause-toggle" for="recipe-review-pause-toggle">
+          <input type="checkbox" id="recipe-review-pause-toggle" />
+          <span data-i18n="chain.review_pause_between_steps">步间暂停（步骤间确认后再继续）</span>
+        </label>
+        <div class="recipe-review-footer-actions">
+          <button type="button" class="btn btn-secondary" id="recipe-review-cancel" data-i18n="common.cancel">取消</button>
+          <button type="submit" class="btn btn-primary" id="recipe-review-confirm" data-i18n="chain.review_confirm">确认并启动</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="asset-action-dialog" class="asset-action-dialog" aria-labelledby="asset-action-title" aria-describedby="asset-action-desc">
     <form method="dialog" class="asset-action-form" id="asset-action-form">
       <div class="asset-action-header">
