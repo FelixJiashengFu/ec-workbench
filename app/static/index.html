@@ -1890,7 +1890,7 @@
           class="command-palette-input"
           role="combobox"
           aria-autocomplete="list"
-          aria-expanded="true"
+          aria-expanded="false"
           aria-controls="command-palette-list"
           autocomplete="off"
           spellcheck="false"
@@ -1902,8 +1902,8 @@
         <kbd>Esc</kbd>
       </div>
       <div id="command-palette-status" class="command-palette-status hidden" role="status" aria-live="polite"></div>
-      <ul id="command-palette-list" class="command-palette-list" role="listbox"></ul>
-      <div id="command-palette-empty" class="command-palette-empty hidden" data-i18n="cmd.empty">没有匹配的面板或操作</div>
+      <ul id="command-palette-list" class="command-palette-list" role="listbox" aria-label="命令面板结果" data-i18n-aria-label="cmd.results_aria"></ul>
+      <div id="command-palette-empty" class="command-palette-empty hidden" role="status" aria-live="polite" aria-atomic="true" data-i18n="cmd.empty">没有匹配的面板或操作</div>
       <div class="command-palette-footer">
         <span><kbd>↑</kbd><kbd>↓</kbd> <span data-i18n="cmd.footer_nav">选择</span></span>
         <span><kbd>Enter</kbd> <span data-i18n="cmd.footer_run">执行</span></span>
