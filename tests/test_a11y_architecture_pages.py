@@ -176,6 +176,24 @@ class Architecture3DAccessibilityTests(unittest.TestCase):
         for selector in (".seg", "button", ".chk-pill", ".cam-toolbar button"):
             block = _extract_css_block(self.html, selector)
             self.assertIn("var(--control-border)", block, f"3D {selector} should use --control-border")
+
+    def test_conduit_stroke_token_exposed_and_used_at_full_opacity_in_3d(self) -> None:
+        light_block = _extract_css_block(self.html, ":root")
+        dark_block = _extract_css_block(self.html, "html.dark")
+        self.assertRegex(light_block, r"--conduit-stroke:\s*#5b6a7e\s*;")
+        self.assertRegex(dark_block, r"--conduit-stroke:\s*#7f92ad\s*;")
+        self.assertRegex(light_block, r"--border:\s*#cfdae4\s*;")
+        self.assertRegex(dark_block, r"--border:\s*#31415b\s*;")
+
+        theme_fn = re.search(r"function\s+getThemeColors\(\)\s*\{(.*?)\n\s{6}\}", self.html, flags=re.S)
+        self.assertIsNotNone(theme_fn)
+        self.assertIn('conduitStroke: get("--conduit-stroke"', theme_fn.group(1))
+
+        draw_fn = re.search(r"function\s+drawFrame\([^)]*\)\s*\{(.*?)const faces\s*=", self.html, flags=re.S)
+        self.assertIsNotNone(draw_fn)
+        self.assertIn("ctx.strokeStyle = theme.conduitStroke;", draw_fn.group(1))
+        self.assertNotIn("hexToRgba(theme.muted, 0.55)", draw_fn.group(1))
+        self.assertIn("hexToRgba(theme.border, 0.55)", draw_fn.group(1))
     def test_segmented_toolbar_wraps_and_reduces_mobile_padding(self) -> None:
         seg_css = _extract_css_block(self.html, ".seg")
         self.assertRegex(seg_css, r"flex-wrap\s*:\s*wrap")
@@ -444,6 +462,36 @@ class ArchitecturePagesBrowserTests(unittest.TestCase):
                             ratio, 3.0,
                             f"{label} {theme} {name} ({color}) vs --{surface_name} ({surfaces[surface_name]}): {ratio:.2f}",
                         )
+
+    def test_3d_conduit_stroke_meets_contrast_and_updates_on_theme_change(self) -> None:
+        page = self._open_page(ARCH_3D_HTML)
+
+        for theme, expected_conduit, min_ratio, expected_border in (
+            ("light", "#5b6a7e", 5.16, "#cfdae4"),
+            ("dark", "#7f92ad", 5.07, "#31415b"),
+        ):
+            if theme == "dark":
+                page.locator("#toggle-theme").click()
+            info = page.evaluate("""() => {
+                const cs = getComputedStyle(document.documentElement);
+                return {
+                    conduitStroke: cs.getPropertyValue('--conduit-stroke').trim(),
+                    card: cs.getPropertyValue('--card').trim(),
+                    border: cs.getPropertyValue('--border').trim(),
+                    cardBorder: getComputedStyle(document.querySelector('.card')).borderTopColor,
+                    pillBorder: getComputedStyle(document.querySelector('.pill')).borderTopColor,
+                };
+            }""")
+            self.assertEqual(info["conduitStroke"].lower(), expected_conduit)
+            self.assertEqual(info["border"].lower(), expected_border)
+            self.assertEqual(self._parse_rgb(info["cardBorder"]), self._parse_rgb(expected_border))
+            self.assertEqual(self._parse_rgb(info["pillBorder"]), self._parse_rgb(expected_border))
+            ratio = self._contrast(info["conduitStroke"], info["card"])
+            self.assertGreaterEqual(
+                round(ratio, 2),
+                min_ratio,
+                f"3D {theme} --conduit-stroke ({info['conduitStroke']}) vs --card ({info['card']}): {ratio:.2f}",
+            )
     def test_architecture_pages_reflow_at_320px_in_zh_and_en(self) -> None:
         for html_path in (ARCH_2D_HTML, ARCH_3D_HTML):
             for lang, query in (("zh", ""), ("en", "?lang=en")):
