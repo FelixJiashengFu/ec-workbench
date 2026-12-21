@@ -78,6 +78,7 @@ export function evaluateCapability({
     atoms = [],
     charge = 0,
     multiplicity = 1,
+    method = "PBE0",
     basis = "6-31g*",
     engine = "local",
     localAvailable = false,
@@ -101,6 +102,7 @@ export function evaluateCapability({
 
     const aoByBasis = Object.fromEntries(BASES.map((b) => [b, aoCount(atoms, b)]));
     const sto3gAO = aoByBasis["sto-3g"];
+    const effectiveMethod = engine === "browser" ? "HF" : method;
     const effectiveBasis = engine === "browser" ? "sto-3g" : basis;
     const basisAO = aoByBasis[effectiveBasis] ?? null;
 
@@ -360,6 +362,116 @@ export function evaluateCapability({
         canSubmit = false;
     }
 
+    const basisValidForLocal = (candidate) => {
+        const cAO = aoByBasis[candidate];
+        return cAO != null && cAO <= LIMITS.local.maxAO && (!spinValid || cAO > nAlpha);
+    };
+
+    const presets = [];
+    const seenPresets = new Set();
+    const pushPreset = (preset) => {
+        if (
+            preset.engine === engine &&
+            preset.method === effectiveMethod &&
+            preset.basis === effectiveBasis
+        ) {
+            return;
+        }
+        const key = `${preset.engine}:${preset.method}:${preset.basis}`;
+        if (seenPresets.has(key)) return;
+        seenPresets.add(key);
+        presets.push(preset);
+    };
+
+    if (engine === "local" && local.ok) {
+        if (localAO != null && localAO > 250) {
+            if (basisValidForLocal("sto-3g")) {
+                pushPreset({
+                    id: "fast_screening",
+                    engine: "local",
+                    method: "HF",
+                    basis: "sto-3g",
+                    reason: "large_ao",
+                    zh: "快速筛查 · HF / sto-3g",
+                    en: "Fast screening · HF / sto-3g",
+                });
+            }
+            if (basisValidForLocal("6-31g*")) {
+                pushPreset({
+                    id: "balanced_dft",
+                    engine: "local",
+                    method: "PBE0",
+                    basis: "6-31g*",
+                    reason: "large_ao",
+                    zh: "均衡 DFT · PBE0 / 6-31g*",
+                    en: "Balanced DFT · PBE0 / 6-31g*",
+                });
+            }
+        }
+        if (multiplicity > 1) {
+            if (basisValidForLocal("6-31g*") && (aoByBasis["6-31g*"] <= 250 || localAO <= 250)) {
+                pushPreset({
+                    id: "open_shell_pbe0",
+                    engine: "local",
+                    method: "PBE0",
+                    basis: "6-31g*",
+                    reason: "open_shell",
+                    zh: "开壳层 DFT · PBE0 / 6-31g*",
+                    en: "Open-shell DFT · PBE0 / 6-31g*",
+                });
+                pushPreset({
+                    id: "open_shell_b3lyp",
+                    engine: "local",
+                    method: "B3LYP",
+                    basis: "6-31g*",
+                    reason: "open_shell",
+                    zh: "开壳层 B3LYP · B3LYP / 6-31g*",
+                    en: "Open-shell B3LYP · B3LYP / 6-31g*",
+                });
+            }
+            if (
+                effectiveBasis === "6-31g*" &&
+                effectiveMethod !== "HF" &&
+                basisValidForLocal("def2-svp") &&
+                aoByBasis["def2-svp"] <= 250
+            ) {
+                pushPreset({
+                    id: "open_shell_def2",
+                    engine: "local",
+                    method: effectiveMethod,
+                    basis: "def2-svp",
+                    reason: "open_shell",
+                    zh: `更高基组 · ${effectiveMethod} / def2-svp`,
+                    en: `Higher basis · ${effectiveMethod} / def2-svp`,
+                });
+            }
+        }
+    }
+
+    if (atomCount > 0 && browser.ok) {
+        if (engine === "local" && local.ok && pyscfReady) {
+            pushPreset({
+                id: "browser_quick",
+                engine: "browser",
+                method: "HF",
+                basis: "sto-3g",
+                reason: "browser_eligible",
+                zh: "浏览器快算 · RHF / sto-3g",
+                en: "Browser quick · RHF / sto-3g",
+            });
+        } else if (engine === "browser" && pyscfReady && local.ok && basisValidForLocal("6-31g*")) {
+            pushPreset({
+                id: "balanced_dft",
+                engine: "local",
+                method: "PBE0",
+                basis: "6-31g*",
+                reason: "browser_eligible",
+                zh: "均衡 DFT · PBE0 / 6-31g*",
+                en: "Balanced DFT · PBE0 / 6-31g*",
+            });
+        }
+    }
+
     return {
         atomCount,
         electrons,
@@ -369,6 +481,7 @@ export function evaluateCapability({
         spinValid,
         nAlpha,
         nBeta,
+        method: effectiveMethod,
         basis: effectiveBasis,
         basisAO,
         sto3gAO,
@@ -384,6 +497,7 @@ export function evaluateCapability({
         smallerBasisSuggestion,
         largerBasisSuggestion,
         suggestedMultiplicity,
+        presets,
     };
 }
 

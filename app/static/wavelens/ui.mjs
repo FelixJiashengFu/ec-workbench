@@ -43,6 +43,16 @@ function readRawCalcPrefs(storage) {
     }
 }
 
+export function readSavedCalcPrefs(storage = defaultStorage()) {
+    const raw = readRawCalcPrefs(storage);
+    return {
+        method: raw && ALLOWED_METHODS.has(raw.method) ? raw.method : null,
+        basis: raw && ALLOWED_BASES.has(raw.basis) ? raw.basis : null,
+        engine: raw && ALLOWED_ENGINES.has(raw.engine) ? raw.engine : null,
+        esp: raw && typeof raw.esp === "boolean" ? raw.esp : null,
+    };
+}
+
 export function loadCalcPrefs({ local: isLocal = local } = {}, storage = defaultStorage()) {
     const raw = readRawCalcPrefs(storage);
     const method = raw && ALLOWED_METHODS.has(raw.method) ? raw.method : isLocal ? "PBE0" : "HF";

@@ -12,6 +12,7 @@ import {
     trimSelectionToFit,
     shouldAutoFocusBatchResult,
     queuePendingBatch,
+    queuePendingHandoff,
 } from "../../app/static/wavelens/batch.mjs";
 
 test("formatElapsed renders m:ss and h:mm:ss cleanly", () => {
@@ -189,4 +190,30 @@ test("queuePendingBatch buffers incoming batches and flags single-slot replaceme
     assert.equal(second.replaced, true);
     assert.equal(second.pending.length, 2);
     assert.equal(second.pending[0].name, "Methane");
+});
+
+test("queuePendingHandoff supports single-molecule and batch payloads with single-slot replacement", () => {
+    const first = queuePendingHandoff(null, { kind: "single", payload: { name: "Aspirin", smiles: "CC(=O)Oc1ccccc1C(=O)O" } });
+    assert.equal(first.replaced, false);
+    assert.equal(first.pending.kind, "single");
+    assert.equal(first.pending.name, "Aspirin");
+    assert.equal(first.pending.payload.smiles, "CC(=O)Oc1ccccc1C(=O)O");
+
+    // Newer batch replaces queued single-molecule handoff
+    const second = queuePendingHandoff(first.pending, {
+        kind: "batch",
+        rows: [
+            { name: "Water", smiles: "O" },
+            { name: "Methane", smiles: "C" },
+        ],
+    });
+    assert.equal(second.replaced, true);
+    assert.equal(second.pending.kind, "batch");
+    assert.equal(second.pending.count, 2);
+
+    // Newer single-molecule handoff replaces queued batch
+    const third = queuePendingHandoff(second.pending, { kind: "single", payload: { name: "Benzene", smiles: "c1ccccc1" } });
+    assert.equal(third.replaced, true);
+    assert.equal(third.pending.kind, "single");
+    assert.equal(third.pending.name, "Benzene");
 });

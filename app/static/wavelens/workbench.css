@@ -1271,6 +1271,17 @@ dialog .inline input {
 .advisor .actions {
   margin-top: 2px;
 }
+.advisor .preset-chip {
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  padding: 4px 10px;
+  min-height: 28px;
+}
+.advisor .preset-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
 .pf-ready {
   color: var(--success);
   font-weight: 600;
@@ -1293,6 +1304,15 @@ td button.row-compare {
   font-weight: 600;
 }
 td button.row-compare:hover:not(:disabled) {
+  text-decoration: underline;
+  background: transparent;
+}
+td button.row-followup {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+td button.row-followup:hover:not(:disabled) {
+  color: var(--accent);
   text-decoration: underline;
   background: transparent;
 }

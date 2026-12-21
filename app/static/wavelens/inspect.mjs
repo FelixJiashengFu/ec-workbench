@@ -490,16 +490,58 @@ export function sortLedgerRows(rows, sortState) {
     });
     return ordered;
 }
-export function ledger(molecules, m, activate, remove = null, compare = null) {
+const FOLLOWUP_BASES = ["sto-3g", "6-31g*", "def2-svp"];
+
+function normalizeFollowupBasis(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const lower = raw.trim().toLowerCase();
+    if (lower === "6-31g(d)") return "6-31g*";
+    return FOLLOWUP_BASES.find((b) => b === lower) || null;
+}
+
+export function ledgerFollowupAction(x) {
+    if (!x || !Array.isArray(x.atoms) || !x.atoms.length) return null;
+    if (!x.hasEsp) {
+        return {
+            kind: "esp",
+            zh: "算 ESP",
+            en: "Run ESP",
+            options: { esp: true },
+        };
+    }
+    const curBasis = normalizeFollowupBasis(x.meta?.basis);
+    const idx = curBasis ? FOLLOWUP_BASES.indexOf(curBasis) : -1;
+    if (idx >= 0 && idx < FOLLOWUP_BASES.length - 1) {
+        const nextBasis = FOLLOWUP_BASES[idx + 1];
+        return {
+            kind: "basis",
+            basis: nextBasis,
+            zh: `升基组 ${nextBasis}`,
+            en: `Higher ${nextBasis}`,
+            options: { basis: nextBasis, esp: true },
+        };
+    }
+    return {
+        kind: "rerun",
+        zh: "重算",
+        en: "Re-run",
+        options: { esp: Boolean(x.hasEsp) },
+    };
+}
+
+export function ledger(molecules, m, activate, remove = null, compare = null, activeSpin = "α", followup = null) {
     const csvHeaders = LEDGER_COLUMNS.map((c) => c.label());
-    const hasActions = Boolean(remove || compare);
+    const hasActions = Boolean(remove || compare || followup);
+    const currentSpin = activeSpin === "β" ? "β" : "α";
     const items = [];
     let order = 0;
     for (const x of molecules) {
         const spins = x.unrestricted ? ["α", "β"] : ["α"];
         const canCompare = Boolean(x.grid || x.hasBasis);
+        const nextAction = followup ? ledgerFollowupAction(x) : null;
         for (let si = 0; si < spins.length; si++) {
             const spin = spins[si];
+            const isSameActiveSpin = x.id === m.id && (!x.unrestricted || spin === currentSpin);
             const { h, l, gap } = frontier(x.mos, spin);
             const nameText = title(x);
             const methodText = method(x);
@@ -519,7 +561,7 @@ export function ledger(molecules, m, activate, remove = null, compare = null) {
             ];
             const rowBtn = button(nameText, () => activate(x, spin));
             rowBtn.dataset.focusKey = "row:" + x.id + ":" + spin;
-            if (x.id === m.id) rowBtn.setAttribute("aria-current", "true");
+            if (isSameActiveSpin) rowBtn.setAttribute("aria-current", "true");
             const cells = [
                 rowBtn,
                 ...values.slice(1, 3),
@@ -530,12 +572,20 @@ export function ledger(molecules, m, activate, remove = null, compare = null) {
                 if (compare) {
                     const cmp = button(t("对照", "Compare"), () => compare(x, spin), "row-compare");
                     cmp.dataset.focusKey = "cmp:" + x.id + ":" + spin;
-                    cmp.disabled = x.id === m.id || !canCompare;
+                    cmp.disabled = isSameActiveSpin || !canCompare;
                     cmp.setAttribute(
                         "aria-label",
                         t("对照 ", "Compare with ") + nameText + (x.unrestricted ? " (" + spin + ")" : ""),
                     );
                     actionWrap.append(cmp);
+                }
+                if (followup && nextAction && si === 0) {
+                    const label = t(nextAction.zh, nextAction.en);
+                    const nextBtn = button(label, () => followup(x, nextAction), "row-followup");
+                    nextBtn.dataset.focusKey = "followup:" + x.id;
+                    nextBtn.dataset.followupKind = nextAction.kind;
+                    nextBtn.setAttribute("aria-label", label + " · " + nameText);
+                    actionWrap.append(nextBtn);
                 }
                 if (remove && si === 0) {
                     const rm = button(t("移除", "Remove"), () => remove(x.id), "row-remove");
@@ -584,7 +634,7 @@ export function ledger(molecules, m, activate, remove = null, compare = null) {
                 if (ledgerSort.key !== col.key) ledgerSort = { key: col.key, dir: "asc" };
                 else if (ledgerSort.dir === "asc") ledgerSort = { key: col.key, dir: "desc" };
                 else ledgerSort = { key: null, dir: null };
-                ledger(molecules, m, activate, remove, compare);
+                ledger(molecules, m, activate, remove, compare, currentSpin, followup);
             },
             "sort-btn" + (activeDir ? " sorted" : ""),
         );

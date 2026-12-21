@@ -12704,18 +12704,19 @@
       studio.close();
       syncStudioParkedUi();
       syncLens();
-      if (Array.isArray(message.batch) && message.batch.length > 0) {
-        const requestId = "wl-geo-" + ++lensGeometrySeq;
-        const ackPromise = waitForLensGeometryAck(requestId, lensReady ? 1500 : 2500);
-        showLens({ ...message, kind: "wl-geometry", requestId });
-        ackPromise.then((ack) => {
-          if (ack?.status === "queued") {
+      const isBatch = Array.isArray(message.batch) && message.batch.length > 0;
+      const requestId = "wl-geo-" + ++lensGeometrySeq;
+      const ackPromise = waitForLensGeometryAck(requestId, lensReady ? 1500 : 2500);
+      showLens({ ...message, kind: "wl-geometry", requestId });
+      ackPromise.then((ack) => {
+        if (ack?.status === "queued") {
+          if (isBatch) {
             showToast(t("handoff.toast_wavelens_batch_queued", { n: message.batch.length }));
+          } else {
+            showToast(t("handoff.toast_wavelens_single_queued", { name: message.name || message.smiles || "Molecule" }));
           }
-        });
-      } else {
-        showLens({ ...message, kind: "wl-geometry" });
-      }
+        }
+      });
     } else if (message?.kind === "studio-close") {
       studioDirty = false;
       studio.close();
@@ -16468,22 +16469,28 @@
         "tab-btn-egmof": "egmof",
       };
       const origin = payload.returnTarget || tabToOrigin[state.activeTab] || null;
-      if (cleaned.length === 1) {
-        showLens({ kind: "wl-geometry", name: cleaned[0].name, smiles: cleaned[0].smiles }, { origin });
-        if (!payload.silent) {
-          showToast(payload.toast || t("handoff.toast_wavelens_single", { name: cleaned[0].name || cleaned[0].smiles }));
-        }
-        return true;
-      }
+      const isSingle = cleaned.length === 1;
       const requestId = "wl-geo-" + ++lensGeometrySeq;
       const ackPromise = waitForLensGeometryAck(requestId, lensReady ? 1500 : 2500);
-      showLens({ kind: "wl-geometry", requestId, name: cleaned[0].name, smiles: cleaned[0].smiles, batch: cleaned }, { origin });
+      const geoPayload = isSingle
+        ? { kind: "wl-geometry", requestId, name: cleaned[0].name, smiles: cleaned[0].smiles }
+        : { kind: "wl-geometry", requestId, name: cleaned[0].name, smiles: cleaned[0].smiles, batch: cleaned };
+      showLens(geoPayload, { origin });
       const ack = await ackPromise;
       if (!payload.silent) {
         if (ack?.status === "queued") {
-          showToast(t("handoff.toast_wavelens_batch_queued", { n: cleaned.length }));
+          showToast(
+            isSingle
+              ? t("handoff.toast_wavelens_single_queued", { name: cleaned[0].name || cleaned[0].smiles })
+              : t("handoff.toast_wavelens_batch_queued", { n: cleaned.length })
+          );
         } else if (ack?.status !== "error") {
-          showToast(payload.toast || t("handoff.toast_wavelens_batch", { n: cleaned.length }));
+          showToast(
+            payload.toast ||
+              (isSingle
+                ? t("handoff.toast_wavelens_single", { name: cleaned[0].name || cleaned[0].smiles })
+                : t("handoff.toast_wavelens_batch", { n: cleaned.length }))
+          );
         }
       }
       return ack?.status !== "error";

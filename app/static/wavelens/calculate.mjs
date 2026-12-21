@@ -20,6 +20,7 @@ import {
     setBusy,
     isBusy,
     loadCalcPrefs,
+    readSavedCalcPrefs,
     saveCalcPrefs,
 } from "./ui.mjs";
 import { check, BOHR, symbols, xyz } from "./model.mjs";
@@ -371,15 +372,20 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         if (source?.batch) return batch.review(source.batch);
         const replaySource = options?.replay && typeof options.replay === "object" ? options.replay : null;
         const fromHandoff = Boolean(source && (source.smiles != null || source.conformers != null));
+        if (fromHandoff && jobID) {
+            return batch.queueSingle(source);
+        }
         const forceEsp = Boolean(source?.esp || options?.esp);
         const prefs = loadCalcPrefs({ local });
-        const initialEsp = typeof source?.esp === "boolean" ? source.esp : forceEsp ? true : prefs.esp;
+        const initialEsp = typeof source?.esp === "boolean" ? source.esp : typeof options?.esp === "boolean" ? options.esp : forceEsp ? true : prefs.esp;
         const preferLocal = Boolean(
             forceEsp ||
                 ["HF", "PBE0", "B3LYP"].includes(source?.method) ||
-                ["sto-3g", "6-31g*", "def2-svp"].includes(source?.basis),
+                ["sto-3g", "6-31g*", "def2-svp"].includes(source?.basis) ||
+                ["HF", "PBE0", "B3LYP"].includes(options?.method) ||
+                ["sto-3g", "6-31g*", "def2-svp"].includes(options?.basis),
         );
-        const m = active();
+        const m = options?.dataset || active();
         const body = modal(t("分子单点计算", "Molecular single point"));
         const name = control("input", null, replaySource?.name || source?.name || title(m) || "Molecule");
         name.type = "text";
@@ -411,20 +417,32 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             const raw = value.trim().toLowerCase();
             const exact = supported.find((opt) => opt.toLowerCase() === raw);
             if (exact) return exact;
-            if (supported === supportedMethods && (raw === "rhf" || raw === "uhf")) return "HF";
+            if (supported === supportedMethods) {
+                if (raw === "rhf" || raw === "uhf") return "HF";
+                if (raw === "rpbe0" || raw === "upbe0" || raw === "pbe1pbe") return "PBE0";
+                if (raw === "rb3lyp" || raw === "ub3lyp") return "B3LYP";
+            }
             if (supported === supportedBases && raw === "6-31g(d)") return "6-31g*";
             return null;
         };
-        const useDatasetMeta = Boolean(options?.preferDataset || options?.method || options?.basis);
+        const savedPrefs = readSavedCalcPrefs();
+        const preferDatasetStrict = options?.preferDataset === true;
+        const preferDatasetFallback = options?.preferDataset === "ifUnset";
+        const datasetMethod = matchChoice(m?.meta?.method, supportedMethods);
+        const datasetBasis = matchChoice(m?.meta?.basis, supportedBases);
         const initialMethod =
             (replaySource && ALLOWED_METHODS.has(replaySource.method) ? replaySource.method : null) ||
             (ALLOWED_METHODS.has(source?.method) ? source.method : null) ||
-            (useDatasetMeta ? matchChoice(options?.method ?? m?.meta?.method, supportedMethods) : null) ||
+            (options?.method ? matchChoice(options.method, supportedMethods) : null) ||
+            (preferDatasetStrict ? datasetMethod : null) ||
+            (preferDatasetFallback ? savedPrefs.method || datasetMethod : null) ||
             prefs.method;
         const initialBasis =
             (replaySource && ALLOWED_BASES.has(replaySource.basis) ? replaySource.basis : null) ||
             (ALLOWED_BASES.has(source?.basis) ? source.basis : null) ||
-            (useDatasetMeta ? matchChoice(options?.basis ?? m?.meta?.basis, supportedBases) : null) ||
+            (options?.basis ? matchChoice(options.basis, supportedBases) : null) ||
+            (preferDatasetStrict ? datasetBasis : null) ||
+            (preferDatasetFallback ? savedPrefs.basis || datasetBasis : null) ||
             prefs.basis;
         const method = choice(supportedMethods, initialMethod);
         const basis = choice(supportedBases, initialBasis);
@@ -615,6 +633,44 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                     ),
                 );
             }
+            if (Array.isArray(cap.presets) && cap.presets.length) {
+                if (!lines.length) {
+                    lines.push(t("可选一键预设：", "Quick presets:"));
+                }
+                for (const preset of cap.presets) {
+                    const chip = button(
+                        t(preset.zh, preset.en),
+                        () => {
+                            const targetEngine = preset.engine || engine.value;
+                            const engineChanged = targetEngine !== engine.value;
+                            if (engineChanged) {
+                                engine.value = targetEngine;
+                                saveCalcPrefs({ engine: targetEngine });
+                            }
+                            if (targetEngine !== "browser") {
+                                method.value = lastLocalMethod = preset.method;
+                                basis.value = lastLocalBasis = preset.basis;
+                                saveCalcPrefs({ method: preset.method, basis: preset.basis });
+                            } else {
+                                method.value = "HF";
+                                basis.value = "sto-3g";
+                            }
+                            focusControl(engineChanged ? engine : method) || focusControl(basis) || focusControl(engine);
+                            if (engineChanged) configure();
+                            else preview();
+                            announceStatus(
+                                t(
+                                    `已应用预设：${preset.method} / ${preset.basis}。`,
+                                    `Applied preset: ${preset.method} / ${preset.basis}.`,
+                                ),
+                            );
+                        },
+                        "preset-chip",
+                    );
+                    chip.dataset.preset = preset.id;
+                    actions.append(chip);
+                }
+            }
             if (!lines.length) {
                 hideAdvisor();
                 return;
@@ -694,6 +750,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 atoms: parsed.atoms,
                 charge: Number(charge.value),
                 multiplicity: Number(mult.value),
+                method: method.value,
                 basis: basis.value,
                 engine: engine.value,
                 localAvailable: local,
@@ -932,6 +989,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             if (source?.conformers) populate(source, source.selected);
             else if (source?.smiles) embed.click();
         }
+        return { status: "opened", replaced: false };
     }
     async function replay(payload, { autoRun = false } = {}) {
         check(
