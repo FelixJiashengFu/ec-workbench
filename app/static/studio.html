@@ -48,6 +48,8 @@
           <div class="axes">
             <label>X <select id="axis-x" aria-label="X"></select></label>
             <label>Y <select id="axis-y" aria-label="Y"></select></label>
+            <label><span data-en="Color">着色</span> <select id="color-by" aria-label="着色方式" data-aria-en="Color by"></select></label>
+            <button type="button" id="toggle-guides" class="filter-chip" aria-pressed="false" data-en="Guides">参考线</button>
             <button type="button" id="clear-qm" class="quiet" hidden data-en="Clear QM columns">清除量化列</button>
           </div>
         </div>
@@ -72,7 +74,13 @@
             </svg>
             <span data-en="Selected">已选</span>
           </span>
-          <span data-en="Click or arrows + Enter to inspect · drag or Space / Shift+arrows to select · Shift+drag to add · Alt+drag to remove">点选或方向键 + 回车查看 · 拖动或空格 / Shift + 方向键选择 · Shift 拖动加选 · Alt 拖动减选</span>
+          <div id="plot-color-legend" class="plot-color-legend" hidden></div>
+          <span class="legend-hint" data-en="Click or arrows + Enter to inspect · drag or Space / Shift+arrows to select · Shift+drag to add · Alt+drag to remove">点选或方向键 + 回车查看 · 拖动或空格 / Shift + 方向键选择 · Shift 拖动加选 · Alt 拖动减选</span>
+        </div>
+        <div class="plot-actions" role="group" aria-label="散点图选择操作" data-aria-en="Plot selection actions">
+          <button type="button" id="filter-selection" class="filter-chip" disabled data-en="Filter to selection">仅看所选</button>
+          <button type="button" id="clear-brush-filter" class="filter-chip" hidden data-en="Clear brush filter">清除框选筛选</button>
+          <button type="button" id="invert-selection" class="filter-chip" disabled data-en="Invert selection">反选</button>
         </div>
         <form id="search">
           <input class="field" id="find" aria-label="名称 / SMILES / InChIKey / 骨架" data-aria-en="Name / SMILES / InChIKey / Scaffold" placeholder="名称 / SMILES / InChIKey / 骨架" data-ph="Name / SMILES / InChIKey / Scaffold">
@@ -91,8 +99,54 @@
           <label><input type="checkbox" id="clean"><span data-en="No PAINS flags">无 PAINS 提醒</span></label>
           <label><input type="checkbox" id="matches" disabled><span data-en="Matches only">仅匹配项</span></label>
           <label>QED ≥ <input type="number" id="qed" value="0" step="0.05" min="0" max="1"></label>
+          <button type="button" id="toggle-ranges" class="filter-chip" aria-expanded="false" aria-controls="range-filters" data-en="Ranges">范围筛选</button>
           <button id="clear" class="quiet" data-en="Reset">重置</button>
         </div>
+        <div id="range-filters" class="range-filters" role="group" aria-label="属性范围筛选" data-aria-en="Property range filters" hidden>
+          <div class="range-group">
+            <span class="range-label">MW</span>
+            <input type="number" id="range-mw-min" step="any" placeholder="Min" aria-label="MW 最小值" data-aria-en="MW min">
+            <span class="range-sep">–</span>
+            <input type="number" id="range-mw-max" step="any" placeholder="Max" aria-label="MW 最大值" data-aria-en="MW max">
+          </div>
+          <div class="range-group">
+            <span class="range-label">cLogP</span>
+            <input type="number" id="range-logp-min" step="any" placeholder="Min" aria-label="cLogP 最小值" data-aria-en="cLogP min">
+            <span class="range-sep">–</span>
+            <input type="number" id="range-logp-max" step="any" placeholder="Max" aria-label="cLogP 最大值" data-aria-en="cLogP max">
+          </div>
+          <div class="range-group">
+            <span class="range-label">TPSA</span>
+            <input type="number" id="range-tpsa-min" step="any" placeholder="Min" aria-label="TPSA 最小值" data-aria-en="TPSA min">
+            <span class="range-sep">–</span>
+            <input type="number" id="range-tpsa-max" step="any" placeholder="Max" aria-label="TPSA 最大值" data-aria-en="TPSA max">
+          </div>
+          <div class="range-group">
+            <span class="range-label">Tanimoto</span>
+            <input type="number" id="range-similarity-min" step="0.05" min="0" max="1" placeholder="Min" aria-label="Tanimoto 最小值" data-aria-en="Tanimoto min">
+            <span class="range-sep">–</span>
+            <input type="number" id="range-similarity-max" step="0.05" min="0" max="1" placeholder="Max" aria-label="Tanimoto 最大值" data-aria-en="Tanimoto max">
+          </div>
+          <div class="range-group">
+            <span class="range-label">QED</span>
+            <input type="number" id="range-qed-min" step="0.05" min="0" max="1" placeholder="Min" aria-label="QED 最小值" data-aria-en="QED min">
+            <span class="range-sep">–</span>
+            <input type="number" id="range-qed-max" step="0.05" min="0" max="1" placeholder="Max" aria-label="QED 最大值" data-aria-en="QED max">
+          </div>
+          <div class="range-group qcol">
+            <span class="range-label">Δε (eV)</span>
+            <input type="number" id="range-qm_gap-min" step="any" placeholder="Min" aria-label="Δε 最小值" data-aria-en="QM gap min">
+            <span class="range-sep">–</span>
+            <input type="number" id="range-qm_gap-max" step="any" placeholder="Max" aria-label="Δε 最大值" data-aria-en="QM gap max">
+          </div>
+        </div>
+        <details id="scaffold-strip" class="scaffold-strip">
+          <summary>
+            <span data-en="Murcko scaffolds">Murcko 骨架系列</span>
+            <span id="scaffold-strip-count" class="scaffold-strip-count"></span>
+          </summary>
+          <div id="scaffold-chips" class="scaffold-chips" role="group" aria-label="Murcko 骨架筛选" data-aria-en="Murcko scaffold filter"></div>
+        </details>
         <div class="caption-bar">
           <div id="caption" role="status"></div>
           <div class="batch-actions" role="group" aria-label="批量清理" data-aria-en="Batch cleanup">

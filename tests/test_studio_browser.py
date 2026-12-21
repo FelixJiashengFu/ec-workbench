@@ -3207,3 +3207,309 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#undo").click()
         expect(hint).to_contain_text("2 salts, 1 non-neutral, 1 over 48 atoms")
         expect(self.studio.locator("#keep-largest-fragment-batch")).to_be_visible()
+
+    def _load_triage_batch(self):
+        """Load a 4-molecule batch with rich descriptors, scaffolds, Ro5, and PAINS alerts."""
+        custom_rows = [
+            {
+                "index": 0, "name": "RefBenz", "smiles": "Cc1ccccc1", "canonical": "Cc1ccccc1", "valid": True,
+                "formula": "C7H8", "inchi": "", "inchikey": "AAA", "charge": 0,
+                "mw": 220.0, "exact_mass": 220.0500, "logp": 2.0, "tpsa": 40.0, "hbd": 1, "hba": 2,
+                "rotors": 2, "fsp3": 0.25, "heavy_atoms": 14, "scaffold": "c1ccccc1",
+                "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                "qed": 0.80, "similarity": None, "bits": [1, 2, 3, 4], "duplicate_of": None,
+                "match": None, "matched_atoms": [], "svg": "",
+            },
+            {
+                "index": 1, "name": "BenzPains", "smiles": "Oc1ccccc1O", "canonical": "Oc1ccccc1O", "valid": True,
+                "formula": "C6H6O2", "inchi": "", "inchikey": "BBB", "charge": 0,
+                "mw": 340.0, "exact_mass": 340.1000, "logp": 3.5, "tpsa": 65.0, "hbd": 2, "hba": 3,
+                "rotors": 4, "fsp3": 0.40, "heavy_atoms": 18, "scaffold": "c1ccccc1",
+                "unspecified_stereo": 0, "alerts": ["catechol_A"], "lipinski_violations": 1,
+                "qed": 0.50, "similarity": None, "bits": [1, 2, 5, 6], "duplicate_of": None,
+                "match": None, "matched_atoms": [], "svg": "",
+            },
+            {
+                "index": 2, "name": "PyrHeavy", "smiles": "CCc1ccncc1", "canonical": "CCc1ccncc1", "valid": True,
+                "formula": "C7H9N", "inchi": "", "inchikey": "CCC", "charge": 0,
+                "mw": 560.0, "exact_mass": 560.2000, "logp": 6.0, "tpsa": 95.0, "hbd": 1, "hba": 4,
+                "rotors": 6, "fsp3": 0.15, "heavy_atoms": 26, "scaffold": "c1ccncc1",
+                "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 2,
+                "qed": 0.30, "similarity": None, "bits": [1, 7, 8, 9], "duplicate_of": None,
+                "match": None, "matched_atoms": [], "svg": "",
+            },
+            {
+                "index": 3, "name": "AcyclicLow", "smiles": "CCCCO", "canonical": "CCCCO", "valid": True,
+                "formula": "C4H10O", "inchi": "", "inchikey": "DDD", "charge": 0,
+                "mw": 150.0, "exact_mass": 150.0200, "logp": 1.0, "tpsa": 20.0, "hbd": 1, "hba": 1,
+                "rotors": 3, "fsp3": 0.90, "heavy_atoms": 8, "scaffold": "",
+                "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                "qed": 0.70, "similarity": None, "bits": [10, 11, 12], "duplicate_of": None,
+                "match": None, "matched_atoms": [], "svg": "",
+            },
+        ]
+
+        def hook(req):
+            return {"rows": [dict(r) for r in custom_rows[:len(req["molecules"])]]}
+
+        self.analyze_hook = hook
+        self.presets_hook = lambda route: route.fulfill(json={"encode_presets": {"classic_drugs": {"items": [
+            {"name": r["name"], "smiles": r["smiles"]} for r in custom_rows
+        ]}}})
+        st = self.studio
+        self.page.once("dialog", lambda d: d.accept())
+        st.locator("#demo").click()
+        expect(self.rows).to_have_count(4)
+        expect(st.locator("#name")).to_have_text("RefBenz")
+
+    def test_color_by_encoding_legend_and_guide_lines(self):
+        self._load_triage_batch()
+        st = self.studio
+        plot = st.locator("#plot")
+        legend = st.locator("#plot-color-legend")
+        expect(legend).to_be_hidden()
+
+        # Continuous color encoding (QED)
+        st.locator("#color-by").select_option("qed")
+        expect(plot).to_have_class(re.compile(r"\bcolor-encoded\b"))
+        expect(legend).to_be_visible()
+        expect(legend.locator(".color-scale-bar")).to_have_count(1)
+        expect(legend).to_contain_text("0.300")
+        expect(legend).to_contain_text("0.800")
+        ref_marker = plot.locator('polygon.plot-point.ref[data-index="0"][data-shape="diamond"]')
+        expect(ref_marker).to_have_attribute("data-color-encoded", "true")
+        self.assertIn("color-mix", ref_marker.evaluate("el => el.style.fill"))
+        # Selecting a point still swaps to square shape while preserving color encoding
+        self.rows.filter(has_text="BenzPains").get_by_role("checkbox").check()
+        chosen_marker = plot.locator('rect.plot-point.chosen[data-index="1"][data-shape="square"]')
+        expect(chosen_marker).to_have_count(1)
+        expect(chosen_marker).to_have_attribute("data-color-encoded", "true")
+
+        # Categorical: Murcko scaffold + interactive legend click filters table
+        st.locator("#color-by").select_option("scaffold")
+        expect(legend.locator("button.legend-cat-btn")).to_have_count(3)
+        legend.locator('button.legend-cat-btn[data-legend-key="c1ccccc1"]').click()
+        expect(self.rows).to_have_count(2)
+        expect(st.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+        legend.locator('button.legend-cat-btn[data-legend-key="c1ccccc1"]').click()
+        expect(self.rows).to_have_count(4)
+
+        # Categorical: Ro5 violations and PAINS alerts
+        st.locator("#color-by").select_option("lipinski")
+        expect(legend).to_contain_text("0 Ro5 (2)")
+        expect(legend).to_contain_text("1 Ro5 (1)")
+        expect(legend).to_contain_text("2+ Ro5 (1)")
+        st.locator("#color-by").select_option("alerts")
+        expect(legend).to_contain_text("Clean (3)")
+        expect(legend).to_contain_text("PAINS (1)")
+
+        # Toggle optional guide lines (Ref crosshairs + Lipinski MW 500 & cLogP 5)
+        guides_btn = st.locator("#toggle-guides")
+        expect(guides_btn).to_have_attribute("aria-pressed", "false")
+        guides_btn.click()
+        expect(guides_btn).to_have_attribute("aria-pressed", "true")
+        expect(plot.locator("svg line.plot-guide.guide-ref")).to_have_count(2)
+        expect(plot.locator("svg line.plot-guide.guide-ro5")).to_have_count(2)
+        for i in range(plot.locator("svg line.plot-guide").count()):
+            expect(plot.locator("svg line.plot-guide").nth(i)).to_have_attribute("aria-hidden", "true")
+        guides_btn.click()
+        expect(plot.locator("svg line.plot-guide")).to_have_count(0)
+
+    def test_hover_card_cached_instant_and_debounced_abortable_fetch(self):
+        st = self.studio
+        card = st.locator("#plot-hover-card")
+        expect(card).to_be_hidden()
+
+        # 1. Focusing the already-cached active molecule (Seed, index 0) shows 2D preview immediately without extra /draw.
+        draws_before = len(self.draws)
+        seed_marker = st.locator('#plot .plot-point[data-index="0"]')
+        seed_marker.focus()
+        expect(card).to_be_visible()
+        expect(card).to_contain_text("Seed")
+        expect(card.locator(".hover-thumb img")).to_have_count(1)
+        self.assertEqual(len(self.draws), draws_before)
+
+        # 2. Moving to uncached Near (index 2) and immediately pressing Escape cancels the debounced fetch.
+        near_marker = st.locator('#plot .plot-point[data-index="2"]')
+        near_marker.focus()
+        expect(card).to_be_visible()
+        expect(card).to_contain_text("Near")
+        expect(card).to_contain_text("+2.00")
+        expect(card.locator(".hover-thumb")).to_contain_text("Loading")
+        self.page.keyboard.press("Escape")
+        expect(card).to_be_hidden()
+        self.page.wait_for_timeout(260)
+        self.assertEqual(len(self.draws), draws_before)
+
+        # 3. Moving focus back onto uncached Near and waiting >200ms fetches /api/studio/draw and renders the <img>.
+        seed_marker.focus()
+        near_marker.focus()
+        expect(card.locator(".hover-thumb img")).to_have_count(1)
+        self.assertEqual(len(self.draws), draws_before + 1)
+        self.assertEqual(self.draws[-1]["smiles"], "CCN")
+
+    def test_multi_property_range_filters_undo_redo_and_reset(self):
+        self._load_triage_batch()
+        st = self.studio
+
+        # Inject QM values for 3 molecules so qm_gap range filter is also available.
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "Cc1ccccc1", qm_gap: 6.20, qm_homo: -6.5, qm_lumo: -0.3, qm_source: "PySCF" },
+                    { smiles: "Oc1ccccc1O", qm_gap: 4.80, qm_homo: -5.8, qm_lumo: -1.0, qm_source: "PySCF" },
+                    { smiles: "CCc1ccncc1", qm_gap: 3.10, qm_homo: -5.2, qm_lumo: -2.1, qm_source: "PySCF" },
+                ],
+            }, location.origin);
+        }""")
+        expect(st.locator("#clear-qm")).to_be_visible()
+
+        # Open collapsible range drawer and filter by MW, cLogP, TPSA, Tanimoto, QED, qm_gap.
+        toggle = st.locator("#toggle-ranges")
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(st.locator("#range-filters")).to_be_visible()
+
+        st.locator("#range-mw-min").fill("200")
+        st.locator("#range-mw-max").fill("400")
+        expect(self.rows).to_have_count(2)
+        expect(st.locator("#plot .plot-point")).to_have_count(2)
+        expect(toggle).to_contain_text("Ranges (1)")
+
+        st.locator("#range-tpsa-min").fill("50")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("BenzPains")
+
+        # Trigger an undoable rename while ranges are set, then Reset, then Undo to verify snapshot restoration.
+        st.locator("#rename").click()
+        st.locator("#rename-input").fill("BenzPainsEdited")
+        st.locator("#rename-save").click()
+        expect(self.rows.nth(0)).to_contain_text("BenzPainsEdited")
+
+        # Reset clears all ranges and restores all 4 rows.
+        st.locator("#clear").click()
+        expect(self.rows).to_have_count(4)
+        expect(st.locator("#range-mw-min")).to_have_value("")
+        expect(st.locator("#range-tpsa-min")).to_have_value("")
+
+        # Filter by qm_gap range
+        st.locator("#range-qm_gap-min").fill("4.5")
+        st.locator("#range-qm_gap-max").fill("6.5")
+        expect(self.rows).to_have_count(2)
+        st.locator("#clear").click()
+        expect(self.rows).to_have_count(4)
+
+        # Undo restores the snapshot with MW + TPSA ranges intact.
+        st.locator("#undo").click()
+        expect(st.locator("#range-mw-min")).to_have_value("200")
+        expect(st.locator("#range-tpsa-min")).to_have_value("50")
+        expect(self.rows).to_have_count(1)
+
+    def test_plot_brush_filter_to_selection_and_invert_selection(self):
+        st = self.studio
+        svg = st.locator("#plot svg")
+        filter_btn = st.locator("#filter-selection")
+        clear_brush_btn = st.locator("#clear-brush-filter")
+        invert_btn = st.locator("#invert-selection")
+
+        expect(filter_btn).to_be_disabled()
+        expect(clear_brush_btn).to_be_hidden()
+        expect(invert_btn).to_be_enabled()
+
+        # Drag a brush box over the first two markers (Seed & Repeat)
+        p0 = svg.locator('[data-index="0"]').bounding_box()
+        p1 = svg.locator('[data-index="1"]').bounding_box()
+        self.page.mouse.move(min(p0["x"], p1["x"]) - 10, min(p0["y"], p1["y"]) - 10)
+        self.page.mouse.down()
+        self.page.mouse.move(max(p0["x"] + p0["width"], p1["x"] + p1["width"]) + 10, max(p0["y"] + p0["height"], p1["y"] + p1["height"]) + 10, steps=5)
+        self.page.mouse.up()
+
+        expect(st.locator("#rows input:checked")).to_have_count(2)
+        expect(filter_btn).to_be_enabled()
+
+        # Filter to selection narrows table & plot to brushed subset
+        filter_btn.click()
+        expect(self.rows).to_have_count(2)
+        expect(svg.locator(".plot-point")).to_have_count(2)
+        expect(st.locator("#caption")).to_contain_text("Brush filter 2")
+        expect(clear_brush_btn).to_be_visible()
+
+        # Clear brush filter restores all 5 rows
+        clear_brush_btn.click()
+        expect(self.rows).to_have_count(5)
+        expect(clear_brush_btn).to_be_hidden()
+
+        # Invert selection flips state.picked across the 4 visible valid molecules (2 -> 2 others)
+        invert_btn.click()
+        expect(st.locator("#rows input:checked")).to_have_count(2)
+        expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.rows.filter(has_text="Near").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
+
+    def test_murcko_scaffold_strip_aggregation_and_filtering(self):
+        self._load_triage_batch()
+        st = self.studio
+        strip = st.locator("#scaffold-strip")
+        expect(st.locator("#scaffold-strip-count")).to_contain_text("2 scaffolds")
+        expect(st.locator("#scaffold-strip-count")).to_contain_text("1 acyclic")
+
+        strip.locator("summary").click()
+        chips = st.locator("#scaffold-chips .scaffold-chip")
+        expect(chips).to_have_count(2)
+        # Sorted by count desc: c1ccccc1 (n=2, mean QED 0.65, Clean 1/2) then c1ccncc1 (n=1, QED 0.30, Clean 1/1)
+        expect(chips.nth(0)).to_contain_text("c1ccccc1")
+        expect(chips.nth(0)).to_contain_text("n=2")
+        expect(chips.nth(0)).to_contain_text("QED 0.65")
+        expect(chips.nth(0)).to_contain_text("Clean 1/2")
+        expect(chips.nth(1)).to_contain_text("c1ccncc1")
+        expect(chips.nth(1)).to_contain_text("n=1")
+
+        # Clicking chip filters table & plot and updates #caption
+        chips.nth(0).click()
+        expect(chips.nth(0)).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(2)
+        expect(st.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+
+        # Clicking again clears scaffold filter
+        chips.nth(0).click()
+        expect(self.rows).to_have_count(4)
+
+    def test_detail_stats_signed_reference_deltas(self):
+        self._load_triage_batch()
+        st = self.studio
+
+        # Inject QM data on reference (RefBenz) and candidate (BenzPains)
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "Cc1ccccc1", qm_gap: 6.20, qm_homo: -6.50, qm_lumo: -0.30, qm_source: "PySCF" },
+                    { smiles: "Oc1ccccc1O", qm_gap: 4.80, qm_homo: -5.80, qm_lumo: -1.00, qm_source: "PySCF" },
+                ],
+            }, location.origin);
+        }""")
+        expect(st.locator("#clear-qm")).to_be_visible()
+
+        # Reference molecule itself shows no deltas
+        self.rows.filter(has_text="RefBenz").click()
+        expect(st.locator("#name")).to_have_text("RefBenz")
+        expect(st.locator("#stats .stat-delta")).to_have_count(0)
+
+        # Non-reference candidate shows signed deltas for descriptors and QM values
+        self.rows.filter(has_text="BenzPains").click()
+        expect(st.locator("#name")).to_have_text("BenzPains")
+        stats = st.locator("#stats")
+        expect(stats.locator(".stat-delta")).to_have_count(12)
+        expect(stats).to_contain_text("+120.00")   # MW: 340 - 220
+        expect(stats).to_contain_text("+1.50")     # cLogP: 3.5 - 2.0
+        expect(stats).to_contain_text("+25.00")    # TPSA: 65 - 40
+        expect(stats).to_contain_text("-0.300")    # QED: 0.50 - 0.80
+        expect(stats).to_contain_text("+0.150")    # Fsp3: 0.40 - 0.25
+        expect(stats).to_contain_text("-1.4000")   # qm_gap: 4.80 - 6.20
+        expect(stats).to_contain_text("+0.7000")   # qm_homo: -5.80 - (-6.50)
+        expect(stats).to_contain_text("-0.7000")   # qm_lumo: -1.00 - (-0.30)
+
