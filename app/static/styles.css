@@ -3377,7 +3377,8 @@ math {
     outline: 2px solid Highlight;
   }
   .command-palette-badge,
-  .workflow-chain-step-chip {
+  .workflow-chain-step-chip,
+  .workflow-chain-banner .badge {
     border: 1px solid ButtonText;
   }
 }
@@ -3408,6 +3409,11 @@ math {
 .workflow-chain-banner.is-completed {
   border-color: color-mix(in srgb, var(--success) 45%, transparent);
   background: var(--success-soft);
+}
+.workflow-chain-banner .badge {
+  background: var(--glass-strong);
+  border: 1px solid var(--border-default);
+  border-color: color-mix(in srgb, currentColor 32%, transparent);
 }
 .workflow-chain-main {
   display: flex;

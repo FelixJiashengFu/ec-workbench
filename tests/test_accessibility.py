@@ -1150,6 +1150,80 @@ class ContrastComputedStyleTests(unittest.TestCase):
                                     f"{theme}/{variant_name}/{sky_name} {label}: {ratio:.2f}",
                                 )
 
+    def test_workflow_chain_badge_meets_wcag_aa_in_both_themes(self):
+        badge_states = (
+            ("running", "workflow-chain-banner", "badge badge-info"),
+            ("checkpoint", "workflow-chain-banner is-checkpoint", "badge badge-info"),
+            ("paused", "workflow-chain-banner is-paused", "badge badge-warn"),
+            ("completed", "workflow-chain-banner is-completed", "badge badge-ok"),
+        )
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                page = self._open_page(theme)
+                for state_name, banner_class, badge_class in badge_states:
+                    with self.subTest(state=state_name):
+                        styles = page.evaluate(
+                            """([bannerClass, badgeClass]) => {
+                                const rootCs = getComputedStyle(document.documentElement);
+                                const banner = document.getElementById('workflow-chain-banner');
+                                const badge = document.getElementById('workflow-chain-badge');
+                                banner.className = bannerClass;
+                                badge.className = badgeClass;
+                                const bannerCs = getComputedStyle(banner);
+                                const badgeCs = getComputedStyle(badge);
+                                return {
+                                    sky0: rootCs.getPropertyValue('--sky-0').trim(),
+                                    sky1: rootCs.getPropertyValue('--sky-1').trim(),
+                                    glassStrong: rootCs.getPropertyValue('--glass-strong').trim(),
+                                    bannerBg: bannerCs.backgroundColor,
+                                    badgeBg: badgeCs.backgroundColor,
+                                    badgeColor: badgeCs.color,
+                                    borderStyle: badgeCs.borderTopStyle,
+                                    borderWidth: badgeCs.borderTopWidth,
+                                };
+                            }""",
+                            [banner_class, badge_class],
+                        )
+
+                        sky0_rgb = _parse_rgb_or_hex(styles["sky0"])[:3]
+                        sky1_rgb = _parse_rgb_or_hex(styles["sky1"])[:3]
+                        glass_strong_rgba = _parse_rgb_or_hex(styles["glassStrong"])
+                        banner_rgba = _parse_rgb_or_hex(styles["bannerBg"])
+                        badge_bg_rgba = _parse_rgb_or_hex(styles["badgeBg"])
+                        badge_fg_rgb = _parse_rgb_or_hex(styles["badgeColor"])[:3]
+
+                        self.assertEqual(
+                            styles["borderStyle"],
+                            "solid",
+                            f"{theme}/{state_name} badge border-style",
+                        )
+                        self.assertEqual(
+                            styles["borderWidth"],
+                            "1px",
+                            f"{theme}/{state_name} badge border-width",
+                        )
+                        self.assertEqual(
+                            badge_bg_rgba[:3],
+                            glass_strong_rgba[:3],
+                            f"{theme}/{state_name} badge background RGB should use --glass-strong",
+                        )
+                        self.assertAlmostEqual(
+                            badge_bg_rgba[3],
+                            glass_strong_rgba[3],
+                            places=2,
+                            msg=f"{theme}/{state_name} badge background alpha should use --glass-strong",
+                        )
+
+                        for sky_name, sky_rgb in (("sky0", sky0_rgb), ("sky1", sky1_rgb)):
+                            banner_surface = _composite(banner_rgba, sky_rgb)
+                            badge_surface = _composite(badge_bg_rgba, banner_surface)
+                            ratio = _contrast_ratio(badge_fg_rgb, badge_surface)
+                            self.assertGreaterEqual(
+                                ratio,
+                                4.5,
+                                f"{theme}/{state_name}/{sky_name} #workflow-chain-badge: {ratio:.2f}",
+                            )
+
     def test_chem_inspector_table_isolation_scroll_padding_and_peak_bar_contrast(self):
         for theme in ("light", "dark"):
             with self.subTest(theme=theme):
