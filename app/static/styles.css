@@ -2616,6 +2616,69 @@ math {
 #decimer-dialog p { margin: 8px 0 16px; }
 #decimer-status:not(:empty) { font-weight: 600; margin-bottom: 10px; }
 
+.decimer-progress {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  display: grid;
+  gap: 10px;
+}
+
+.decimer-progress-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: var(--text-sm);
+}
+
+.decimer-progress-queue {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.decimer-progress-elapsed {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.decimer-stages {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.decimer-stages li {
+  flex: 1 0 auto;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.decimer-stages li.is-done {
+  border-color: var(--success);
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.decimer-stages li.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .decimer-dropzone {
   padding: 14px;
   border-radius: var(--radius-md);
@@ -2649,8 +2712,16 @@ math {
 .decimer-preview {
   margin-top: 10px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+}
+
+.decimer-queue-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
 }
 
 .decimer-preview-thumb {
@@ -2750,7 +2821,8 @@ math {
   font-variant-numeric: tabular-nums;
 }
 
-#decimer-page-filter {
+#decimer-page-filter,
+#decimer-sort {
   width: auto;
   min-width: 0;
   max-width: 100%;
@@ -2811,16 +2883,38 @@ math {
   margin-top: 4px;
 }
 .decimer-flags:empty { display: none; }
-.decimer-dup-badge {
+.decimer-source-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 220px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.decimer-dup-badge,
+.decimer-panel-dup-badge {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
-  background: var(--warn-soft);
   border: 1px solid var(--border-strong);
-  color: var(--warn);
   font-size: var(--text-xs);
   font-weight: 600;
+}
+.decimer-dup-badge {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.decimer-panel-dup-badge {
+  background: var(--info-soft);
+  color: var(--info);
 }
 .decimer-name-row {
   display: flex;
@@ -2832,8 +2926,14 @@ math {
   flex: 1 1 auto;
   min-width: 0;
 }
-.decimer-edit-2d {
+.decimer-edit-2d,
+.decimer-revert {
   flex-shrink: 0;
+}
+.decimer-row.is-jump-target {
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+  padding-inline: 8px;
 }
 .decimer-fields .decimer-smiles-input { margin: 6px 0 4px; font-family: var(--font-mono); }
 .decimer-fields label:has(:checked) { color: var(--accent); }

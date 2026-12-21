@@ -76,10 +76,14 @@
     return { dialog, body, status, footer, closeBtn, signal: controller.signal };
   }
 
-  async function draw({ smiles = "", name = "", onApply }) {
+  async function draw({ smiles = "", name = "", referenceImage = null, onApply }) {
+    const validReference = typeof referenceImage === "string" && referenceImage.startsWith("data:image/png;base64,")
+      ? referenceImage
+      : null;
     const { dialog, body, status, footer, signal } = modal(
       "sv-draw", "OpenChemLib", t("绘制与编辑分子", "Draw or edit a molecule"),
     );
+    if (validReference) dialog.classList.add("sv-dialog-wide");
     const nameRow = node(body, "div", "sv-controls");
     const nameInput = node(nameRow, "input", "input-text");
     nameInput.type = "text";
@@ -96,7 +100,31 @@
     draft.placeholder = t("输入 SMILES 或在下方画图", "Enter SMILES or draw below");
     draft.value = smiles;
     draft.disabled = true;
-    const panel = node(body, "div", "sv-sketch");
+    let panel;
+    if (validReference) {
+      const workspace = node(body, "div", "sv-draw-workspace has-reference");
+      const refPane = node(workspace, "div", "sv-reference-pane");
+      const refHead = node(refPane, "div", "sv-reference-head");
+      node(refHead, "span", "", t("原图参考", "Original crop"));
+      let zoomed = false;
+      const zoomBtn = button(refHead, t("放大", "Zoom"), () => toggleZoom());
+      zoomBtn.classList.add("sv-reference-zoom");
+      zoomBtn.setAttribute("aria-pressed", "false");
+      function toggleZoom() {
+        zoomed = !zoomed;
+        refPane.classList.toggle("is-zoomed", zoomed);
+        zoomBtn.setAttribute("aria-pressed", String(zoomed));
+        zoomBtn.textContent = zoomed ? t("还原", "Reset zoom") : t("放大", "Zoom");
+      }
+      const refViewport = node(refPane, "div", "sv-reference-viewport");
+      const refImg = node(refViewport, "img", "sv-reference-img");
+      refImg.src = validReference;
+      refImg.alt = t("原始结构裁剪图", "Original structure crop");
+      refImg.addEventListener("click", toggleZoom);
+      panel = node(workspace, "div", "sv-sketch");
+    } else {
+      panel = node(body, "div", "sv-sketch");
+    }
     node(body, "div", "sv-note", t(
       "选择左侧工具，在画布上点击或拖动绘制。输入 SMILES 后按回车载入。请核对电荷和立体化学。",
       "Choose a tool and click or drag on the canvas. Press Enter to load typed SMILES. Check charges and stereochemistry.",

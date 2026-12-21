@@ -1058,6 +1058,302 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(self.page.locator("#decimer-dialog")).to_be_visible()
         expect(edit_btn).to_be_focused()
 
+    def test_decimer_multifile_queue_sequential_upload_source_tags_and_add_more_files(self):
+        self._mock_decimer()
+        in_flight = [0]
+        max_concurrent = [0]
+        call_index = [0]
+        smiles_by_call = ["CCO", "CCC", "CCCC", "c1ccccc1"]
+
+        def sequential_recognize(route):
+            in_flight[0] += 1
+            max_concurrent[0] = max(max_concurrent[0], in_flight[0])
+            idx = call_index[0]
+            call_index[0] += 1
+            self.uploads.append(route.request)
+            smi = smiles_by_call[idx]
+            event = {
+                "type": "done", "pages": 1, "pages_processed": 1, "truncated": False, "structures_dropped": 0,
+                "warnings": [],
+                "results": [
+                    {"index": 0, "page": 1, "smiles": smi, "confidence": 0.95,
+                     "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                ],
+            }
+            body = '{"type":"progress","stage":"recognise","count":1}\n' + json.dumps(event) + "\n"
+            in_flight[0] -= 1
+            route.fulfill(content_type="application/x-ndjson", body=body)
+
+        self.page.route("**/api/decimer/recognize", sequential_recognize)
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+
+        file_input = self.page.locator("#decimer-file")
+        expect(file_input).to_have_attribute("multiple", "")
+
+        # Select 3 supported files plus 1 unsupported text file: valid files enqueue and rejected file is reported.
+        file_input.set_input_files([
+            {"name": "fig1.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n1"},
+            {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"ignore me"},
+            {"name": "fig2.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n2"},
+            {"name": "paper3.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF"},
+        ])
+        expect(self.page.locator("#decimer-picked")).to_contain_text("Queued 3 files")
+        expect(self.page.locator("#decimer-status")).to_contain_text("notes.txt")
+        self.assertEqual(self.uploads, [])
+
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+
+        rows = self.page.locator("#decimer-results .decimer-row")
+        expect(rows).to_have_count(3)
+        self.assertEqual(len(self.uploads), 3)
+        self.assertEqual(max_concurrent[0], 1)
+        expect(rows.nth(0).locator(".decimer-source-badge")).to_have_text("fig1.png")
+        expect(rows.nth(1).locator(".decimer-source-badge")).to_have_text("fig2.png")
+        expect(rows.nth(2).locator(".decimer-source-badge")).to_have_text("paper3.pdf")
+
+        # Edit row 0, then click Add more files -> prior rows and edits are preserved while file 4 appends.
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect")):
+            rows.nth(0).locator(".decimer-smiles-input").fill("CCN")
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_have_value("CCN")
+
+        self.page.locator("#decimer-add-files").click()
+        expect(self.page.locator("#decimer-upload")).to_be_visible()
+        expect(self.page.locator("#decimer-back-to-review")).to_be_visible()
+
+        # Back to review returns without clearing rows.
+        self.page.locator("#decimer-back-to-review").click()
+        expect(rows).to_have_count(3)
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_have_value("CCN")
+
+        # Add a 4th file and verify append preserves prior rows + edits.
+        self.page.locator("#decimer-add-files").click()
+        file_input.set_input_files([
+            {"name": "fig4.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n4"},
+        ])
+        expect(self.page.locator("#decimer-consent")).to_be_checked()
+        self.page.locator("#decimer-start").click()
+        expect(rows).to_have_count(4)
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_have_value("CCN")
+        expect(rows.nth(3).locator(".decimer-source-badge")).to_have_text("fig4.png")
+        expect(rows.nth(3).locator(".decimer-smiles-input")).to_have_value("c1ccccc1")
+
+    def test_decimer_multifile_queue_cancel_stops_remaining_files(self):
+        self._mock_decimer()
+        held = []
+        calls = [0]
+
+        def recognize(route):
+            calls[0] += 1
+            if calls[0] == 1:
+                event = {
+                    "type": "done", "pages": 1, "pages_processed": 1, "truncated": False, "structures_dropped": 0,
+                    "warnings": [],
+                    "results": [
+                        {"index": 0, "page": 1, "smiles": "CCO", "confidence": 0.96,
+                         "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                    ],
+                }
+                route.fulfill(content_type="application/x-ndjson", body=json.dumps(event) + "\n")
+            else:
+                held.append(route)
+
+        self.page.route("**/api/decimer/recognize", recognize)
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files([
+            {"name": "first.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n1"},
+            {"name": "second.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n2"},
+            {"name": "third.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n3"},
+        ])
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+
+        # Wait until file 2 is in flight, then cancel: file 3 must never be sent and file 1 result is kept.
+        expect(self.page.locator("#decimer-progress-queue")).to_contain_text("File 2 / 3")
+        with self.page.expect_event("requestfailed", predicate=lambda r: r.url.endswith("/api/decimer/recognize")):
+            self.page.locator("#decimer-cancel").click()
+        held[0].abort()
+        self.assertEqual(calls[0], 2)
+        rows = self.page.locator("#decimer-results .decimer-row")
+        expect(rows).to_have_count(1)
+        expect(rows.first.locator(".decimer-source-badge")).to_have_text("first.png")
+        expect(self.page.locator("#decimer-status")).to_contain_text("Cancelled remaining queue")
+
+    def test_decimer_chunks_local_inspect_requests_at_36_smiles(self):
+        self._mock_decimer()
+        inspect_chunk_sizes = []
+
+        def tracking_inspect(route, payload):
+            inspect_chunk_sizes.append(len(payload["smiles"]))
+            route.fulfill(json={
+                "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+                "items": [
+                    {"smiles": smi, "canonical_smiles": smi, "eligible": True, "reason": "OK", "svg": ""}
+                    for smi in payload["smiles"]
+                ],
+            })
+
+        self.inspect_handler = tracking_inspect
+        self.decimer_event = {
+            "type": "done", "pages": 2, "pages_processed": 2, "truncated": False, "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {"index": i, "page": 1 if i < 20 else 2, "smiles": "C" * (i + 1), "confidence": 0.95,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None}
+                for i in range(40)
+            ],
+        }
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(40)
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(40)")
+        self.assertEqual(inspect_chunk_sizes, [36, 4])
+
+    def test_decimer_2d_edit_shows_reference_crop_zoom_and_rejects_non_png(self):
+        self._mock_decimer()
+        static_dir = Path(__file__).resolve().parents[1] / "app" / "static"
+        self.context.route(
+            "**/static/vendor/openchemlib-9.26.0.js",
+            lambda route: route.fulfill(path=static_dir / "vendor" / "openchemlib-9.26.0.js"),
+        )
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(2)
+        rows.first.locator(".decimer-edit-2d").click()
+
+        sv_dialog = self.page.locator("#sv-draw")
+        expect(sv_dialog).to_be_visible()
+        expect(sv_dialog).to_have_class(re.compile(r"\bsv-dialog-wide\b"))
+        ref_pane = sv_dialog.locator(".sv-reference-pane")
+        ref_img = sv_dialog.locator("img.sv-reference-img")
+        zoom_btn = sv_dialog.locator(".sv-reference-zoom")
+        expect(ref_pane).to_be_visible()
+        expect(ref_img).to_be_visible()
+        expect(zoom_btn).to_have_attribute("aria-pressed", "false")
+
+        zoom_btn.click()
+        expect(zoom_btn).to_have_attribute("aria-pressed", "true")
+        expect(ref_pane).to_have_class(re.compile(r"\bis-zoomed\b"))
+        zoom_btn.click()
+        expect(zoom_btn).to_have_attribute("aria-pressed", "false")
+
+        self.page.keyboard.press("Escape")
+        expect(sv_dialog).to_have_count(0)
+
+        # Non-PNG data URLs must be rejected by StudioViewer.draw().
+        self.page.evaluate("""() => {
+            window.StudioViewer.draw({
+                smiles: "CCO",
+                name: "Test",
+                referenceImage: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+                onApply: () => {},
+            });
+        }""")
+        expect(sv_dialog).to_be_visible()
+        expect(sv_dialog.locator(".sv-reference-pane")).to_have_count(0)
+        self.page.keyboard.press("Escape")
+        expect(sv_dialog).to_have_count(0)
+
+    def test_decimer_sort_next_flagged_revert_ocr_and_panel_duplicates(self):
+        self._mock_decimer()
+        canon_map = {"CCO": "CCO", "OCC": "CCO", "c1ccccc1": "c1ccccc1", "CC(=O)O": "CC(=O)O", "CCC": "CCC", "CCN": "CCN"}
+        self.inspect_handler = lambda route, payload: route.fulfill(json={
+            "inspected": len(payload["smiles"]), "total_received": len(payload["smiles"]),
+            "items": [
+                {"smiles": smi, "canonical_smiles": canon_map.get(smi, smi), "eligible": True, "reason": "OK", "svg": ""}
+                for smi in payload["smiles"]
+            ],
+        })
+        self.decimer_event = {
+            "type": "done", "pages": 1, "pages_processed": 1, "truncated": False, "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {"index": 0, "page": 1, "smiles": "OCC", "confidence": 0.96,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 1, "page": 1, "smiles": "c1ccccc1", "confidence": 0.92,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 2, "page": 1, "smiles": "CC(=O)O", "confidence": 0.55,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                {"index": 3, "page": 1, "smiles": "CCC", "confidence": 0.72,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+            ],
+        }
+        draft = self.page.locator("#encode-smiles-input")
+        draft.fill("Existing,CCO")
+        rows = self._start_decimer("encode")
+        expect(rows).to_have_count(4)
+
+        # Row 0 (OCC -> CCO) matches existing target-panel molecule: badge shown and unchecked by default.
+        expect(rows.nth(0).locator(".decimer-panel-dup-badge")).to_contain_text("Already in Encode")
+        expect(rows.nth(0).get_by_role("checkbox")).not_to_be_checked()
+        expect(rows.nth(1).get_by_role("checkbox")).to_be_checked()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(1)")
+
+        # Sort by lowest confidence first: order becomes 0.55 (CC(=O)O), 0.72 (CCC), 0.92 (c1ccccc1), 0.96 (OCC).
+        self.page.locator("#decimer-sort").select_option("confidence-asc")
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_have_value("CC(=O)O")
+        expect(rows.nth(1).locator(".decimer-smiles-input")).to_have_value("CCC")
+        expect(rows.nth(2).locator(".decimer-smiles-input")).to_have_value("c1ccccc1")
+        expect(rows.nth(3).locator(".decimer-smiles-input")).to_have_value("OCC")
+
+        # Next flagged cycles focus through visible flagged rows (rows 0 and 1 in sorted order).
+        next_flagged = self.page.locator("#decimer-next-flagged")
+        expect(next_flagged).to_be_enabled()
+        next_flagged.click()
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_be_focused()
+        next_flagged.click()
+        expect(rows.nth(1).locator(".decimer-smiles-input")).to_be_focused()
+        next_flagged.click()
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_be_focused()
+
+        # Editing SMILES reveals Revert to OCR; clicking restores original OCR SMILES and re-validates.
+        revert_btn = rows.nth(0).locator(".decimer-revert")
+        expect(revert_btn).to_be_hidden()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect") and "CCN" in r.request.post_data_json["smiles"]):
+            rows.nth(0).locator(".decimer-smiles-input").fill("CCN")
+        expect(revert_btn).to_be_visible()
+        with self.page.expect_response(lambda r: r.url.endswith("/api/inspect") and "CC(=O)O" in r.request.post_data_json["smiles"]):
+            revert_btn.click()
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_have_value("CC(=O)O")
+        expect(revert_btn).to_be_hidden()
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_be_focused()
+
+    def test_decimer_progress_7_stages_count_queue_and_elapsed_timer(self):
+        self._mock_decimer()
+        held = []
+        self.page.route("**/api/decimer/recognize", lambda route: held.append(route))
+
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "large.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
+        })
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+
+        progress = self.page.locator("#decimer-progress")
+        expect(progress).to_be_visible()
+        expect(self.page.locator("#decimer-stages li")).to_have_count(7)
+        expect(self.page.locator('#decimer-stages li[data-stage="upload"]')).to_have_attribute("aria-current", "step")
+        expect(self.page.locator("#decimer-progress-queue")).to_contain_text("File 1 / 1 · large.pdf")
+
+        # Elapsed timer ticks past 0:00 while waiting.
+        expect(self.page.locator("#decimer-progress-elapsed")).not_to_have_text("0:00", timeout=3000)
+
+        # Fulfill with multi-stage NDJSON including structure count and done event.
+        body = "\n".join([
+            '{"type":"progress","stage":"queued","count":0}',
+            '{"type":"progress","stage":"render","count":0}',
+            '{"type":"progress","stage":"segment","count":2}',
+            '{"type":"progress","stage":"recognise","count":2}',
+            '{"type":"progress","stage":"check","count":2}',
+            '{"type":"progress","stage":"crops","count":2}',
+            json.dumps(self.decimer_event),
+        ]) + "\n"
+        held[0].fulfill(content_type="application/x-ndjson", body=body)
+        expect(self.page.locator("#decimer-results .decimer-row")).to_have_count(2)
+        expect(progress).to_be_hidden()
+
     def test_library_switch_blocks_a_stale_query_and_replay_loads_exact_page(self):
         self.page.locator("#tab-btn-search").click()
         select = self.page.locator("#search-query-index")
