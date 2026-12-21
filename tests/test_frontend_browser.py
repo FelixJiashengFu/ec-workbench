@@ -2001,7 +2001,7 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertEqual(reduced_metrics["dotWidth"], "8px")
 
     def test_reduced_motion_pauses_2d_architecture_flow_and_allows_manual_resume(self):
-        # Under prefers-reduced-motion: reduce, diagram starts paused and toggle reports aria-pressed="true".
+        # Under prefers-reduced-motion: reduce, diagram starts paused with the Resume Flow action label and no aria-pressed.
         rm_context = self.browser.new_context(reduced_motion="reduce")
         self.addCleanup(rm_context.close)
         rm_page = rm_context.new_page()
@@ -2012,7 +2012,8 @@ class FrontendBrowserTests(unittest.TestCase):
 
         toggle = rm_page.locator("#toggle-flow")
         svg = rm_page.locator("#arch-svg")
-        expect(toggle).to_have_attribute("aria-pressed", "true")
+        expect(toggle).to_have_text("Resume Flow")
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
         expect(svg).to_have_class(re.compile(r"\bflow-paused\b"))
 
         initial = rm_page.evaluate("""() => ({
@@ -2026,7 +2027,8 @@ class FrontendBrowserTests(unittest.TestCase):
 
         # Explicit user click resumes edge flow even under reduced motion.
         toggle.click()
-        expect(toggle).to_have_attribute("aria-pressed", "false")
+        expect(toggle).to_have_text("Pause Flow")
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
         expect(svg).to_have_class(re.compile(r"\bflow-force-run\b"))
         resumed_state = rm_page.evaluate(
             "() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"
@@ -2035,7 +2037,8 @@ class FrontendBrowserTests(unittest.TestCase):
 
         # Clicking again pauses it back.
         toggle.click()
-        expect(toggle).to_have_attribute("aria-pressed", "true")
+        expect(toggle).to_have_text("Resume Flow")
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
         expect(svg).to_have_class(re.compile(r"\bflow-paused\b"))
         repaused_state = rm_page.evaluate(
             "() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"
@@ -2052,14 +2055,16 @@ class FrontendBrowserTests(unittest.TestCase):
 
         normal_toggle = normal_page.locator("#toggle-flow")
         normal_svg = normal_page.locator("#arch-svg")
-        expect(normal_toggle).to_have_attribute("aria-pressed", "false")
+        expect(normal_toggle).to_have_text("Pause Flow")
+        self.assertIsNone(normal_toggle.get_attribute("aria-pressed"))
         self.assertEqual(
             normal_page.evaluate("() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"),
             "running",
         )
 
         normal_page.emulate_media(reduced_motion="reduce")
-        expect(normal_toggle).to_have_attribute("aria-pressed", "true")
+        expect(normal_toggle).to_have_text("Resume Flow")
+        self.assertIsNone(normal_toggle.get_attribute("aria-pressed"))
         expect(normal_svg).to_have_class(re.compile(r"\bflow-paused\b"))
         self.assertEqual(
             normal_page.evaluate("() => getComputedStyle(document.querySelector('.flow-edge')).animationPlayState"),

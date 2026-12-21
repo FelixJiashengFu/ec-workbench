@@ -331,7 +331,7 @@
           <button type="button" class="stage-filter" data-filter="backbone" aria-pressed="false" data-i18n="f_back">2.23亿神经底座</button>
           <button type="button" class="stage-filter" data-filter="downstream" aria-pressed="false" data-i18n="f_down">下游建模与筛选</button>
         </div>
-        <button type="button" id="toggle-flow" aria-pressed="false">暂停流动</button>
+        <button type="button" id="toggle-flow">暂停流动</button>
         <button type="button" id="toggle-theme">切换暗色</button>
         <button type="button" id="toggle-lang" aria-label="EN · 切换为英文" data-i18n-aria="aria_toggle_lang">EN</button>
         <div class="seg" role="group" aria-label="缩放控制" data-i18n-aria="aria_zoom_controls">
@@ -748,6 +748,8 @@
           status_prefix: "已选中模块：",
           status_zoom: "视图缩放：{pct}%",
           status_filter: "已筛选阶段：",
+          status_flow_paused: "已暂停张量流动动画",
+          status_flow_resumed: "已恢复张量流动动画",
         },
         en: {
           docTitle: "ZAO 4D Molecular Foundation Model · 2D Architecture",
@@ -794,6 +796,8 @@
           status_prefix: "Selected module: ",
           status_zoom: "Diagram zoom: {pct}%",
           status_filter: "Stage filter: ",
+          status_flow_paused: "Tensor flow animation paused",
+          status_flow_resumed: "Tensor flow animation resumed",
         },
       };
 
@@ -843,6 +847,7 @@
       const svg = document.getElementById("arch-svg");
       const zoomWrap = document.getElementById("svg-zoom-wrap");
       const zoomLabel = document.getElementById("zoom-label");
+      const liveStatus = document.getElementById("live-status");
       let zoom = 1.0;
 
       const SVG_WIDTH = 1440;
@@ -1083,7 +1088,6 @@
         document.getElementById("toggle-lang").textContent = dict.lang_btn;
         const flowBtn = document.getElementById("toggle-flow");
         flowBtn.textContent = flowPaused ? dict.flow_resume : dict.flow_pause;
-        flowBtn.setAttribute("aria-pressed", String(flowPaused));
         const isDark = document.documentElement.classList.contains("dark");
         document.getElementById("toggle-theme").textContent = isDark ? dict.theme_light : dict.theme_dark;
         selectNode(selectedId, false, false);
@@ -1108,14 +1112,16 @@
         ? window.matchMedia("(prefers-reduced-motion: reduce)")
         : null;
 
-      function setFlowPaused(paused) {
+      function setFlowPaused(paused, announce = false) {
         flowPaused = Boolean(paused);
         svg.classList.toggle("flow-paused", flowPaused);
         svg.classList.toggle("flow-force-run", !flowPaused && Boolean(reducedMotion && reducedMotion.matches));
         const dict = UI_TEXT[currentLang];
         const flowBtn = document.getElementById("toggle-flow");
         flowBtn.textContent = flowPaused ? dict.flow_resume : dict.flow_pause;
-        flowBtn.setAttribute("aria-pressed", String(flowPaused));
+        if (announce && liveStatus) {
+          liveStatus.textContent = flowPaused ? dict.status_flow_paused : dict.status_flow_resumed;
+        }
       }
 
       function applyMotionPreference() {
@@ -1136,7 +1142,7 @@
       }
 
       document.getElementById("toggle-flow").addEventListener("click", () => {
-        setFlowPaused(!flowPaused);
+        setFlowPaused(!flowPaused, true);
       });
 
       document.getElementById("toggle-theme").addEventListener("click", palette.toggle);
@@ -1149,8 +1155,6 @@
       document.getElementById("toggle-lang").addEventListener("click", () => {
         applyLang(currentLang === "zh" ? "en" : "zh");
       });
-
-      const liveStatus = document.getElementById("live-status");
 
       function selectNode(id, highlightEdges = true, announce = true) {
         const info = MODULE_INFO[currentLang][id];
