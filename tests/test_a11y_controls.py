@@ -191,6 +191,67 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         self.assertIn("setInspectorStatus(", block)
         self.assertIn('t("请手动选择并复制 SMILES。","Select and copy the SMILES manually.")', block)
 
+    def test_divs_with_aria_label_declare_valid_non_generic_role(self):
+        prohibited_roles = {"", "generic", "none", "presentation"}
+
+        class _DivAriaParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__(convert_charrefs=True)
+                self.invalid_divs: list[tuple[int, str | None, str | None, str | None]] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                if tag != "div":
+                    return
+                attr_map = dict(attrs)
+                if "aria-label" not in attr_map:
+                    return
+                raw_role = (attr_map.get("role") or "").strip().lower()
+                primary_role = raw_role.split()[0] if raw_role else ""
+                if primary_role in prohibited_roles:
+                    self.invalid_divs.append(
+                        (
+                            self.getpos()[0],
+                            attr_map.get("id"),
+                            attr_map.get("role"),
+                            attr_map.get("aria-label"),
+                        )
+                    )
+
+        for name, html_text in (("index.html", self.index), ("studio.html", self.studio_html)):
+            parser = _DivAriaParser()
+            parser.feed(html_text)
+            self.assertEqual(
+                parser.invalid_divs,
+                [],
+                f"{name} has <div> element(s) with aria-label but no valid non-generic role: {parser.invalid_divs}",
+            )
+
+    def test_grouped_badge_and_scatter_key_containers_expose_group_role_and_i18n(self):
+        parser = _AttrsByIdParser()
+        parser.feed(self.index)
+
+        expected = {
+            "cluster-scatter-key": ("cluster.scatter_key_aria", "特殊标记说明"),
+            "clean-preview-badges": ("clean.preview_badges_aria", "原因分布"),
+        }
+        for el_id, (i18n_key, zh_fallback) in expected.items():
+            attrs = parser.by_id.get(el_id)
+            self.assertIsNotNone(attrs, f"#{el_id} not found in index.html")
+            self.assertEqual(attrs.get("role"), "group", f"#{el_id} must declare role=\"group\"")
+            self.assertEqual(attrs.get("aria-label"), zh_fallback, f"#{el_id} Chinese default aria-label mismatch")
+            self.assertEqual(
+                attrs.get("data-i18n-aria-label"),
+                i18n_key,
+                f"#{el_id} must bind data-i18n-aria-label={i18n_key!r}",
+            )
+            self.assertEqual(
+                self.i18n.count(f'"{i18n_key}":'),
+                2,
+                f"{i18n_key} must exist in both zh and en dictionaries in i18n.js",
+            )
+        self.assertIn('"clean.preview_badges_aria": "原因分布"', self.i18n)
+        self.assertIn('"clean.preview_badges_aria": "Reason breakdown"', self.i18n)
+
 
 if __name__ == "__main__":
     unittest.main()
