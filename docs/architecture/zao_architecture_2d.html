@@ -41,6 +41,16 @@
   <style>
     :root {
       color-scheme: light;
+      font-size: 100%;
+      --text-3xs: 0.65rem;
+      --text-2xs: 0.65625rem;
+      --text-xs: 0.6875rem;
+      --text-sm: 0.71875rem;
+      --text-md: 0.75rem;
+      --text-base: 0.8125rem;
+      --text-lg: 0.875rem;
+      --text-lg-alt: 0.90625rem;
+      --text-xl: 1.0625rem;
       --sky: #d4e2ea;
       --shadow: 0 10px 30px -12px rgb(30 60 90 / 22%);
       --background: #e3edf2;
@@ -90,7 +100,7 @@
       background: linear-gradient(var(--sky), var(--background) 70%) fixed;
       color: var(--foreground);
       font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
-      font-size: 13px;
+      font-size: var(--text-base);
       line-height: 1.5;
     }
     .container { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
@@ -110,10 +120,10 @@
     .header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
     .header > div { min-width: 0; max-width: 100%; }
     .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    h1 { margin: 0; font-size: 17px; font-weight: 700; overflow-wrap: anywhere; }
+    h1 { margin: 0; font-size: var(--text-xl); font-weight: 700; overflow-wrap: anywhere; }
     .pill {
       font-family: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
-      font-size: 11.5px;
+      font-size: var(--text-sm);
       padding: 2px 8px;
       border-radius: 5px;
       background: var(--secondary);
@@ -122,19 +132,20 @@
       max-width: 100%;
       overflow-wrap: anywhere;
     }
-    .sub { margin: 3px 0 0; font-size: 12px; color: var(--muted-foreground); }
+    .sub { margin: 3px 0 0; font-size: var(--text-md); color: var(--muted-foreground); }
     .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
     .seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; background: var(--background); border: 1px solid var(--control-border); border-radius: 18px; padding: 2px; gap: 2px; }
     button {
       font-family: inherit;
-      font-size: 12px;
+      font-size: var(--text-md);
       cursor: pointer;
       border: 1px solid var(--control-border);
       background: var(--background);
       color: var(--foreground);
       border-radius: 999px;
-      min-height: 30px;
-      padding: 5px 10px;
+      min-height: 1.875rem;
+      height: auto;
+      padding: 0.3125rem 0.625rem;
       font-weight: 500;
     }
     button:hover { color: var(--primary); background: var(--secondary); }
@@ -193,7 +204,7 @@
     }
     .lane-header {
       margin: 0;
-      font-size: 12px;
+      font-size: var(--text-md);
       font-weight: 700;
       line-height: 1.35;
       overflow-wrap: anywhere;
@@ -205,7 +216,7 @@
       padding: 10px 13px;
       color: var(--foreground);
       font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
-      font-size: 11px;
+      font-size: var(--text-xs);
       line-height: 1.4;
       overflow-wrap: anywhere;
       word-break: break-word;
@@ -218,7 +229,7 @@
     }
     .node-banner {
       padding: 6px 13px;
-      font-size: 11.5px;
+      font-size: var(--text-sm);
       font-weight: 700;
       line-height: 1.35;
       color: var(--chart-3);
@@ -236,28 +247,29 @@
       flex-wrap: wrap;
     }
     .node-title {
-      font-size: 13px;
+      font-size: var(--text-base);
       font-weight: 700;
       line-height: 1.35;
       color: var(--foreground);
-      flex: 1 1 130px;
+      flex: 1 1 8rem;
       min-width: 0;
       overflow-wrap: anywhere;
       word-break: break-word;
     }
     .node-title--sm {
-      font-size: 12.2px;
+      font-size: var(--text-md);
     }
     .node-param {
-      font-size: 11px;
+      font-size: var(--text-xs);
       font-weight: 600;
       line-height: 1.35;
-      white-space: nowrap;
+      max-width: 100%;
+      overflow-wrap: anywhere;
       flex-shrink: 0;
     }
     .node-line {
       margin-top: 4px;
-      font-size: 10.9px;
+      font-size: var(--text-xs);
       line-height: 1.4;
       color: var(--muted-foreground);
       overflow-wrap: anywhere;
@@ -265,7 +277,7 @@
     }
     .node-accent {
       margin-top: 6px;
-      font-size: 10.8px;
+      font-size: var(--text-xs);
       font-weight: 600;
       line-height: 1.4;
       overflow-wrap: anywhere;
@@ -277,7 +289,7 @@
       border-radius: 5px;
       background: var(--background);
       border: 1px solid var(--border);
-      font-size: 10.4px;
+      font-size: var(--text-3xs);
       line-height: 1.4;
       color: var(--foreground);
       overflow-wrap: anywhere;
@@ -286,23 +298,26 @@
     .node-code-sub {
       margin-top: 3px;
       font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
-      font-size: 10.5px;
+      font-size: var(--text-2xs);
       font-weight: 600;
       color: var(--chart-3);
       overflow-wrap: anywhere;
       word-break: break-word;
     }
+    #edge-pills-layer {
+      font-size: var(--text-2xs);
+    }
     .bottom-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 14px; }
     .insp-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--border); gap: 8px; }
     .insp-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-    .insp-title-wrap h2 { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
-    .insp-params { font-family: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace; font-size: 12px; font-weight: 600; color: var(--primary); }
-    .insp-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; font-size: 12px; }
+    .insp-title-wrap h2 { margin: 0; font-size: var(--text-lg); font-weight: 600; overflow-wrap: anywhere; }
+    .insp-params { font-family: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace; font-size: var(--text-md); font-weight: 600; color: var(--primary); }
+    .insp-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 10px; font-size: var(--text-md); }
     .kv-box { background: var(--background); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; overflow-wrap: anywhere; }
     .mono { font-family: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace; }
     .muted { color: var(--muted-foreground); }
     .bar-wrap { width: 100%; height: 18px; border-radius: 5px; overflow: hidden; display: flex; border: 1px solid var(--border); margin: 8px 0 10px; }
-    .bar-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+    .bar-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: var(--text-md); }
     .bar-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 8px; }
     .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 6px; }
     @media (max-width: 980px) { .bottom-grid, .insp-cols { grid-template-columns: minmax(0, 1fr); } }
@@ -630,7 +645,7 @@
           </g>
 
           <!-- Edge Pills -->
-          <g id="edge-pills-layer" font-size="10.5" font-family="Cascadia Code, Consolas, monospace" fill="var(--muted-foreground)">
+          <g id="edge-pills-layer" font-family="Cascadia Code, Consolas, monospace" fill="var(--muted-foreground)">
             <g class="edge-pill" data-pill="energy">
               <rect x="404" y="704" width="118" height="19" rx="4" fill="var(--card)" stroke="var(--border)" />
               <text x="463" y="717" text-anchor="middle">MMFF94 Energy</text>
@@ -669,14 +684,14 @@
             <div id="insp-tip" class="kv-box">90% 以上参数集中于此层。计算能力 ≥8.0 自动开启 BF16，RTX 2080 (7.5) 运行 FP32，建议 batch_size=16。</div>
           </div>
         </div>
-        <p id="insp-desc" class="muted" style="margin:10px 0 0;font-size:12px">
+        <p id="insp-desc" class="muted" style="margin:10px 0 0;font-size:var(--text-md)">
           先将 1,024 维单构象向量投影至 2,048 维，再与可学习 [CLS] token 一起送入 6 层 Post-Norm Transformer（8 头注意力、FFN 维度 4,096、GELU 激活），把经过玻尔兹曼加权的 10 个构象分布压缩为单一稳定的 2,048 维分子级特征。
         </p>
       </div>
 
       <div class="card" style="display:flex;flex-direction:column;justify-content:space-between">
         <div>
-          <h2 style="margin:0;font-size:14px;font-weight:600" data-i18n="bar_title">2.23 亿参数构成比例</h2>
+          <h2 style="margin:0;font-size:var(--text-lg);font-weight:600" data-i18n="bar_title">2.23 亿参数构成比例</h2>
           <div class="bar-wrap" role="img" aria-label="2.23 亿参数构成比例：6 层系综 Transformer 90.47%，3 层子结构 Transformer 7.08%，投影/Query/Norm 层 1.13%，3 层 3D EGNN 1.11%，3 层 2D GIN 0.21%" data-i18n-aria="aria_bar_wrap">
             <div aria-hidden="true" style="width:90.47%;background:var(--chart-3)"></div>
             <div aria-hidden="true" style="width:7.08%;background:var(--chart-2)"></div>
@@ -692,7 +707,7 @@
             <li><span><span class="swatch" style="background:var(--chart-5)"></span><span data-i18n="b5">3 层 2D GIN</span></span><span class="mono">0.47M (0.21%)</span></li>
           </ul>
         </div>
-        <div class="muted" style="padding-top:8px;border-top:1px solid var(--border);margin-top:8px;font-size:12px">
+        <div class="muted" style="padding-top:8px;border-top:1px solid var(--border);margin-top:8px;font-size:var(--text-md)">
           <span data-i18n="total_lbl">总计:</span> <span class="mono" style="color:var(--foreground)">222,692,486</span> <span data-i18n="total_unit">参数 (~890 MB FP32)</span>
         </div>
       </div>
@@ -891,32 +906,54 @@
         if (edge) setAttrIfChanged(edge, "d", d);
       }
 
-      function positionPill(name, cx, cy, minW) {
+      function getLivePillMetrics() {
+        const rootPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+        const fontSize = Number((rootPx * 0.65625).toFixed(2));
+        const height = Math.max(20, Math.ceil(fontSize * 1.65));
+        const padX = Math.max(16, Math.ceil(fontSize * 1.2));
+        const textDy = Math.round(fontSize * 0.36);
+        return { rootPx, fontSize, height, padX, textDy };
+      }
+
+      function positionPill(name, cx, cy, minW, metrics = getLivePillMetrics(), bounds = null) {
         const pill = svg.querySelector(`#edge-pills-layer .edge-pill[data-pill="${name}"]`);
         if (!pill) return;
         const rect = pill.querySelector("rect");
         const text = pill.querySelector("text");
-        let w = minW;
+        let w = Math.max(minW, Math.ceil(minW * (metrics.rootPx / 16)));
         if (text && typeof text.getComputedTextLength === "function") {
           const textW = text.getComputedTextLength();
-          if (textW > 0) w = Math.max(minW, Math.ceil(textW + 16));
+          if (textW > 0) w = Math.max(minW, Math.ceil(textW + metrics.padX));
         }
-        const h = 20;
+        const h = metrics.height;
+        let finalCx = cx;
+        if (bounds) {
+          const minCx = bounds[0] + w / 2;
+          const maxCx = bounds[1] - w / 2;
+          if (minCx <= maxCx) {
+            finalCx = Math.max(minCx, Math.min(maxCx, finalCx));
+          }
+        }
         if (rect) {
-          setAttrIfChanged(rect, "x", Math.round(cx - w / 2));
+          setAttrIfChanged(rect, "x", Math.round(finalCx - w / 2));
           setAttrIfChanged(rect, "y", Math.round(cy - h / 2));
           setAttrIfChanged(rect, "width", w);
           setAttrIfChanged(rect, "height", h);
         }
         if (text) {
-          setAttrIfChanged(text, "x", Math.round(cx));
-          setAttrIfChanged(text, "y", Math.round(cy + 4));
+          setAttrIfChanged(text, "x", Math.round(finalCx));
+          setAttrIfChanged(text, "y", Math.round(cy + metrics.textDy));
         }
       }
 
       function syncLayout() {
         const boxes = {};
         let maxContentBottom = 670;
+        const pillMetrics = getLivePillMetrics();
+        const edgePillsLayer = svg.querySelector("#edge-pills-layer");
+        if (edgePillsLayer) {
+          setAttrIfChanged(edgePillsLayer, "font-size", pillMetrics.fontSize);
+        }
 
         LANE_STACKS.forEach(({ lane, gap, items }) => {
           const headerFo = svg.querySelector(`.lane-header-fo[data-lane="${lane}"]`);
@@ -924,6 +961,7 @@
           const headerH = measureHeight(headerDiv, 22);
           if (headerFo) setAttrIfChanged(headerFo, "height", headerH + 4);
 
+          const effectiveGap = lane === "2" ? Math.max(gap, pillMetrics.height + 18) : gap;
           let y = HEADER_Y + headerH + 18;
           items.forEach((row) => {
             let rowH = 0;
@@ -975,15 +1013,17 @@
               };
             });
 
-            y += rowH + gap;
+            y += rowH + effectiveGap;
           });
 
-          maxContentBottom = Math.max(maxContentBottom, y - gap);
+          maxContentBottom = Math.max(maxContentBottom, y - effectiveGap);
         });
 
-        const bottomTrackY = maxContentBottom + 24;
-        const laneHeight = bottomTrackY + 20 - LANE_TOP;
-        const totalHeight = Math.max(MIN_SVG_HEIGHT, bottomTrackY + 34);
+        const bottomTrackClear = Math.max(24, Math.ceil(pillMetrics.height * 0.85));
+        const bottomTrackY = maxContentBottom + bottomTrackClear;
+        const laneBottomPad = Math.max(20, Math.ceil(pillMetrics.height * 0.7));
+        const laneHeight = bottomTrackY + laneBottomPad - LANE_TOP;
+        const totalHeight = Math.max(MIN_SVG_HEIGHT, bottomTrackY + laneBottomPad + 14);
 
         svg.querySelectorAll(".lane-rect").forEach((rect) => {
           setAttrIfChanged(rect, "height", laneHeight);
@@ -1006,7 +1046,7 @@
           const trackX = 740;
           const bolY2 = Math.round(b.boltzmann.y + b.boltzmann.h * 0.68);
           setEdgePath("tensors", "boltzmann", `M ${b.tensors.cx} ${b.tensors.bottom} L ${b.tensors.cx} ${bottomTrackY} L ${trackX} ${bottomTrackY} L ${trackX} ${bolY2} L ${b.boltzmann.x - 4} ${bolY2}`);
-          positionPill("energy", (b.tensors.cx + trackX) / 2, bottomTrackY, 118);
+          positionPill("energy", (b.tensors.cx + trackX) / 2, bottomTrackY, 118, pillMetrics, [20, trackX - 8]);
         }
         if (b.egnn && b.gin && b.queries && b.conf_tx) {
           const gx = b.egnn.right + 10;
@@ -1021,8 +1061,8 @@
           setEdgePath("boltzmann", "ensemble_tx", `M ${b.boltzmann.cx} ${b.boltzmann.bottom} L ${b.ensemble_tx.cx} ${b.ensemble_tx.y - 4}`);
           setEdgePath("ensemble_tx", "emb_out", `M ${b.ensemble_tx.cx} ${b.ensemble_tx.bottom} L ${b.emb_out.cx} ${b.emb_out.y - 4}`);
           const confPillY = (b.boltzmann.bottom + b.ensemble_tx.y) / 2;
-          positionPill("conformer", 796, confPillY, 96);
-          positionPill("embedding", b.emb_out.cx, (b.ensemble_tx.bottom + b.emb_out.y) / 2, 76);
+          positionPill("conformer", b.boltzmann.cx, confPillY, 96, pillMetrics, [762, 1082]);
+          positionPill("embedding", b.emb_out.cx, (b.ensemble_tx.bottom + b.emb_out.y) / 2, 76, pillMetrics, [762, 1082]);
         }
         if (b.emb_out && b.descriptors && b.estimators && b.hopping && b.multimodal) {
           const eY1 = Math.round(b.emb_out.y + b.emb_out.h * 0.3);
@@ -1049,6 +1089,11 @@
         const ro = new ResizeObserver(scheduleSyncLayout);
         svg.querySelectorAll(".node-content, .lane-header").forEach((el) => ro.observe(el));
       }
+      if (typeof MutationObserver === "function") {
+        const mo = new MutationObserver(scheduleSyncLayout);
+        mo.observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class"] });
+      }
+      window.addEventListener("resize", scheduleSyncLayout);
       window.addEventListener("load", syncLayout);
       if (document.fonts && document.fonts.ready) {
         document.fonts.ready.then(syncLayout).catch(() => {});
