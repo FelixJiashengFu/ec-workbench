@@ -193,3 +193,35 @@ export function resolveFieldKey(target, role, preferredSpin = null, fallbackIdx 
     const fallback = defaultFieldKey(target, fallbackIdx, effectiveSpin);
     return fallback == null ? null : String(fallback);
 }
+
+export const S2_CONTAMINATION_THRESHOLD = 0.1;
+export const SLOW_CONVERGENCE_CYCLES = 40;
+export const CONVERGENCE_PROFILES = ["standard", "damped", "second_order"];
+
+export function evaluateDiagnostics(m) {
+    const meta = m?.meta || {};
+    const mult = Number.isInteger(meta.multiplicity) && meta.multiplicity >= 1 ? meta.multiplicity : null;
+    const actualS2 = Number.isFinite(meta.s2) ? meta.s2 : null;
+    const openShell = Boolean(m?.unrestricted || (mult != null && mult > 1));
+    const expectedS2 = openShell && mult != null ? (mult * mult - 1) / 4 : null;
+    const s2Deviation = expectedS2 != null && actualS2 != null ? Math.abs(actualS2 - expectedS2) : null;
+    const spinContaminated = s2Deviation != null && s2Deviation > S2_CONTAMINATION_THRESHOLD;
+    const cycles = Number.isInteger(meta.cycles) && meta.cycles > 0 ? meta.cycles : null;
+    const maxCycle = Number.isInteger(meta.max_cycle) && meta.max_cycle > 0 ? meta.max_cycle : null;
+    const slowConvergence = cycles != null && cycles >= SLOW_CONVERGENCE_CYCLES;
+    const convergence =
+        typeof meta.convergence === "string" && CONVERGENCE_PROFILES.includes(meta.convergence)
+            ? meta.convergence
+            : null;
+    return {
+        openShell,
+        expectedS2,
+        actualS2,
+        s2Deviation,
+        spinContaminated,
+        cycles,
+        maxCycle,
+        slowConvergence,
+        convergence,
+    };
+}

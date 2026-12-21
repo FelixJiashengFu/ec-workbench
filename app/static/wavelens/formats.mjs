@@ -229,10 +229,13 @@ function project(text, name) {
     );
     const m = readMolden(file.molden, String(file.name || name).slice(0, 128));
     const meta = {};
-    for (const k of ["method", "program", "model", "basis", "geometry", "smiles"]) {
+    for (const k of ["method", "program", "model", "basis", "geometry", "smiles", "convergence"]) {
         if (typeof file[k] === "string") meta[k] = file[k].slice(0, k === "smiles" ? 2048 : 200);
     }
-    for (const k of ["charge", "multiplicity", "s2", "electrons", "energy", "cycles"]) meta[k] = num(file[k]);
+    for (const k of ["charge", "multiplicity", "s2", "electrons", "energy"]) meta[k] = num(file[k]);
+    for (const k of ["cycles", "max_cycle", "delta_e"]) {
+        if (file[k] != null) meta[k] = num(file[k]);
+    }
     check(Array.isArray(file.dipole) && file.dipole.length === 3, "Invalid dipole");
     meta.dipole = file.dipole.map(num);
     check(Array.isArray(file.charges) && file.charges.length === m.atoms.length, "Invalid charges");
