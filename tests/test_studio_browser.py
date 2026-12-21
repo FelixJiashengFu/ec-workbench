@@ -2901,12 +2901,30 @@ class StudioBrowserTests(unittest.TestCase):
         expect(copy1).to_have_text("Copy")
         expect(status_el).to_have_text("Copied candidate 2")
 
-        # Add row promotes candidate into Studio with Undo support
-        items.nth(0).locator('[data-inspect-action="add"]').click()
-        expect(st.locator("#chem-inspector")).to_be_hidden()
+        # Add row promotes candidate into Studio while keeping #chem-inspector open and parent row active
+        add0 = items.nth(0).locator('[data-inspect-action="add"]')
+        add1 = items.nth(1).locator('[data-inspect-action="add"]')
+        add0.click()
+        expect(st.locator("#chem-inspector")).to_be_visible()
+        expect(add0).to_have_text("Added")
+        expect(add0).to_be_disabled()
+        expect(status_el).to_contain_text("Added Seed (q=-1)")
         expect(self.rows).to_have_count(6)
-        expect(st.locator("#name")).to_have_text("Seed (q=-1)")
-        expect(st.locator("#picture img")).to_have_attribute("alt", "Seed (q=-1) · CC[O-]")
+        expect(st.locator("#name")).to_have_text("Seed")
+
+        # Immediately add a second protonation variant without reopening #chem-inspector
+        add1.click()
+        expect(st.locator("#chem-inspector")).to_be_visible()
+        expect(add1).to_have_text("Added")
+        expect(add1).to_be_disabled()
+        expect(status_el).to_contain_text("Added Seed (q=+1)")
+        expect(self.rows).to_have_count(7)
+        expect(st.locator("#name")).to_have_text("Seed")
+
+        st.locator("#inspect-close").click()
+        expect(st.locator("#chem-inspector")).to_be_hidden()
+        st.locator("#undo").click()
+        expect(self.rows).to_have_count(6)
         st.locator("#undo").click()
         expect(self.rows).to_have_count(5)
         expect(st.locator("#name")).to_have_text("Seed")
@@ -2944,6 +2962,7 @@ class StudioBrowserTests(unittest.TestCase):
         expect(items).to_have_count(2)
         items.nth(1).locator('[data-inspect-action="wavelens"]').click()
         expect(st.locator("#chem-inspector")).to_be_hidden()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
         wl_msgs = self.page.evaluate("() => window.__wlMessages")
         self.assertEqual(len(wl_msgs), 1)
         self.assertEqual(wl_msgs[0]["smiles"], "CC[OH2+]")
@@ -3207,3 +3226,318 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#undo").click()
         expect(hint).to_contain_text("2 salts, 1 non-neutral, 1 over 48 atoms")
         expect(self.studio.locator("#keep-largest-fragment-batch")).to_be_visible()
+
+    def test_rows_keyboard_navigation_and_selection(self):
+        row_buttons = self.studio.locator("#rows tr td:nth-child(2) button")
+        row_buttons.nth(0).focus()
+        expect(row_buttons.nth(0)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Seed")
+
+        # ArrowDown moves focus and updates detail panel
+        self.page.keyboard.press("ArrowDown")
+        expect(row_buttons.nth(1)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Repeat")
+
+        # Space toggles checkbox on focused valid row
+        self.page.keyboard.press("Space")
+        expect(self.rows.nth(1).get_by_role("checkbox")).to_be_checked()
+        self.page.keyboard.press("Space")
+        expect(self.rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+
+        # Shift+ArrowDown selects range and advances focus
+        self.page.keyboard.press("Shift+ArrowDown")
+        expect(row_buttons.nth(2)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Near")
+        expect(self.rows.nth(1).get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.nth(2).get_by_role("checkbox")).to_be_checked()
+
+        # End jumps to last row (Broken, invalid); Space does not select invalid row
+        self.page.keyboard.press("End")
+        expect(row_buttons.nth(4)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Broken")
+        self.page.keyboard.press("Space")
+        expect(self.rows.nth(4).get_by_role("checkbox")).not_to_be_checked()
+
+        # Home jumps back to first row; ArrowUp stays clamped at top
+        self.page.keyboard.press("Home")
+        expect(row_buttons.nth(0)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Seed")
+        self.page.keyboard.press("ArrowUp")
+        expect(row_buttons.nth(0)).to_be_focused()
+
+    def test_unrelated_task_disables_controls_without_clearing_detail_dom(self):
+        # Capture references to current detail DOM nodes before starting an unrelated task.
+        self.studio.locator("#studio").evaluate("""() => {
+            window.__detailNodes = {
+                img: document.querySelector("#picture img"),
+                statsFirst: document.querySelector("#stats > div"),
+                stringsFirst: document.querySelector("#strings > div"),
+            };
+        }""")
+        held_lookup = []
+        self.lookup_hook = lambda route, payload: held_lookup.append((route, payload))
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("CHEMBL25")
+        self.studio.locator("#lookup-form button").click()
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(self.studio.locator("#edit")).to_be_disabled()
+        expect(self.studio.locator("#view")).to_be_disabled()
+        same_during_busy = self.studio.locator("#studio").evaluate("""() => (
+            document.querySelector("#picture img") === window.__detailNodes.img &&
+            document.querySelector("#stats > div") === window.__detailNodes.statsFirst &&
+            document.querySelector("#strings > div") === window.__detailNodes.stringsFirst
+        )""")
+        self.assertTrue(same_during_busy)
+
+        route, _ = held_lookup.pop()
+        self.lookup_hook = None
+        route.fulfill(json={"molecules": self.lookup_hits})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#edit")).to_be_enabled()
+        same_after_busy = self.studio.locator("#studio").evaluate("""() => (
+            document.querySelector("#picture img") === window.__detailNodes.img &&
+            document.querySelector("#stats > div") === window.__detailNodes.statsFirst &&
+            document.querySelector("#strings > div") === window.__detailNodes.stringsFirst
+        )""")
+        self.assertTrue(same_after_busy)
+        self.studio.locator("#dismiss").click()
+
+    def test_draw_429_retries_retry_button_lru_eviction_and_idle_prefetch(self):
+        # 1. Transient HTTP 429 recovers automatically with bounded backoff retries.
+        ccn_attempts = {"count": 0}
+        ring_attempts = {"count": 0, "fail": True}
+
+        def flaky_draws(route, payload):
+            if payload["smiles"] == "CCN":
+                ccn_attempts["count"] += 1
+                if ccn_attempts["count"] <= 2:
+                    return route.fulfill(status=429, json={"detail": "Busy"})
+            if payload["smiles"] == "c1ccccc1" and ring_attempts["fail"]:
+                ring_attempts["count"] += 1
+                return route.fulfill(status=429, json={"detail": "Busy"})
+            if payload["smiles"] == "c1ccccc1":
+                ring_attempts["count"] += 1
+            return route.fulfill(json=draw_fixture(payload))
+
+        self.draw_hook = flaky_draws
+        self.rows.filter(has_text="Near").click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
+        self.assertEqual(ccn_attempts["count"], 3)
+
+        # 2. Persistent HTTP 429 exhausts retries and renders an accessible Retry button.
+        ring_attempts["count"] = 0
+        self.rows.filter(has_text="Ring").click()
+        retry_btn = self.studio.locator("#picture .picture-retry-btn")
+        expect(retry_btn).to_be_visible()
+        expect(retry_btn).to_have_text("Retry")
+        expect(retry_btn).to_have_attribute("aria-label", "Retry structure rendering")
+        self.assertEqual(ring_attempts["count"], 4)
+
+        ring_attempts["fail"] = False
+        retry_btn.click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Ring · c1ccccc1")
+        self.assertEqual(ring_attempts["count"], 5)
+
+        # 3. Idle prefetch fetches adjacent uncached row, but never while busy.
+        self.draw_hook = None
+        held_lookup = []
+        self.lookup_hook = lambda route, payload: held_lookup.append((route, payload))
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "P0", smiles: "CCCC" },
+                    { name: "P1", smiles: "CCCCC" },
+                    { name: "P2", smiles: "CCCCCC" },
+                    { name: "P3", smiles: "CCCCCCC" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(4)
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "P0 · CCCC")
+        # Enter busy state via catalog lookup, then verify P2 (CCCCCC) is NOT prefetched while busy.
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("CHEMBL25")
+        self.studio.locator("#lookup-form button").click()
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        self.draws.clear()
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.draws, [])
+        route, _ = held_lookup.pop()
+        self.lookup_hook = None
+        route.fulfill(json={"molecules": self.lookup_hits})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        self.studio.locator("#dismiss").click()
+        # Focus P2 while idle -> adjacent P3 (CCCCCCC) is prefetched automatically
+        self.rows.nth(2).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "P2 · CCCCCC")
+        self.page.wait_for_timeout(450)
+        self.assertIn("CCCCCCC", [d["smiles"] for d in self.draws])
+
+        # 4. svgCache evicts least recently used entry beyond SVG_CACHE_LIMIT (64).
+        mols = [{"name": f"L{i}", "smiles": "N" + "C" * (i + 1)} for i in range(66)]
+        self.draws.clear()
+        self.page.evaluate("""(mols) => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: mols,
+            }, location.origin);
+        }""", mols)
+        expect(self.rows).to_have_count(66)
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "L0 · NC")
+        # Visit L1..L63 (total 64 entries: L0..L63, evicting any earlier entries)
+        for i in range(1, 64):
+            self.rows.nth(i).click()
+            expect(self.studio.locator("#picture img")).to_have_attribute("alt", f"L{i} · N{'C' * (i + 1)}")
+        # Touch L0 so L1 becomes the LRU entry
+        self.rows.nth(0).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "L0 · NC")
+        # Visit L64 -> evicts L1, keeps L0
+        self.rows.nth(64).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", f"L64 · N{'C' * 65}")
+        draws_before_l0 = len(self.draws)
+        # L0 is still cached (no draw request for NC)
+        self.rows.nth(0).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "L0 · NC")
+        self.assertNotIn("NC", [d["smiles"] for d in self.draws[draws_before_l0:]])
+        # L1 was evicted -> triggers a fresh draw request for NCC
+        draws_before_l1 = len(self.draws)
+        self.rows.nth(1).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "L1 · NCC")
+        self.assertIn("NCC", [d["smiles"] for d in self.draws[draws_before_l1:]])
+
+    def test_counterion_strip_incremental_analyze_preserves_qm_and_renders_once(self):
+        self.page.evaluate("""() => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Clean1", smiles: "CCO" },
+                    { name: "Salt1", smiles: "CCN.Cl" },
+                    { name: "Clean2", smiles: "c1ccccc1" },
+                    { name: "Salt2", smiles: "CCCCCC.[Na+]" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(4)
+        # Attach QM columns to untouched Clean1 and Clean2
+        self.page.evaluate("""() => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" },
+                    { smiles: "c1ccccc1", qm_homo: -6.8, qm_lumo: 1.9, qm_gap: 8.7, qm_source: "PBE0/6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows.filter(has_text="Clean1").locator("td.qm-gap")).to_have_text("9.40")
+        expect(self.rows.filter(has_text="Clean2").locator("td.qm-gap")).to_have_text("8.70")
+
+        # Select both salts and observe #rows DOM replacement count during stripCounterions
+        self.rows.filter(has_text="Salt1").get_by_role("checkbox").check()
+        self.rows.filter(has_text="Salt2").get_by_role("checkbox").check()
+        self.studio.locator("#studio").evaluate("""() => {
+            window.__rowsRenderCount = 0;
+            const tbody = document.getElementById("rows");
+            const orig = tbody.replaceChildren.bind(tbody);
+            tbody.replaceChildren = (...args) => {
+                window.__rowsRenderCount += 1;
+                return orig(...args);
+            };
+        }""")
+        batches_before = len(self.batches)
+        self.studio.locator("#keep-largest-fragment-batch").click()
+        expect(self.studio.locator("#status")).to_contain_text("Kept largest fragment for 2 rows")
+
+        # Only the 2 changed rows were sent to /api/studio/analyze, QM columns preserved, 1 render pass
+        self.assertEqual(len(self.batches), batches_before + 1)
+        self.assertEqual(len(self.batches[-1]["molecules"]), 2)
+        self.assertEqual([m["smiles"] for m in self.batches[-1]["molecules"]], ["CCN", "CCCCCC"])
+        expect(self.rows.filter(has_text="Clean1").locator("td.qm-gap")).to_have_text("9.40")
+        expect(self.rows.filter(has_text="Clean2").locator("td.qm-gap")).to_have_text("8.70")
+        render_count = self.studio.locator("#studio").evaluate("() => window.__rowsRenderCount")
+        self.assertEqual(render_count, 1)
+
+    def test_live_wavelens_qm_writeback_pushes_undo_sets_dirty_and_guards_close_escape(self):
+        dialogs = []
+        decision = {"accept": False}
+
+        def on_dialog(dialog):
+            dialogs.append(dialog.message)
+            if decision["accept"]:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self.page.on("dialog", on_dialog)
+        expect(self.studio.locator("#undo")).to_be_disabled()
+
+        # Live studio-properties message pushes undo and marks Studio dirty.
+        self.page.evaluate("""() => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [{ smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" }],
+            }, location.origin);
+        }""")
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("#undo")).to_be_enabled()
+
+        # Clicking #close prompts; dismissing keeps Studio open.
+        self.studio.locator("#close").click()
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("QM", dialogs[-1])
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Pressing Escape inside Studio prompts; dismissing keeps Studio open.
+        self.studio.locator("#draw").focus()
+        self.page.keyboard.press("Escape")
+        self.assertEqual(len(dialogs), 2)
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Undo reverses the QM import and restores clean state (close requires no confirmation).
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("#undo")).to_be_disabled()
+        self.studio.locator("#close").click()
+        self.assertEqual(len(dialogs), 2)
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+
+        # Initial studio-start hydration with pendingQmRows does NOT mark Studio dirty or push undo.
+        self.page.evaluate("""() => {
+            window.__dirtyMsgs = [];
+            window.__closeMsgs = 0;
+            const frame = document.createElement("iframe");
+            frame.id = "test-hydrated-studio";
+            frame.style.width = "1000px";
+            frame.style.height = "700px";
+            document.body.append(frame);
+            window.addEventListener("message", (e) => {
+                if (e.source !== frame.contentWindow) return;
+                if (e.data?.kind === "studio-ready") {
+                    frame.contentWindow.postMessage({
+                        kind: "studio-start",
+                        target: "encode",
+                        molecules: [{ name: "Seed", smiles: "CCO" }],
+                        pendingQmRows: [{ smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" }],
+                    }, location.origin);
+                } else if (e.data?.kind === "studio-dirty") {
+                    window.__dirtyMsgs.push(e.data.dirty);
+                } else if (e.data?.kind === "studio-close") {
+                    window.__closeMsgs += 1;
+                }
+            });
+            frame.src = "/static/studio.html?lang=en";
+        }""")
+        hydrated = self.page.frame_locator("#test-hydrated-studio")
+        expect(hydrated.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(hydrated.locator("#undo")).to_be_disabled()
+        dirty_msgs = self.page.evaluate("() => window.__dirtyMsgs")
+        self.assertNotIn(True, dirty_msgs)
+        # Closing still prompts because QM columns are present.
+        hydrated.locator("#close").click()
+        self.assertEqual(len(dialogs), 3)
+        self.assertEqual(self.page.evaluate("() => window.__closeMsgs"), 0)
+        decision["accept"] = True
+        hydrated.locator("#close").click()
+        self.page.wait_for_function("() => window.__closeMsgs === 1")
