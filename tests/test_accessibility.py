@@ -1159,11 +1159,14 @@ class ContrastComputedStyleTests(unittest.TestCase):
                     const tokens = {
                         sky0: rootCs.getPropertyValue('--sky-0').trim(),
                         glassStrong: rootCs.getPropertyValue('--glass-strong').trim(),
+                        bgSubtle: rootCs.getPropertyValue('--bg-subtle').trim(),
                         controlBorder: rootCs.getPropertyValue('--control-border').trim(),
                         accent: rootCs.getPropertyValue('--accent').trim(),
                         accentSoft: rootCs.getPropertyValue('--accent-soft').trim(),
                         textPrimary: rootCs.getPropertyValue('--text-primary').trim(),
+                        textSecondary: rootCs.getPropertyValue('--text-secondary').trim(),
                         warn: rootCs.getPropertyValue('--warn').trim(),
+                        warnSoft: rootCs.getPropertyValue('--warn-soft').trim(),
                         stickyClear: rootCs.getPropertyValue('--table-sticky-clear').trim(),
                     };
 
@@ -1182,7 +1185,7 @@ class ContrastComputedStyleTests(unittest.TestCase):
                     const mainLastTd = mainTr.querySelector('td:last-child');
                     const mainLastTdCs = getComputedStyle(mainLastTd);
 
-                    // Open #chem-inspector and populate realistic isotope peaks.
+                    // Open #chem-inspector and populate realistic isotope peaks and protonation variants.
                     const dialog = document.getElementById('chem-inspector');
                     if (!dialog.open) dialog.showModal();
                     const results = document.getElementById('inspect-results');
@@ -1208,6 +1211,8 @@ class ContrastComputedStyleTests(unittest.TestCase):
                         tr.append(td0, td1, td2);
                         tbody.appendChild(tr);
                     }
+                    const variants = document.getElementById('inspect-variants');
+                    variants.innerHTML = '<li><strong>#1</strong><span>Charge 0</span><code>CC(=O)Oc1ccccc1C(=O)O</code></li>';
 
                     const dialogCs = getComputedStyle(dialog);
                     const inspTh = dialog.querySelector('th');
@@ -1218,6 +1223,16 @@ class ContrastComputedStyleTests(unittest.TestCase):
                     const lastTdCs = getComputedStyle(lastTd);
                     const bar = tbody.querySelector('.peak-bar');
                     const barCs = getComputedStyle(bar);
+
+                    const freshRect = results.getBoundingClientRect();
+                    results.classList.add('is-stale');
+                    results.getAnimations().forEach(a => a.finish());
+                    const staleRect = results.getBoundingClientRect();
+                    const staleCs = getComputedStyle(results);
+                    const staleP = results.querySelector('p');
+                    const stalePCs = getComputedStyle(staleP);
+                    const staleCode = variants.querySelector('code');
+                    const staleCodeCs = getComputedStyle(staleCode);
 
                     return {
                         tokens,
@@ -1241,6 +1256,16 @@ class ContrastComputedStyleTests(unittest.TestCase):
                             barBorderLeftWidth: barCs.borderLeftWidth,
                             barBorderTopColor: barCs.borderTopColor,
                             barBorderLeftColor: barCs.borderLeftColor,
+                            staleOpacity: staleCs.opacity,
+                            staleBorderStyle: staleCs.borderTopStyle,
+                            staleBorderWidth: staleCs.borderTopWidth,
+                            staleBorderColor: staleCs.borderTopColor,
+                            staleBg: staleCs.backgroundColor,
+                            stalePColor: stalePCs.color,
+                            staleCodeColor: staleCodeCs.color,
+                            staleCodeBg: staleCodeCs.backgroundColor,
+                            widthDelta: Math.abs(staleRect.width - freshRect.width),
+                            heightDelta: Math.abs(staleRect.height - freshRect.height),
                         },
                     };
                 }""")
@@ -1299,22 +1324,73 @@ class ContrastComputedStyleTests(unittest.TestCase):
                     f"{theme} #chem-inspector td:last-child text over .peak-bar fill: {text_ratio:.2f}",
                 )
 
-        # In forced-colors mode, .peak-bar keeps a visible border.
+                # #inspect-results.is-stale uses dashed --warn border and --warn-soft tint with full opacity.
+                self.assertEqual(insp["staleOpacity"], "1")
+                self.assertEqual(insp["staleBorderStyle"], "dashed")
+                self.assertEqual(insp["staleBorderWidth"], "1px")
+                self.assertLessEqual(insp["widthDelta"], 0.5)
+                self.assertLessEqual(insp["heightDelta"], 0.5)
+                stale_border_rgb = _parse_rgb_or_hex(insp["staleBorderColor"])[:3]
+                self.assertEqual(stale_border_rgb, expected_warn)
+                stale_border_ratio = _contrast_ratio(stale_border_rgb, dialog_bg)
+                self.assertGreaterEqual(
+                    stale_border_ratio,
+                    3.0,
+                    f"{theme} #inspect-results.is-stale dashed border vs --dialog-background: {stale_border_ratio:.2f}",
+                )
+
+                stale_container_bg = _composite(_parse_rgb_or_hex(insp["staleBg"]), dialog_bg)
+                stale_p_rgb = _parse_rgb_or_hex(insp["stalePColor"])[:3]
+                stale_p_ratio = _contrast_ratio(stale_p_rgb, stale_container_bg)
+                self.assertGreaterEqual(
+                    stale_p_ratio,
+                    4.5,
+                    f"{theme} #inspect-results.is-stale p contrast: {stale_p_ratio:.2f}",
+                )
+
+                stale_code_bg = _composite(_parse_rgb_or_hex(insp["staleCodeBg"]), stale_container_bg)
+                stale_code_rgb = _parse_rgb_or_hex(insp["staleCodeColor"])[:3]
+                stale_code_ratio = _contrast_ratio(stale_code_rgb, stale_code_bg)
+                self.assertGreaterEqual(
+                    stale_code_ratio,
+                    4.5,
+                    f"{theme} #inspect-results.is-stale #inspect-variants code contrast: {stale_code_ratio:.2f}",
+                )
+
+        # In forced-colors mode, .peak-bar and #inspect-results.is-stale keep visible borders.
         fc_page = self._open_page("light", route_path="/studio.html", forced_colors="active")
-        fc_border = fc_page.evaluate("""() => {
+        fc_styles = fc_page.evaluate("""() => {
             const dialog = document.getElementById('chem-inspector');
             if (!dialog.open) dialog.showModal();
-            document.getElementById('inspect-results').hidden = false;
+            const results = document.getElementById('inspect-results');
+            results.hidden = false;
+            results.classList.add('is-stale');
             const tbody = document.getElementById('inspect-peaks');
             tbody.innerHTML = '<tr><td>50</td><td>49.992330</td><td><span class="peak-bar" style="width:100%" aria-hidden="true"></span>100.00%</td></tr>';
-            const cs = getComputedStyle(tbody.querySelector('.peak-bar'));
+            const barCs = getComputedStyle(tbody.querySelector('.peak-bar'));
+            const staleCs = getComputedStyle(results);
             return {
-                topWidth: cs.borderTopWidth,
-                topStyle: cs.borderTopStyle,
+                barTopWidth: barCs.borderTopWidth,
+                barTopStyle: barCs.borderTopStyle,
+                staleTopWidth: staleCs.borderTopWidth,
+                staleTopStyle: staleCs.borderTopStyle,
             };
         }""")
-        self.assertEqual(fc_border["topWidth"], "1px")
-        self.assertEqual(fc_border["topStyle"], "solid")
+        self.assertEqual(fc_styles["barTopWidth"], "1px")
+        self.assertEqual(fc_styles["barTopStyle"], "solid")
+        self.assertEqual(fc_styles["staleTopWidth"], "1px")
+        self.assertEqual(fc_styles["staleTopStyle"], "dashed")
+
+        # In prefers-reduced-motion: reduce, #inspect-results disables border/background transitions.
+        rm_page = self._open_page("light", route_path="/studio.html", reduced_motion="reduce")
+        rm_transition_prop = rm_page.evaluate("""() => {
+            const dialog = document.getElementById('chem-inspector');
+            if (!dialog.open) dialog.showModal();
+            const results = document.getElementById('inspect-results');
+            results.hidden = false;
+            return getComputedStyle(results).transitionProperty;
+        }""")
+        self.assertEqual(rm_transition_prop, "none")
 
 
 if __name__ == "__main__":

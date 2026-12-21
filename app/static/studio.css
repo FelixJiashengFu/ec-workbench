@@ -64,9 +64,6 @@ body { background: var(--app-background); background-attachment: fixed; }
 .picture-loading { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:18px; color:#4b5563; font-size:var(--text-sm); }
 .picture-spinner { width:26px; height:26px; border-radius:50%; border:3px solid var(--accent-soft); border-top-color:var(--accent); animation:studio-spin .75s linear infinite; }
 @keyframes studio-spin { to { transform:rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) {
-  .picture-spinner { animation:none; border-color:var(--accent); border-style:dashed; }
-}
 .center {justify-content:center;}
 #stats { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 10px;padding:14px 0;margin:12px 0;border-block:1px solid var(--border-strong); }
 #stats dt { font-size:var(--text-sm);color:var(--text-secondary); }
@@ -239,8 +236,16 @@ body { background: var(--app-background); background-attachment: fixed; }
 #chem-inspector #inspect-status.is-stale { color:var(--warn); }
 #chem-inspector #inspect-status.error { color:var(--danger); }
 #chem-inspector #inspect-status.is-error { color:var(--danger); }
+#chem-inspector #inspect-results {
+  border:1px dashed transparent;
+  border-radius:var(--radius-control);
+  padding:12px 14px;
+  transition:border-color .15s ease, background-color .15s ease;
+}
+#chem-inspector #inspect-results > h3:first-child { margin-top:0; }
 #chem-inspector #inspect-results.is-stale {
-  opacity:.72; transition:opacity .15s ease;
+  border-color:var(--warn);
+  background:var(--warn-soft);
 }
 #chem-inspector h3 {margin:18px 0 6px;font-size:var(--text-base);}
 #chem-inspector h3 + p {margin:0 0 10px;}
@@ -269,9 +274,14 @@ body { background: var(--app-background); background-attachment: fixed; }
   background:var(--glass-strong);
 }
 #inspect-variants code {grid-column:1/-1;}
+@media (prefers-reduced-motion: reduce) {
+  .picture-spinner { animation:none; border-color:var(--accent); border-style:dashed; }
+  #chem-inspector #inspect-results { transition:none; }
+}
 @media (forced-colors: active) {
   .library-picker-list { border:1px solid CanvasText; }
   .library-picker-list:focus-visible { outline:2px solid Highlight; outline-offset:2px; }
   #library-molecules-status { border:1px solid CanvasText; }
   #chem-inspector .peak-bar { border:1px solid CanvasText; }
+  #chem-inspector #inspect-results.is-stale { border:1px dashed CanvasText; }
 }
