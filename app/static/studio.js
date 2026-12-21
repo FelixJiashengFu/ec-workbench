@@ -341,9 +341,106 @@
     }
     return false;
   }
+  let sourceAnnounceFrame = null;
+  let sourceAnnounceTimer = null;
+  function scheduleAnnounceFrame(fn) {
+    if (typeof requestAnimationFrame === "function") return requestAnimationFrame(fn);
+    return setTimeout(fn, 0);
+  }
+  function cancelAnnounceFrame(id) {
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
+    else clearTimeout(id);
+  }
+  function cancelSourceAnnouncement() {
+    if (sourceAnnounceTimer !== null) {
+      clearTimeout(sourceAnnounceTimer);
+      sourceAnnounceTimer = null;
+    }
+    if (sourceAnnounceFrame !== null) {
+      cancelAnnounceFrame(sourceAnnounceFrame);
+      sourceAnnounceFrame = null;
+    }
+    const announcer = $("source-announcer");
+    if (announcer) announcer.textContent = "";
+  }
+  function formatSourceAnnouncement(kind, payload = {}) {
+    if (kind === "catalog") {
+      const count = Number(payload.count || 0);
+      if (count > 0) {
+        return t(
+          `找到 ${count} 个匹配结构`,
+          count === 1 ? "Found 1 matching structure" : `Found ${count} matching structures`
+        );
+      }
+      return t("没有结构匹配。", "No structures found.");
+    }
+    if (kind === "library") {
+      const count = Number(payload.count || 0);
+      const offset = Number(payload.offset || 0);
+      const total = Number(payload.total || 0);
+      const filteredTotal = Number(payload.filtered_total ?? total);
+      const q = String(payload.q || "");
+      if (!count) {
+        return total ? t(`0 / 共 ${total} 条`, `0 of ${total}`) : "";
+      }
+      const start = offset + 1;
+      const end = offset + count;
+      return filteredTotal !== total || q
+        ? t(
+            `显示 ${start}–${end} / ${filteredTotal}（共 ${total} 条）`,
+            `Showing ${start}–${end} of ${filteredTotal} (${total} total)`
+          )
+        : t(`显示 ${start}–${end} / ${total}`, `Showing ${start}–${end} of ${total}`);
+    }
+    return "";
+  }
+  function announceSourceStatus(message = "", { debounceMs = 0 } = {}) {
+    cancelSourceAnnouncement();
+    const text = String(message || "").trim();
+    const announcer = $("source-announcer");
+    if (!text || !announcer || !$("source")?.open || pendingSourceClose) return;
+    const commit = () => {
+      if (!$("source")?.open || pendingSourceClose) {
+        announcer.textContent = "";
+        return;
+      }
+      announcer.textContent = "";
+      sourceAnnounceFrame = scheduleAnnounceFrame(() => {
+        sourceAnnounceFrame = null;
+        if (!$("source")?.open || pendingSourceClose) {
+          announcer.textContent = "";
+          return;
+        }
+        announcer.textContent = text;
+      });
+    };
+    if (debounceMs > 0) {
+      sourceAnnounceTimer = setTimeout(() => {
+        sourceAnnounceTimer = null;
+        commit();
+      }, debounceMs);
+    } else {
+      commit();
+    }
+  }
+  function setSourceStatusVisual(text = "", error = false) {
+    const slot = $("source-status");
+    if (!slot) return;
+    guardStatusFocus(slot);
+    slot.removeAttribute("role");
+    slot.setAttribute("aria-live", "off");
+    slot.textContent = text;
+    slot.classList.toggle("error", error === true || error === "error");
+    slot.classList.toggle("warning", error === "warning");
+  }
   function status(text = "", error = false) {
     const slot = ($("source").open && !pendingSourceClose) ? $("source-status") : $("status");
     guardStatusFocus(slot);
+    if (slot === $("source-status")) {
+      slot.setAttribute("role", "status");
+      slot.removeAttribute("aria-live");
+      if (text) cancelSourceAnnouncement();
+    }
     slot.textContent = text;
     slot.classList.toggle("error", error === true || error === "error");
     slot.classList.toggle("warning", error === "warning");
@@ -508,6 +605,7 @@
   }
   function requestSourceClose() {
     if (!$("source").open) return;
+    cancelSourceAnnouncement();
     if (state.busy) {
       pendingSourceClose = true;
       return;
@@ -557,6 +655,7 @@
       syncBusyControls();
       if (pendingSourceClose) {
         pendingSourceClose = false;
+        cancelSourceAnnouncement();
         const opener = sourceOpener;
         sourceOpener = null;
         if ($("source").open) $("source").close();
@@ -1999,6 +2098,7 @@
   function abortLibraryPicker() {
     clearTimeout(libraryFilterTimer);
     libraryFilterTimer = null;
+    cancelSourceAnnouncement();
     libraryPickerController?.abort();
     libraryPickerController = null;
     libraryPickerSeq += 1;
@@ -2014,7 +2114,7 @@
   }
   function updateLibraryPager() {
     const info = $("library-page-info");
-    const { offset, total, filtered_total, has_more } = libraryPicker;
+    const { offset, total, filtered_total, has_more, q } = libraryPicker;
     const count = $("library-molecules").querySelectorAll(".library-mol-row").length;
     if (!libraryPicker.stem) {
       info.textContent = "";
@@ -2022,15 +2122,7 @@
       setDisabled($("library-next"), true, libraryControlOpts("next"));
       return;
     }
-    if (!count) {
-      info.textContent = total ? t(`0 / 共 ${total} 条`, `0 of ${total}`) : "";
-    } else {
-      const start = offset + 1;
-      const end = offset + count;
-      info.textContent = filtered_total !== total || libraryPicker.q
-        ? t(`显示 ${start}–${end} / ${filtered_total}（共 ${total} 条）`, `Showing ${start}–${end} of ${filtered_total} (${total} total)`)
-        : t(`显示 ${start}–${end} / ${total}`, `Showing ${start}–${end} of ${total}`);
-    }
+    info.textContent = formatSourceAnnouncement("library", { count, offset, total, filtered_total, q });
     setDisabled($("library-prev"), offset <= 0, libraryControlOpts("prev"));
     setDisabled($("library-next"), !has_more, libraryControlOpts("next"));
   }
@@ -2182,10 +2274,23 @@
       list.removeAttribute("aria-busy");
       restoreLibraryFocus(focusIntent, activeTrigger, handoffEl);
       status("");
+      const renderedCount = Array.isArray(data.molecules) ? data.molecules.length : 0;
+      if (renderedCount > 0) {
+        announceSourceStatus(formatSourceAnnouncement("library", {
+          count: renderedCount,
+          offset: libraryPicker.offset,
+          total: libraryPicker.total,
+          filtered_total: libraryPicker.filtered_total,
+          q: libraryPicker.q,
+        }));
+      } else {
+        cancelSourceAnnouncement();
+      }
     } catch (err) {
       if (err?.name === "AbortError" || seq !== libraryPickerSeq) return;
       libraryPickerController = null;
       libraryPicker.selected = null;
+      cancelSourceAnnouncement();
       setLibraryPickerStatus(err.message || String(err), { live: false });
       list.removeAttribute("aria-busy");
       updateLibraryPager();
@@ -2204,13 +2309,17 @@
     pendingSourceFocusOpener = null;
     for (const id of ["catalog","library","input"]) $("source-" + id).hidden = id !== mode;
     $("source-title").textContent = $(mode).textContent;
+    cancelSourceAnnouncement();
+    $("source-status").setAttribute("role", "status");
+    $("source-status").removeAttribute("aria-live");
     $("source-status").textContent = "";
-    $("source-status").classList.remove("error");
+    $("source-status").classList.remove("error", "warning");
     if (mode === "catalog") catalogAddedCount = 0;
     $("source").showModal();
   }
   function cancelSource() {
     abortLibraryPicker();
+    cancelSourceAnnouncement();
     sourceTask?.abort();
     pendingSourceClose = false;
     const opener = sourceOpener;
@@ -2260,6 +2369,7 @@
   };
   $("library-filter").oninput = () => {
     clearTimeout(libraryFilterTimer);
+    cancelSourceAnnouncement();
     libraryPicker.q = $("library-filter").value.trim();
     libraryFilterTimer = setTimeout(() => loadLibraryMolecules({ offset: 0, triggerEl: $("library-filter") }), 150);
   };
@@ -2335,10 +2445,19 @@
         hit.append(node("strong",item.name),link,addBtn,node("code",item.smiles));
         $("hits").append(hit);
       }
-      status(molecules.length ? "" : t("没有结构匹配。","No structures found."));
+      const announcement = formatSourceAnnouncement("catalog", { count: molecules.length });
+      if (molecules.length) {
+        status("");
+      } else {
+        setSourceStatusVisual(announcement);
+      }
+      announceSourceStatus(announcement);
     });
   };
-  for (const id of ["keyword","provider"]) $(id).oninput = () => $("hits").replaceChildren();
+  for (const id of ["keyword","provider"]) $(id).oninput = () => {
+    $("hits").replaceChildren();
+    cancelSourceAnnouncement();
+  };
 
   function parseLines(text) {
     return text.split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith("#")).map(s => {

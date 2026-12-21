@@ -3207,3 +3207,189 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#undo").click()
         expect(hint).to_contain_text("2 salts, 1 non-neutral, 1 over 48 atoms")
         expect(self.studio.locator("#keep-largest-fragment-batch")).to_be_visible()
+
+    def test_source_dialog_polite_announcer_covers_catalog_library_repeats_and_cancellation(self):
+        announcer = self.studio.locator("#source-announcer")
+        source_status = self.studio.locator("#source-status")
+        picker_status = self.studio.locator("#library-molecules-status")
+
+        # 1. Persistent .sr-only live region is mounted inside #source with ARIA22 attributes and no tabindex.
+        expect(announcer).to_have_count(1)
+        expect(announcer).to_have_class(re.compile(r"\bsr-only\b"))
+        expect(announcer).to_have_attribute("role", "status")
+        expect(announcer).to_have_attribute("aria-live", "polite")
+        expect(announcer).to_have_attribute("aria-atomic", "true")
+        self.assertIsNone(announcer.evaluate("el => el.getAttribute('tabindex')"))
+        self.assertFalse(announcer.evaluate("el => el.hidden"))
+
+        # 2. Catalog search with 2 matches announces count via #source-announcer while #source-status clears.
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+        ]
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("analgesic")
+        lookup_btn = self.studio.locator("#lookup-form button")
+        lookup_btn.focus()
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#hits .hit")).to_have_count(2)
+        expect(source_status).to_have_text("")
+        expect(announcer).to_have_text("Found 2 matching structures")
+        expect(lookup_btn).to_be_focused()
+
+        # 3. Repeated search with identical result count clears and rewrites #source-announcer on a new frame.
+        announcer.evaluate("""el => {
+            window.__sourceAnnounceHistory = [];
+            window.__sourceAnnounceObserver = new MutationObserver(() => {
+                window.__sourceAnnounceHistory.push(el.textContent);
+            });
+            window.__sourceAnnounceObserver.observe(el, { childList: true, characterData: true, subtree: true });
+        }""")
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#hits .hit")).to_have_count(2)
+        expect(announcer).to_have_text("Found 2 matching structures")
+        history = announcer.evaluate("""() => {
+            window.__sourceAnnounceObserver?.disconnect();
+            return window.__sourceAnnounceHistory || [];
+        }""")
+        self.assertIn("", history)
+        self.assertEqual(history[-1], "Found 2 matching structures")
+
+        # 4. Catalog search with zero matches speaks once via #source-announcer while #source-status is visual-only.
+        self.lookup_hits = []
+        self.studio.locator("#keyword").fill("no-such-compound")
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#hits .hit")).to_have_count(0)
+        expect(announcer).to_have_text("No structures found.")
+        expect(source_status).to_have_text("No structures found.")
+        expect(source_status).to_have_attribute("aria-live", "off")
+        self.assertIsNone(source_status.evaluate("el => el.getAttribute('role')"))
+
+        # 5. Catalog lookup error speaks via #source-status (role=status) and keeps #source-announcer silent.
+        self.lookup_hook = lambda route, _payload: route.fulfill(status=500, json={"detail": "Catalog service offline"})
+        self.studio.locator("#keyword").fill("error-case")
+        lookup_btn.press("Enter")
+        expect(source_status).to_have_text("Catalog service offline")
+        expect(source_status).to_have_attribute("role", "status")
+        expect(announcer).to_have_text("")
+        self.lookup_hook = None
+
+        # Dismissing #source clears #source-announcer.
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(announcer).to_have_text("")
+
+        # 6. Library picker initial load, pagination, and filtering announce localized range & total without moving focus.
+        all_mols = [
+            {"index": i, "name": "Aspirin" if i == 2 else f"Mol_{i + 1:03d}", "ok": True}
+            for i in range(120)
+        ]
+        fail_next_library = False
+
+        def library_hook(route, _stem, q, offset, limit):
+            nonlocal fail_next_library
+            if fail_next_library:
+                fail_next_library = False
+                return route.fulfill(status=500, json={"detail": "Library unavailable"})
+            filtered = [m for m in all_mols if not q or q.lower() in m["name"].lower()]
+            chunk = filtered[offset : offset + limit]
+            return route.fulfill(json={
+                "library": "demo_lib",
+                "total": len(all_mols),
+                "filtered_total": len(filtered),
+                "offset": offset,
+                "limit": limit,
+                "has_more": offset + len(chunk) < len(filtered),
+                "molecules": chunk,
+            })
+
+        self.library_mol_hook = library_hook
+        self.studio.locator("#library").click()
+        expect(self.studio.locator("#library-molecules .library-mol-row")).to_have_count(50)
+        expect(self.studio.locator("#library-page-info")).to_have_text("Showing 1–50 of 120")
+        expect(announcer).to_have_text("Showing 1–50 of 120")
+        expect(picker_status).to_be_hidden()
+        expect(source_status).to_have_text("")
+
+        next_btn = self.studio.locator("#library-next")
+        next_btn.focus()
+        next_btn.press("Enter")
+        expect(self.studio.locator("#library-page-info")).to_have_text("Showing 51–100 of 120")
+        expect(announcer).to_have_text("Showing 51–100 of 120")
+        expect(next_btn).to_be_focused()
+
+        filter_input = self.studio.locator("#library-filter")
+        filter_input.focus()
+        filter_input.fill("Aspirin")
+        filter_input.press("Enter")
+        expect(self.studio.locator("#library-page-info")).to_have_text("Showing 1–1 of 1 (120 total)")
+        expect(announcer).to_have_text("Showing 1–1 of 1 (120 total)")
+        expect(filter_input).to_be_focused()
+
+        # Zero-match library filter speaks once via #library-molecules-status, leaving #source-announcer empty.
+        filter_input.fill("NoSuchLibraryMol")
+        filter_input.press("Enter")
+        expect(picker_status).to_be_visible()
+        expect(picker_status).to_have_text("No matching library molecules.")
+        expect(picker_status).to_have_attribute("role", "status")
+        expect(announcer).to_have_text("")
+        expect(filter_input).to_be_focused()
+
+        # Library fetch error speaks once via #source-status; #library-molecules-status and #source-announcer do not duplicate.
+        fail_next_library = True
+        filter_input.fill("BrokenFilter")
+        filter_input.press("Enter")
+        expect(source_status).to_have_text("Library unavailable")
+        expect(source_status).to_have_attribute("role", "status")
+        expect(picker_status).to_have_attribute("aria-live", "off")
+        expect(announcer).to_have_text("")
+
+        # 7. Closing #source cancels pending queued announcements and prevents stale speech.
+        held = []
+        self.library_mol_hook = lambda route, _s, _q, _o, _l: held.append(route)
+        filter_input.fill("Aspirin")
+        filter_input.press("Enter")
+        self.assertEqual(len(held), 1)
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        held.pop().fulfill(json={
+            "library": "demo_lib",
+            "total": 120,
+            "filtered_total": 1,
+            "offset": 0,
+            "limit": 50,
+            "has_more": False,
+            "molecules": [{"index": 2, "name": "Aspirin", "ok": True}],
+        })
+        self.page.wait_for_timeout(120)
+        expect(announcer).to_have_text("")
+
+    def test_source_dialog_polite_announcer_localizes_zh_messages(self):
+        # Verify Chinese (default) localization in standalone Studio page.
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+        ]
+        self.page.goto("http://workbench.test/static/studio.html?lang=zh", wait_until="load")
+        announcer = self.page.locator("#source-announcer")
+
+        self.page.locator("#catalog").click()
+        self.page.locator("#keyword").fill("aspirin")
+        self.page.locator("#lookup-form button").click()
+        expect(self.page.locator("#hits .hit")).to_have_count(2)
+        expect(announcer).to_have_text("找到 2 个匹配结构")
+
+        self.lookup_hits = []
+        self.page.locator("#keyword").fill("none")
+        self.page.locator("#lookup-form button").click()
+        expect(announcer).to_have_text("没有结构匹配。")
+        self.page.locator("#dismiss").click()
+
+        self.page.locator("#library").click()
+        expect(self.page.locator("#library-molecules .library-mol-row")).to_have_count(50)
+        expect(announcer).to_have_text("显示 1–50 / 60")
+
