@@ -83,6 +83,7 @@ class WaveLensHandoffStaticTests(unittest.TestCase):
     def test_wavelens_snapshot_inline_confirm_and_origin_panel_wiring(self):
         self.assertIn('"panel-wavelens": ["wavelensState"]', self.app)
         self.assertIn("normalizeWaveLensSnapshot", self.app)
+        self.assertIn("normalizeWaveLensBatchRun", self.app)
         self.assertIn('msg?.kind === "wl-snapshot"', self.app)
         self.assertIn("trainHasData: hasTrainData()", self.app)
         self.assertIn("wavelensOriginPanel", self.app)
@@ -92,6 +93,8 @@ class WaveLensHandoffStaticTests(unittest.TestCase):
         self.assertIn('msg.kind === "wl-snapshot"', self.wl_start)
         self.assertIn("trainHasData", self.wl_start)
         self.assertIn("restoreByJobId", self.wl_calc)
+        self.assertIn("exportBatchState", self.wl_calc)
+        self.assertIn("hydrateBatchState", self.wl_calc)
         self.assertIn("targets-overwrite-confirm", self.wl_dialogs)
         self.assertIn("targets-confirm-replace", self.wl_dialogs)
         self.assertIn("targets-cancel-replace", self.wl_dialogs)
@@ -151,7 +154,13 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         if path == "/api/studio/draw":
             return route.fulfill(json=draw_fixture(req.post_data_json))
         if path == "/api/studio/conformers":
-            smiles = (req.post_data_json or {}).get("smiles", "O")
+            body = req.post_data_json or {}
+            smiles = body.get("smiles", "O")
+            self.conformer_requests.append(smiles)
+            if self.conformer_override is not None:
+                override = self.conformer_override(body)
+                if override is not None:
+                    return route.fulfill(**override)
             return route.fulfill(json=_conformer_payload(smiles))
         if path == "/api/studio/preflight":
             body = req.post_data_json or {}
@@ -293,8 +302,10 @@ class WaveLensHandoffBrowserTests(BrowserCase):
     def setUp(self):
         super().setUp()
         self.submitted = []
+        self.conformer_requests = []
         self.encode_result = None
         self.preflight_override = None
+        self.conformer_override = None
         self.job_override = None
         p = self.page
         p.route("**/api/**", self.serve)
@@ -1159,5 +1170,219 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(st.locator("#target")).to_have_value("encode", timeout=15000)
         st.locator("#close").click()
         expect(p.locator("#studio-shell")).to_be_hidden()
+
+    def test_batch_preflight_handoff_geometry_cache_and_snapshot_triage_reload(self):
+        p, st, wl = self.page, self.studio, self.lens
+        ao_map = {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24}
+
+        def mixed_preflight(body):
+            basis = body.get("basis", "6-31g*")
+            rows = []
+            for idx, m in enumerate(body.get("molecules", [])):
+                smiles = m.get("smiles", "")
+                if smiles == "[OH-]":
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", "Hydroxide"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": False,
+                            "atoms": 2,
+                            "electrons": 10,
+                            "charge": -1,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": ["non_neutral"],
+                            "error": None,
+                        }
+                    )
+                elif smiles == "[CH3]":
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", "MethylRad"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": False,
+                            "atoms": 4,
+                            "electrons": 9,
+                            "charge": 0,
+                            "radical_electrons": 1,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": ["radical", "odd_electrons"],
+                            "error": None,
+                        }
+                    )
+                else:
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": True,
+                            "atoms": 3,
+                            "electrons": 10,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": [],
+                            "error": None,
+                        }
+                    )
+            return {"basis": basis, "rows": rows}
+
+        def mixed_conformers(body):
+            smiles = body.get("smiles", "O")
+            payload = _conformer_payload(smiles)
+            if smiles == "[OH-]":
+                payload["charge"] = -1
+                payload["radical_electrons"] = 0
+            elif smiles == "[CH3]":
+                payload["charge"] = 0
+                payload["radical_electrons"] = 1
+            return {"json": payload}
+
+        self.preflight_override = mixed_preflight
+        self.conformer_override = mixed_conformers
+
+        # 1. Mixed batch with 2 neutrals (Water, Methane), 1 ion (Hydroxide), 1 radical (MethylRad)
+        p.locator("#encode-smiles-input").fill("Water,O\nMethane,C\nHydroxide,[OH-]\nMethylRad,[CH3]")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(4)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        # Preflight table renders Open in Calculate on both skipped rows (ion + radical) and not on eligible rows
+        expect(wl.locator("#dialog .pf-open-calc")).to_have_count(2)
+        expect(wl.locator('#dialog button[aria-label="Open Hydroxide in Calculate"]')).to_be_visible()
+        expect(wl.locator('#dialog button[aria-label="Open MethylRad in Calculate"]')).to_be_visible()
+
+        # Clicking Open in Calculate on the skipped ion prefills SMILES, formal charge (-1), and multiplicity (1)
+        wl.locator('#dialog button[aria-label="Open Hydroxide in Calculate"]').click()
+        expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("Hydroxide")
+        expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("[OH-]")
+        expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("-1")
+        expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("1")
+        wl.locator("#dismiss").click()
+
+        # Reopen preflight from Studio and verify skipped radical prefills charge (0) and multiplicity (2)
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        wl.locator('#dialog button[aria-label="Open MethylRad in Calculate"]').click()
+        expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("MethylRad")
+        expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("[CH3]")
+        expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("0")
+        expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("2")
+        wl.locator("#dismiss").click()
+
+        # 2. Launch the mixed batch: Water succeeds (qm-1), Methane fails (qm-2), ion & radical are skipped
+        wl.locator("#back-studio").click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        def fail_methane(path, _req):
+            if path == "/api/jobs/qm-2":
+                return {"json": {"status": "error", "error": "SCF did not converge"}}
+            return None
+
+        self.conformer_requests.clear()
+        self.submitted.clear()
+        self.job_override = fail_methane
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#retry-batch")).to_be_visible(timeout=60000)
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(1)
+        expect(wl.locator("#batch-status .batch-retry")).to_have_count(1)
+        # 1 retryable row + 2 skipped rows = 3 Open in Calculate buttons in #batch-status
+        expect(wl.locator("#batch-status .batch-open-calc")).to_have_count(3)
+        self.assertEqual(self.conformer_requests, ["O", "C"])
+
+        # Verify skipped row button in post-run drawer also prefills charge/multiplicity
+        wl.locator('#batch-status button[aria-label="Open MethylRad in Calculate"]').click()
+        expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("0")
+        expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("2")
+        wl.locator("#dismiss").click()
+
+        # 3. Update retry settings (B3LYP / sto-3g / ESP) and retry Methane:
+        #    Must reuse cached geometry and NOT issue a second /api/studio/conformers call for "C"!
+        self.conformer_requests.clear()
+        self.job_override = None
+        wl.locator("#batch-retry-method").select_option("B3LYP")
+        wl.locator("#batch-retry-basis").select_option("sto-3g")
+        wl.locator("#batch-retry-esp").check()
+        wl.locator('#batch-status button[aria-label="Retry Methane"]').click()
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(2, timeout=60000)
+        expect(wl.locator("#batch-status .batch-retry")).to_have_count(0)
+        self.assertEqual(self.conformer_requests, [])
+        self.assertEqual(self.submitted[-1]["name"], "Methane")
+        self.assertEqual(self.submitted[-1]["method"], "B3LYP")
+        self.assertEqual(self.submitted[-1]["basis"], "sto-3g")
+        self.assertIs(self.submitted[-1]["esp"], True)
+        self.assertTrue(self.submitted[-1]["atoms"])
+
+        # 4. Wait for wl-snapshot persistence in localStorage and verify no atoms arrays are stored
+        p.wait_for_function(
+            """() => {
+                const raw = localStorage.getItem('zao-workbench-state');
+                if (!raw) return false;
+                const parsed = JSON.parse(raw);
+                return Boolean(
+                    parsed?.wavelens?.batchRun?.method === 'B3LYP' &&
+                    parsed?.wavelens?.batchRun?.basis === 'sto-3g' &&
+                    parsed?.wavelens?.batchRun?.esp === true &&
+                    Array.isArray(parsed?.wavelens?.batchRun?.rows) &&
+                    parsed.wavelens.batchRun.rows.length === 4
+                );
+            }""",
+            timeout=15000,
+        )
+        saved_state = p.evaluate("() => JSON.parse(localStorage.getItem('zao-workbench-state'))")
+        saved_batch = saved_state["wavelens"]["batchRun"]
+        for row in saved_batch["rows"]:
+            self.assertNotIn("atoms", row)
+            self.assertNotIn("cachedGeometry", row)
+
+        # 5. Simulate qm-3 (Methane) being unavailable on reload while qm-1 (Water) is still available
+        def unavailable_qm3(path, _req):
+            if path == "/api/jobs/qm-3":
+                return {"status": 404, "json": {"detail": "Job not found"}}
+            return None
+
+        self.job_override = unavailable_qm3
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator("#batch-status-toggle")).to_be_visible(timeout=30000)
+        expect(wl.locator("#batch-status")).to_be_visible(timeout=30000)
+        # Water (qm-1) re-linked -> Inspect; Methane (qm-3 unavailable) -> Retry + Open in Calculate;
+        # Hydroxide + MethylRad (skipped) -> Open in Calculate
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(1, timeout=30000)
+        expect(wl.locator('#batch-status button[aria-label="Inspect Water"]')).to_be_visible()
+        expect(wl.locator("#batch-status .batch-retry")).to_have_count(1)
+        expect(wl.locator('#batch-status button[aria-label="Retry Methane"]')).to_be_visible()
+        expect(wl.locator("#batch-status .batch-open-calc")).to_have_count(3)
+        expect(wl.locator("#batch-retry-method")).to_have_value("B3LYP")
+        expect(wl.locator("#batch-retry-basis")).to_have_value("sto-3g")
+        expect(wl.locator("#batch-retry-esp")).to_be_checked()
+        # Skipped ion button after reload still prefills formal charge -1
+        wl.locator('#batch-status button[aria-label="Open Hydroxide in Calculate"]').click()
+        expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("-1")
+        expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("1")
+        wl.locator("#dismiss").click()
+        self.issues = [issue for issue in self.issues if not issue.endswith("/api/jobs/qm-3")]
+
 
 
