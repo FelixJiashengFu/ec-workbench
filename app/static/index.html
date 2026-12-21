@@ -524,6 +524,12 @@
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-train-lib-rec" data-i18n="rec.dismiss">忽略</button>
                   </div>
                 </div>
+                <div id="train-name-conflict-bar" class="rec-clean-bar hidden">
+                  <span class="rec-clean-summary" id="train-name-conflict-summary"></span>
+                  <div class="rec-clean-actions">
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-apply-train-name-version" data-i18n="train.conflict_use_next_btn">使用新版本名</button>
+                  </div>
+                </div>
               </div>
 
               <div class="param-grid param-grid-2">
@@ -540,6 +546,10 @@
                     <option value="regression" data-i18n="train.task_reg">回归 (ZAORegressor)</option>
                     <option value="classification" data-i18n="train.task_clf">分类 (ZAOClassifier)</option>
                   </select>
+                </div>
+                <div id="tr-model-name-hint" class="model-name-hint span-2 hidden" aria-live="polite">
+                  <span id="tr-model-name-hint-text" class="model-name-hint-text"></span>
+                  <button type="button" class="btn btn-secondary btn-sm model-name-hint-btn" id="btn-apply-tr-model-version"></button>
                 </div>
                 <div class="param-field span-2">
                   <label for="tr-scoring" data-i18n="train.scoring">评估指标 (scoring)</label>
@@ -586,6 +596,15 @@
                 <label class="check-item"><input type="checkbox" id="tr-search-blocks" checked /> <span data-i18n="train.search_blocks">自动优选特征块</span></label>
                 <label class="check-item"><input type="checkbox" id="tr-use-mordred" /> <span data-i18n="train.use_mordred">启用 Mordred 1,613 维描述符（较慢且吃内存）</span></label>
               </fieldset>
+
+              <div id="train-overwrite-guard" class="rec-clean-bar train-overwrite-guard hidden" role="region" aria-label="模型名称冲突确认" data-i18n-aria-label="train.conflict_guard_aria">
+                <span id="train-overwrite-guard-text" class="rec-clean-summary"></span>
+                <div class="rec-clean-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-train-guard-version"></button>
+                  <button type="button" class="btn btn-danger-outline btn-sm" id="btn-train-guard-overwrite"></button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-train-guard-cancel" data-i18n="common.cancel">取消</button>
+                </div>
+              </div>
 
               <div class="action-row">
                 <button type="button" class="btn btn-primary" id="btn-run-train"><span data-i18n="train.run_btn">开始训练模型</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>

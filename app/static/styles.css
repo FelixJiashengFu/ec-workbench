@@ -2323,6 +2323,57 @@ math {
   flex-shrink: 0;
 }
 
+.model-name-hint {
+  grid-column: 1 / -1;
+  margin-top: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.model-name-hint-text {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--warn);
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.model-name-hint-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.train-overwrite-guard {
+  margin-top: 0;
+  margin-bottom: 10px;
+}
+
+.train-overwrite-guard .rec-clean-actions {
+  display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 1;
+  max-width: 100%;
+}
+
+.train-overwrite-guard .rec-clean-actions .btn {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 @media (max-width: 1080px) {
   .theory-layout {
     grid-template-columns: 1fr;
