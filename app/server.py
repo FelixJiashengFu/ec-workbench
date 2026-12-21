@@ -860,7 +860,13 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
             "峰值显存": f"{res.get('peak_vram_mib', 0)} MiB",
         }
     elif kind == "quantum":
-        summary = {key: res[key] for key in ("model", "method", "basis", "electrons", "energy", "s2") if key in res}
+        summary = {}
+        for key in ("name", "model", "method", "basis", "electrons", "energy", "homo_ev", "lumo_ev", "gap_ev", "s2"):
+            if key in res and res[key] is not None:
+                val = res[key]
+                if key in ("homo_ev", "lumo_ev", "gap_ev"):
+                    val = sim.round_or_none(val, 4)
+                summary[key] = val
     elif kind == "train":
         metrics = res.get("metrics") or res.get("cv_scores") or {}
         summary = {"任务类型": res.get("task_type"), "样本数": res.get("n_samples")}
@@ -5147,9 +5153,22 @@ def quantum_calculate(req: QuantumRequest, request: Request):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if quantum.interpreter() is None:
         raise HTTPException(status_code=503, detail="PySCF is not configured. See docs/WAVELENS.md.")
-    params = {"method": req.method, "basis": req.basis, "atoms": len(req.atoms), "electrons": electrons,
-              "charge": req.charge, "multiplicity": req.multiplicity, "esp": req.esp}
-    replay = {
+    params: dict[str, Any] = {
+        "name": req.name,
+        "smiles": req.smiles,
+        "method": req.method,
+        "basis": req.basis,
+        "atoms": len(req.atoms),
+        "electrons": electrons,
+        "charge": req.charge,
+        "multiplicity": req.multiplicity,
+        "esp": req.esp,
+    }
+    if req.batch_id:
+        params["batch_id"] = req.batch_id
+    if req.batch_label:
+        params["batch_label"] = req.batch_label
+    replay: dict[str, Any] = {
         "name": req.name,
         "smiles": req.smiles,
         "geometry": req.geometry,
@@ -5160,8 +5179,15 @@ def quantum_calculate(req: QuantumRequest, request: Request):
         "basis": req.basis,
         "esp": req.esp,
     }
+    if req.batch_id:
+        replay["batch_id"] = req.batch_id
+    if req.batch_label:
+        replay["batch_label"] = req.batch_label
+    label_parts = ["WaveLens", req.name, f"{req.method}/{req.basis}", f"{electrons} e⁻"]
+    if req.batch_label:
+        label_parts.append(req.batch_label)
     job_id, cancel, ticket = _register_cancellable_job(
-        "quantum", label=f"WaveLens · {req.method}/{req.basis} · {electrons} e⁻", engine="PySCF", params=params, replay=replay,
+        "quantum", label=" · ".join(label_parts), engine="PySCF", params=params, replay=replay,
     )
 
     def phase(step: str, percent: int) -> None:

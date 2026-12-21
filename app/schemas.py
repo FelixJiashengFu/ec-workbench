@@ -278,3 +278,5 @@ class QuantumRequest(BaseModel):
     method: Literal["HF", "PBE0", "B3LYP"] = "HF"
     basis: Literal["sto-3g", "6-31g*", "def2-svp"] = "6-31g*"
     esp: bool = Field(default=False, strict=True)
+    batch_id: str | None = Field(default=None, max_length=64)
+    batch_label: str | None = Field(default=None, max_length=160)

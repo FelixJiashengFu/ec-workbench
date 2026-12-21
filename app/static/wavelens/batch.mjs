@@ -660,6 +660,8 @@ export function batches({
             esp: Boolean(run.esp),
             geometry: "ETKDGv3 · " + c.method + " #" + (c.conformers.indexOf(conf) + 1) + " · lowest converged",
             atoms: mol.atoms.map((a) => [symbols[a.z], ...a.r.map((x) => x * BOHR)]),
+            ...(run.batchId ? { batch_id: run.batchId } : {}),
+            ...(run.batchLabel ? { batch_label: run.batchLabel } : {}),
         };
         const { job_id } = await api("quantum/calculate", payload);
         run.job = job_id;
@@ -840,7 +842,19 @@ export function batches({
         const runnable = filteredRows.filter((r) => !r.skipped);
         if (!runnable.length) return;
         $("dialog").close();
-        const run = { rows: filteredRows, method, basis, esp: Boolean(esp), results: [], stop: false, job: null };
+        const batchId = `wl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const batchLabel = `${method}/${basis} · ${runnable.length}`.slice(0, 160);
+        const run = {
+            rows: filteredRows,
+            method,
+            basis,
+            esp: Boolean(esp),
+            batchId,
+            batchLabel,
+            results: [],
+            stop: false,
+            job: null,
+        };
         await executeRun(run, runnable, { isRetry: false });
     }
 

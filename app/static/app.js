@@ -1944,6 +1944,7 @@
   const paletteHistoryRunner = createLatestRunner("palette-history");
   const queueRunner = createLatestRunner("queue");
   const queueLogRunner = createLatestRunner("queue-log");
+  const queueInspectLogRunner = createLatestRunner("queue-inspect-log");
   const trainPreflightRunner = createLatestRunner("train-preflight");
   const predictPreflightRunner = createLatestRunner("predict-preflight");
   const scaffoldPreflightRunner = createLatestRunner("scaffold-preflight");
@@ -20225,10 +20226,60 @@
     return map[slot] || { wrapEl: null, logEl: null };
   }
 
+  function closeQueueInspectLogCard() {
+    queueInspectLogRunner.abort();
+    const card = $("queue-inspect-log-card");
+    if (card) {
+      card.classList.add("hidden");
+      card.dataset.jobId = "";
+      card.dataset.logText = "";
+    }
+  }
+
+  async function inspectQueueJobLogReadOnly(jobId, kind) {
+    const card = $("queue-inspect-log-card");
+    const titleEl = $("queue-inspect-log-title");
+    const box = $("queue-inspect-log-box");
+    if (!card || !box) return;
+    card.dataset.jobId = jobId;
+    card.dataset.logText = "";
+    if (titleEl) {
+      titleEl.textContent = t("queue.inspect_readonly_title", { id: jobId, kind: kindLabel(kind) });
+    }
+    box.textContent = t("common.loading");
+    box.setAttribute("aria-busy", "true");
+    card.classList.remove("hidden");
+    try {
+      const outcome = await queueInspectLogRunner.run(({ signal }) =>
+        apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { signal })
+      );
+      if (outcome.stale || card.dataset.jobId !== jobId) return;
+      const lines = Array.isArray(outcome.result?.logs) ? outcome.result.logs : [];
+      const text = lines.length ? lines.join("\n") : t("common.log_empty");
+      box.textContent = text;
+      card.dataset.logText = lines.length ? text : "";
+      box.scrollTop = box.scrollHeight;
+    } catch (err) {
+      if (isAbortError(err) || card.dataset.jobId !== jobId) return;
+      const msg = t("queue.log_fetch_failed", { msg: err?.message || t("common.job_failed") });
+      box.textContent = msg;
+      showToast(msg, "error");
+    } finally {
+      if (!queueInspectLogRunner.isPending()) {
+        box.setAttribute("aria-busy", "false");
+      }
+    }
+  }
+
   async function inspectQueueJobLog(jobId, kind) {
+    const slot = normalizeJobSlot(kind);
+    const slotOwnedByOther = Boolean(slot && activePollers[slot] && activePollers[slot].jobId !== jobId);
+    if (slotOwnedByOther) {
+      await inspectQueueJobLogReadOnly(jobId, kind);
+      return;
+    }
     const tabBtnId = jobKindToTabBtnId(kind);
     activateTab(tabBtnId, { focusTarget: "panel" });
-    const slot = normalizeJobSlot(kind);
     if (slot === "quantum") {
       sendLens({ kind: "wl-job", job: jobId, showLogs: true });
       return;
@@ -20242,6 +20293,10 @@
       }
       try {
         const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+        if (slot && activePollers[slot] && activePollers[slot].jobId !== jobId) {
+          await inspectQueueJobLogReadOnly(jobId, job.kind || kind);
+          return;
+        }
         attachJobByKind(job.kind || kind, jobId, job);
       } catch (err) {
         if (!isAbortError(err)) {
@@ -20419,11 +20474,15 @@
               <span aria-hidden="true">${logOpen ? "▴" : "▾"}</span>
               <span>${escapeHtml(logOpen ? t("common.hide_log") : t("common.inspect_log"))}</span>
             </button>
-            ${
-              r.cancellable !== false
-                ? `<button type="button" class="btn btn-danger-outline btn-sm" id="btn-queue-cancel-running" ${isCancelling || pendingCancellations.has(r.job_id) ? "disabled" : ""}>${escapeHtml(isCancelling ? t("common.cancelling") : t("common.cancel_job"))}</button>`
-                : ""
-            }
+            <div class="qn-actions-group">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-copy-log">${escapeHtml(t("history.copy_logs"))}</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-jump-panel">${escapeHtml(t("queue.jump_to_panel"))}</button>
+              ${
+                r.cancellable !== false
+                  ? `<button type="button" class="btn btn-danger-outline btn-sm" id="btn-queue-cancel-running" ${isCancelling || pendingCancellations.has(r.job_id) ? "disabled" : ""}>${escapeHtml(isCancelling ? t("common.cancelling") : t("common.cancel_job"))}</button>`
+                  : ""
+              }
+            </div>
           </div>
           <pre id="queue-running-log-box" class="qn-log-box${logOpen ? "" : " hidden"}" tabindex="0">${escapeHtml(logText || t("common.log_empty"))}</pre>
         `;
@@ -20439,6 +20498,50 @@
             $("queue-running-log-box").classList.toggle("hidden", !open);
             if (open) loadQueueRunningLog(r.job_id, { showLoading: true });
             else queueLogRunner.abort();
+          });
+        }
+        const copyLogBtn = $("btn-queue-copy-log");
+        if (copyLogBtn) {
+          copyLogBtn.addEventListener("click", () =>
+            runPendingAction(
+              copyLogBtn,
+              async () => {
+                let text = "";
+                const box = $("queue-running-log-box");
+                const cur = box ? box.textContent.trim() : "";
+                if (cur && cur !== t("common.log_empty") && cur !== t("common.loading")) {
+                  text = box.textContent;
+                } else {
+                  try {
+                    const job = await apiJson(`/api/jobs/${encodeURIComponent(r.job_id)}`);
+                    const lines = Array.isArray(job?.logs) ? job.logs : [];
+                    text = lines.join("\n");
+                    if (box && lines.length) {
+                      box.textContent = text;
+                    }
+                  } catch (err) {
+                    if (!isAbortError(err)) {
+                      showToast(t("queue.log_fetch_failed", { msg: err?.message || t("common.job_failed") }), "error");
+                    }
+                    return;
+                  }
+                }
+                if (!text) {
+                  showToast(t("common.log_empty"), "info");
+                  return;
+                }
+                const ok = await copyTextToClipboard(text);
+                showToast(t(ok ? "history.logs_copied" : "export.copy_failed"), ok ? "success" : "error");
+              },
+              { busyKey: "pending.loading", idleKey: "history.copy_logs" }
+            )
+          );
+        }
+        const jumpPanelBtn = $("btn-queue-jump-panel");
+        if (jumpPanelBtn) {
+          jumpPanelBtn.addEventListener("click", () => {
+            const tabBtnId = jobKindToTabBtnId(r.kind);
+            activateTab(tabBtnId, { focusTarget: "panel" });
           });
         }
         const cancelRunBtn = $("btn-queue-cancel-running");
@@ -20559,10 +20662,16 @@
     return Boolean(rec.has_replay) || Boolean(rec.replay && typeof rec.replay === "object" && Object.keys(rec.replay).length);
   }
 
-  function historyItem(rec) {
+  function historyItem(rec, batchCounts = null) {
     const [cls, label] = statusBadge(rec.status);
+    const batchId = rec.params?.batch_id ? String(rec.params.batch_id) : "";
+    const batchLabel = rec.params?.batch_label ? String(rec.params.batch_label) : batchId;
+    const batchCount = batchId && batchCounts ? batchCounts.get(batchId) || 1 : 0;
+    const batchBadge = batchId
+      ? `<span class="badge badge-batch" data-batch-id="${escapeHtml(batchId)}" title="${escapeHtml(batchId)}">${escapeHtml(t("history.batch_badge", { label: batchLabel, n: batchCount }))}</span>`
+      : "";
     const summary = Object.entries(rec.summary || {})
-      .map(([k, v]) => `<span><b>${escapeHtml(tx(k))}</b>${escapeHtml(tx(v))}</span>`)
+      .map(([k, v]) => `<span><b>${escapeHtml(tx(k))}</b>${escapeHtml(formatCompareValue(v, k))}</span>`)
       .join("");
     const params = Object.entries(rec.params || {})
       .map(([k, v]) => `<dt>${escapeHtml(tx(k))}</dt><dd>${escapeHtml(typeof v === "object" ? JSON.stringify(v) : tx(v))}</dd>`)
@@ -20579,6 +20688,11 @@
     const viewLogsBtn = canViewLogs
       ? `<button type="button" class="btn btn-secondary btn-sm" data-view-logs="${escapeHtml(rec.job_id)}" aria-expanded="false">${escapeHtml(t("history.view_logs"))}</button>`
       : "";
+    const batchBtns =
+      batchId && rec.kind === "quantum"
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-select-batch="${escapeHtml(batchId)}">${escapeHtml(t("history.batch_select", { n: batchCount }))}</button>
+           <button type="button" class="btn btn-secondary btn-sm" data-replay-batch="${escapeHtml(rec.job_id)}" data-batch-id="${escapeHtml(batchId)}">${escapeHtml(t("history.batch_replay", { n: batchCount }))}</button>`
+        : "";
     const replayBtns = hasReplay
       ? `<button type="button" class="btn btn-secondary btn-sm" data-replay-load="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.replay_load"))}</button>
          <button type="button" class="btn btn-primary btn-sm" data-replay-run="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.replay_run"))}</button>`
@@ -20594,14 +20708,14 @@
       : "";
     const checked = state.historySelected.has(rec.job_id) ? " checked" : "";
     return `
-      <div class="history-item" data-id="${escapeHtml(rec.job_id)}">
+      <div class="history-item" data-id="${escapeHtml(rec.job_id)}"${batchId ? ` data-batch-id="${escapeHtml(batchId)}"` : ""}>
         <input type="checkbox" class="history-select-cb" data-select-id="${escapeHtml(rec.job_id)}" data-select-kind="${escapeHtml(rec.kind || "")}" aria-label="${escapeHtml(t("history.select_run_aria", { id: rec.job_id }))}"${checked} />
         <details class="history-details">
           <summary>
             <span class="h-time">${escapeHtml(rec.finished_text || "")}</span>
             <span class="h-kind">${escapeHtml(kindLabel(rec.kind || rec.kind_label))}</span>
             <span><span class="badge ${cls}">${escapeHtml(label)}</span></span>
-            <span class="h-summary">${summary || '<span class="muted-text">—</span>'}</span>
+            <span class="h-summary">${batchBadge}${summary || (!batchBadge ? '<span class="muted-text">—</span>' : "")}</span>
             <span class="h-dur">${fmtDuration(rec.duration_sec)}</span>
           </summary>
           <div class="history-body">
@@ -20615,6 +20729,7 @@
               <div class="history-actions">
                 ${viewResultBtn}
                 ${viewLogsBtn}
+                ${batchBtns}
                 ${replayBtns}
                 <button type="button" class="btn btn-danger-outline btn-sm" data-del="${escapeHtml(rec.job_id)}">${escapeHtml(t("history.delete_one"))}</button>
               </div>
@@ -20768,9 +20883,26 @@
     return null;
   }
 
-  function formatCompareValue(v) {
+  const COMPARE_METRIC_UNITS = {
+    energy: "Ha",
+    homo_ev: "eV",
+    lumo_ev: "eV",
+    gap_ev: "eV",
+  };
+
+  function getCompareMetricUnit(metricKey) {
+    const raw = String(metricKey || "").trim();
+    const lower = raw.toLowerCase();
+    return COMPARE_METRIC_UNITS[raw] || COMPARE_METRIC_UNITS[lower] || "";
+  }
+
+  function formatCompareValue(v, metricKey = "") {
     if (v === null || v === undefined || v === "") return "—";
     if (typeof v === "object") return JSON.stringify(v);
+    const unit = getCompareMetricUnit(metricKey);
+    if (unit && typeof v === "number" && Number.isFinite(v)) {
+      return `${Number(v.toFixed(4))} ${unit}`;
+    }
     return String(tx(v));
   }
 
@@ -20787,6 +20919,7 @@
     "average_precision",
     "最高相似度",
     "轮廓系数",
+    "gap_ev",
   ]);
 
   const COMPARE_LOWER_BETTER = new Set([
@@ -20797,6 +20930,8 @@
     "mae",
     "loss",
     "mse",
+    "energy",
+    "s2",
   ]);
 
   function getCompareMetricPolarity(metricKey) {
@@ -20807,12 +20942,12 @@
     return "neutral";
   }
 
-  function formatCompareDelta(baseVal, curVal, metricKey) {
+  function formatCompareDeltaText(baseVal, curVal, metricKey) {
     const a = parseNumericValue(baseVal);
     const b = parseNumericValue(curVal);
-    if (a === null || b === null) return "";
+    if (a === null || b === null) return null;
     const diff = b - a;
-    if (Math.abs(diff) < 1e-9) return "";
+    if (Math.abs(diff) < 1e-9) return null;
     const sign = diff > 0 ? "+" : "";
     const polarity = getCompareMetricPolarity(metricKey);
     let cls = "neutral";
@@ -20821,8 +20956,191 @@
     } else if (polarity === "lower") {
       cls = diff < 0 ? "better" : "worse";
     }
-    const text = `${sign}${Number(diff.toFixed(4))}`;
-    return `<span class="compare-delta ${cls}">${escapeHtml(text)}</span>`;
+    const unit = getCompareMetricUnit(metricKey);
+    const text = `${sign}${Number(diff.toFixed(4))}${unit ? ` ${unit}` : ""}`;
+    return { cls, text };
+  }
+
+  function formatCompareDelta(baseVal, curVal, metricKey) {
+    const info = formatCompareDeltaText(baseVal, curVal, metricKey);
+    if (!info) return "";
+    return `<span class="compare-delta ${info.cls}">${escapeHtml(info.text)}</span>`;
+  }
+
+  function getHistoryRecordDisplayName(rec) {
+    if (!rec || typeof rec !== "object") return "";
+    const s = rec.summary || {};
+    const p = rec.params || {};
+    const candidates = [
+      s.name,
+      p.name,
+      s["模型"],
+      p.model_name,
+      p["模型"],
+      s["库"],
+      p.library,
+      p["库"],
+      p.save_prefix,
+      p["前缀"],
+      p.source_csv,
+      s["查询"],
+      p.query_label,
+      p.batch_label,
+    ];
+    for (const c of candidates) {
+      if (c !== null && c !== undefined && String(c).trim()) {
+        return String(tx(c)).trim();
+      }
+    }
+    return kindLabel(rec.kind || rec.kind_label) || rec.job_id || "";
+  }
+
+  function buildHistoryCompareModel() {
+    const runs = Array.from(state.historySelected.values());
+    const kinds = new Set(runs.map((r) => r.kind));
+    if (runs.length < 2 || kinds.size !== 1) return null;
+    const diffOnly = Boolean($("history-compare-diff-only")?.checked);
+    const metaKeys = ["status", "engine", "duration_sec"];
+    const metaGetters = (r, k) => {
+      if (k === "status") return statusBadge(r.status)[1];
+      if (k === "engine") return engineLabel(r.engine || "-");
+      if (k === "duration_sec") return r.duration_sec !== null && r.duration_sec !== undefined ? `${r.duration_sec} s` : "—";
+      return r[k];
+    };
+    const metricKeySet = new Set();
+    runs.forEach((r) => Object.keys(r.summary || {}).forEach((k) => metricKeySet.add(k)));
+    const paramKeySet = new Set();
+    runs.forEach((r) => Object.keys(r.params || {}).forEach((k) => paramKeySet.add(k)));
+    const sections = [
+      { title: t("history.compare_sec_meta"), keys: metaKeys, getVal: metaGetters, showDelta: true },
+      { title: t("history.compare_sec_metrics"), keys: Array.from(metricKeySet), getVal: (r, k) => r.summary?.[k], showDelta: true },
+      { title: t("history.compare_sec_params"), keys: Array.from(paramKeySet), getVal: (r, k) => r.params?.[k], showDelta: false },
+    ].map((sec) => {
+      const rows = [];
+      for (const key of sec.keys) {
+        const rawVals = runs.map((r) => sec.getVal(r, key));
+        const strVals = rawVals.map((v) => formatCompareValue(v, key));
+        const hasDiff = new Set(strVals).size > 1;
+        if (diffOnly && !hasDiff) continue;
+        const deltas = rawVals.map((val, idx) =>
+          sec.showDelta && idx > 0 ? formatCompareDeltaText(rawVals[0], val, key) : null
+        );
+        rows.push({ key, label: String(tx(key)), rawVals, strVals, deltas, hasDiff });
+      }
+      return { title: sec.title, rows };
+    });
+    return { runs, diffOnly, sections };
+  }
+
+  function exportHistoryCompareCsv() {
+    const model = buildHistoryCompareModel();
+    if (!model) return false;
+    const headers = [
+      t("history.compare_field"),
+      ...model.runs.map((r) => `${getHistoryRecordDisplayName(r)} (${r.job_id})`),
+    ];
+    const rows = [];
+    model.sections.forEach((sec) => {
+      sec.rows.forEach((row) => {
+        rows.push([
+          `${sec.title} · ${row.label}`,
+          ...row.strVals.map((s, idx) => (row.deltas[idx] ? `${s} (${row.deltas[idx].text})` : s)),
+        ]);
+      });
+    });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    return exportRowsToCsv({
+      filename: `compare-${model.runs[0].kind || "runs"}-${stamp}.csv`,
+      headers,
+      rows,
+    });
+  }
+
+  function exportHistoryCompareMarkdown() {
+    const model = buildHistoryCompareModel();
+    if (!model) return false;
+    const mdCell = (v) => String(v ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+    const headers = [
+      t("history.compare_field"),
+      ...model.runs.map((r) => `${getHistoryRecordDisplayName(r)} (\`${r.job_id}\`)`),
+    ];
+    const lines = [
+      `| ${headers.map(mdCell).join(" | ")} |`,
+      `| ${headers.map(() => "---").join(" | ")} |`,
+    ];
+    model.sections.forEach((sec) => {
+      sec.rows.forEach((row) => {
+        const vals = row.strVals.map((s, idx) => (row.deltas[idx] ? `${s} (${row.deltas[idx].text})` : s));
+        lines.push(`| ${mdCell(row.label)} | ${vals.map(mdCell).join(" | ")} |`);
+      });
+    });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    const filename = `compare-${model.runs[0].kind || "runs"}-${stamp}.md`;
+    const blob = new Blob([`${lines.join("\n")}\n`], { type: "text/markdown;charset=utf-8;" });
+    triggerBlobDownload(blob, filename);
+    showToast(t("history.toast_export_md", { file: filename }), "success");
+    return true;
+  }
+
+  function exportSelectedHistoryCsv() {
+    const selected = Array.from(state.historySelected.values());
+    if (!selected.length) {
+      showToast(t("handoff.toast_none_selected"), "error");
+      return false;
+    }
+    const summaryKeys = [];
+    const paramKeys = [];
+    selected.forEach((r) => {
+      Object.keys(r.summary || {}).forEach((k) => {
+        if (!summaryKeys.includes(k)) summaryKeys.push(k);
+      });
+      Object.keys(r.params || {}).forEach((k) => {
+        if (!paramKeys.includes(k)) paramKeys.push(k);
+      });
+    });
+    const baseHeaders = ["job_id", "kind", "name", "status", "engine", "finished_text", "duration_sec"];
+    const headers = [
+      ...baseHeaders,
+      ...summaryKeys.map((k) => (baseHeaders.includes(k) ? `summary.${k}` : k)),
+      ...paramKeys.map((k) => (baseHeaders.includes(k) || summaryKeys.includes(k) ? `param.${k}` : k)),
+    ];
+    const rows = selected.map((r) => [
+      r.job_id || "",
+      r.kind || "",
+      getHistoryRecordDisplayName(r),
+      r.status || "",
+      r.engine || "",
+      r.finished_text || "",
+      r.duration_sec ?? "",
+      ...summaryKeys.map((k) => {
+        const v = r.summary?.[k];
+        return v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : v;
+      }),
+      ...paramKeys.map((k) => {
+        const v = r.params?.[k];
+        return v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : v;
+      }),
+    ]);
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    return exportRowsToCsv({
+      filename: `history-selected-${stamp}.csv`,
+      headers,
+      rows,
+    });
+  }
+
+  function exportSelectedHistoryJson() {
+    const selected = Array.from(state.historySelected.values());
+    if (!selected.length) {
+      showToast(t("handoff.toast_none_selected"), "error");
+      return false;
+    }
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    const filename = `history-selected-${stamp}.json`;
+    const blob = new Blob([`${JSON.stringify(selected, null, 2)}\n`], { type: "application/json;charset=utf-8;" });
+    triggerBlobDownload(blob, filename);
+    showToast(t("history.toast_export_json", { n: selected.length, file: filename }), "success");
+    return true;
   }
 
   function renderHistoryCompareDrawer() {
@@ -20830,13 +21148,12 @@
     const body = $("history-compare-body");
     const titleEl = $("history-compare-title");
     if (!drawer || !body || !titleEl) return;
-    const runs = Array.from(state.historySelected.values());
-    const kinds = new Set(runs.map((r) => r.kind));
-    if (runs.length < 2 || kinds.size !== 1) {
+    const model = buildHistoryCompareModel();
+    if (!model) {
       closeHistoryCompareDrawer();
       return;
     }
-    const diffOnly = Boolean($("history-compare-diff-only")?.checked);
+    const { runs, sections } = model;
     titleEl.textContent = t("history.compare_title", { kind: kindLabel(runs[0].kind) });
 
     const colHeaders = runs
@@ -20844,6 +21161,7 @@
         const isBaseline = idx === 0;
         const hasReplay = recordHasReplay(r);
         const canViewResult = r.status === "done";
+        const displayName = getHistoryRecordDisplayName(r);
         const baselineEl = isBaseline
           ? `<span class="compare-baseline-badge">${escapeHtml(t("history.compare_baseline"))}</span>`
           : `<button type="button" class="compare-col-btn" data-compare-baseline="${escapeHtml(r.job_id)}">${escapeHtml(t("history.compare_set_baseline"))}</button>`;
@@ -20856,6 +21174,7 @@
         return `
           <th>
             <div class="compare-col-head">
+              ${displayName && displayName !== r.job_id ? `<span class="compare-col-title" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>` : ""}
               <div class="compare-col-head-top">
                 <span class="compare-col-id-wrap">
                   <code>${escapeHtml(r.job_id)}</code>
@@ -20874,41 +21193,27 @@
       })
       .join("");
 
-    const buildRows = (sectionTitle, keys, getVal, showDelta = false) => {
-      const renderedRows = [];
-      for (const key of keys) {
-        const rawVals = runs.map((r) => getVal(r, key));
-        const strVals = rawVals.map((v) => formatCompareValue(v));
-        const hasDiff = new Set(strVals).size > 1;
-        if (diffOnly && !hasDiff) continue;
-        const cells = rawVals
-          .map((val, idx) => {
-            const deltaHtml = showDelta && idx > 0 ? formatCompareDelta(rawVals[0], val, key) : "";
-            return `<td>${escapeHtml(strVals[idx])}${deltaHtml}</td>`;
+    const renderedSections = sections
+      .map((sec) => {
+        const sectionHdr = `<tr class="compare-section-row"><th colspan="${runs.length + 1}">${escapeHtml(sec.title)}</th></tr>`;
+        if (!sec.rows.length) {
+          return `${sectionHdr}<tr><td colspan="${runs.length + 1}" class="muted-text">${escapeHtml(t("history.compare_no_diff"))}</td></tr>`;
+        }
+        const renderedRows = sec.rows
+          .map((row) => {
+            const cells = row.strVals
+              .map((strVal, idx) => {
+                const delta = row.deltas[idx];
+                const deltaHtml = delta ? `<span class="compare-delta ${delta.cls}">${escapeHtml(delta.text)}</span>` : "";
+                return `<td>${escapeHtml(strVal)}${deltaHtml}</td>`;
+              })
+              .join("");
+            return `<tr class="${row.hasDiff ? "compare-row-diff" : ""}"><th>${escapeHtml(row.label)}</th>${cells}</tr>`;
           })
           .join("");
-        renderedRows.push(
-          `<tr class="${hasDiff ? "compare-row-diff" : ""}"><th>${escapeHtml(tx(key))}</th>${cells}</tr>`
-        );
-      }
-      const sectionHdr = `<tr class="compare-section-row"><th colspan="${runs.length + 1}">${escapeHtml(sectionTitle)}</th></tr>`;
-      if (!renderedRows.length) {
-        return `${sectionHdr}<tr><td colspan="${runs.length + 1}" class="muted-text">${escapeHtml(t("history.compare_no_diff"))}</td></tr>`;
-      }
-      return sectionHdr + renderedRows.join("");
-    };
-
-    const metaKeys = ["status", "engine", "duration_sec"];
-    const metaGetters = (r, k) => {
-      if (k === "status") return statusBadge(r.status)[1];
-      if (k === "engine") return engineLabel(r.engine || "-");
-      if (k === "duration_sec") return r.duration_sec !== null && r.duration_sec !== undefined ? `${r.duration_sec} s` : "—";
-      return r[k];
-    };
-    const metricKeySet = new Set();
-    runs.forEach((r) => Object.keys(r.summary || {}).forEach((k) => metricKeySet.add(k)));
-    const paramKeySet = new Set();
-    runs.forEach((r) => Object.keys(r.params || {}).forEach((k) => paramKeySet.add(k)));
+        return sectionHdr + renderedRows;
+      })
+      .join("");
 
     body.innerHTML = `
       <table class="compare-table">
@@ -20919,9 +21224,7 @@
           </tr>
         </thead>
         <tbody>
-          ${buildRows(t("history.compare_sec_meta"), metaKeys, metaGetters, true)}
-          ${buildRows(t("history.compare_sec_metrics"), Array.from(metricKeySet), (r, k) => r.summary?.[k], true)}
-          ${buildRows(t("history.compare_sec_params"), Array.from(paramKeySet), (r, k) => r.params?.[k], false)}
+          ${renderedSections}
         </tbody>
       </table>`;
 
@@ -21104,6 +21407,62 @@
 
   async function replayHistoryRecord(rec, opts = {}) {
     const autoRun = Boolean(opts.autoRun);
+    if (opts.batch && rec?.kind === "quantum" && rec?.params?.batch_id) {
+      const targetBatchId = String(rec.params.batch_id);
+      const pool = [];
+      const seenIds = new Set();
+      const addRec = (item) => {
+        if (!item || !item.job_id || seenIds.has(item.job_id)) return;
+        if (item.kind === "quantum" && String(item.params?.batch_id || "") === targetBatchId) {
+          seenIds.add(item.job_id);
+          pool.push(item);
+        }
+      };
+      (state.lastHistory?.records || []).forEach(addRec);
+      state.historySelected.forEach(addRec);
+      addRec(rec);
+
+      const molecules = [];
+      const seenSmiles = new Set();
+      for (const item of pool) {
+        let smiles = String(item.params?.smiles || item.replay?.smiles || "").trim();
+        let name = String(item.params?.name || item.summary?.name || item.replay?.name || item.job_id || "").trim();
+        if (!smiles && item.has_replay && item.job_id) {
+          try {
+            const detail = await apiJson(`/api/history/${encodeURIComponent(item.job_id)}`);
+            smiles = String(detail?.replay?.smiles || detail?.params?.smiles || "").trim();
+            name = String(detail?.replay?.name || detail?.params?.name || name).trim();
+          } catch (_) {
+            // Skip unreadable record
+          }
+        }
+        if (!smiles || seenSmiles.has(smiles)) continue;
+        seenSmiles.add(smiles);
+        molecules.push({ name: name || `Mol_${molecules.length + 1}`, smiles });
+      }
+      if (!molecules.length) {
+        showToast(t("history.batch_replay_no_smiles"), "error");
+        return;
+      }
+      const batchMols = molecules.slice(0, 12);
+      const requestId = "wl-geo-" + ++lensGeometrySeq;
+      const ackPromise = waitForLensGeometryAck(requestId, lensReady ? 1500 : 2500);
+      showLens({
+        kind: "wl-geometry",
+        requestId,
+        name: batchMols[0].name,
+        smiles: batchMols[0].smiles,
+        batch: batchMols,
+      });
+      const ack = await ackPromise;
+      if (ack?.status === "queued") {
+        showToast(t("handoff.toast_wavelens_batch_queued", { n: batchMols.length }));
+      } else if (ack?.status !== "error") {
+        showToast(t("handoff.toast_wavelens_batch", { n: batchMols.length }));
+      }
+      return;
+    }
+
     let replay = rec?.replay;
     if ((!replay || typeof replay !== "object" || !Object.keys(replay).length) && rec?.has_replay && rec?.job_id) {
       try {
@@ -21415,8 +21774,25 @@
     syncToggleGroupPressed(chipsEl, ".chip", (b) => b.dataset.kind === state.historyKind);
     chipsEl.querySelectorAll(".chip").forEach((b) =>
       b.addEventListener("click", () => {
-        state.historyKind = b.dataset.kind;
+        const nextKind = b.dataset.kind;
+        state.historyKind = nextKind;
         state.historyOffset = 0;
+        if (nextKind) {
+          let pruned = false;
+          for (const [id, rec] of state.historySelected.entries()) {
+            if (rec.kind !== nextKind) {
+              state.historySelected.delete(id);
+              pruned = true;
+            }
+          }
+          if (pruned) {
+            updateHistoryCompareBar();
+            const drawer = $("history-compare-drawer");
+            if (drawer && (drawer.open || drawer.hasAttribute("open"))) {
+              renderHistoryCompareDrawer();
+            }
+          }
+        }
         chipsEl.querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x.dataset.kind === state.historyKind));
         syncToggleGroupPressed(chipsEl, ".chip", (x) => x.dataset.kind === state.historyKind);
         loadHistory();
@@ -21429,8 +21805,14 @@
     state.historyTotal = total;
     state.historyOffset = offset;
 
+    const batchCounts = new Map();
+    (data.records || []).forEach((r) => {
+      const bid = r.params?.batch_id ? String(r.params.batch_id) : "";
+      if (bid) batchCounts.set(bid, (batchCounts.get(bid) || 0) + 1);
+    });
+
     $("history-list").innerHTML = data.records.length
-      ? data.records.map(historyItem).join("")
+      ? data.records.map((rec) => historyItem(rec, batchCounts)).join("")
       : `<div class="empty-state">${escapeHtml(t("history.empty_list"))}</div>`;
 
     $("history-list").querySelectorAll(".history-select-cb").forEach((cb) => {
@@ -21548,6 +21930,43 @@
             showToast(t("export.copy_failed"), "error");
           }
         });
+      })
+    );
+
+    $("history-list").querySelectorAll("[data-select-batch]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const batchId = b.dataset.selectBatch;
+        if (!batchId) return;
+        const matches = (state.lastHistory?.records || []).filter(
+          (r) => String(r.params?.batch_id || "") === batchId
+        );
+        if (!matches.length) return;
+        const batchKind = matches[0].kind;
+        for (const [id, rec] of state.historySelected.entries()) {
+          if (rec.kind !== batchKind) state.historySelected.delete(id);
+        }
+        matches.forEach((r) => state.historySelected.set(r.job_id, r));
+        $("history-list")?.querySelectorAll(".history-select-cb").forEach((cb) => {
+          cb.checked = state.historySelected.has(cb.dataset.selectId);
+        });
+        updateHistoryCompareBar();
+        showToast(t("history.batch_selected_toast", { n: matches.length }), "success");
+      })
+    );
+
+    $("history-list").querySelectorAll("[data-replay-batch]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const rec = (state.lastHistory?.records || []).find((r) => r.job_id === b.dataset.replayBatch);
+        if (!rec) return;
+        return runPendingAction(
+          b,
+          () => replayHistoryRecord(rec, { batch: true }),
+          { busyKey: "pending.loading" }
+        );
       })
     );
 
@@ -21839,6 +22258,45 @@
     }
   });
   $("btn-history-compare")?.addEventListener("click", openHistoryCompareDrawer);
+  $("btn-history-export-csv")?.addEventListener("click", exportSelectedHistoryCsv);
+  $("btn-history-export-json")?.addEventListener("click", exportSelectedHistoryJson);
+  $("btn-history-delete-selected")?.addEventListener("click", () => {
+    const selected = Array.from(state.historySelected.values());
+    if (!selected.length) return;
+    if (!confirm(t("history.confirm_delete_selected", { n: selected.length }))) return;
+    return runPendingAction(
+      $("btn-history-delete-selected"),
+      async () => {
+        let deleted = 0;
+        let failed = 0;
+        for (const rec of selected) {
+          try {
+            await apiJson(`/api/history/${encodeURIComponent(rec.job_id)}`, { method: "DELETE" });
+            state.historySelected.delete(rec.job_id);
+            deleted++;
+          } catch (err) {
+            if (isAbortError(err)) return;
+            failed++;
+          }
+        }
+        if (deleted > 0) {
+          markPaletteCachesStale();
+        }
+        updateHistoryCompareBar();
+        const drawer = $("history-compare-drawer");
+        if (drawer && (drawer.open || drawer.hasAttribute("open"))) {
+          renderHistoryCompareDrawer();
+        }
+        if (failed > 0) {
+          showToast(t("history.toast_deleted_partial", { ok: deleted, fail: failed }), "error");
+        } else {
+          showToast(t("history.toast_deleted_selected", { n: deleted }), "success");
+        }
+        await loadHistory();
+      },
+      { busyKey: "pending.deleting", idleKey: "history.delete_selected" }
+    );
+  });
   $("btn-history-clear-selection")?.addEventListener("click", () => {
     state.historySelected.clear();
     $("history-list")?.querySelectorAll(".history-select-cb").forEach((cb) => {
@@ -21847,7 +22305,21 @@
     updateHistoryCompareBar();
     closeHistoryCompareDrawer();
   });
+  $("btn-history-compare-export-csv")?.addEventListener("click", exportHistoryCompareCsv);
+  $("btn-history-compare-export-md")?.addEventListener("click", exportHistoryCompareMarkdown);
   $("btn-history-compare-close")?.addEventListener("click", closeHistoryCompareDrawer);
+  $("btn-queue-inspect-close")?.addEventListener("click", closeQueueInspectLogCard);
+  $("btn-queue-inspect-copy")?.addEventListener("click", () => {
+    const card = $("queue-inspect-log-card");
+    const text = card?.dataset.logText || "";
+    if (!text) {
+      showToast(t("common.log_empty"), "info");
+      return;
+    }
+    copyTextToClipboard(text).then((ok) => {
+      showToast(t(ok ? "history.logs_copied" : "export.copy_failed"), ok ? "success" : "error");
+    });
+  });
   $("history-compare-diff-only")?.addEventListener("change", renderHistoryCompareDrawer);
   $("history-compare-drawer")?.addEventListener("close", handleHistoryCompareDrawerClose);
   $("history-compare-drawer")?.addEventListener("click", (e) => {

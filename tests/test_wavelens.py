@@ -133,6 +133,40 @@ class QuantumContractTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_frontier_orbital_metrics_and_batch_schema(self):
+        from app import quantum_worker, schemas
+
+        # Restricted closed-shell: HOMO = -0.30 Ha, LUMO = +0.10 Ha -> gap = 0.40 Ha
+        metrics = quantum_worker._frontier_orbital_metrics(
+            [-1.2, -0.30, 0.10, 0.45],
+            [2.0, 2.0, 0.0, 0.0],
+            spin=0,
+        )
+        self.assertAlmostEqual(metrics["homo_ev"], -0.30 * quantum_worker.HARTREE_TO_EV, places=6)
+        self.assertAlmostEqual(metrics["lumo_ev"], 0.10 * quantum_worker.HARTREE_TO_EV, places=6)
+        self.assertAlmostEqual(metrics["gap_ev"], 0.40 * quantum_worker.HARTREE_TO_EV, places=6)
+
+        # Unrestricted open-shell uses alpha channel (index 0)
+        uhf = quantum_worker._frontier_orbital_metrics(
+            [[-0.40, -0.25, 0.05], [-0.50, -0.20, 0.15]],
+            [[1.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+            spin=1,
+        )
+        self.assertAlmostEqual(uhf["homo_ev"], -0.25 * quantum_worker.HARTREE_TO_EV, places=6)
+        self.assertAlmostEqual(uhf["lumo_ev"], 0.05 * quantum_worker.HARTREE_TO_EV, places=6)
+        self.assertAlmostEqual(uhf["gap_ev"], 0.30 * quantum_worker.HARTREE_TO_EV, places=6)
+
+        # Missing virtual orbitals returns empty dict gracefully
+        self.assertEqual(quantum_worker._frontier_orbital_metrics([-0.5], [2.0], spin=0), {})
+
+        # QuantumRequest accepts optional batch_id / batch_label and preserves defaults
+        req_default = schemas.QuantumRequest(**WATER)
+        self.assertIsNone(req_default.batch_id)
+        self.assertIsNone(req_default.batch_label)
+        req_batch = schemas.QuantumRequest(**WATER, batch_id="wl-batch-1", batch_label="HF/sto-3g · 3")
+        self.assertEqual(req_batch.batch_id, "wl-batch-1")
+        self.assertEqual(req_batch.batch_label, "HF/sto-3g · 3")
+
 
 @unittest.skipUnless(RUNTIME, "needs the installed ZAO runtime")
 class QuantumHttpTests(unittest.IsolatedAsyncioTestCase):
