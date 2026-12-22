@@ -167,11 +167,22 @@ class WorkbenchUxWiringTests(unittest.TestCase):
         self.assertIn("primaryRunButton: null", self.app_js)
         self.assertIn("CMD_ASSET_GROUP_LIMIT =", self.app_js)
         for cmd_id in (
+            "cmd-wf-encode",
+            "cmd-wf-search",
+            "cmd-wf-cluster",
+            "cmd-wf-scaffold",
             "cmd-wf-train",
             "cmd-wf-predict",
             "cmd-wf-egmof-gen",
             "cmd-wf-egmof-cif",
             "cmd-wf-egmof-linkers",
+            "cmd-wf-wavelens-calc",
+            "cmd-wf-wavelens-mode-single",
+            "cmd-wf-wavelens-mode-split",
+            "cmd-wf-wavelens-mode-diff",
+            "cmd-wf-wavelens-mode-slice",
+            "cmd-wf-wavelens-mode-map",
+            "cmd-preset-wavelens-",
             "cmd-wf-apply-advisor",
             "cmd-wf-studio",
             "cmd-wf-decimer",
@@ -179,6 +190,8 @@ class WorkbenchUxWiringTests(unittest.TestCase):
             "cmd-wf-cancel-chain",
         ):
             self.assertIn(cmd_id, self.app_js, f"missing command id {cmd_id} in app.js")
+        self.assertIn('case "panel-wavelens":', self.app_js)
+        self.assertIn('"panel-wavelens": ["quantum"]', self.app_js)
 
     def test_egmof_focus_aware_ctrl_enter_routing(self):
         self.assertIn('id="card-egmof-linkers"', self.index)
@@ -1165,6 +1178,213 @@ class WorkbenchUxBrowserTests(unittest.TestCase):
         self.assertEqual(dom_check["activeCount"], 1)
 
         page.keyboard.press("Escape")
+        self.assertEqual(errors, [])
+        page.close()
+
+    def test_wavelens_command_bridge_ctrl_enter_presets_cancel_and_history(self):
+        page = self.context.new_page()
+        page.set_default_timeout(10000)
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        cancelled_ids = []
+        history_requests = []
+        queue_state = {
+            "running": None,
+            "queued": [],
+            "background": [],
+            "total": 0,
+            "active_total": 0,
+        }
+
+        def bridge_route(route):
+            parsed = urlsplit(route.request.url)
+            path = parsed.path
+            if path == "/":
+                return route.fulfill(path=STATIC / "index.html")
+            if path.startswith("/static/"):
+                return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+            if path == "/api/system":
+                return route.fulfill(json={
+                    "workbench_version": "0.6.0",
+                    "windows": {"zao": "0.1.0", "torch": "2.4.0", "cuda": False, "model_loaded": False},
+                    "ram": {"avail_gb": 8, "total_gb": 16, "pct": 50},
+                    "models": [],
+                    "outputs": [],
+                })
+            if path == "/api/presets":
+                return route.fulfill(json={
+                    "encode_presets": {
+                        "classic_drugs": {"label": "Classic Drugs", "items": [{"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"}]}
+                    },
+                    "train_demo_esol": [{"name": "Water", "smiles": "O", "target": -1.0}],
+                    "scaffold_preset": [{"name": "Benzene", "smiles": "c1ccccc1"}],
+                })
+            if path == "/api/queue":
+                return route.fulfill(json=queue_state)
+            if path == "/api/quantum/status":
+                return route.fulfill(json={
+                    "configured": True,
+                    "methods": ["HF", "PBE0", "B3LYP"],
+                    "bases": ["sto-3g", "6-31g*", "def2-svp"],
+                    "max_atoms": 40,
+                    "max_electrons": 256,
+                    "timeout": 300,
+                })
+            if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                job_id = path.split("/")[3]
+                cancelled_ids.append(job_id)
+                if queue_state["running"] and queue_state["running"]["job_id"] == job_id:
+                    queue_state["running"] = None
+                queue_state["queued"] = [j for j in queue_state["queued"] if j["job_id"] != job_id]
+                queue_state["total"] = (1 if queue_state["running"] else 0) + len(queue_state["queued"])
+                queue_state["active_total"] = queue_state["total"]
+                return route.fulfill(json={"ok": True, "job_id": job_id})
+            if path == "/api/libraries":
+                return route.fulfill(json={"libraries": [], "usable_count": 0})
+            if path == "/api/history":
+                history_requests.append(parsed.query)
+                return route.fulfill(json={
+                    "stats": {"total": 1, "by_status": {"done": 1}, "by_kind": {"quantum": 1}, "total_runtime_sec": 4.2},
+                    "total": 1,
+                    "offset": 0,
+                    "limit": 50,
+                    "records": [
+                        {
+                            "job_id": "qhist-aspirin-01",
+                            "kind": "quantum",
+                            "status": "done",
+                            "finished_text": "12:34",
+                            "has_replay": True,
+                            "params": {
+                                "name": "Aspirin",
+                                "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                                "method": "B3LYP",
+                                "basis": "6-31g*",
+                            },
+                            "summary": {
+                                "model": "RKS",
+                                "method": "B3LYP",
+                                "basis": "6-31g*",
+                            },
+                        }
+                    ],
+                })
+            return route.fulfill(json={})
+
+        page.route("http://127.0.0.1:18765/**", bridge_route)
+        page.goto("http://127.0.0.1:18765/")
+        expect(page.locator("#zao-version-pill")).to_have_text("v0.6.0")
+
+        # Switch to English for deterministic assertions
+        page.locator("#btn-lang-toggle").click()
+
+        # Verify WaveLens iframe has NOT been booted yet
+        self.assertIsNone(page.locator("#wavelens-frame").get_attribute("src"))
+
+        # 1. Open Command Palette: verify cross-panel workflows, WaveLens workflows, and all 5 bundled examples
+        page.keyboard.press("Control+k")
+        expect(page.locator("#command-palette")).to_have_attribute("open", "")
+        for cmd_id in (
+            "#cmd-wf-encode",
+            "#cmd-wf-search",
+            "#cmd-wf-cluster",
+            "#cmd-wf-scaffold",
+            "#cmd-wf-wavelens-calc",
+            "#cmd-wf-wavelens-mode-single",
+            "#cmd-wf-wavelens-mode-split",
+            "#cmd-wf-wavelens-mode-diff",
+            "#cmd-wf-wavelens-mode-slice",
+            "#cmd-wf-wavelens-mode-map",
+            "#cmd-preset-wavelens-butadiene",
+            "#cmd-preset-wavelens-formaldehyde",
+            "#cmd-preset-wavelens-pyridine",
+            "#cmd-preset-wavelens-water",
+            "#cmd-preset-wavelens-oxygen",
+        ):
+            expect(page.locator(cmd_id)).to_be_visible()
+
+        # 2. Verify projected quantum history label & search by molecule name, SMILES, method, basis
+        expect(page.locator("#cmd-history-0")).to_contain_text("Aspirin")
+        expect(page.locator("#cmd-history-0")).to_contain_text("B3LYP/6-31g*")
+        self.assertTrue(any("include_replay=false" in q for q in history_requests))
+        for query in ("Aspirin", "CC(=O)Oc1ccccc1C(=O)O", "B3LYP", "6-31g*"):
+            page.locator("#command-palette-input").fill(query)
+            expect(page.locator("#cmd-history-0")).to_be_visible()
+
+        # 3. Load bundled Pyridine example via Command Palette BEFORE WaveLens iframe was opened
+        page.locator("#command-palette-input").fill("Pyridine")
+        page.locator("#cmd-preset-wavelens-pyridine").click()
+        expect(page.locator("#panel-wavelens")).to_have_class(re.compile(r"\bactive\b"))
+        wl = page.frame_locator("#wavelens-frame")
+        expect(wl.locator("#formula")).to_contain_text("C₅H₅N", timeout=10000)
+
+        # 4. Press Ctrl+Enter from host document on panel-wavelens -> opens WaveLens Calculate dialog
+        page.locator("#tab-btn-wavelens").focus()
+        page.keyboard.press("Control+Enter")
+        expect(wl.locator("#dialog")).to_have_attribute("open", "")
+        wl.locator("#dialog").evaluate("d => d.close()")
+        expect(wl.locator("#dialog")).not_to_have_attribute("open", "")
+
+        # 5. Press Ctrl+Enter from INSIDE the WaveLens iframe -> forwards wl-shortcut run & opens Calculate
+        wl.locator("#system").focus()
+        page.keyboard.press("Control+Enter")
+        expect(wl.locator("#dialog")).to_have_attribute("open", "")
+        wl.locator("#dialog").evaluate("d => d.close()")
+        expect(wl.locator("#dialog")).not_to_have_attribute("open", "")
+
+        # 6. Open Command Palette on WaveLens: primary run action + mode switch + cancel active quantum job
+        page.keyboard.press("Control+k")
+        expect(page.locator("#command-palette")).to_have_attribute("open", "")
+        expect(page.locator("#cmd-act-run")).to_be_visible()
+        expect(page.locator("#cmd-act-run")).to_contain_text("WaveLens")
+
+        # Switch to Slice mode via Command Palette
+        page.locator("#command-palette-input").fill("Slice")
+        page.locator("#cmd-wf-wavelens-mode-slice").click()
+        expect(wl.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true")
+
+        # Simulate active running + queued PySCF jobs arriving via wl-queue
+        queue_state["running"] = {
+            "job_id": "qjob-running-1234",
+            "kind": "quantum",
+            "label": "WaveLens · B3LYP/6-31g* · 10 e⁻",
+            "job_status": "running",
+            "cancellable": True,
+            "position": 0,
+            "running_sec": 3.2,
+            "progress": {"phase": "scf", "percent": 40},
+        }
+        queue_state["queued"] = [
+            {
+                "job_id": "qjob-queued-5678",
+                "kind": "quantum",
+                "label": "WaveLens · PBE0/def2-svp · 16 e⁻",
+                "job_status": "queued",
+                "cancellable": True,
+                "position": 1,
+                "waiting_sec": 1.5,
+            }
+        ]
+        queue_state["total"] = 2
+        queue_state["active_total"] = 2
+        wl.locator("body").evaluate("() => parent.postMessage({ kind: 'wl-queue' }, location.origin)")
+        expect(page.locator("#queue-pill-count")).to_have_text("+1")
+
+        # Cancel running PySCF job from Command Palette
+        page.keyboard.press("Control+k")
+        page.locator("#command-palette-input").fill("qjob-running-1234")
+        expect(page.locator("#cmd-wf-cancel-job-0")).to_be_visible()
+        with page.expect_response(lambda r: "/api/jobs/qjob-running-1234/cancel" in r.url):
+            page.locator("#cmd-wf-cancel-job-0").click()
+        self.assertIn("qjob-running-1234", cancelled_ids)
+
+        # Verify queued quantum job still appears after running job is cancelled
+        page.keyboard.press("Control+k")
+        page.locator("#command-palette-input").fill("qjob-queued-5678")
+        expect(page.locator("#cmd-wf-cancel-job-0")).to_be_visible()
+        page.keyboard.press("Escape")
+
         self.assertEqual(errors, [])
         page.close()
 

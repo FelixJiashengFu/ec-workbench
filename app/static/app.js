@@ -12875,6 +12875,15 @@
           if (!paletteOpen && !popoverOpen) openCommandPalette();
           return;
         }
+        if (msg.action === "run") {
+          if (!paletteOpen && !popoverOpen) {
+            const targetBtn = getActivePrimaryRunButton();
+            if (isCommandButtonAvailable(targetBtn)) {
+              targetBtn.click();
+            }
+          }
+          return;
+        }
         if (msg.action === "shortcuts") {
           if (!paletteOpen && popover) {
             const open = popover.classList.contains("hidden");
@@ -21453,6 +21462,16 @@
     renderQueueHeader(snap);
     const busy = Boolean(snap.running);
     const waiting = snap.queued.length;
+    const nextCancelSig = JSON.stringify([
+      snap.running ? [snap.running.job_id, snap.running.job_status, snap.running.cancellable] : null,
+      (snap.queued || []).map((j) => [j.job_id, j.job_status, j.cancellable]),
+      (snap.background || []).map((j) => [j.job_id, j.job_status, j.cancellable]),
+    ]);
+    const prevCancelSig = state.lastQueueCancelSig ?? "[null,[],[]]";
+    state.lastQueueCancelSig = nextCancelSig;
+    if (nextCancelSig !== prevCancelSig && commandPalette.dialog?.open) {
+      renderCommandPaletteList({ preserveSelection: true });
+    }
 
     const historyPanel = $("panel-history");
     if (!historyPanel || !historyPanel.classList.contains("active")) return;
@@ -23186,6 +23205,13 @@
         }
         return $("btn-run-egmof-gen");
       }
+      case "panel-wavelens":
+        return {
+          isVirtualAction: true,
+          id: "btn-wavelens-compute",
+          labelKey: "cmd.act_wavelens_calculate",
+          click: () => sendLens({ kind: "wl-command", command: "calculate" }),
+        };
       default:
         return null;
     }
@@ -23203,6 +23229,7 @@
     "btn-run-egmof-gen": "egmof.run_gen",
     "btn-egmof-build-cif": "egmof.build_cif",
     "btn-extract-linkers": "egmof.extract_btn",
+    "btn-wavelens-compute": "cmd.act_wavelens_calculate",
   };
   const PANEL_ADVISOR_BUTTONS = {
     "panel-encode": "btn-apply-encode-rec",
@@ -23240,6 +23267,7 @@
     "panel-cluster": ["cluster"],
     "panel-scaffold": ["scaffold"],
     "panel-egmof": ["egmof_generate", "egmof_cif"],
+    "panel-wavelens": ["quantum"],
   };
 
   const commandPalette = {
@@ -23298,8 +23326,9 @@
   }
 
   function isCommandButtonAvailable(btn) {
+    if (!btn) return false;
+    if (btn.isVirtualAction) return true;
     if (
-      !btn ||
       btn.disabled ||
       btn.getAttribute("aria-disabled") === "true" ||
       btn.getAttribute("aria-busy") === "true" ||
@@ -23314,6 +23343,7 @@
 
   function getPrimaryActionLabel(btn) {
     if (!btn) return "";
+    if (btn.labelKey) return t(btn.labelKey);
     const key = PRIMARY_RUN_LABEL_KEYS[btn.id];
     if (key) return t(key);
     const clone = btn.cloneNode(true);
@@ -23426,6 +23456,42 @@
 
     const explicitWorkflowDefs = [
       {
+        id: "cmd-wf-encode",
+        btnId: "btn-run-encode",
+        panelId: "panel-encode",
+        tabId: "tab-btn-encode",
+        label: t("cmd.act_run_encode"),
+        hint: t("nav.encode"),
+        keywords: "run encode molecules embeddings 编码 分子编码 开始编码",
+      },
+      {
+        id: "cmd-wf-search",
+        btnId: "btn-run-search",
+        panelId: "panel-search",
+        tabId: "tab-btn-search",
+        label: t("cmd.act_run_search"),
+        hint: t("nav.search"),
+        keywords: "run similarity search nearest neighbors 检索 相似性检索 开始检索",
+      },
+      {
+        id: "cmd-wf-cluster",
+        btnId: "btn-run-cluster",
+        panelId: "panel-cluster",
+        tabId: "tab-btn-cluster",
+        label: t("cmd.act_run_cluster"),
+        hint: t("nav.cluster"),
+        keywords: "run cluster diversity pick kmeans maxmin 聚类 挑选 开始聚类",
+      },
+      {
+        id: "cmd-wf-scaffold",
+        btnId: "btn-run-scaffold",
+        panelId: "panel-scaffold",
+        tabId: "tab-btn-scaffold",
+        label: t("cmd.act_run_scaffold"),
+        hint: t("nav.scaffold"),
+        keywords: "run scaffold split murcko generic 骨架 划分 执行划分",
+      },
+      {
         id: "cmd-wf-train",
         btnId: "btn-run-train",
         panelId: "panel-train",
@@ -23470,9 +23536,74 @@
         hint: t("nav.egmof"),
         keywords: "extract validate egmof linkers 配体 提取 校验",
       },
+      {
+        id: "cmd-wf-wavelens-calc",
+        panelId: "panel-wavelens",
+        tabId: "tab-btn-wavelens",
+        label: t("cmd.act_wavelens_calculate"),
+        hint: t("nav.wavelens"),
+        keywords: "wavelens calculate pyscf quantum single point dft hf 量子 计算 新建计算 波函数",
+        run: () => showLens({ kind: "wl-command", command: "calculate" }),
+      },
+      {
+        id: "cmd-wf-wavelens-mode-single",
+        panelId: "panel-wavelens",
+        tabId: "tab-btn-wavelens",
+        label: t("cmd.act_wavelens_mode_single"),
+        hint: t("nav.wavelens"),
+        keywords: "wavelens mode single 3d field isosurface orbital 三维 等值面 显示模式",
+        run: () => showLens({ kind: "wl-command", command: "mode", mode: "single" }),
+      },
+      {
+        id: "cmd-wf-wavelens-mode-split",
+        panelId: "panel-wavelens",
+        tabId: "tab-btn-wavelens",
+        label: t("cmd.act_wavelens_mode_split"),
+        hint: t("nav.wavelens"),
+        keywords: "wavelens mode split compare side by side 双窗 对照 显示模式",
+        run: () => showLens({ kind: "wl-command", command: "mode", mode: "split" }),
+      },
+      {
+        id: "cmd-wf-wavelens-mode-diff",
+        panelId: "panel-wavelens",
+        tabId: "tab-btn-wavelens",
+        label: t("cmd.act_wavelens_mode_diff"),
+        hint: t("nav.wavelens"),
+        keywords: "wavelens mode diff difference delta 差分 差分场 显示模式",
+        run: () => showLens({ kind: "wl-command", command: "mode", mode: "diff" }),
+      },
+      {
+        id: "cmd-wf-wavelens-mode-slice",
+        panelId: "panel-wavelens",
+        tabId: "tab-btn-wavelens",
+        label: t("cmd.act_wavelens_mode_slice"),
+        hint: t("nav.wavelens"),
+        keywords: "wavelens mode slice 2d plane contour 二维 切片 显示模式",
+        run: () => showLens({ kind: "wl-command", command: "mode", mode: "slice" }),
+      },
+      {
+        id: "cmd-wf-wavelens-mode-map",
+        panelId: "panel-wavelens",
+        tabId: "tab-btn-wavelens",
+        label: t("cmd.act_wavelens_mode_map"),
+        hint: t("nav.wavelens"),
+        keywords: "wavelens mode map esp surface electrostatic 表面 映射 静电势 显示模式",
+        run: () => showLens({ kind: "wl-command", command: "mode", mode: "map" }),
+      },
     ];
 
     explicitWorkflowDefs.forEach((def) => {
+      if (typeof def.run === "function") {
+        workflowActions.push({
+          id: def.id,
+          group: workflowGroup,
+          label: def.label,
+          hint: def.hint,
+          keywords: `${def.label} ${def.hint} ${def.keywords}`.toLowerCase(),
+          run: def.run,
+        });
+        return;
+      }
       const btn = $(def.btnId);
       if (!isCommandButtonAvailable(btn)) return;
       workflowActions.push({
@@ -23557,17 +23688,39 @@
       });
     }
 
-    // Context-aware Cancel Active Job(s) and Workflow Chain
-    const activeSlots = Object.entries(activeJobIds).filter(
-      ([, jobId]) => Boolean(jobId) && !pendingCancellations.has(jobId)
-    );
+    // Context-aware Cancel Active / Queued Job(s) and Workflow Chain
+    const cancelByJobId = new Map();
+    const queueSnap = state.lastQueue;
+    const queueJobs = [];
+    if (queueSnap && typeof queueSnap === "object") {
+      if (queueSnap.running) queueJobs.push(queueSnap.running);
+      if (Array.isArray(queueSnap.queued)) queueJobs.push(...queueSnap.queued);
+      if (Array.isArray(queueSnap.background)) queueJobs.push(...queueSnap.background);
+    }
+    queueJobs.forEach((job) => {
+      if (!job || !job.job_id) return;
+      if (job.cancellable === false || job.job_status === "cancelling") return;
+      if (pendingCancellations.has(job.job_id)) return;
+      if (cancelByJobId.has(job.job_id)) return;
+      const slot = normalizeJobSlot(job.kind) || job.kind || "";
+      cancelByJobId.set(job.job_id, {
+        slot,
+        jobId: job.job_id,
+        jobLabel: typeof job.label === "string" ? job.label : "",
+      });
+    });
+    Object.entries(activeJobIds).forEach(([slot, jobId]) => {
+      if (!jobId || pendingCancellations.has(jobId) || cancelByJobId.has(jobId)) return;
+      cancelByJobId.set(jobId, { slot: normalizeJobSlot(slot) || slot, jobId, jobLabel: "" });
+    });
+    const cancellableJobs = Array.from(cancelByJobId.values());
     const panelSlots = (activePanelId && PANEL_JOB_SLOTS[activePanelId]) || [];
-    activeSlots.sort(([slotA], [slotB]) => {
-      const aMatch = panelSlots.includes(slotA) ? 0 : 1;
-      const bMatch = panelSlots.includes(slotB) ? 0 : 1;
+    cancellableJobs.sort((a, b) => {
+      const aMatch = panelSlots.includes(a.slot) ? 0 : 1;
+      const bMatch = panelSlots.includes(b.slot) ? 0 : 1;
       return aMatch - bMatch;
     });
-    activeSlots.forEach(([slot, jobId], idx) => {
+    cancellableJobs.forEach(({ slot, jobId, jobLabel }, idx) => {
       const kind = kindLabel(slot);
       const label = t("cmd.act_cancel_job", { kind });
       const cancelBtn = JOB_SLOT_CANCEL_BUTTONS[slot] ? $(JOB_SLOT_CANCEL_BUTTONS[slot]) : null;
@@ -23576,7 +23729,7 @@
         group: workflowGroup,
         label,
         hint: String(jobId).slice(0, 8),
-        keywords: `${label} ${slot} ${jobId} cancel active job stop abort 取消 任务 停止`.toLowerCase(),
+        keywords: `${label} ${slot} ${jobId} ${jobLabel} cancel active queued job stop abort pyscf wavelens 取消 任务 停止`.toLowerCase(),
         run: () => cancelJob(jobId, cancelBtn),
       });
     });
@@ -23742,10 +23895,10 @@
       });
     });
 
-    // 3. Demo presets from state.presets
+    // 3. Demo presets from state.presets + bundled WaveLens examples
+    const presetGroup = t("cmd.group_presets");
+    let presetIdx = 0;
     if (state.presets && typeof state.presets === "object") {
-      const presetGroup = t("cmd.group_presets");
-      let presetIdx = 0;
       const encodePresets = state.presets.encode_presets;
       if (encodePresets && typeof encodePresets === "object") {
         Object.entries(encodePresets).forEach(([key, preset]) => {
@@ -23798,24 +23951,56 @@
         });
       }
     }
+    const wavelensPresets = [
+      { key: "butadiene", labelKey: "cmd.preset_wavelens_butadiene", kw: "butadiene 1,3-butadiene c4h6 1,3-丁二烯 丁二烯" },
+      { key: "formaldehyde", labelKey: "cmd.preset_wavelens_formaldehyde", kw: "formaldehyde ch2o 甲醛" },
+      { key: "pyridine", labelKey: "cmd.preset_wavelens_pyridine", kw: "pyridine c5h5n 吡啶" },
+      { key: "water", labelKey: "cmd.preset_wavelens_water", kw: "water h2o 水" },
+      { key: "oxygen", labelKey: "cmd.preset_wavelens_oxygen", kw: "oxygen triplet o2 uks 三重态氧气 氧气" },
+    ];
+    wavelensPresets.forEach((item) => {
+      const label = t(item.labelKey);
+      dynamicItems.push({
+        id: `cmd-preset-wavelens-${item.key}`,
+        group: presetGroup,
+        dynamicGroup: "presets",
+        label,
+        hint: t("nav.wavelens"),
+        keywords: `${label} ${item.key} ${item.kw} wavelens example sample preset quantum 波函数 示例`.toLowerCase(),
+        run: () => showLens({ kind: "wl-command", command: "sample", sample: item.key }),
+      });
+    });
 
     // 4. Recent replayable runs from dedicated unfiltered state.paletteHistory.records
     const historyRecords = (state.paletteHistory?.records || []).filter((rec) => recordHasReplay(rec));
     const historyGroup = t("cmd.group_history");
     historyRecords.forEach((rec, idx) => {
       const kind = kindLabel(rec.kind || rec.kind_label);
-      const detail =
-        rec.replay?.model_name ||
-        rec.replay?.save_prefix ||
-        rec.replay?.library ||
-        rec.params?.["模型"] ||
-        rec.params?.model_name ||
-        rec.params?.["前缀"] ||
-        rec.params?.save_prefix ||
-        rec.params?.["特征库"] ||
-        rec.params?.library ||
-        rec.job_id ||
-        "";
+      let detail = "";
+      let extraKeywords = "";
+      if (rec.kind === "quantum") {
+        const qName = rec.params?.name || rec.summary?.name || rec.replay?.name || "";
+        const qSmiles = rec.params?.smiles || rec.summary?.smiles || rec.replay?.smiles || "";
+        const qMethod = rec.params?.method || rec.summary?.method || rec.replay?.method || "";
+        const qBasis = rec.params?.basis || rec.summary?.basis || rec.replay?.basis || "";
+        const qModel = rec.summary?.model || rec.params?.model || "";
+        const methodBasis = [qMethod, qBasis].filter(Boolean).join("/");
+        detail = [qName || qSmiles, methodBasis].filter(Boolean).join(" · ") || rec.job_id || "";
+        extraKeywords = `${qName} ${qSmiles} ${qMethod} ${qBasis} ${methodBasis} ${qModel} wavelens pyscf`;
+      } else {
+        detail =
+          rec.replay?.model_name ||
+          rec.replay?.save_prefix ||
+          rec.replay?.library ||
+          rec.params?.["模型"] ||
+          rec.params?.model_name ||
+          rec.params?.["前缀"] ||
+          rec.params?.save_prefix ||
+          rec.params?.["特征库"] ||
+          rec.params?.library ||
+          rec.job_id ||
+          "";
+      }
       const label = detail ? `${kind} · ${detail}` : kind;
       const hint = rec.finished_text || (rec.job_id ? String(rec.job_id).slice(0, 8) : "");
       dynamicItems.push({
@@ -23824,7 +24009,7 @@
         dynamicGroup: "history",
         label,
         hint,
-        keywords: `${label} ${rec.job_id || ""} ${rec.kind || ""} ${rec.status || ""} ${hint} history recent replay 历史 最近 复现`.toLowerCase(),
+        keywords: `${label} ${extraKeywords} ${rec.job_id || ""} ${rec.kind || ""} ${rec.status || ""} ${hint} history recent replay 历史 最近 复现`.toLowerCase(),
         run: () => replayHistoryRecord(rec, { autoRun: false }),
       });
     });
@@ -23879,7 +24064,7 @@
       : allItems;
     const dynamicCounts = Object.create(null);
     const filtered = matched.filter((item) => {
-      if (!item.dynamicGroup) return true;
+      if (!item.dynamicGroup || item.dynamicGroup === "presets") return true;
       const next = (dynamicCounts[item.dynamicGroup] || 0) + 1;
       dynamicCounts[item.dynamicGroup] = next;
       return next <= CMD_ASSET_GROUP_LIMIT;
@@ -24189,13 +24374,7 @@
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "Enter") {
       if (e.repeat || popoverOpen) return;
       const targetBtn = getActivePrimaryRunButton();
-      if (
-        targetBtn &&
-        !targetBtn.disabled &&
-        targetBtn.getAttribute("aria-disabled") !== "true" &&
-        targetBtn.getAttribute("aria-busy") !== "true" &&
-        !activePendingControls.has(targetBtn)
-      ) {
+      if (isCommandButtonAvailable(targetBtn)) {
         e.preventDefault();
         targetBtn.click();
       }

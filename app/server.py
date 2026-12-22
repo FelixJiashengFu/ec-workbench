@@ -862,8 +862,8 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
     elif kind == "quantum":
         summary = {
             key: res[key]
-            for key in ("model", "method", "basis", "electrons", "energy", "s2", "cycles", "convergence", "max_cycle")
-            if key in res
+            for key in ("name", "smiles", "model", "method", "basis", "electrons", "energy", "s2", "cycles", "convergence", "max_cycle")
+            if key in res and res[key] not in (None, "")
         }
         mult = res.get("multiplicity")
         s2_val = res.get("s2")
@@ -5304,6 +5304,8 @@ def quantum_calculate(req: QuantumRequest, request: Request):
     if quantum.interpreter() is None:
         raise HTTPException(status_code=503, detail="PySCF is not configured. See docs/WAVELENS.md.")
     params = {
+        "name": req.name,
+        "smiles": req.smiles,
         "method": req.method,
         "basis": req.basis,
         "atoms": len(req.atoms),
