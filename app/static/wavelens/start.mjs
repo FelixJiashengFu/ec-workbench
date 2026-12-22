@@ -40,6 +40,7 @@ import { display, updateAppearance, PLUS, MINUS, initViewer, clearModels, savePi
 import { slice, initSlice } from "./slice.mjs";
 import { dialogs } from "./dialogs.mjs";
 import { calculation } from "./calculate.mjs";
+import { normalizeBatchTriage } from "./batch.mjs";
 
 initStatic();
 translate();
@@ -364,7 +365,8 @@ function normalizeSnapshot(raw) {
         datasets.push(otherRef);
     }
     const batchRows = normalizeBatchRows(raw.lastBatchResults);
-    if (!datasets.length && !batchRows.length) return null;
+    const batchRun = normalizeBatchTriage(raw.batchRun);
+    if (!datasets.length && !batchRows.length && !batchRun) return null;
     const snapMode = VALID_MODES.has(raw.mode) ? raw.mode : "single";
     const fieldA = typeof raw.fieldA === "string" ? raw.fieldA.slice(0, 32) : "";
     const fieldB = typeof raw.fieldB === "string" ? raw.fieldB.slice(0, 32) : "";
@@ -378,6 +380,7 @@ function normalizeSnapshot(raw) {
         fieldB,
         spin,
         lastBatchResults: batchRows,
+        batchRun,
     };
 }
 function buildSnapshot() {
@@ -393,7 +396,8 @@ function buildSnapshot() {
         datasets.push(ref);
     }
     const batchRows = normalizeBatchRows(lastBatchResults);
-    if (!datasets.length && !batchRows.length) return null;
+    const batchRun = calcRef?.exportBatchState?.() || null;
+    if (!datasets.length && !batchRows.length && !batchRun) return null;
     return {
         datasets,
         activeRef: datasetRef(active()),
@@ -403,6 +407,7 @@ function buildSnapshot() {
         fieldB: String($("field-b")?.value || "").slice(0, 32),
         spin: $("spin")?.value === "β" ? "β" : "α",
         lastBatchResults: batchRows,
+        batchRun,
     };
 }
 function publishSnapshot(immediate = false) {
@@ -1414,6 +1419,9 @@ function bind() {
             syncStudioPlot();
             if (lastBatchResults.length || snapshotDirty) markSnapshotDirty(true);
         },
+        onBatchStateChange: () => {
+            markSnapshotDirty(true);
+        },
         clearInactive,
         activate,
     });
@@ -1446,6 +1454,7 @@ function bind() {
             lastBatchResults = snap.lastBatchResults.map((r) => ({ ...r }));
             syncStudioPlot();
             const refMap = new Map();
+            const datasetByJobId = new Map();
             for (const ref of snap.datasets) {
                 try {
                     let loaded = null;
@@ -1454,9 +1463,24 @@ function bind() {
                     } else if (ref.kind === "sample") {
                         loaded = await sample(ref.sample, false);
                     }
-                    if (loaded) refMap.set(refKey(ref), loaded);
+                    if (loaded) {
+                        refMap.set(refKey(ref), loaded);
+                        if (ref.kind === "job") datasetByJobId.set(ref.jobId, loaded);
+                    }
                 } catch {
                     // Skip unavailable historical jobs during snapshot recovery.
+                }
+            }
+            for (const item of entries()) {
+                if (item.jobId && !datasetByJobId.has(item.jobId)) {
+                    datasetByJobId.set(item.jobId, item);
+                }
+            }
+            if (snap.batchRun) {
+                const restoredRun = calc.hydrateBatchState(snap.batchRun, { datasetByJobId });
+                if (restoredRun) {
+                    lastBatchResults = restoredRun.results.map((r) => ({ ...r }));
+                    syncStudioPlot();
                 }
             }
             const activeItem =
@@ -1467,6 +1491,7 @@ function bind() {
             if (!activeItem) {
                 bootDone = false;
                 restoringSnapshot = false;
+                if (snap.batchRun) snapshotDirty = true;
                 loadDefaultSample();
                 return;
             }

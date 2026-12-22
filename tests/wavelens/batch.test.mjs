@@ -12,6 +12,11 @@ import {
     trimSelectionToFit,
     shouldAutoFocusBatchResult,
     queuePendingBatch,
+    clampHandoffCharge,
+    inferMultiplicity,
+    buildCalcHandoff,
+    getCachedRowGeometry,
+    normalizeBatchTriage,
 } from "../../app/static/wavelens/batch.mjs";
 
 test("formatElapsed renders m:ss and h:mm:ss cleanly", () => {
@@ -190,3 +195,140 @@ test("queuePendingBatch buffers incoming batches and flags single-slot replaceme
     assert.equal(second.pending.length, 2);
     assert.equal(second.pending[0].name, "Methane");
 });
+
+test("clampHandoffCharge and inferMultiplicity clamp values to Calculate dropdown bounds", () => {
+    assert.equal(clampHandoffCharge(0), 0);
+    assert.equal(clampHandoffCharge(-1), -1);
+    assert.equal(clampHandoffCharge(2), 2);
+    assert.equal(clampHandoffCharge(-9), -5);
+    assert.equal(clampHandoffCharge(12), 5);
+    assert.equal(clampHandoffCharge(undefined), 0);
+    assert.equal(clampHandoffCharge("not-a-number"), 0);
+
+    assert.equal(inferMultiplicity(0), 1);
+    assert.equal(inferMultiplicity(1), 2);
+    assert.equal(inferMultiplicity(2), 3);
+    assert.equal(inferMultiplicity(6), 7);
+    assert.equal(inferMultiplicity(10), 7);
+    assert.equal(inferMultiplicity(-3), 1);
+    assert.equal(inferMultiplicity(undefined), 1);
+});
+
+test("buildCalcHandoff populates charge and inferred multiplicity from preflight or row metadata", () => {
+    const ion = buildCalcHandoff(
+        { name: "Hydroxide", smiles: "[OH-]" },
+        { method: "PBE0", basis: "6-31g*", esp: true, charge: -1, radicalElectrons: 0 },
+    );
+    assert.deepEqual(ion, {
+        name: "Hydroxide",
+        smiles: "[OH-]",
+        method: "PBE0",
+        basis: "6-31g*",
+        esp: true,
+        charge: -1,
+        multiplicity: 1,
+    });
+
+    const radical = buildCalcHandoff(
+        { name: "MethylRad", smiles: "[CH3]", charge: 0, radicalElectrons: 1 },
+        { method: "B3LYP", basis: "sto-3g", esp: false },
+    );
+    assert.deepEqual(radical, {
+        name: "MethylRad",
+        smiles: "[CH3]",
+        method: "B3LYP",
+        basis: "sto-3g",
+        esp: false,
+        charge: 0,
+        multiplicity: 2,
+    });
+});
+
+test("getCachedRowGeometry returns cloned geometry on SMILES match and null on mismatch or invalid cache", () => {
+    const row = {
+        name: "Water",
+        smiles: "O",
+        cachedGeometry: {
+            smiles: "O",
+            geometry: "ETKDGv3 · MMFF94 #1 · lowest converged",
+            atoms: [
+                ["O", 0, 0, 0],
+                ["H", 0.757, 0.586, 0],
+            ],
+        },
+    };
+    const hit = getCachedRowGeometry(row);
+    assert.ok(hit);
+    assert.equal(hit.geometry, "ETKDGv3 · MMFF94 #1 · lowest converged");
+    assert.deepEqual(hit.atoms, [
+        ["O", 0, 0, 0],
+        ["H", 0.757, 0.586, 0],
+    ]);
+    // Mutating returned array does not corrupt cached geometry.
+    hit.atoms[0][1] = 99;
+    assert.equal(row.cachedGeometry.atoms[0][1], 0);
+
+    // Changed SMILES invalidates cache.
+    assert.equal(getCachedRowGeometry({ ...row, smiles: "C" }), null);
+    // Missing atoms invalidates cache.
+    assert.equal(getCachedRowGeometry({ smiles: "O", cachedGeometry: { smiles: "O", geometry: "g", atoms: [] } }), null);
+});
+
+test("normalizeBatchTriage bounds rows to 12, validates fields, and strips bulky atoms/cachedGeometry", () => {
+    const rawRows = Array.from({ length: 15 }, (_, i) => ({
+        name: `Mol_${i + 1}`,
+        smiles: "C".repeat(i + 1),
+        status: i === 0 ? "8.12345 eV" : i === 1 ? "Skipped · Non-neutral charge (-1)" : "SCF failed",
+        skipped: i === 1,
+        jobId: i === 0 ? "qm-1" : i === 1 ? "qm-ignored" : null,
+        charge: i === 1 ? -1 : 0,
+        radicalElectrons: i === 2 ? 1 : 0,
+        datasetId: "ephemeral-ds-1",
+        atoms: [["C", 0, 0, 0]],
+        cachedGeometry: { smiles: "C", geometry: "g", atoms: [["C", 0, 0, 0]] },
+        result:
+            i === 0
+                ? {
+                      name: "Mol_1",
+                      smiles: "C",
+                      qm_source: "PySCF · B3LYP/sto-3g",
+                      qm_homo: -10.2,
+                      qm_lumo: 2.1,
+                      qm_gap: 12.3,
+                  }
+                : null,
+    }));
+
+    const normalized = normalizeBatchTriage({
+        method: "B3LYP",
+        basis: "sto-3g",
+        esp: true,
+        rows: rawRows,
+    });
+    assert.ok(normalized);
+    assert.equal(normalized.method, "B3LYP");
+    assert.equal(normalized.basis, "sto-3g");
+    assert.equal(normalized.esp, true);
+    assert.equal(normalized.rows.length, 12);
+
+    // Completed row keeps jobId and result, strips atoms/cachedGeometry/datasetId
+    assert.equal(normalized.rows[0].jobId, "qm-1");
+    assert.equal(normalized.rows[0].result.qm_gap, 12.3);
+    assert.equal("atoms" in normalized.rows[0], false);
+    assert.equal("cachedGeometry" in normalized.rows[0], false);
+    assert.equal("datasetId" in normalized.rows[0], false);
+
+    // Skipped row drops jobId/result and preserves charge
+    assert.equal(normalized.rows[1].skipped, true);
+    assert.equal(normalized.rows[1].jobId, null);
+    assert.equal(normalized.rows[1].charge, -1);
+
+    // Radical row preserves radicalElectrons
+    assert.equal(normalized.rows[2].radicalElectrons, 1);
+
+    // Invalid inputs return null
+    assert.equal(normalizeBatchTriage(null), null);
+    assert.equal(normalizeBatchTriage({ rows: [] }), null);
+    assert.equal(normalizeBatchTriage({ rows: [{ name: "Bad", smiles: "not valid smiles" }] }), null);
+});
+

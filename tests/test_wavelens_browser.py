@@ -2589,7 +2589,7 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#dialog-body .scroll")).to_have_attribute("tabindex", "0")
         expect(wl.locator("#dialog-body .scroll")).to_have_attribute("role", "region")
         expect(wl.locator("#dialog-body table caption.sr-only")).to_have_text("Batch preflight status")
-        expect(wl.locator('#dialog-body table th[scope="col"]')).to_have_count(4)
+        expect(wl.locator('#dialog-body table th[scope="col"]')).to_have_count(5)
         # Launch runs only the 1 eligible row
         wl.locator("#start-batch").click()
         wl.locator("#plot-in-studio").wait_for(state="visible", timeout=60000)

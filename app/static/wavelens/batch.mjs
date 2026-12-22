@@ -189,6 +189,113 @@ export function queuePendingBatch(currentPending, incomingBatch) {
 
 const ALLOWED_METHODS = ["HF", "PBE0", "B3LYP"];
 const ALLOWED_BASES = ["sto-3g", "6-31g*", "def2-svp"];
+const MAX_BATCH_ROWS = 12;
+
+export function clampHandoffCharge(charge) {
+    const n = Number(charge);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(-5, Math.min(5, Math.trunc(n)));
+}
+
+export function inferMultiplicity(radicalElectrons) {
+    const n = Number(radicalElectrons);
+    const rad = Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
+    return Math.max(1, Math.min(7, rad + 1));
+}
+
+export function buildCalcHandoff(row, { method, basis, esp = false, charge, radicalElectrons } = {}) {
+    const rawCharge = charge !== undefined ? charge : row?.charge;
+    const rawRadicals =
+        radicalElectrons !== undefined
+            ? radicalElectrons
+            : (row?.radicalElectrons ?? row?.radical_electrons ?? 0);
+    return {
+        name: row?.name || "",
+        smiles: row?.smiles || "",
+        method,
+        basis,
+        esp: Boolean(esp),
+        charge: clampHandoffCharge(rawCharge),
+        multiplicity: inferMultiplicity(rawRadicals),
+    };
+}
+
+export function getCachedRowGeometry(row) {
+    const cached = row?.cachedGeometry;
+    if (!cached || typeof cached !== "object") return null;
+    if (typeof row?.smiles !== "string" || !row.smiles || cached.smiles !== row.smiles) return null;
+    if (typeof cached.geometry !== "string" || !cached.geometry.trim()) return null;
+    if (!Array.isArray(cached.atoms) || !cached.atoms.length) return null;
+    return {
+        geometry: cached.geometry,
+        atoms: cached.atoms.map((a) => [...a]),
+    };
+}
+
+function normalizeQmResult(r, fallbackName) {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+    const smiles = typeof r.smiles === "string" ? r.smiles.trim() : "";
+    const qmSource = typeof r.qm_source === "string" ? r.qm_source.trim() : "";
+    if (
+        !/^[^,\s\x00-\x1f]{1,2048}$/.test(smiles) ||
+        !qmSource ||
+        qmSource.length > 512 ||
+        !Number.isFinite(r.qm_homo) ||
+        !Number.isFinite(r.qm_lumo) ||
+        !Number.isFinite(r.qm_gap)
+    ) {
+        return null;
+    }
+    const rawName = typeof r.name === "string" ? r.name.replace(/[\r\n\0]/g, " ").trim().slice(0, 128) : "";
+    return {
+        name: rawName || fallbackName,
+        smiles,
+        qm_source: qmSource,
+        qm_homo: r.qm_homo,
+        qm_lumo: r.qm_lumo,
+        qm_gap: r.qm_gap,
+    };
+}
+
+export function normalizeBatchTriage(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (!Array.isArray(raw.rows) || !raw.rows.length) return null;
+    const method = ALLOWED_METHODS.includes(raw.method) ? raw.method : "HF";
+    const basis = ALLOWED_BASES.includes(raw.basis) ? raw.basis : "6-31g*";
+    const esp = Boolean(raw.esp);
+    const rows = [];
+    for (let i = 0; i < Math.min(raw.rows.length, MAX_BATCH_ROWS); i++) {
+        const r = raw.rows[i];
+        if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+        const smiles = typeof r.smiles === "string" ? r.smiles.trim() : "";
+        if (!/^[^,\s\x00-\x1f]{1,2048}$/.test(smiles)) continue;
+        const rawName = typeof r.name === "string" ? r.name.replace(/[\r\n\0]/g, " ").trim().slice(0, 128) : "";
+        const name = rawName || `Mol_${i + 1}`;
+        const status = typeof r.status === "string" ? r.status.replace(/[\r\n\0]/g, " ").trim().slice(0, 256) : "";
+        const skipped = Boolean(r.skipped);
+        const rawJobId = typeof r.jobId === "string" ? r.jobId.trim() : "";
+        const jobId =
+            !skipped && rawJobId.length >= 1 && rawJobId.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(rawJobId)
+                ? rawJobId
+                : null;
+        const charge = clampHandoffCharge(r.charge);
+        const rawRad = Number(r.radicalElectrons ?? r.radical_electrons ?? 0);
+        const radicalElectrons = Number.isFinite(rawRad) ? Math.max(0, Math.min(6, Math.trunc(rawRad))) : 0;
+        const result = skipped ? null : normalizeQmResult(r.result, name);
+        rows.push({
+            name,
+            smiles,
+            status,
+            skipped,
+            jobId,
+            charge,
+            radicalElectrons,
+            result,
+        });
+    }
+    if (!rows.length) return null;
+    return { method, basis, esp, rows };
+}
 
 export function batches({
     entries,
@@ -199,6 +306,7 @@ export function batches({
     busy,
     clearInactive,
     onBatchResults,
+    onBatchStateChange,
     activate,
     openCalc,
 }) {
@@ -440,6 +548,7 @@ export function batches({
                 run.basis = retryBasis.value;
                 run.esp = retryEsp.checked;
                 summaryText.textContent = formatSummary();
+                onBatchStateChange?.();
             };
             retryMethod.onchange = syncRetrySettings;
             retryBasis.onchange = syncRetrySettings;
@@ -497,6 +606,7 @@ export function batches({
             if (!cell) return;
             const canInspect = Boolean(r.datasetId && activate && currentEntries.some((x) => x.id === r.datasetId));
             const canRetry = !working && !r.skipped && !r.datasetId;
+            const canOpenSkippedCalc = !working && Boolean(r.skipped && openCalc);
             if (canInspect) {
                 if (cell.firstElementChild?.classList?.contains("batch-inspect")) return;
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
@@ -532,13 +642,7 @@ export function batches({
                     const calcBtn = button(
                         t("在计算器打开", "Open in Calculate"),
                         () => {
-                            openCalc({
-                                name: r.name,
-                                smiles: r.smiles,
-                                method: run.method,
-                                basis: run.basis,
-                                esp: Boolean(run.esp),
-                            });
+                            openCalc(buildCalcHandoff(r, run));
                         },
                         "batch-open-calc",
                     );
@@ -549,6 +653,23 @@ export function batches({
                     rowActions.append(calcBtn);
                 }
                 cell.replaceChildren(rowActions);
+            } else if (canOpenSkippedCalc) {
+                if (cell.querySelector(".batch-open-calc") && !cell.querySelector(".batch-retry")) return;
+                if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
+                    focusControl(summaryEl) || focusControl($("system"));
+                }
+                const calcBtn = button(
+                    t("在计算器打开", "Open in Calculate"),
+                    () => {
+                        openCalc(buildCalcHandoff(r, run));
+                    },
+                    "batch-open-calc",
+                );
+                calcBtn.setAttribute(
+                    "aria-label",
+                    t("在计算器中打开 ", "Open ") + r.name + t("", " in Calculate"),
+                );
+                cell.replaceChildren(calcBtn);
             } else if (cell.childElementCount) {
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl($("cancel-job")) || focusControl(summaryEl) || focusControl($("system"));
@@ -638,18 +759,33 @@ export function batches({
     }
 
     async function single(run, row, onProgress) {
-        onProgress?.({ stage: "conformers", percent: 0 });
-        const c = await api("studio/conformers", { smiles: row.smiles, count: 8 });
-        if (run.stop) return;
-        check(!c.unspecified_stereo, t("请先指定立体化学", "Resolve stereochemistry"));
-        check(!c.radical_electrons && c.charge === 0, t("批量限中性闭壳层", "Neutral closed shells only"));
-        const conf = c.conformers.find((f) => f.converged);
-        check(conf, t("构象未收敛", "No converged conformer"));
-        const mol = readXYZ(fromMolblock(conf.molblock, row.name), row.name);
-        check(
-            mol.atoms.length <= 48 && mol.atoms.every((a) => a.z >= 1 && a.z <= 18),
-            t("元素或原子数超限", "Atom or element limit"),
-        );
+        let geometry;
+        let atoms;
+        const cached = getCachedRowGeometry(row);
+        if (cached) {
+            geometry = cached.geometry;
+            atoms = cached.atoms;
+        } else {
+            onProgress?.({ stage: "conformers", percent: 0 });
+            const c = await api("studio/conformers", { smiles: row.smiles, count: 8 });
+            if (run.stop) return;
+            check(!c.unspecified_stereo, t("请先指定立体化学", "Resolve stereochemistry"));
+            check(!c.radical_electrons && c.charge === 0, t("批量限中性闭壳层", "Neutral closed shells only"));
+            const conf = c.conformers.find((f) => f.converged);
+            check(conf, t("构象未收敛", "No converged conformer"));
+            const mol = readXYZ(fromMolblock(conf.molblock, row.name), row.name);
+            check(
+                mol.atoms.length <= 48 && mol.atoms.every((a) => a.z >= 1 && a.z <= 18),
+                t("元素或原子数超限", "Atom or element limit"),
+            );
+            geometry = "ETKDGv3 · " + c.method + " #" + (c.conformers.indexOf(conf) + 1) + " · lowest converged";
+            atoms = mol.atoms.map((a) => [symbols[a.z], ...a.r.map((x) => x * BOHR)]);
+            row.cachedGeometry = {
+                smiles: row.smiles,
+                geometry,
+                atoms: atoms.map((a) => [...a]),
+            };
+        }
         const payload = {
             name: row.name.slice(0, 128),
             smiles: row.smiles,
@@ -658,8 +794,8 @@ export function batches({
             method: run.method,
             basis: run.basis,
             esp: Boolean(run.esp),
-            geometry: "ETKDGv3 · " + c.method + " #" + (c.conformers.indexOf(conf) + 1) + " · lowest converged",
-            atoms: mol.atoms.map((a) => [symbols[a.z], ...a.r.map((x) => x * BOHR)]),
+            geometry,
+            atoms,
         };
         const { job_id } = await api("quantum/calculate", payload);
         run.job = job_id;
@@ -685,6 +821,7 @@ export function batches({
                     const { h, l, gap } = frontier(m.mos);
                     check(h && l && gap != null, "No frontier pair");
                     row.datasetId = m.id;
+                    row.jobId = job_id;
                     row.status = fmt(gap, 5) + " eV";
                     row.result = {
                         name: row.name,
@@ -781,10 +918,10 @@ export function batches({
                 activeRow = row;
                 activeRowIndex = run.rows.indexOf(row);
                 activeTargetIndex = doneCount + 1;
-                activePhase = "conformers";
+                activePhase = getCachedRowGeometry(row) ? "queued" : "conformers";
                 molStartMs = Date.now();
                 maxSubFraction = 0;
-                row.status = `${batchPhaseLabel("conformers")} · 0:00`;
+                row.status = `${batchPhaseLabel(activePhase)} · 0:00`;
                 describe(run, true);
                 renderLiveStatus({ announce: true });
                 try {
@@ -831,6 +968,7 @@ export function batches({
                 if (firstEntry) activate(firstEntry, null, true, { silent: true });
             }
             describe(run, false);
+            onBatchStateChange?.();
         }
     }
 
@@ -943,11 +1081,26 @@ export function batches({
                 }
                 const ev = evaluatePreflightRow(info, basis.value);
                 if (ev.eligible) {
-                    if (included[i]) prepared.push({ ...r, skipped: false, included: true });
+                    if (included[i]) {
+                        prepared.push({
+                            ...r,
+                            skipped: false,
+                            included: true,
+                            charge: clampHandoffCharge(info.charge),
+                            radicalElectrons: Math.max(0, Math.min(6, Math.trunc(Number(info.radical_electrons) || 0))),
+                        });
+                    }
                     return;
                 }
                 const reason = ev.reasons.map((code) => preflightReasonText(info, code, ev.ao)).join("; ");
-                prepared.push({ ...r, skipped: true, included: true, status: t("预检跳过 · ", "Skipped · ") + reason });
+                prepared.push({
+                    ...r,
+                    skipped: true,
+                    included: true,
+                    charge: clampHandoffCharge(info.charge),
+                    radicalElectrons: Math.max(0, Math.min(6, Math.trunc(Number(info.radical_electrons) || 0))),
+                    status: t("预检跳过 · ", "Skipped · ") + reason,
+                });
             });
             start(prepared, method.value, basis.value, esp.checked);
         }, "primary");
@@ -1002,6 +1155,7 @@ export function batches({
                 return {
                     row: r,
                     index: i,
+                    info,
                     included: false,
                     status: t("跳过 · ", "Skip · ") + reason,
                     cls: "pf-skip",
@@ -1018,8 +1172,8 @@ export function batches({
                 () => {
                     tableWrap.replaceChildren(
                         table(
-                            [t("选择", "Include"), t("分子", "Molecule"), "SMILES", t("预检状态", "Preflight")],
-                            evaluated.map(({ row, index, included: isIncluded, status, cls, eligible }) => {
+                            [t("选择", "Include"), t("分子", "Molecule"), "SMILES", t("预检状态", "Preflight"), t("操作", "Action")],
+                            evaluated.map(({ row, index, info, included: isIncluded, status, cls, eligible }) => {
                                 const cb = node("input", null, "pf-check");
                                 cb.type = "checkbox";
                                 cb.dataset.focusKey = "pf-row-" + index;
@@ -1035,7 +1189,31 @@ export function batches({
                                     included[index] = cb.checked;
                                     renderReview();
                                 };
-                                return [cb, row.name, row.smiles, node("span", status, cls)];
+                                let actionCell = "";
+                                if (eligible === false && openCalc) {
+                                    const calcBtn = button(
+                                        t("在计算器打开", "Open in Calculate"),
+                                        () => {
+                                            openCalc(
+                                                buildCalcHandoff(row, {
+                                                    method: method.value,
+                                                    basis: basis.value,
+                                                    esp: Boolean(esp.checked),
+                                                    charge: info?.charge,
+                                                    radicalElectrons: info?.radical_electrons,
+                                                }),
+                                            );
+                                        },
+                                        "pf-open-calc",
+                                    );
+                                    calcBtn.dataset.focusKey = "pf-calc-" + index;
+                                    calcBtn.setAttribute(
+                                        "aria-label",
+                                        t("在计算器中打开 ", "Open ") + row.name + t("", " in Calculate"),
+                                    );
+                                    actionCell = calcBtn;
+                                }
+                                return [cb, row.name, row.smiles, node("span", status, cls), actionCell];
                             }),
                             { caption: t("批量预检状态", "Batch preflight status") },
                         ),
@@ -1276,5 +1454,74 @@ export function batches({
         if (launch.isConnected) renderReview();
         return { status: "opened", replaced: false };
     }
-    return { review, cancel, onIdle, markUserDatasetSwitch, refreshLanguage };
+    function exportState() {
+        return lastRun ? normalizeBatchTriage(lastRun) : null;
+    }
+
+    function hydrateState(raw, { datasetByJobId = null } = {}) {
+        const normalized = normalizeBatchTriage(raw);
+        if (!normalized) return null;
+        const currentEntries = entries();
+        const rows = normalized.rows.map((r) => {
+            if (r.skipped) {
+                return {
+                    name: r.name,
+                    smiles: r.smiles,
+                    status: r.status,
+                    skipped: true,
+                    included: true,
+                    datasetId: null,
+                    jobId: null,
+                    charge: r.charge,
+                    radicalElectrons: r.radicalElectrons,
+                    result: null,
+                };
+            }
+            const linked = r.jobId
+                ? (datasetByJobId?.get(r.jobId) || currentEntries.find((e) => e.jobId === r.jobId) || null)
+                : null;
+            if (linked) {
+                return {
+                    name: r.name,
+                    smiles: r.smiles,
+                    status: r.status,
+                    skipped: false,
+                    included: true,
+                    datasetId: linked.id,
+                    jobId: r.jobId,
+                    charge: r.charge,
+                    radicalElectrons: r.radicalElectrons,
+                    result: r.result ? { ...r.result } : null,
+                };
+            }
+            const hadCompletedJob = Boolean(r.jobId || r.result);
+            return {
+                name: r.name,
+                smiles: r.smiles,
+                status: hadCompletedJob ? t("历史任务不可用，可重试", "Job unavailable — retry") : r.status,
+                skipped: false,
+                included: true,
+                datasetId: null,
+                jobId: null,
+                charge: r.charge,
+                radicalElectrons: r.radicalElectrons,
+                result: null,
+            };
+        });
+        const run = {
+            rows,
+            method: normalized.method,
+            basis: normalized.basis,
+            esp: normalized.esp,
+            results: rows.filter((r) => r.result).map((r) => r.result),
+            stop: false,
+            job: null,
+        };
+        statusDismissed = false;
+        statusView = null;
+        describe(run, false);
+        return run;
+    }
+
+    return { review, cancel, onIdle, markUserDatasetSwitch, refreshLanguage, exportState, hydrateState };
 }

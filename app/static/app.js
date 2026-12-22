@@ -12315,6 +12315,49 @@
     }
     return null;
   }
+  function normalizeWaveLensBatchRun(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (!Array.isArray(raw.rows) || !raw.rows.length) return null;
+    const allowedMethods = ["HF", "PBE0", "B3LYP"];
+    const allowedBases = ["sto-3g", "6-31g*", "def2-svp"];
+    const method = allowedMethods.includes(raw.method) ? raw.method : "HF";
+    const basis = allowedBases.includes(raw.basis) ? raw.basis : "6-31g*";
+    const esp = Boolean(raw.esp);
+    const rows = [];
+    for (let i = 0; i < Math.min(raw.rows.length, 12); i++) {
+      const r = raw.rows[i];
+      if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+      const smiles = typeof r.smiles === "string" ? r.smiles.trim() : "";
+      if (!/^[^,\s\x00-\x1f]{1,2048}$/.test(smiles)) continue;
+      const rawName = typeof r.name === "string" ? r.name.replace(/[\r\n\0]/g, " ").trim().slice(0, 128) : "";
+      const name = rawName || `Mol_${i + 1}`;
+      const status = typeof r.status === "string" ? r.status.replace(/[\r\n\0]/g, " ").trim().slice(0, 256) : "";
+      const skipped = Boolean(r.skipped);
+      const rawJobId = typeof r.jobId === "string" ? r.jobId.trim() : "";
+      const jobId =
+        !skipped && rawJobId.length >= 1 && rawJobId.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(rawJobId)
+          ? rawJobId
+          : null;
+      const rawCharge = Number(r.charge);
+      const charge = Number.isFinite(rawCharge) ? Math.max(-5, Math.min(5, Math.trunc(rawCharge))) : 0;
+      const rawRad = Number(r.radicalElectrons ?? r.radical_electrons ?? 0);
+      const radicalElectrons = Number.isFinite(rawRad) ? Math.max(0, Math.min(6, Math.trunc(rawRad))) : 0;
+      const normalizedRes = !skipped && r.result ? normalizeWaveLensQmRows([r.result]) : null;
+      const result = normalizedRes ? normalizedRes[0] : null;
+      rows.push({
+        name,
+        smiles,
+        status,
+        skipped,
+        jobId,
+        charge,
+        radicalElectrons,
+        result,
+      });
+    }
+    if (!rows.length) return null;
+    return { method, basis, esp, rows };
+  }
   function normalizeWaveLensSnapshot(raw) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const seen = new Set();
@@ -12344,7 +12387,8 @@
     const batchRows = Array.isArray(raw.lastBatchResults) && raw.lastBatchResults.length
       ? (normalizeWaveLensQmRows(raw.lastBatchResults) || [])
       : [];
-    if (!datasets.length && !batchRows.length) return null;
+    const batchRun = normalizeWaveLensBatchRun(raw.batchRun);
+    if (!datasets.length && !batchRows.length && !batchRun) return null;
     const validModes = ["single", "split", "diff", "slice", "map"];
     const mode = validModes.includes(raw.mode) ? raw.mode : "single";
     const fieldA = typeof raw.fieldA === "string" ? raw.fieldA.slice(0, 32) : "";
@@ -12359,6 +12403,7 @@
       fieldB,
       spin,
       lastBatchResults: batchRows,
+      batchRun,
     };
   }
   function sendLens(message) {

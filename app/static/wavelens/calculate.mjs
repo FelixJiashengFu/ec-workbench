@@ -132,7 +132,7 @@ export function deck(atoms, charge, multiplicity, method, basis, program) {
     );
 }
 
-export function calculation({ active, load, entries, onResult, onBatchResults, clearInactive, activate }) {
+export function calculation({ active, load, entries, onResult, onBatchResults, onBatchStateChange, clearInactive, activate }) {
     let jobID = null,
         timer = null,
         elapsedTimer = null,
@@ -332,6 +332,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         busy: () => Boolean(jobID),
         clearInactive,
         onBatchResults,
+        onBatchStateChange,
         activate,
         openCalc: (...args) => open(...args),
     });
@@ -558,13 +559,33 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             prefs.basis;
         const method = choice(supportedMethods, initialMethod);
         const basis = choice(supportedBases, initialBasis);
+        const handoffCharge =
+            source?.charge != null && Number.isFinite(Number(source.charge))
+                ? Math.max(-5, Math.min(5, Math.trunc(Number(source.charge))))
+                : null;
+        const handoffMult =
+            source?.multiplicity != null && Number.isFinite(Number(source.multiplicity))
+                ? Math.max(1, Math.min(7, Math.trunc(Number(source.multiplicity))))
+                : null;
         const charge = choice(
             [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5],
-            replaySource?.charge != null ? replaySource.charge : fromHandoff ? 0 : (m?.meta.charge ?? 0),
+            replaySource?.charge != null
+                ? replaySource.charge
+                : handoffCharge != null
+                  ? handoffCharge
+                  : fromHandoff
+                    ? 0
+                    : (m?.meta.charge ?? 0),
         );
         const mult = choice(
             [1, 2, 3, 4, 5, 6, 7],
-            replaySource?.multiplicity != null ? replaySource.multiplicity : fromHandoff ? 1 : (m?.meta.multiplicity ?? 1),
+            replaySource?.multiplicity != null
+                ? replaySource.multiplicity
+                : handoffMult != null
+                  ? handoffMult
+                  : fromHandoff
+                    ? 1
+                    : (m?.meta.multiplicity ?? 1),
         );
         const smiles = control("input", null, replaySource ? (replaySource.smiles ?? "") : (source?.smiles ?? m?.meta.smiles ?? ""));
         smiles.type = "text";
@@ -867,8 +888,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             const conf = data.conformers[index];
             xyzField.value = fromMolblock(conf.molblock, name.value);
             associated = data.canonical;
-            charge.value = String(data.charge ?? 0);
-            mult.value = String(1 + (data.radical_electrons ?? 0));
+            charge.value = String(Math.max(-5, Math.min(5, Math.trunc(Number(data.charge ?? 0)))));
+            mult.value = String(Math.max(1, Math.min(7, 1 + Math.max(0, Math.trunc(Number(data.radical_electrons ?? 0))))));
             geometry =
                 "ETKDGv3 · " +
                 data.method +
@@ -1118,6 +1139,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         restore,
         restoreByJobId,
         replay,
+        exportBatchState: batch.exportState,
+        hydrateBatchState: batch.hydrateState,
         markUserDatasetSwitch: batch.markUserDatasetSwitch,
         refreshLanguage: () => {
             refreshLanguage();

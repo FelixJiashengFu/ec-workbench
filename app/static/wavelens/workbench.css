@@ -1141,9 +1141,19 @@ dialog h2 {
   color: var(--amber);
   font-weight: 600;
 }
-#batch-status .batch-open-calc {
+#batch-status .batch-open-calc,
+.pf-open-calc {
   color: var(--accent);
   font-weight: 500;
+  white-space: nowrap;
+}
+dialog:has(#start-batch) {
+  width: min(740px, 94vw);
+}
+#dialog-body .pf-skip,
+#dialog-body .pf-ready,
+#dialog-body .pf-pending {
+  white-space: normal;
 }
 #batch-status .batch-row-actions {
   display: inline-flex;
