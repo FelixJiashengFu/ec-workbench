@@ -363,6 +363,21 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         apply_body = apply_match.group(0)
         self.assertIn("window.ZaoFocus.setControlDisabled(clearAllBtn", apply_body)
 
+        # Predict filter reset button disables through ZaoFocus.setControlDisabled
+        # so keyboard focus moves into #pred-filter-bar instead of dropping to body.
+        pred_reset_match = re.search(
+            r"function updatePredictFilterResetUi\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(pred_reset_match, "missing updatePredictFilterResetUi in app.js")
+        pred_reset_body = pred_reset_match.group(0)
+        self.assertIn("ZaoFocus.setControlDisabled(resetBtn, count === 0", pred_reset_body)
+        self.assertIn('$("pred-sort-select")', pred_reset_body)
+        self.assertIn('container: $("pred-filter-bar")', pred_reset_body)
+        self.assertIn("preventScroll: true", pred_reset_body)
+        self.assertNotIn("resetBtn.disabled =", pred_reset_body)
+
         # #decimer-filter-empty has polite status live-region attributes in index.html.
         filter_empty_match = re.search(r'<p\b[^>]*id="decimer-filter-empty"[^>]*>', self.html)
         self.assertIsNotNone(filter_empty_match, "missing #decimer-filter-empty in index.html")

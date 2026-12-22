@@ -11370,7 +11370,16 @@
     const count = countActivePredictFilters();
     const resetBtn = $("btn-pred-reset-filters");
     if (resetBtn) {
-      resetBtn.disabled = count === 0;
+      ZaoFocus.setControlDisabled(resetBtn, count === 0, {
+        fallbacks: [
+          $("pred-sort-select"),
+          $("pred-filter-exclude-nan"),
+          $("pred-filter-applicability"),
+          $("pred-filter-min"),
+        ],
+        container: $("pred-filter-bar"),
+        focusOptions: { preventScroll: true },
+      });
     }
     const countEl = $("pred-active-filter-count");
     if (countEl) {
