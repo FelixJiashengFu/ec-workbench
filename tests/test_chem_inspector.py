@@ -44,6 +44,37 @@ class InspectorStyleContractTests(unittest.TestCase):
             r"#chem-inspector\s+\.peak-bar\s*\{\s*border:\s*1px\s+solid\s+CanvasText\s*;\s*\}",
         )
 
+    def test_chem_inspector_stale_results_use_warning_border_and_tint_without_opacity(self):
+        self.assertRegex(
+            self.studio_css,
+            r"#chem-inspector\s+#inspect-results\s*\{[^}]*border:\s*1px\s+dashed\s+transparent\s*;",
+        )
+        self.assertRegex(
+            self.studio_css,
+            r"#chem-inspector\s+#inspect-results\s*\{[^}]*border-radius:\s*var\(--radius-control\)\s*;",
+        )
+        stale_match = re.search(
+            r"#chem-inspector\s+#inspect-results\.is-stale\s*\{([^}]*)\}",
+            self.studio_css,
+        )
+        self.assertIsNotNone(stale_match, "expected #chem-inspector #inspect-results.is-stale rule")
+        stale_body = stale_match.group(1)
+        self.assertNotRegex(stale_body, r"\bopacity\s*:")
+        self.assertRegex(stale_body, r"border-color:\s*var\(--warn\)\s*;")
+        self.assertRegex(stale_body, r"background:\s*var\(--warn-soft\)\s*;")
+
+        reduced_start = self.studio_css.index("@media (prefers-reduced-motion: reduce)")
+        forced_start = self.studio_css.index("@media (forced-colors: active)")
+        self.assertLess(self.studio_css.index("#chem-inspector #inspect-results {"), reduced_start)
+        self.assertRegex(
+            self.studio_css[reduced_start:forced_start],
+            r"#chem-inspector\s+#inspect-results\s*\{\s*transition:\s*none\s*;\s*\}",
+        )
+        self.assertRegex(
+            self.studio_css[forced_start:],
+            r"#chem-inspector\s+#inspect-results\.is-stale\s*\{\s*border:\s*1px\s+dashed\s+CanvasText\s*;\s*\}",
+        )
+
 
 class InspectorInputTests(unittest.TestCase):
     def test_worker_validates_before_loading_chemistry(self):
