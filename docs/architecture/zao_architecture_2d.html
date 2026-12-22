@@ -48,6 +48,8 @@
       --secondary: #edf2f6;
       --secondary-foreground: #354355;
       --border: #cfdae4;
+      --border-dimmed: #6b798c;
+      --edge-dimmed: #6b798c;
       --control-border: #6f7d8f;
       --foreground: #18212e;
       --muted-foreground: #4a5668;
@@ -70,6 +72,8 @@
       --secondary: #192a43;
       --secondary-foreground: #d7dfeb;
       --border: #31415b;
+      --border-dimmed: #6e809b;
+      --edge-dimmed: #6e809b;
       --control-border: #6c7e98;
       --foreground: #e9eef6;
       --muted-foreground: #a9b5c7;
@@ -160,7 +164,7 @@
     .node-group:hover .node-rect { stroke-width: 2.6px; }
     .node-group.is-dimmed .node-rect {
       fill: var(--secondary);
-      stroke: var(--border);
+      stroke: var(--border-dimmed);
       stroke-dasharray: 4 3;
       stroke-width: 1.5px;
     }
@@ -355,6 +359,9 @@
             </marker>
             <marker id="arrow-active" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--primary)" />
+            </marker>
+            <marker id="arrow-dimmed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--edge-dimmed)" />
             </marker>
           </defs>
 
@@ -1185,10 +1192,10 @@
             edge.setAttribute("marker-end", "url(#arrow-active)");
             edge.setAttribute("opacity", "1");
           } else {
-            edge.setAttribute("stroke", "var(--muted-foreground)");
-            edge.setAttribute("stroke-width", "1.4");
-            edge.setAttribute("marker-end", "url(#arrow)");
-            edge.setAttribute("opacity", "0.28");
+            edge.setAttribute("stroke", "var(--edge-dimmed)");
+            edge.setAttribute("stroke-width", "1.2");
+            edge.setAttribute("marker-end", "url(#arrow-dimmed)");
+            edge.setAttribute("opacity", "1");
           }
         });
         document.querySelectorAll(".node-group").forEach((g) => {
@@ -1223,10 +1230,16 @@
             g.classList.toggle("is-dimmed", !matches);
           });
           document.querySelectorAll("#edges-layer .edge").forEach((edge) => {
-            edge.setAttribute("stroke", "var(--muted-foreground)");
-            edge.setAttribute("stroke-width", "1.8");
-            edge.setAttribute("marker-end", "url(#arrow)");
-            edge.setAttribute("opacity", f === "all" ? "1" : "0.35");
+            if (f === "all") {
+              edge.setAttribute("stroke", "var(--muted-foreground)");
+              edge.setAttribute("stroke-width", "1.8");
+              edge.setAttribute("marker-end", "url(#arrow)");
+            } else {
+              edge.setAttribute("stroke", "var(--edge-dimmed)");
+              edge.setAttribute("stroke-width", "1.2");
+              edge.setAttribute("marker-end", "url(#arrow-dimmed)");
+            }
+            edge.setAttribute("opacity", "1");
           });
           if (liveStatus) {
             liveStatus.textContent = `${UI_TEXT[currentLang].status_filter}${btn.textContent.trim()}`;

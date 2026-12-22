@@ -48,6 +48,7 @@
       --secondary: #edf2f6;
       --secondary-foreground: #354355;
       --border: #cfdae4;
+      --conduit-stroke: #5b6a7e;
       --control-border: #6f7d8f;
       --foreground: #18212e;
       --muted-foreground: #4a5668;
@@ -70,6 +71,7 @@
       --secondary: #192a43;
       --secondary-foreground: #d7dfeb;
       --border: #31415b;
+      --conduit-stroke: #7f92ad;
       --control-border: #6c7e98;
       --foreground: #e9eef6;
       --muted-foreground: #a9b5c7;
@@ -484,6 +486,7 @@
         const get = (v, fb) => st.getPropertyValue(v).trim() || fb;
         return {
           bg: get("--background", "#f6f8fa"), card: get("--card", "#ffffff"), border: get("--border", "#dde3ea"),
+          conduitStroke: get("--conduit-stroke", "#5b6a7e"),
           fg: get("--foreground", "#111827"), muted: get("--muted-foreground", "#556275"), primary: get("--primary", "#0f766e"),
           "--chart-1": get("--chart-1", "#0369a1"), "--chart-2": get("--chart-2", "#0f766e"), "--chart-3": get("--chart-3", "#7c3aed"),
           "--chart-4": get("--chart-4", "#b45309"), "--chart-5": get("--chart-5", "#047857"), "--primary": get("--primary", "#0f766e"),
@@ -717,7 +720,7 @@
           if (p1 && p2) { ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke(); }
         }
 
-        ctx.strokeStyle = hexToRgba(theme.muted, 0.55);
+        ctx.strokeStyle = theme.conduitStroke;
         ctx.lineWidth = 1.6;
         CONDUITS.forEach(([a, b]) => {
           const pa = project(a[0], a[1], a[2], w, h), pb = project(b[0], b[1], b[2], w, h);
