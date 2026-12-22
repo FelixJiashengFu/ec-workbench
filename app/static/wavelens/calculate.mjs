@@ -30,6 +30,40 @@ import { evaluateCapability, peekQuantumStatus, fetchQuantumStatus } from "./cap
 
 const ALLOWED_METHODS = new Set(["HF", "PBE0", "B3LYP"]);
 const ALLOWED_BASES = new Set(["sto-3g", "6-31g*", "def2-svp"]);
+const ALLOWED_CONVERGENCE = new Set(["standard", "damped", "second_order"]);
+const MAX_CLIENT_LOG_LINES = 160;
+
+function convergenceOptions() {
+    return [
+        ["standard", t("标准 DIIS", "Standard DIIS")],
+        ["damped", t("阻尼 + 能级移动", "Damped + level shift")],
+        ["second_order", t("二阶牛顿 (SOSCF)", "Second-order (SOSCF)")],
+    ];
+}
+
+function formatFailureNotice(errorText, diagnostics) {
+    if (diagnostics && diagnostics.reason === "scf_not_converged") {
+        const cycles = Number.isInteger(diagnostics.cycles) ? diagnostics.cycles : null;
+        const maxCycle = Number.isInteger(diagnostics.max_cycle) ? diagnostics.max_cycle : null;
+        const energy = Number.isFinite(diagnostics.energy) ? diagnostics.energy : null;
+        const deltaE = Number.isFinite(diagnostics.delta_e) ? diagnostics.delta_e : null;
+        const metrics = [];
+        if (energy != null) metrics.push(`E = ${energy.toFixed(8)} Eh`);
+        if (deltaE != null) metrics.push(`ΔE = ${deltaE >= 0 ? "+" : ""}${deltaE.toExponential(2)} Eh`);
+        const cyclePart =
+            cycles != null
+                ? maxCycle
+                    ? `${cycles}/${maxCycle}`
+                    : String(cycles)
+                : "—";
+        const detail = metrics.length ? ` (${metrics.join(", ")})` : "";
+        return t(
+            `SCF 未在 ${cyclePart} 步内收敛${detail}。可直接改用稳定收敛预设重试，或重新打开对话框调整参数。`,
+            `SCF did not converge in ${cyclePart} cycles${detail}. Retry with a stabilized SCF preset or reopen the dialog with your input.`,
+        );
+    }
+    return errorText || t("计算失败。", "Calculation failed.");
+}
 
 export function formatReplayXyz(atoms, name = "Molecule") {
     if (!Array.isArray(atoms) || !atoms.length) return "";
@@ -108,8 +142,10 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         lastJobAnnouncement = "",
         logsOpen = false,
         lastPhaseKey = "",
+        lastProgress = null,
         lastLogLines = [];
     const seen = new Map();
+    const submittedRequests = new Map();
     const stateText = $("job-text") || $("job").querySelector("span"),
         elapsedEl = $("job-elapsed"),
         toggleLogsBtn = $("toggle-job-logs"),
@@ -127,7 +163,17 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
     };
     const renderJobLogs = (logs) => {
         if (!logsEl) return;
-        const lines = Array.isArray(logs) ? logs.map((line) => String(line)) : [];
+        const raw = Array.isArray(logs) ? logs.map((line) => String(line)) : [];
+        const lines =
+            raw.length > MAX_CLIENT_LOG_LINES
+                ? [
+                      t(
+                          `… 已省略前 ${raw.length - (MAX_CLIENT_LOG_LINES - 1)} 行日志 …`,
+                          `… omitted ${raw.length - (MAX_CLIENT_LOG_LINES - 1)} earlier log lines …`,
+                      ),
+                      ...raw.slice(-(MAX_CLIENT_LOG_LINES - 1)),
+                  ]
+                : raw;
         lastLogLines = lines;
         const text = lines.length ? lines.join("\n") : t("暂无实时日志…", "Waiting for live logs…");
         if (logsEl.textContent !== text) {
@@ -144,8 +190,16 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             if (logsOpen && focus) focusControl(logsEl);
         }
     };
-    const renderJobStatusText = (id, phaseKey) => {
-        const nextText = "PySCF · " + id + "   /   " + batchPhaseLabel(phaseKey);
+    const renderJobStatusText = (id, phaseKey, progressData = null) => {
+        let stageText = batchPhaseLabel(phaseKey);
+        if (String(phaseKey || "").toLowerCase() === "scf" && progressData?.current > 0) {
+            const totalPart = progressData.total > 0 ? `/${progressData.total}` : "";
+            stageText += t(
+                ` · 第 ${progressData.current}${totalPart} 步`,
+                ` · cycle ${progressData.current}${totalPart}`,
+            );
+        }
+        const nextText = "PySCF · " + id + "   /   " + stageText;
         stateText.textContent = nextText;
         return nextText;
     };
@@ -169,6 +223,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             stopElapsedTimer();
             jobStartedAt = null;
             lastPhaseKey = "";
+            lastProgress = null;
             lastLogLines = [];
             setJobLogsOpen(false);
             if (logsEl) logsEl.textContent = "";
@@ -183,10 +238,51 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
     };
     const refreshLanguage = () => {
         if (jobID && jobID !== "browser" && jobID !== "batch") {
-            renderJobStatusText(jobID, lastPhaseKey || "running");
+            renderJobStatusText(jobID, lastPhaseKey || "running", lastProgress);
             if (logsOpen) renderJobLogs(lastLogLines);
         }
     };
+    function buildRecoveryActions(reqPayload, { isBrowser = false } = {}) {
+        if (!reqPayload || !Array.isArray(reqPayload.atoms) || !reqPayload.atoms.length) return [];
+        const actions = [];
+        const currentProfile = ALLOWED_CONVERGENCE.has(reqPayload.convergence) ? reqPayload.convergence : "standard";
+        const launchPreset = async (preset) => {
+            notice();
+            try {
+                await replay({ ...reqPayload, convergence: preset }, { autoRun: true });
+            } catch (e) {
+                notice(e.message);
+            }
+        };
+        if (local) {
+            if (isBrowser || currentProfile !== "damped") {
+                const label = isBrowser
+                    ? t("用本机阻尼 SCF 重试", "Retry with Desktop Damped SCF")
+                    : t("阻尼 SCF 重试", "Retry with Damped SCF");
+                actions.push(button(label, () => launchPreset("damped"), "notice-action primary"));
+            }
+            if (!isBrowser && currentProfile !== "second_order") {
+                actions.push(
+                    button(
+                        t("二阶 SOSCF 重试", "Retry with Second-Order SCF"),
+                        () => launchPreset("second_order"),
+                        "notice-action",
+                    ),
+                );
+            }
+        }
+        actions.push(
+            button(
+                t("编辑参数重试", "Reopen dialog"),
+                () => {
+                    notice();
+                    open(null, { replay: reqPayload });
+                },
+                "notice-action",
+            ),
+        );
+        return actions;
+    }
     async function restore(result, job, { select = true } = {}) {
         const jobKey = typeof job === "string" && job.trim() ? job.trim() : null;
         if (jobKey && seen.has(jobKey) && document.querySelector('#system option[value="' + seen.get(jobKey) + '"]')) {
@@ -278,16 +374,35 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 }
                 updateElapsed();
                 lastPhaseKey = status.progress?.phase || status.status || "running";
-                const nextText = renderJobStatusText(id, lastPhaseKey);
+                lastProgress = status.progress || null;
+                const nextText = renderJobStatusText(id, lastPhaseKey, lastProgress);
                 progress.value = status.progress?.percent || 0;
                 renderJobLogs(status.logs);
                 if (["done", "cancelled", "error"].includes(status.status)) {
                     setJob(null);
                     if (status.status === "done") {
+                        submittedRequests.delete(id);
                         const m = await restore(status.result, id);
                         onResult?.(m);
                         announceStatus(t("PySCF 计算已完成。", "PySCF calculation complete."));
-                    } else notice(status.error || t("计算已取消", "Calculation cancelled"));
+                    } else if (status.status === "error") {
+                        let reqPayload = submittedRequests.get(id) || null;
+                        submittedRequests.delete(id);
+                        if (!reqPayload && local) {
+                            try {
+                                const hist = await api("history/" + encodeURIComponent(id));
+                                if (hist?.replay) reqPayload = hist.replay;
+                            } catch {
+                                // History lookup optional; fall back to plain error notice.
+                            }
+                        }
+                        const msg = formatFailureNotice(status.error, status.diagnostics);
+                        const actions = buildRecoveryActions(reqPayload);
+                        notice(msg, { actions });
+                    } else {
+                        submittedRequests.delete(id);
+                        notice(status.error || t("计算已取消", "Calculation cancelled"));
+                    }
                     return;
                 }
                 if (nextText !== lastJobAnnouncement) {
@@ -333,7 +448,22 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                 return;
             }
             finish();
-            if (data.error) return notice(data.error);
+            if (data.error) {
+                const replayPayload = {
+                    name: input.name,
+                    smiles: input.smiles || "",
+                    geometry: input.geometry || "Cartesian · Å",
+                    atoms: input.atoms.map((a) => [symbols[a.z], ...a.r.map((x) => x * BOHR)]),
+                    charge: input.charge,
+                    multiplicity: input.multiplicity,
+                    method: input.method || "HF",
+                    basis: input.basis || "sto-3g",
+                    esp: false,
+                    convergence: "standard",
+                };
+                const msg = formatFailureNotice(data.error, data.diagnostics);
+                return notice(msg, { actions: buildRecoveryActions(replayPayload, { isBrowser: true }) });
+            }
             try {
                 const m = await restore(data.result);
                 onResult?.(m);
@@ -472,6 +602,12 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
         advisor.id = "calc-advisor";
         advisor.hidden = true;
         let lastAdvisorAnnouncement = "";
+        const initialConvergence =
+            (replaySource && ALLOWED_CONVERGENCE.has(replaySource.convergence) ? replaySource.convergence : null) ||
+            (ALLOWED_CONVERGENCE.has(options?.convergence) ? options.convergence : null) ||
+            "standard";
+        const convergence = control("select", convergenceOptions(), initialConvergence);
+        const convergenceField = field(t("SCF 收敛预设", "SCF convergence"), convergence);
         const esp = node("input");
         esp.type = "checkbox";
         esp.checked = replaySource ? Boolean(replaySource.esp) : initialEsp;
@@ -640,6 +776,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             }
             method.disabled = basis.disabled = browser;
             run.hidden = !native && !browser;
+            convergenceField.hidden = !native;
             espChoice.hidden = !native;
             run.textContent = native ? t("提交 PySCF", "Run PySCF") : t("在浏览器计算", "Run in browser");
             status.textContent = browser
@@ -861,11 +998,14 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
                     return;
                 }
                 setBusy(run, true);
-                const { job_id } = await api("quantum/calculate", {
+                const reqPayload = {
                     ...p,
                     esp: esp.checked,
+                    convergence: ALLOWED_CONVERGENCE.has(convergence.value) ? convergence.value : "standard",
                     atoms: p.atoms.map((a) => [symbols[a.z], ...a.r.map((x) => x * BOHR)]),
-                });
+                };
+                const { job_id } = await api("quantum/calculate", reqPayload);
+                submittedRequests.set(job_id, reqPayload);
                 setBusy(run, false);
                 if (run.isConnected) $("dialog").close();
                 watch(job_id);
@@ -893,6 +1033,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             ),
             xyzField,
             opts,
+            convergenceField,
             espChoice,
             node(
                 "p",
@@ -964,9 +1105,11 @@ export function calculation({ active, load, entries, onResult, onBatchResults, c
             method: ALLOWED_METHODS.has(payload.method) ? payload.method : "HF",
             basis: ALLOWED_BASES.has(payload.basis) ? payload.basis : "6-31g*",
             esp: Boolean(payload.esp),
+            convergence: ALLOWED_CONVERGENCE.has(payload.convergence) ? payload.convergence : "standard",
         };
         if ($("dialog")?.open) $("dialog").close();
         const { job_id } = await api("quantum/calculate", reqPayload);
+        submittedRequests.set(job_id, reqPayload);
         watch(job_id);
     }
     return {

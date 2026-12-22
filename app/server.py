@@ -860,7 +860,29 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
             "峰值显存": f"{res.get('peak_vram_mib', 0)} MiB",
         }
     elif kind == "quantum":
-        summary = {key: res[key] for key in ("model", "method", "basis", "electrons", "energy", "s2") if key in res}
+        summary = {
+            key: res[key]
+            for key in ("model", "method", "basis", "electrons", "energy", "s2", "cycles", "convergence", "max_cycle")
+            if key in res
+        }
+        mult = res.get("multiplicity")
+        s2_val = res.get("s2")
+        if (
+            isinstance(mult, int)
+            and not isinstance(mult, bool)
+            and mult > 1
+            and isinstance(s2_val, (int, float))
+            and not isinstance(s2_val, bool)
+        ):
+            expected_s2 = (mult * mult - 1) / 4.0
+            s2_dev = abs(float(s2_val) - expected_s2)
+            summary["s2_expected"] = round(expected_s2, 4)
+            summary["s2_deviation"] = round(s2_dev, 4)
+            if s2_dev > 0.1:
+                summary["spin_contaminated"] = True
+        cycles_val = res.get("cycles")
+        if isinstance(cycles_val, int) and not isinstance(cycles_val, bool) and cycles_val >= 40:
+            summary["slow_convergence"] = True
     elif kind == "train":
         metrics = res.get("metrics") or res.get("cv_scores") or {}
         summary = {"任务类型": res.get("task_type"), "样本数": res.get("n_samples")}
@@ -1528,6 +1550,7 @@ def _finish_job(
     *,
     result: Any = None,
     error: str | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> None:
     with _jobs_lock:
         job = _jobs.get(job_id)
@@ -1536,6 +1559,8 @@ def _finish_job(
                 job["result"] = result
             if error is not None:
                 job["error"] = error
+            if diagnostics is not None:
+                job["diagnostics"] = diagnostics
             job["status"] = status
             _jobs.move_to_end(job_id)
         _cancel_events.pop(job_id, None)
@@ -5142,13 +5167,23 @@ def quantum_calculate(req: QuantumRequest, request: Request):
     """Run one molecular single point with the same queue, cancellation and result history as Encode."""
     _require_host_control(request)
     try:
-        electrons = quantum.validate_geometry(req.atoms, req.charge, req.multiplicity, req.method, req.basis)
+        electrons = quantum.validate_geometry(
+            req.atoms, req.charge, req.multiplicity, req.method, req.basis, convergence=req.convergence
+        )
     except quantum.QuantumError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if quantum.interpreter() is None:
         raise HTTPException(status_code=503, detail="PySCF is not configured. See docs/WAVELENS.md.")
-    params = {"method": req.method, "basis": req.basis, "atoms": len(req.atoms), "electrons": electrons,
-              "charge": req.charge, "multiplicity": req.multiplicity, "esp": req.esp}
+    params = {
+        "method": req.method,
+        "basis": req.basis,
+        "atoms": len(req.atoms),
+        "electrons": electrons,
+        "charge": req.charge,
+        "multiplicity": req.multiplicity,
+        "esp": req.esp,
+        "convergence": req.convergence,
+    }
     replay = {
         "name": req.name,
         "smiles": req.smiles,
@@ -5160,11 +5195,32 @@ def quantum_calculate(req: QuantumRequest, request: Request):
         "basis": req.basis,
         "esp": req.esp,
     }
+    if req.convergence != "standard":
+        replay["convergence"] = req.convergence
     job_id, cancel, ticket = _register_cancellable_job(
         "quantum", label=f"WaveLens · {req.method}/{req.basis} · {electrons} e⁻", engine="PySCF", params=params, replay=replay,
     )
+    max_cycle_logs = 140
+    cycle_logs_written = 0
 
-    def phase(step: str, percent: int) -> None:
+    def phase(step: str, percent: int, detail: dict[str, Any] | None = None) -> None:
+        nonlocal cycle_logs_written
+        if isinstance(detail, dict) and "cycle" in detail:
+            cycle = int(detail["cycle"])
+            total = int(detail.get("max_cycle") or 0)
+            _set_job_progress(job_id, step, current=cycle, total=total, percent=percent)
+            if cycle_logs_written < max_cycle_logs:
+                cycle_logs_written += 1
+                parts = [f"SCF cycle {cycle}/{total}" if total > 0 else f"SCF cycle {cycle}"]
+                if "energy" in detail:
+                    parts.append(f"E = {detail['energy']:.8f} Eh")
+                if "delta_e" in detail:
+                    parts.append(f"ΔE = {detail['delta_e']:+.2e} Eh")
+                append_job_log(job_id, " · ".join(parts))
+            elif cycle_logs_written == max_cycle_logs:
+                cycle_logs_written += 1
+                append_job_log(job_id, "SCF cycle log limit reached; remaining cycles summarized in progress bar.")
+            return
         _set_job_progress(job_id, step, percent=percent)
         append_job_log(job_id, f"PySCF · {step}")
 
@@ -5191,8 +5247,9 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                     _finish_cancelled_job(job_id, started_at=started)
                     return
                 error = str(exc) if isinstance(exc, quantum.QuantumError) else "Could not run the PySCF worker."
+                diagnostics = exc.diagnostics if isinstance(exc, quantum.QuantumError) else None
                 record_history(job_id, "quantum", "error", engine="PySCF", params=params, replay=replay, error=error, started_at=started)
-                _finish_job(job_id, "error", error=error)
+                _finish_job(job_id, "error", error=error, diagnostics=diagnostics)
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}

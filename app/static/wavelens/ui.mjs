@@ -391,9 +391,19 @@ export function choose(el, options, value) {
     if (value != null && options.some(([key]) => String(value) === String(key))) el.value = String(value);
 }
 let noticeTrigger = null;
-export function notice(text = "") {
+function ensureNoticeActions(box) {
+    let wrap = box.querySelector(".notice-actions");
+    if (!wrap) {
+        wrap = node("div", null, "notice-actions");
+        wrap.hidden = true;
+        box.insertBefore(wrap, box.lastElementChild);
+    }
+    return wrap;
+}
+export function notice(text = "", { actions = [] } = {}) {
     const box = $("notice");
     if (!box) return;
+    const wrap = ensureNoticeActions(box);
     if (text) {
         if (box.hidden && typeof document !== "undefined") {
             const active = document.activeElement;
@@ -402,6 +412,8 @@ export function notice(text = "") {
             }
         }
         box.firstElementChild.textContent = text;
+        wrap.replaceChildren(...actions);
+        wrap.hidden = !actions.length;
         box.hidden = false;
         announceAlert(text);
         return;
@@ -409,6 +421,8 @@ export function notice(text = "") {
     const trigger = noticeTrigger;
     noticeTrigger = null;
     hideWithFallback(box, true, [trigger, $("system")]);
+    wrap.replaceChildren();
+    wrap.hidden = true;
     box.firstElementChild.textContent = "";
 }
 export function modal(title) {

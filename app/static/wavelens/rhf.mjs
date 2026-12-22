@@ -159,11 +159,13 @@ export function rhf({ name, smiles, atoms, charge, multiplicity, geometry }, pro
     let P = new Float64Array(n * n);
     aos.forEach((a, i) => (P[i * n + i] = a.occ));
     let energy = Infinity,
+        lastDelta = null,
         cycle = 0,
         final;
+    const maxCycle = 80;
     const history = [],
         trace = [];
-    for (; cycle < 80; cycle++) {
+    for (; cycle < maxCycle; cycle++) {
         progress(85 + Math.min(14, cycle));
         const F = fock(H, eri, P, n);
         const total = enuc + 0.5 * (inner(P, F) + inner(P, H));
@@ -175,6 +177,7 @@ export function rhf({ name, smiles, atoms, charge, multiplicity, geometry }, pro
                     D.map((x, i) => x - P[i]),
                 ),
             ) / n;
+        if (cycle > 0 && Number.isFinite(total) && Number.isFinite(energy)) lastDelta = total - energy;
         if (cycle > 0) trace.push(total);
         if (cycle >= 2 && Math.abs(total - energy) < 1e-10 && rms < 1e-8) {
             const actual = solution(F, X, n, nocc);
@@ -189,10 +192,25 @@ export function rhf({ name, smiles, atoms, charge, multiplicity, geometry }, pro
         P = D;
         energy = total;
     }
-    check(
-        final && Number.isFinite(energy),
-        "RHF did not converge. Check the input or use desktop PySCF. · RHF 未收敛，请复核几何或用本机 PySCF。",
-    );
+    if (!final || !Number.isFinite(energy)) {
+        const diagnostics = {
+            reason: "scf_not_converged",
+            cycles: cycle,
+            max_cycle: maxCycle,
+            convergence: "standard",
+            energy: Number.isFinite(energy) ? energy : null,
+            delta_e: Number.isFinite(lastDelta) ? lastDelta : null,
+        };
+        const details = [];
+        if (diagnostics.energy != null) details.push(`E = ${diagnostics.energy.toFixed(8)} Eh`);
+        if (diagnostics.delta_e != null) details.push(`ΔE = ${diagnostics.delta_e.toExponential(2)} Eh`);
+        const suffix = details.length ? ` (${details.join(", ")})` : "";
+        const err = new Error(
+            `RHF did not converge after ${cycle}/${maxCycle} cycles${suffix}. Check the input or use desktop PySCF. · RHF 在 ${cycle}/${maxCycle} 步内未收敛${suffix}，请复核几何或改用本机 PySCF。`,
+        );
+        err.diagnostics = diagnostics;
+        throw err;
+    }
     const ds = mul(P, S, n),
         low = mul(mul(root, P, n), root, n);
     const charges = atoms.map((a) => [a.z, a.z]);

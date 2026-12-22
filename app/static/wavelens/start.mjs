@@ -25,7 +25,16 @@ import {
     isBusy,
     loadShortcutPrefs,
 } from "./ui.mjs";
-import { frontier, EV, check, fieldKind, fieldRole, defaultFieldKey, resolveFieldKey } from "./model.mjs";
+import {
+    frontier,
+    EV,
+    check,
+    fieldKind,
+    fieldRole,
+    defaultFieldKey,
+    resolveFieldKey,
+    evaluateDiagnostics,
+} from "./model.mjs";
 import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
 import { display, updateAppearance, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
 import { slice, initSlice } from "./slice.mjs";
@@ -856,6 +865,23 @@ function readings() {
         meshes = frame.meshes.flat(),
         pair = frame.comparison;
     if (m.warning) notes.push(m.warning);
+    const diag = evaluateDiagnostics(m);
+    if (diag.spinContaminated) {
+        notes.push(
+            t(
+                `检测到自旋污染：⟨S²⟩ = ${fmt(diag.actualS2, 4)}（理想值 ${fmt(diag.expectedS2, 4)}，偏差 ${fmt(diag.s2Deviation, 4)}）。请复核开壳层波函数与多重度。`,
+                `Spin contamination detected: ⟨S²⟩ = ${fmt(diag.actualS2, 4)} (ideal ${fmt(diag.expectedS2, 4)}, Δ = ${fmt(diag.s2Deviation, 4)}). Verify open-shell wavefunction and multiplicity.`,
+            ),
+        );
+    }
+    if (diag.slowConvergence) {
+        notes.push(
+            t(
+                `SCF 收敛较慢（耗时 ${diag.cycles} 步）。建议复核几何或改用阻尼 / 二阶 SCF。`,
+                `Slow SCF convergence (${diag.cycles} cycles). Review geometry or try a damped / second-order SCF preset.`,
+            ),
+        );
+    }
     if (s) {
         const kind = frame.grids[0].kind;
         if (mode === "diff") {

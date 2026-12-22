@@ -189,9 +189,29 @@ button.icon {
 }
 #notice {
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   align-items: center;
   margin: 0 0 10px;
+}
+#notice > span {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+#notice .notice-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+#notice .notice-actions button {
+  margin-left: 0;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+#notice .notice-actions button.primary {
+  color: var(--text-on-accent);
 }
 #job {
   display: flex;
@@ -1036,6 +1056,29 @@ dd {
 #total {
   font: 12px var(--font-mono);
   color: var(--text-secondary);
+}
+.diag-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.diag-badge.diag-warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border: 1px solid var(--border-strong);
+}
+#summary .diag-note {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 1.45;
 }
 #charges h2 {
   margin-bottom: 8px;
