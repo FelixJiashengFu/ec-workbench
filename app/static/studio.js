@@ -8,9 +8,55 @@
   const state = {
     items: [], rows: [], visible: [], picked: new Set(), active: 0, ref: null, smarts: "", scaffold: "",
     wavelensReady: false, hasQmOnly: false,
+    colorBy: "state", showGuides: false, brushFilter: null,
     library: "", libraryLimit: 30, demo: false, subset: null, sort: "index", direction: 1, busy: false,
     dirty: false, originTarget: null,
   };
+  const RANGE_FIELDS = ["mw", "logp", "tpsa", "similarity", "qed", "qm_gap"];
+  function readRanges() {
+    const out = {};
+    for (const field of RANGE_FIELDS) {
+      out[field] = {
+        min: $("range-" + field + "-min")?.value ?? "",
+        max: $("range-" + field + "-max")?.value ?? "",
+      };
+    }
+    return out;
+  }
+  function applyRanges(ranges = {}) {
+    for (const field of RANGE_FIELDS) {
+      const pair = ranges?.[field] || {};
+      const minEl = $("range-" + field + "-min");
+      const maxEl = $("range-" + field + "-max");
+      if (minEl) minEl.value = pair.min ?? "";
+      if (maxEl) maxEl.value = pair.max ?? "";
+    }
+  }
+  function parseBound(el) {
+    if (!el) return null;
+    const raw = String(el.value ?? "").trim();
+    if (!raw) return null;
+    const val = Number(raw);
+    return Number.isFinite(val) ? val : null;
+  }
+  function countActiveRanges() {
+    let count = 0;
+    for (const field of RANGE_FIELDS) {
+      if (parseBound($("range-" + field + "-min")) != null || parseBound($("range-" + field + "-max")) != null) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+  function syncRangeToggle() {
+    const btn = $("toggle-ranges");
+    if (!btn) return;
+    const activeCount = countActiveRanges();
+    btn.setAttribute("aria-pressed", String(activeCount > 0));
+    btn.textContent = activeCount > 0
+      ? t(`范围筛选 (${activeCount})`, `Ranges (${activeCount})`)
+      : t("范围筛选", "Ranges");
+  }
   const UNDO_LIMIT = 20;
   const undoStack = [];
   const redoStack = [];
@@ -38,6 +84,9 @@
       scaffold: state.scaffold,
       wavelensReady: state.wavelensReady,
       hasQmOnly: state.hasQmOnly,
+      colorBy: state.colorBy,
+      showGuides: state.showGuides,
+      brushFilter: state.brushFilter ? new Set(state.brushFilter) : null,
       sort: state.sort,
       direction: state.direction,
       axisX: $("axis-x")?.value || "mw",
@@ -49,6 +98,7 @@
         passes: Boolean($("passes")?.checked),
         clean: Boolean($("clean")?.checked),
         matches: Boolean($("matches")?.checked),
+        ranges: readRanges(),
       },
       library: state.library,
       libraryLimit: state.libraryLimit,
@@ -251,6 +301,11 @@
         state.direction = 1;
       }
       state.hasQmOnly = false;
+      if (state.colorBy === "qm_gap") state.colorBy = "state";
+      const qmMin = $("range-qm_gap-min");
+      const qmMax = $("range-qm_gap-max");
+      if (qmMin) qmMin.value = "";
+      if (qmMax) qmMax.value = "";
     }
     for (const [key,label] of Object.entries(quantumAxes)) {
       if (available) axes[key]=label;
@@ -267,6 +322,7 @@
         }
       }
     }
+    syncColorByOptions();
     const clearBtn = $("clear-qm");
     if (clearBtn) {
       setHidden(clearBtn, !available, {
@@ -311,6 +367,11 @@
   let drawController = null;
   let drawKey = "";
   let drawSeq = 0;
+  let hoverDrawController = null;
+  let hoverDrawTimer = null;
+  let hoverDrawSeq = 0;
+  let hoverActiveIndex = null;
+  let currentColorScale = null;
   let plotFocusIndex = null;
   const plotMarkers = new Map();
   let plotAxes = { x: null, y: null };
@@ -673,11 +734,14 @@
     ["unique","passes","clean","matches"].forEach(id => $(id).checked = false);
     $("find").value = "";
     $("qed").value = 0;
+    applyRanges({});
     state.scaffold = "";
+    state.brushFilter = null;
     state.wavelensReady = false;
     state.hasQmOnly = false;
     state.sort = "index";
     state.direction = 1;
+    syncRangeToggle();
     syncPresetChips();
   }
   function normalizeMolecules(items, offset = 0) {
@@ -741,6 +805,7 @@
       $(id).value = rescanOnly && current ? current : library ? (id === "axis-x" ? "similarity" : "cosine")
         : current && current !== "cosine" && current !== "similarity" ? current : id === "axis-x" ? "mw" : "logp";
     }
+    syncColorByOptions();
     if (markDirty != null) setDirty(markDirty);
     syncSendMode();
     renderContext();
@@ -812,7 +877,14 @@
   function visibleRows() {
     const text = $("find").value.trim().toLowerCase();
     const min = Math.max(0,Math.min(1,Number($("qed").value)));
+    const activeRanges = [];
+    for (const field of RANGE_FIELDS) {
+      const lo = parseBound($("range-" + field + "-min"));
+      const hi = parseBound($("range-" + field + "-max"));
+      if (lo != null || hi != null) activeRanges.push([field, lo, hi]);
+    }
     const rows = state.rows.filter(r => {
+      if (state.brushFilter && !state.brushFilter.has(r.index)) return false;
       if (text && ![r.name,r.smiles,r.canonical,r.inchikey,r.formula,r.id,r.scaffold].some(s => s?.toLowerCase().includes(text))) return false;
       if (state.scaffold && (!r.valid || r.scaffold !== state.scaffold)) return false;
       if (state.wavelensReady && (!r.valid || wavelensIssues(r).length > 0)) return false;
@@ -821,7 +893,13 @@
       if ($("unique").checked && r.duplicate_of != null) return false;
       if ($("passes").checked && (!r.valid || r.lipinski_violations)) return false;
       if ($("clean").checked && (!r.valid || r.alerts.length)) return false;
-      return min === 0 || (r.valid && r.qed >= min);
+      if (min > 0 && (!r.valid || !Number.isFinite(r.qed) || r.qed < min)) return false;
+      for (const [field, lo, hi] of activeRanges) {
+        if (!r.valid || !Number.isFinite(r[field])) return false;
+        if (lo != null && r[field] < lo) return false;
+        if (hi != null && r[field] > hi) return false;
+      }
+      return true;
     });
     const key = state.sort;
     return rows.sort((a,b) => {
@@ -849,7 +927,7 @@
   }
   function selected() { return state.rows.filter(r => r.valid && state.picked.has(r.index)); }
   function syncPlotState() {
-    if (!plotMarkers.size || !$("plot").firstElementChild) return;
+    if (!plotMarkers.size || !$("plot").querySelector("svg")) return;
     const x = plotAxes.x || $("axis-x").value;
     const y = plotAxes.y || $("axis-y").value;
     if (plotFocusIndex == null || !plotMarkers.has(plotFocusIndex)) {
@@ -1016,6 +1094,25 @@
       }
     }
     updateBatchCleanupButtons();
+    const plotActionsContainer = $("filter-selection")?.closest(".plot-actions") || $("studio");
+    const plotActionFallbacks = [$("invert-selection"), $("clear-brush-filter"), $("find"), $("clear")].filter(Boolean);
+    setDisabled($("filter-selection"), state.busy || totalPicked === 0, {
+      fallbacks: plotActionFallbacks,
+      container: plotActionsContainer,
+    });
+    setHidden($("clear-brush-filter"), !state.brushFilter, {
+      useAttribute: true,
+      fallbacks: [$("filter-selection"), $("invert-selection"), $("find")].filter(Boolean),
+      container: plotActionsContainer,
+    });
+    setDisabled($("clear-brush-filter"), state.busy || !state.brushFilter, {
+      fallbacks: plotActionFallbacks,
+      container: plotActionsContainer,
+    });
+    setDisabled($("invert-selection"), state.busy || visibleTotal === 0, {
+      fallbacks: [$("filter-selection"), $("find"), $("clear")].filter(Boolean),
+      container: plotActionsContainer,
+    });
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
     if (syncPlot) syncPlotState();
   }
@@ -1036,6 +1133,7 @@
   }
   function render() {
     cancelFilterRender();
+    syncRangeToggle();
     syncPresetChips();
     state.visible = visibleRows();
     const showing = new Set(state.visible.map(r => r.index));
@@ -1046,6 +1144,7 @@
       + "  ·  " + t("重复 ","Duplicates ") + state.rows.filter(r => r.duplicate_of != null).length
       + (state.ref != null ? "  ·  " + t("参照 ","Reference ") + state.rows[state.ref].name : "")
       + (state.scaffold ? "  ·  " + t("骨架 ","Scaffold ") + state.scaffold : "")
+      + (state.brushFilter ? "  ·  " + t("框选筛选 ", "Brush filter ") + state.brushFilter.size : "")
       + (state.smarts ? "  ·  SMARTS " + state.smarts : "");
     for (const btn of document.querySelectorAll("[data-sort]")) {
       const active = state.sort === btn.dataset.sort;
@@ -1100,6 +1199,7 @@
       fragment.append(tr);
     }
     $("rows").replaceChildren(fragment);
+    renderScaffoldStrip();
     renderDetail();
     updateSelection(false);
     plot();
@@ -1734,18 +1834,37 @@
         noticeEl.append(stripBtn);
       }
     }
-    for (const [key,val] of [
-      [t("分子式","Formula"),r.formula],["MW",num(r.mw)],["cLogP",num(r.logp)],
-      ["TPSA / Å²",num(r.tpsa)],["HBD / HBA",r.hbd+" / "+r.hba],["QED",num(r.qed,3)],
-      ["Fsp³",num(r.fsp3,3)],[axes.rotors,r.rotors],[t("形式电荷","Formal charge"),r.charge],
-      [t("精确质量 / Da","Exact mass / Da"),num(r.exact_mass,4)],[axes.heavy_atoms,r.heavy_atoms],["Tanimoto",num(r.similarity,3)],
+    const refRow = state.ref != null && state.ref !== r.index && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
+    function appendStat(label, text, val = null, refVal = null, digits = 2) {
+      const pair = node("div");
+      const dd = node("dd", text);
+      if (refRow && Number.isFinite(val) && Number.isFinite(refVal)) {
+        const deltaEl = makeDeltaSpan(val, refVal, digits, "stat-delta");
+        if (deltaEl) dd.append(deltaEl);
+      }
+      pair.append(node("dt", label), dd);
+      $("stats").append(pair);
+    }
+    for (const [label, text, val, refVal, digits] of [
+      [t("分子式","Formula"), r.formula],
+      ["MW", num(r.mw), r.mw, refRow?.mw, 2],
+      ["cLogP", num(r.logp), r.logp, refRow?.logp, 2],
+      ["TPSA / Å²", num(r.tpsa), r.tpsa, refRow?.tpsa, 2],
+      ["HBD / HBA", r.hbd + " / " + r.hba],
+      ["QED", num(r.qed, 3), r.qed, refRow?.qed, 3],
+      ["Fsp³", num(r.fsp3, 3), r.fsp3, refRow?.fsp3, 3],
+      [axes.rotors, r.rotors, r.rotors, refRow?.rotors, 0],
+      [t("形式电荷","Formal charge"), r.charge, r.charge, refRow?.charge, 0],
+      [t("精确质量 / Da","Exact mass / Da"), num(r.exact_mass, 4), r.exact_mass, refRow?.exact_mass, 4],
+      [axes.heavy_atoms, r.heavy_atoms, r.heavy_atoms, refRow?.heavy_atoms, 0],
+      ["Tanimoto", num(r.similarity, 3)],
     ]) {
-      const pair = node("div"); pair.append(node("dt",key),node("dd",val)); $("stats").append(pair);
+      appendStat(label, text, val, refVal, digits);
     }
     identifier("SMILES", r.canonical, [], "smiles");
     if (Number.isFinite(r.qm_gap)) {
       for (const [key,label] of Object.entries(quantumAxes)) {
-        const pair=node("div");pair.append(node("dt",label),node("dd",num(r[key],4)));$("stats").append(pair);
+        appendStat(label, num(r[key], 4), r[key], refRow?.[key], 4);
       }
       identifier("WaveLens", r.qm_source, [], "wavelens");
     }
@@ -1766,6 +1885,455 @@
     }
     if (r.source) identifier(t("数据来源","Source"), r.source + " · " + r.id, [], "source");
     restoreStringActionFocus(activeStringAction, activeStringIndex);
+  }
+  const CAT_TOKENS = [
+    "var(--cat-0)", "var(--cat-1)", "var(--cat-2)", "var(--cat-3)",
+    "var(--cat-4)", "var(--cat-5)", "var(--cat-6)", "var(--cat-7)",
+  ];
+  const CONTINUOUS_COLOR_KEYS = new Set(["qed", "similarity", "mw", "logp", "tpsa", "qm_gap"]);
+  function formatSignedDelta(val, refVal, digits = 2) {
+    if (!Number.isFinite(val) || !Number.isFinite(refVal)) return null;
+    const raw = val - refVal;
+    const rounded = Math.abs(raw) < Math.pow(10, -(digits + 1)) ? 0 : raw;
+    const sign = rounded > 0 ? "+" : rounded < 0 ? "-" : "+";
+    return {
+      diff: rounded,
+      text: sign + Math.abs(rounded).toFixed(digits),
+      cls: rounded > 0 ? "is-pos" : rounded < 0 ? "is-neg" : "is-zero",
+    };
+  }
+  function makeDeltaSpan(val, refVal, digits = 2, baseClass = "stat-delta") {
+    const delta = formatSignedDelta(val, refVal, digits);
+    if (!delta) return null;
+    const span = node("span", delta.text, baseClass + " " + delta.cls);
+    span.dataset.delta = delta.text;
+    span.title = t("相对参照分子的差值", "Delta vs reference");
+    return span;
+  }
+  function aggregateScaffolds(rows = state.rows) {
+    const groups = new Map();
+    for (const r of rows) {
+      if (!r?.valid || !r.scaffold) continue;
+      let g = groups.get(r.scaffold);
+      if (!g) {
+        g = { scaffold: r.scaffold, count: 0, qedSum: 0, qedCount: 0, simSum: 0, simCount: 0, cleanCount: 0 };
+        groups.set(r.scaffold, g);
+      }
+      g.count += 1;
+      if (Number.isFinite(r.qed)) { g.qedSum += r.qed; g.qedCount += 1; }
+      if (Number.isFinite(r.similarity)) { g.simSum += r.similarity; g.simCount += 1; }
+      if (!r.alerts?.length) g.cleanCount += 1;
+    }
+    return [...groups.values()]
+      .map(g => ({
+        scaffold: g.scaffold,
+        count: g.count,
+        meanQed: g.qedCount ? g.qedSum / g.qedCount : null,
+        meanSim: g.simCount ? g.simSum / g.simCount : null,
+        cleanCount: g.cleanCount,
+      }))
+      .sort((a, b) => (b.count - a.count) || a.scaffold.localeCompare(b.scaffold));
+  }
+  function renderScaffoldStrip() {
+    const host = $("scaffold-chips");
+    const countEl = $("scaffold-strip-count");
+    if (!host || !countEl) return;
+    const series = aggregateScaffolds(state.rows);
+    const validCount = state.rows.filter(r => r.valid).length;
+    const acyclicCount = state.rows.filter(r => r.valid && !r.scaffold).length;
+    if (!series.length) {
+      countEl.textContent = validCount
+        ? t(`0 种环状骨架（${acyclicCount} 条无环）`, `0 ring scaffolds (${acyclicCount} acyclic)`)
+        : "";
+      host.replaceChildren(node("span", t("当前批次没有可聚合的 Murcko 环状骨架。", "No Murcko ring scaffolds in this batch."), "scaffold-empty"));
+      return;
+    }
+    countEl.textContent = t(
+      `${series.length} 种骨架${acyclicCount ? ` · ${acyclicCount} 条无环` : ""}`,
+      `${series.length} ${series.length === 1 ? "scaffold" : "scaffolds"}${acyclicCount ? ` · ${acyclicCount} acyclic` : ""}`
+    );
+    const frag = document.createDocumentFragment();
+    const topSeries = series.slice(0, 12);
+    topSeries.forEach((entry, idx) => {
+      const active = state.scaffold === entry.scaffold;
+      const chip = action("", () => {
+        state.scaffold = state.scaffold === entry.scaffold ? "" : entry.scaffold;
+        render();
+      });
+      chip.className = "scaffold-chip";
+      chip.dataset.scaffold = entry.scaffold;
+      chip.setAttribute("aria-pressed", String(active));
+      chip.title = `${entry.scaffold} · n=${entry.count} · QED ${num(entry.meanQed, 2)}${entry.meanSim != null ? " · Sim " + num(entry.meanSim, 2) : ""} · ${t("无警报", "Clean")} ${entry.cleanCount}/${entry.count}`;
+      if (state.colorBy === "scaffold") {
+        const dot = node("span", null, "scaffold-chip-dot");
+        dot.style.background = idx < CAT_TOKENS.length ? CAT_TOKENS[idx] : "var(--cat-other)";
+        dot.setAttribute("aria-hidden", "true");
+        chip.append(dot);
+      }
+      const metaParts = [
+        `n=${entry.count}`,
+        `QED ${num(entry.meanQed, 2)}`,
+      ];
+      if (entry.meanSim != null) metaParts.push(`Sim ${num(entry.meanSim, 2)}`);
+      metaParts.push(t(`清洁 ${entry.cleanCount}/${entry.count}`, `Clean ${entry.cleanCount}/${entry.count}`));
+      chip.append(
+        node("span", entry.scaffold, "scaffold-chip-smiles"),
+        node("span", metaParts.join(" · "), "scaffold-chip-meta")
+      );
+      frag.append(chip);
+    });
+    host.replaceChildren(frag);
+  }
+  function colorByOptions() {
+    const hasQm = state.rows.some(r => Number.isFinite(r.qm_gap));
+    const opts = [
+      ["state", t("默认状态", "Default state")],
+      ["qed", "QED"],
+      ...((wasm || state.library) ? [["similarity", "Tanimoto"]] : []),
+      ["mw", "MW"],
+      ["logp", "cLogP"],
+      ["tpsa", "TPSA"],
+      ...(hasQm ? [["qm_gap", "Δε / eV"]] : []),
+      ["scaffold", t("Murcko 骨架", "Murcko scaffold")],
+      ["lipinski", t("五规则违背", "Ro5 violations")],
+      ["alerts", t("PAINS 提醒", "PAINS alerts")],
+    ];
+    return opts;
+  }
+  function colorOptionLabel(key) {
+    const found = colorByOptions().find(([k]) => k === key);
+    return found ? found[1] : key;
+  }
+  function syncColorByOptions() {
+    const el = $("color-by");
+    if (!el) return;
+    const opts = colorByOptions();
+    el.replaceChildren(...opts.map(([k, label]) => new Option(label, k)));
+    if (!opts.some(([k]) => k === state.colorBy)) state.colorBy = "state";
+    el.value = state.colorBy;
+  }
+  function buildColorScale(mode, rows) {
+    if (!mode || mode === "state") {
+      return { mode: "state", kind: "state", colorFor: () => "", labelFor: () => "" };
+    }
+    if (CONTINUOUS_COLOR_KEYS.has(mode)) {
+      const vals = rows.map(r => r[mode]).filter(Number.isFinite);
+      const min = vals.length ? Math.min(...vals) : 0;
+      const max = vals.length ? Math.max(...vals) : 1;
+      const digits = (mode === "qed" || mode === "similarity") ? 3 : mode === "qm_gap" ? 2 : 1;
+      const hasMissing = rows.some(r => !Number.isFinite(r[mode]));
+      return {
+        mode,
+        kind: "continuous",
+        label: colorOptionLabel(mode),
+        min,
+        max,
+        digits,
+        hasValues: vals.length > 0,
+        hasMissing,
+        colorFor(r) {
+          const v = r?.[mode];
+          if (!Number.isFinite(v)) return "var(--cat-other)";
+          const u = max === min ? 0.5 : (v - min) / (max - min);
+          const pct = Math.round(Math.max(0, Math.min(1, u)) * 100);
+          return `color-mix(in srgb, var(--heat-hi) ${pct}%, var(--heat-lo))`;
+        },
+        labelFor(r) {
+          return `${colorOptionLabel(mode)} ${num(r?.[mode], digits)}`;
+        },
+      };
+    }
+    if (mode === "scaffold") {
+      const series = aggregateScaffolds(state.rows);
+      const top = series.slice(0, CAT_TOKENS.length);
+      const map = new Map(top.map((entry, idx) => [entry.scaffold, CAT_TOKENS[idx]]));
+      const items = top.map((entry, idx) => ({
+        key: entry.scaffold,
+        label: entry.scaffold.length > 18 ? entry.scaffold.slice(0, 17) + "…" : entry.scaffold,
+        fullLabel: entry.scaffold,
+        color: CAT_TOKENS[idx],
+        count: rows.filter(r => r.scaffold === entry.scaffold).length,
+        pressed: state.scaffold === entry.scaffold,
+        onClick() {
+          state.scaffold = state.scaffold === entry.scaffold ? "" : entry.scaffold;
+          render();
+        },
+      }));
+      const otherCount = rows.filter(r => !r.scaffold || !map.has(r.scaffold)).length;
+      if (otherCount > 0) {
+        items.push({
+          key: "__other__",
+          label: t("其他 / 无环", "Other / Acyclic"),
+          fullLabel: t("其他或无环分子", "Other or acyclic molecules"),
+          color: "var(--cat-other)",
+          count: otherCount,
+          pressed: false,
+          onClick() {
+            const ids = rows.filter(r => !r.scaffold || !map.has(r.scaffold)).map(r => r.index);
+            state.picked = new Set(ids);
+            updateSelection();
+          },
+        });
+      }
+      return {
+        mode,
+        kind: "categorical",
+        label: colorOptionLabel(mode),
+        items,
+        colorFor(r) {
+          return (r?.scaffold && map.get(r.scaffold)) || "var(--cat-other)";
+        },
+        labelFor(r) {
+          return t("骨架 ", "Scaffold ") + (r?.scaffold || t("无环", "Acyclic"));
+        },
+      };
+    }
+    if (mode === "lipinski") {
+      const bucket = r => !r?.valid ? -1 : r.lipinski_violations === 0 ? 0 : r.lipinski_violations === 1 ? 1 : 2;
+      const defs = [
+        { code: 0, label: t("0 违背", "0 Ro5"), color: "var(--cat-5)" },
+        { code: 1, label: t("1 违背", "1 Ro5"), color: "var(--cat-3)" },
+        { code: 2, label: t("2+ 违背", "2+ Ro5"), color: "var(--cat-7)" },
+      ];
+      const items = defs.map(d => ({
+        key: "ro5-" + d.code,
+        label: d.label,
+        fullLabel: d.label,
+        color: d.color,
+        count: rows.filter(r => bucket(r) === d.code).length,
+        pressed: d.code === 0 ? Boolean($("passes")?.checked) : false,
+        onClick() {
+          if (d.code === 0) {
+            $("passes").checked = !$("passes").checked;
+            render();
+          } else {
+            state.picked = new Set(rows.filter(r => bucket(r) === d.code).map(r => r.index));
+            updateSelection();
+          }
+        },
+      }));
+      return {
+        mode,
+        kind: "categorical",
+        label: colorOptionLabel(mode),
+        items,
+        colorFor(r) {
+          const b = bucket(r);
+          return b === 0 ? "var(--cat-5)" : b === 1 ? "var(--cat-3)" : b === 2 ? "var(--cat-7)" : "var(--cat-other)";
+        },
+        labelFor(r) {
+          return `Ro5 ×${r?.lipinski_violations ?? "—"}`;
+        },
+      };
+    }
+    if (mode === "alerts") {
+      const hasAlerts = r => Boolean(r?.alerts?.length);
+      const items = [
+        {
+          key: "pains-clean",
+          label: t("无 PAINS", "Clean"),
+          fullLabel: t("无 PAINS 提醒", "No PAINS alerts"),
+          color: "var(--cat-2)",
+          count: rows.filter(r => !hasAlerts(r)).length,
+          pressed: Boolean($("clean")?.checked),
+          onClick() {
+            $("clean").checked = !$("clean").checked;
+            render();
+          },
+        },
+        {
+          key: "pains-flagged",
+          label: t("含 PAINS", "PAINS"),
+          fullLabel: t("含 PAINS 提醒", "Has PAINS alerts"),
+          color: "var(--cat-7)",
+          count: rows.filter(hasAlerts).length,
+          pressed: false,
+          onClick() {
+            state.picked = new Set(rows.filter(hasAlerts).map(r => r.index));
+            updateSelection();
+          },
+        },
+      ];
+      return {
+        mode,
+        kind: "categorical",
+        label: colorOptionLabel(mode),
+        items,
+        colorFor(r) {
+          return hasAlerts(r) ? "var(--cat-7)" : "var(--cat-2)";
+        },
+        labelFor(r) {
+          return hasAlerts(r) ? `PAINS (${r.alerts.length})` : t("无 PAINS", "PAINS: Clean");
+        },
+      };
+    }
+    return { mode: "state", kind: "state", colorFor: () => "", labelFor: () => "" };
+  }
+  function renderColorLegend(scale) {
+    const host = $("plot-color-legend");
+    if (!host) return;
+    if (!scale || scale.kind === "state") {
+      host.hidden = true;
+      host.replaceChildren();
+      return;
+    }
+    host.hidden = false;
+    const frag = document.createDocumentFragment();
+    frag.append(node("span", scale.label + ":", "color-scale-label"));
+    if (scale.kind === "continuous") {
+      if (scale.hasValues) {
+        frag.append(
+          node("span", num(scale.min, scale.digits), "color-scale-num"),
+          node("span", null, "color-scale-bar"),
+          node("span", num(scale.max, scale.digits), "color-scale-num")
+        );
+      } else {
+        frag.append(node("span", t("无数值", "N/A"), "color-scale-num"));
+      }
+      if (scale.hasMissing) {
+        const naDot = node("span", null, "color-cat-dot");
+        naDot.style.background = "var(--cat-other)";
+        naDot.setAttribute("aria-hidden", "true");
+        const naWrap = node("span", null, "legend-item");
+        naWrap.append(naDot, node("span", t("缺失", "N/A")));
+        frag.append(naWrap);
+      }
+    } else if (scale.kind === "categorical") {
+      for (const item of scale.items) {
+        const btn = action("", item.onClick);
+        btn.className = "legend-cat-btn";
+        btn.dataset.legendKey = item.key;
+        btn.setAttribute("aria-pressed", String(Boolean(item.pressed)));
+        btn.title = `${item.fullLabel} (${item.count})`;
+        const dot = node("span", null, "color-cat-dot");
+        dot.style.background = item.color;
+        dot.setAttribute("aria-hidden", "true");
+        btn.append(dot, node("span", `${item.label} (${item.count})`));
+        frag.append(btn);
+      }
+    }
+    host.replaceChildren(frag);
+  }
+  function abortHoverDraw() {
+    if (hoverDrawTimer != null) {
+      clearTimeout(hoverDrawTimer);
+      hoverDrawTimer = null;
+    }
+    hoverDrawController?.abort();
+    hoverDrawController = null;
+    hoverDrawSeq += 1;
+  }
+  function ensureHoverCard() {
+    let card = $("plot-hover-card");
+    if (!card) {
+      card = node("div");
+      card.id = "plot-hover-card";
+      card.setAttribute("role", "tooltip");
+      card.hidden = true;
+    }
+    return card;
+  }
+  function hideHoverCard() {
+    abortHoverDraw();
+    hoverActiveIndex = null;
+    const card = $("plot-hover-card");
+    if (card) card.hidden = true;
+  }
+  function showHoverCard(index) {
+    const entry = plotMarkers.get(index);
+    const r = state.rows[index];
+    const host = $("plot");
+    if (!entry || !r?.valid || !host) {
+      hideHoverCard();
+      return;
+    }
+    if (hoverActiveIndex === index && !$("plot-hover-card")?.hidden) return;
+    abortHoverDraw();
+    hoverActiveIndex = index;
+    const card = ensureHoverCard();
+    if (card.parentElement !== host) host.append(card);
+    const x = plotAxes.x || $("axis-x").value;
+    const y = plotAxes.y || $("axis-y").value;
+    const refRow = state.ref != null && state.ref !== index && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
+    const thumb = node("div", null, "hover-thumb");
+    const cacheKey = r.canonical + "\0" + state.smarts;
+    const cachedSvg = svgCache.get(cacheKey);
+    if (cachedSvg) {
+      const img = node("img");
+      img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(cachedSvg);
+      img.alt = r.name;
+      thumb.append(img);
+    } else {
+      thumb.textContent = t("加载结构…", "Loading…");
+      const seq = hoverDrawSeq;
+      hoverDrawTimer = setTimeout(() => {
+        hoverDrawTimer = null;
+        if (seq !== hoverDrawSeq || hoverActiveIndex !== index) return;
+        const controller = new AbortController();
+        hoverDrawController = controller;
+        fetch("/api/studio/draw", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles: r.canonical, smarts: state.smarts || null }),
+          signal: controller.signal,
+        }).then(async resp => {
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          return resp.json();
+        }).then(data => {
+          if (seq !== hoverDrawSeq || hoverActiveIndex !== index) return;
+          hoverDrawController = null;
+          if (data.svg) {
+            svgCache.set(cacheKey, data.svg);
+            const img = node("img");
+            img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(data.svg);
+            img.alt = r.name;
+            thumb.replaceChildren(img);
+          } else {
+            thumb.textContent = t("无结构图", "No preview");
+          }
+        }).catch(err => {
+          if (err?.name === "AbortError" || seq !== hoverDrawSeq) return;
+          hoverDrawController = null;
+          thumb.textContent = t("无结构图", "No preview");
+        });
+      }, 180);
+    }
+    const meta = node("div", null, "hover-meta");
+    const nameEl = node("div", (index === state.ref ? "◆ " : "") + r.name, "hover-name");
+    meta.append(nameEl);
+    const axisDigits = key => (key === "qed" || key === "similarity" || key === "cosine" || key === "fsp3") ? 3 : 2;
+    const addMetricRow = (label, key) => {
+      const row = node("div", `${label}: ${num(r[key], axisDigits(key))}`, "hover-row");
+      if (refRow && Number.isFinite(r[key]) && Number.isFinite(refRow[key])) {
+        const deltaEl = makeDeltaSpan(r[key], refRow[key], axisDigits(key), "hover-delta");
+        if (deltaEl) row.append(deltaEl);
+      }
+      meta.append(row);
+    };
+    addMetricRow(axes[x] || x, x);
+    if (y !== x) addMetricRow(axes[y] || y, y);
+    if (currentColorScale && currentColorScale.kind !== "state") {
+      if (currentColorScale.kind === "continuous" && currentColorScale.mode !== x && currentColorScale.mode !== y) {
+        addMetricRow(currentColorScale.label, currentColorScale.mode);
+      } else if (currentColorScale.kind === "categorical") {
+        meta.append(node("div", currentColorScale.labelFor(r), "hover-row"));
+      }
+    }
+    card.replaceChildren(thumb, meta);
+    card.hidden = false;
+    const w = host.clientWidth;
+    const h = host.clientHeight;
+    const cardW = card.offsetWidth;
+    const cardH = card.offsetHeight;
+    const pad = 6;
+    let left = entry.cx + 12;
+    if (left + cardW > w - pad) left = entry.cx - cardW - 12;
+    left = Math.max(pad, Math.min(left, Math.max(pad, w - cardW - pad)));
+    let top = entry.cy - cardH / 2;
+    top = Math.max(pad, Math.min(top, Math.max(pad, h - cardH - pad)));
+    card.style.left = Math.round(left) + "px";
+    card.style.top = Math.round(top) + "px";
   }
   function svgNode(tag, attrs) {
     const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -1809,26 +2377,31 @@
     marker.classList.toggle("chosen", isChosen);
     marker.classList.toggle("ref", isRef);
     marker.classList.toggle("active", isActive);
+    if (currentColorScale && currentColorScale.kind !== "state") {
+      marker.style.fill = currentColorScale.colorFor(r);
+      marker.dataset.colorEncoded = "true";
+    } else {
+      marker.style.fill = "";
+      delete marker.dataset.colorEncoded;
+    }
     marker.setAttribute("data-index", String(i));
     marker.setAttribute("role", "button");
     marker.setAttribute("tabindex", isTabTarget ? "0" : "-1");
     marker.setAttribute("aria-pressed", String(isChosen));
     const states = [isRef ? t("参照", "Reference") : t("候选", "Candidate")];
     if (isChosen) states.push(t("已选", "Selected"));
-    const labelText = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3) + " · " + states.join(", ");
+    const colorSuffix = currentColorScale && currentColorScale.kind !== "state"
+      ? " · " + currentColorScale.labelFor(r)
+      : "";
+    const labelText = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3) + " · " + states.join(", ") + colorSuffix;
     marker.setAttribute("aria-label", labelText);
-    let title = marker.querySelector("title");
-    if (!title) {
-      title = svgNode("title", {});
-      marker.append(title);
-    }
-    title.textContent = labelText;
   }
   function plot() {
     if (plotResizeFrame) {
       cancelAnimationFrame(plotResizeFrame);
       plotResizeFrame = 0;
     }
+    hideHoverCard();
     const host = $("plot");
     const prevFocused = document.activeElement?.closest?.("#plot [data-index]");
     const restoreIndex = prevFocused ? Number(prevFocused.dataset.index) : null;
@@ -1839,6 +2412,9 @@
     const x = $("axis-x").value, y = $("axis-y").value;
     plotAxes = { x, y };
     const valid = state.visible.filter(r => Number.isFinite(r[x]) && Number.isFinite(r[y]));
+    currentColorScale = buildColorScale(state.colorBy, valid);
+    host.classList.toggle("color-encoded", currentColorScale.kind !== "state");
+    renderColorLegend(currentColorScale);
     host.replaceChildren();
     if (!valid.length || !w || !h) return;
     const svg = svgNode("svg", {
@@ -1848,12 +2424,12 @@
       "aria-label": axes[x] + " × " + axes[y],
       "aria-describedby": "plot-legend",
     });
-    host.append(svg);
+    host.append(svg, ensureHoverCard());
     function axis(key, horizontal) {
       const values = valid.map(r => r[key]);
       const min = Math.min(...values), max = Math.max(...values);
       const pad = Math.max((max-min)*.08, max === min ? .5 : .001);
-      const span = max-min+2*pad, low = min-pad;
+      const span = max-min+2*pad, low = min-pad, high = low + span;
       const scale = v => horizontal ? 58+(w-86)*(v-low)/span : h-30-(h-48)*(v-low)/span;
       const steps = horizontal && w<440 ? 2 : 4;
       for (let i=0;i<=steps;i++) {
@@ -1867,9 +2443,35 @@
         label.textContent = num(value,span>20?0:span>2?1:span<.1?3:2);
         svg.append(label);
       }
-      return scale;
+      return { scale, low, high };
     }
-    const sx = axis(x,true), sy = axis(y,false);
+    const axX = axis(x, true), axY = axis(y, false);
+    const sx = axX.scale, sy = axY.scale;
+    if (state.showGuides) {
+      const drawGuide = (horizontal, val, domain, className, labelText) => {
+        if (!Number.isFinite(val) || val < domain.low || val > domain.high) return;
+        const pos = horizontal ? sy(val) : sx(val);
+        svg.append(svgNode("line", horizontal
+          ? { x1: 58, x2: w - 28, y1: pos, y2: pos, class: "plot-guide " + className, "aria-hidden": "true" }
+          : { x1: pos, x2: pos, y1: 18, y2: h - 30, class: "plot-guide " + className, "aria-hidden": "true" }));
+        if (labelText) {
+          const lbl = svgNode("text", horizontal
+            ? { x: w - 30, y: Math.max(26, pos - 4), "text-anchor": "end", class: "plot-guide-label", "aria-hidden": "true" }
+            : { x: Math.min(w - 32, pos + 4), y: 28, "text-anchor": "start", class: "plot-guide-label", "aria-hidden": "true" });
+          lbl.textContent = labelText;
+          svg.append(lbl);
+        }
+      };
+      const refRow = state.ref != null && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
+      if (refRow) {
+        drawGuide(false, refRow[x], axX, "guide-ref", t("参照", "Ref"));
+        drawGuide(true, refRow[y], axY, "guide-ref", "");
+      }
+      if (x === "mw") drawGuide(false, 500, axX, "guide-ro5", "MW 500");
+      if (y === "mw") drawGuide(true, 500, axY, "guide-ro5", "MW 500");
+      if (x === "logp") drawGuide(false, 5, axX, "guide-ro5", "cLogP 5");
+      if (y === "logp") drawGuide(true, 5, axY, "guide-ro5", "cLogP 5");
+    }
     const ordered = valid.slice().sort((a, b) => (a[x] - b[x]) || (a[y] - b[y]) || (a.index - b.index));
     const orderedIndices = ordered.map(r => r.index);
     const validSet = new Set(orderedIndices);
@@ -1889,9 +2491,34 @@
       svg.append(marker);
       plotMarkers.set(i, { el: marker, cx, cy });
     }
+    svg.addEventListener("pointerover", e => {
+      const m = e.target.closest?.(".plot-point[data-index]");
+      if (m) showHoverCard(Number(m.dataset.index));
+    });
+    svg.addEventListener("pointerout", e => {
+      const from = e.target.closest?.(".plot-point[data-index]");
+      if (!from) return;
+      const to = e.relatedTarget?.closest?.(".plot-point[data-index]");
+      if (!to) hideHoverCard();
+    });
+    svg.addEventListener("pointerleave", hideHoverCard);
+    svg.addEventListener("focusin", e => {
+      const m = e.target.closest?.(".plot-point[data-index]");
+      if (m) showHoverCard(Number(m.dataset.index));
+    });
+    svg.addEventListener("focusout", e => {
+      const to = e.relatedTarget?.closest?.(".plot-point[data-index]");
+      if (!to) hideHoverCard();
+    });
     svg.addEventListener("keydown", e => {
       const current = e.target.closest?.("[data-index]");
       if (!current) return;
+      if (e.key === "Escape" && !$("plot-hover-card")?.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        hideHoverCard();
+        return;
+      }
       const index = Number(current.dataset.index);
       const pos = orderedIndices.indexOf(index);
       if (pos < 0) return;
@@ -1931,6 +2558,7 @@
     svg.onpointerdown = e => {
       if (e.button !== 0) return;
       e.preventDefault();
+      hideHoverCard();
       const start = point(e), marker = e.target.closest?.("[data-index]"), index = marker?.dataset.index;
       const rect = svgNode("rect", { class: "brush", "aria-hidden": "true" });
       svg.append(rect);
@@ -2603,6 +3231,13 @@
       if (indexMap.has(i)) nextPicked.add(indexMap.get(i));
     }
     state.picked = nextPicked;
+    if (state.brushFilter) {
+      const nextBrush = new Set();
+      for (const i of state.brushFilter) {
+        if (indexMap.has(i)) nextBrush.add(indexMap.get(i));
+      }
+      state.brushFilter = nextBrush.size ? nextBrush : null;
+    }
     state.ref = state.ref != null && indexMap.has(state.ref) ? indexMap.get(state.ref) : null;
     if (indexMap.has(state.active)) {
       state.active = indexMap.get(state.active);
@@ -2664,6 +3299,9 @@
     state.scaffold = snap.scaffold || "";
     state.wavelensReady = Boolean(snap.wavelensReady);
     state.hasQmOnly = Boolean(snap.hasQmOnly);
+    state.colorBy = snap.colorBy || "state";
+    state.showGuides = Boolean(snap.showGuides);
+    state.brushFilter = snap.brushFilter ? new Set(snap.brushFilter) : null;
     state.sort = snap.sort || "index";
     state.direction = snap.direction ?? 1;
     state.library = snap.library;
@@ -2676,6 +3314,9 @@
     if ($("unique")) $("unique").checked = Boolean(f.unique);
     if ($("passes")) $("passes").checked = Boolean(f.passes);
     if ($("clean")) $("clean").checked = Boolean(f.clean);
+    applyRanges(f.ranges || {});
+    syncRangeToggle();
+    $("toggle-guides")?.setAttribute("aria-pressed", String(state.showGuides));
     $("smarts").value = state.smarts;
     $("matches").disabled = !state.smarts;
     $("matches").checked = state.smarts ? (f.matches !== undefined ? Boolean(f.matches) : true) : false;
@@ -2848,6 +3489,54 @@
   };
   for (const id of ["unique","clean","passes","matches"]) $(id).oninput = render;
   for (const id of ["find","qed"]) $(id).oninput = scheduleFilterRender;
+  for (const field of RANGE_FIELDS) {
+    for (const bound of ["min", "max"]) {
+      const el = $("range-" + field + "-" + bound);
+      if (el) {
+        el.oninput = () => {
+          syncRangeToggle();
+          scheduleFilterRender();
+        };
+      }
+    }
+  }
+  $("toggle-ranges")?.addEventListener("click", () => {
+    const drawer = $("range-filters");
+    const btn = $("toggle-ranges");
+    if (!drawer || !btn) return;
+    drawer.hidden = !drawer.hidden;
+    btn.setAttribute("aria-expanded", String(!drawer.hidden));
+  });
+  $("color-by")?.addEventListener("change", () => {
+    state.colorBy = $("color-by").value || "state";
+    renderScaffoldStrip();
+    plot();
+  });
+  $("toggle-guides")?.addEventListener("click", () => {
+    state.showGuides = !state.showGuides;
+    $("toggle-guides").setAttribute("aria-pressed", String(state.showGuides));
+    plot();
+  });
+  $("filter-selection")?.addEventListener("click", () => {
+    if (state.busy || !state.picked.size) return;
+    state.brushFilter = new Set(state.picked);
+    render();
+  });
+  $("clear-brush-filter")?.addEventListener("click", () => {
+    if (state.busy || !state.brushFilter) return;
+    state.brushFilter = null;
+    render();
+  });
+  $("invert-selection")?.addEventListener("click", () => {
+    if (state.busy) return;
+    const visibleValid = state.visible.filter(r => r.valid);
+    if (!visibleValid.length) return;
+    for (const r of visibleValid) {
+      if (state.picked.has(r.index)) state.picked.delete(r.index);
+      else state.picked.add(r.index);
+    }
+    updateSelection();
+  });
   $("preset-druglike")?.addEventListener("click", () => {
     const active = isDrugLikeActive();
     $("unique").checked = !active;
@@ -3064,6 +3753,7 @@
     document.querySelectorAll("[data-ph]").forEach(el => el.placeholder = el.dataset.ph);
     document.querySelectorAll("[data-aria-en]").forEach(el => el.setAttribute("aria-label", el.dataset.ariaEn));
   }
+  syncColorByOptions();
   syncSendMode({ resetMode: true });
   render();
   if (embedded) {
