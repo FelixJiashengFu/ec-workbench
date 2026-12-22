@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import tempfile
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
@@ -200,6 +201,30 @@ class Architecture3DAccessibilityTests(unittest.TestCase):
         self.assertRegex(seg_css, r"max-width\s*:\s*100%")
         self.assertIn("@media (max-width: 480px)", self.html)
 
+    def test_uses_rem_tokens_zero_px_font_sizes_and_fluid_containers(self) -> None:
+        style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", self.html, flags=re.S | re.I)
+        self.assertTrue(style_blocks)
+        for style in style_blocks:
+            self.assertNotRegex(style, r"font-size\s*:\s*[\d.]+px")
+        for inline_style in re.findall(r'style="([^"]*)"', self.html):
+            self.assertNotRegex(inline_style, r"font-size\s*:\s*[\d.]+px")
+
+        root_css = _extract_css_block(self.html, ":root")
+        self.assertRegex(root_css, r"font-size\s*:\s*100%")
+
+        cam_btn_css = _extract_css_block(self.html, ".cam-toolbar button")
+        self.assertNotRegex(cam_btn_css, r"(?<!min-)height\s*:\s*\d+px")
+        self.assertRegex(cam_btn_css, r"min-height\s*:")
+        self.assertRegex(cam_btn_css, r"height\s*:\s*auto")
+
+        main_grid_css = _extract_css_block(self.html, ".main-grid")
+        self.assertNotIn("310px", main_grid_css)
+        self.assertIn("rem", main_grid_css)
+
+        # Standalone single-file offline guarantee
+        self.assertNotRegex(self.html, r'<link[^>]+rel=["\']stylesheet["\']', "3D page must stay self-contained")
+        self.assertNotRegex(self.html, r'<script[^>]+src=', "3D page must stay self-contained")
+
 
 class Architecture2DAccessibilityTests(unittest.TestCase):
     @classmethod
@@ -280,6 +305,31 @@ class Architecture2DAccessibilityTests(unittest.TestCase):
         )
         self.assertIsNotNone(click_match)
         self.assertIn("setFlowPaused(!flowPaused, true)", click_match.group(1))
+
+    def test_uses_rem_tokens_zero_px_font_sizes_and_matches_3d_typography_tokens(self) -> None:
+        style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", self.html, flags=re.S | re.I)
+        self.assertTrue(style_blocks)
+        for style in style_blocks:
+            self.assertNotRegex(style, r"font-size\s*:\s*[\d.]+px")
+        for inline_style in re.findall(r'style="([^"]*)"', self.html):
+            self.assertNotRegex(inline_style, r"font-size\s*:\s*[\d.]+px")
+
+        self.assertNotRegex(self.html, r'<g[^>]*id="edge-pills-layer"[^>]*font-size=')
+
+        root_2d = _extract_css_block(self.html, ":root")
+        root_3d = _extract_css_block(ARCH_3D_HTML.read_text(encoding="utf-8"), ":root")
+        self.assertRegex(root_2d, r"font-size\s*:\s*100%")
+
+        tokens_2d = dict(re.findall(r"(--text-[\w-]+)\s*:\s*([^;]+);", root_2d))
+        tokens_3d = dict(re.findall(r"(--text-[\w-]+)\s*:\s*([^;]+);", root_3d))
+        self.assertTrue(tokens_2d, "Expected inline --text-* rem tokens in 2D :root")
+        self.assertEqual(tokens_2d, tokens_3d, "Inline --text-* tokens must stay in sync across 2D and 3D pages")
+        for name, val in tokens_2d.items():
+            self.assertRegex(val.strip(), r"^[\d.]+rem$", f"{name} must use rem units, got {val!r}")
+
+        # Standalone single-file offline guarantee
+        self.assertNotRegex(self.html, r'<link[^>]+rel=["\']stylesheet["\']', "2D page must stay self-contained")
+        self.assertNotRegex(self.html, r'<script[^>]+src=', "2D page must stay self-contained")
 
 
 def _find_chromium_executable() -> str | None:
@@ -631,6 +681,184 @@ class ArchitecturePagesBrowserTests(unittest.TestCase):
                     [],
                     f"{html_path.name} ({lang}): .seg buttons overflowed header card: {metrics['overflowBtns']}",
                 )
+
+    def test_architecture_pages_scale_200_percent_without_clipping_or_overlap(self) -> None:
+        # 2D page: verify 200% computed font scaling, SVG edge pills, nodes, controls, and inspector
+        selectors_2d = ["body", "h1", ".pill", ".sub", "button", ".node-title", ".insp-cols", ".kv-box", "#edge-pills-layer text"]
+        for lang, query in (("zh", ""), ("en", "?lang=en")):
+            page = self._open_page(ARCH_2D_HTML, query)
+            page.wait_for_timeout(120)
+            baseline = page.evaluate(
+                """(sels) => Object.fromEntries(
+                    sels.map((s) => [s, parseFloat(getComputedStyle(document.querySelector(s)).fontSize)])
+                )""",
+                selectors_2d,
+            )
+            page.evaluate("document.documentElement.style.fontSize = '32px'")
+            page.wait_for_timeout(180)
+            scaled = page.evaluate(
+                """(sels) => Object.fromEntries(
+                    sels.map((s) => [s, parseFloat(getComputedStyle(document.querySelector(s)).fontSize)])
+                )""",
+                selectors_2d,
+            )
+            for sel in selectors_2d:
+                self.assertAlmostEqual(
+                    scaled[sel],
+                    baseline[sel] * 2.0,
+                    delta=0.6,
+                    msg=f"2D ({lang}) {sel} did not scale 200%: {baseline[sel]} -> {scaled[sel]}",
+                )
+
+            report_2d = page.evaluate(
+                """() => {
+                  if (window.__syncLayout) window.__syncLayout();
+                  const clipped = [];
+                  document.querySelectorAll('header button, .insp-cols .kv-box, #insp-desc, .bar-list li').forEach((el) => {
+                    if (el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2) {
+                      clipped.push({
+                        tag: el.tagName,
+                        cls: el.className,
+                        text: el.textContent.trim().slice(0, 30),
+                        sh: el.scrollHeight, ch: el.clientHeight, sw: el.scrollWidth, cw: el.clientWidth,
+                      });
+                    }
+                  });
+
+                  const svg = document.getElementById('arch-svg');
+                  const vb = svg.getAttribute('viewBox').split(/\\s+/).map(Number);
+                  const [vbX, vbY, vbW, vbH] = vb;
+                  const nodeRects = Array.from(document.querySelectorAll('.node-group .node-rect')).map((r) => ({
+                    id: r.closest('.node-group').dataset.id,
+                    x: Number(r.getAttribute('x')),
+                    y: Number(r.getAttribute('y')),
+                    w: Number(r.getAttribute('width')),
+                    h: Number(r.getAttribute('height')),
+                  }));
+
+                  const pillIssues = [];
+                  document.querySelectorAll('#edge-pills-layer .edge-pill').forEach((pill) => {
+                    const name = pill.dataset.pill;
+                    const rect = pill.querySelector('rect');
+                    const text = pill.querySelector('text');
+                    const rx = Number(rect.getAttribute('x'));
+                    const ry = Number(rect.getAttribute('y'));
+                    const rw = Number(rect.getAttribute('width'));
+                    const rh = Number(rect.getAttribute('height'));
+                    const tb = text.getBBox();
+                    if (tb.x < rx - 1 || tb.x + tb.width > rx + rw + 1 || tb.y < ry - 1 || tb.y + tb.height > ry + rh + 1) {
+                      pillIssues.push({ name, issue: 'text-outside-pill-rect', rx, ry, rw, rh, tb });
+                    }
+                    if (rx < vbX || rx + rw > vbW || ry < vbY || ry + rh > vbH) {
+                      pillIssues.push({ name, issue: 'pill-outside-viewbox', rx, ry, rw, rh, vb });
+                    }
+                    for (const nr of nodeRects) {
+                      if (rx < nr.x + nr.w && nr.x < rx + rw && ry < nr.y + nr.h && nr.y < ry + rh) {
+                        pillIssues.push({ name, issue: 'pill-overlaps-node', node: nr.id });
+                      }
+                    }
+                  });
+                  return { clipped, pillIssues };
+                }"""
+            )
+            self.assertEqual(report_2d["clipped"], [], f"2D ({lang}) clipped controls/cards at 200%: {report_2d['clipped']}")
+            self.assertEqual(report_2d["pillIssues"], [], f"2D ({lang}) edge-pill issues at 200%: {report_2d['pillIssues']}")
+
+        # 3D page: verify 200% computed font scaling, fluid toolbar/sidebar, and non-overlapping canvas labels
+        selectors_3d = ["body", "h1", ".pill", ".sub", "button", ".kv-box", ".jump-btn .mono"]
+        for lang, query in (("zh", ""), ("en", "?lang=en")):
+            page = self._open_page(ARCH_3D_HTML, query)
+            page.wait_for_timeout(150)
+            baseline = page.evaluate(
+                """(sels) => ({
+                    css: Object.fromEntries(
+                        sels.map((s) => [s, parseFloat(getComputedStyle(document.querySelector(s)).fontSize)])
+                    ),
+                    canvasLabelFont: window.__last3DLabels ? window.__last3DLabels.fontSize : 0,
+                })""",
+                selectors_3d,
+            )
+            page.evaluate("document.documentElement.style.fontSize = '32px'")
+            page.wait_for_timeout(200)
+            scaled = page.evaluate(
+                """(sels) => ({
+                    css: Object.fromEntries(
+                        sels.map((s) => [s, parseFloat(getComputedStyle(document.querySelector(s)).fontSize)])
+                    ),
+                    canvasLabelFont: window.__last3DLabels ? window.__last3DLabels.fontSize : 0,
+                })""",
+                selectors_3d,
+            )
+            for sel in selectors_3d:
+                self.assertAlmostEqual(
+                    scaled["css"][sel],
+                    baseline["css"][sel] * 2.0,
+                    delta=0.6,
+                    msg=f"3D ({lang}) {sel} did not scale 200%: {baseline['css'][sel]} -> {scaled['css'][sel]}",
+                )
+            self.assertAlmostEqual(
+                scaled["canvasLabelFont"],
+                baseline["canvasLabelFont"] * 2.0,
+                delta=0.6,
+                msg=f"3D ({lang}) canvas label font did not scale 200%: {baseline['canvasLabelFont']} -> {scaled['canvasLabelFont']}",
+            )
+
+            report_3d = page.evaluate(
+                """() => {
+                  const clipped = [];
+                  document.querySelectorAll('header button, .chk-pill, .cam-toolbar button, .kv-box, .jump-btn, #d3-title, #d3-desc').forEach((el) => {
+                    if (el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2) {
+                      clipped.push({
+                        tag: el.tagName,
+                        id: el.id,
+                        cls: el.className,
+                        text: el.textContent.trim().slice(0, 30),
+                        sh: el.scrollHeight, ch: el.clientHeight, sw: el.scrollWidth, cw: el.clientWidth,
+                      });
+                    }
+                  });
+                  const camResetH = document.getElementById('cam-reset').getBoundingClientRect().height;
+                  const docOverflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+
+                  const labels = window.__last3DLabels || { items: [], width: 0, height: 0 };
+                  const labelIssues = [];
+                  for (let i = 0; i < labels.items.length; i++) {
+                    const a = labels.items[i];
+                    if (a.x - a.tw / 2 < 0 || a.x + a.tw / 2 > labels.width + 0.5 || a.y - a.th / 2 < 0 || a.y + a.th / 2 > labels.height + 0.5) {
+                      labelIssues.push({ issue: 'out-of-bounds', id: a.id, a, w: labels.width, h: labels.height });
+                    }
+                    for (let j = i + 1; j < labels.items.length; j++) {
+                      const b = labels.items[j];
+                      const overlapX = Math.abs(a.x - b.x) < (a.tw + b.tw) * 0.5 - 0.5;
+                      const overlapY = Math.abs(a.y - b.y) < (a.th + b.th) * 0.5 - 0.5;
+                      if (overlapX && overlapY) {
+                        labelIssues.push({ issue: 'overlap', a: a.id, b: b.id });
+                      }
+                    }
+                  }
+                  return { clipped, camResetH, docOverflow, labelCount: labels.items.length, labelIssues };
+                }"""
+            )
+            self.assertEqual(report_3d["clipped"], [], f"3D ({lang}) clipped controls/cards at 200%: {report_3d['clipped']}")
+            self.assertGreater(report_3d["camResetH"], 34, f"3D ({lang}) #cam-reset should expand vertically at 200%")
+            self.assertFalse(report_3d["docOverflow"], f"3D ({lang}) horizontal document overflow at 200%")
+            self.assertEqual(report_3d["labelCount"], 11, f"3D ({lang}) expected 11 canvas labels")
+            self.assertEqual(report_3d["labelIssues"], [], f"3D ({lang}) canvas label issues at 200%: {report_3d['labelIssues']}")
+
+    def test_standalone_html_files_work_offline_in_isolated_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for src in (ARCH_2D_HTML, ARCH_3D_HTML):
+                dst = Path(tmpdir) / src.name
+                shutil.copy2(src, dst)
+                page = self._open_page(dst, "?lang=en")
+                page.wait_for_timeout(120)
+                base_h1 = page.evaluate("parseFloat(getComputedStyle(document.querySelector('h1')).fontSize)")
+                page.locator("#toggle-theme").click()
+                self.assertTrue(page.evaluate("document.documentElement.classList.contains('dark')"))
+                page.evaluate("document.documentElement.style.fontSize = '32px'")
+                page.wait_for_timeout(120)
+                scaled_h1 = page.evaluate("parseFloat(getComputedStyle(document.querySelector('h1')).fontSize)")
+                self.assertAlmostEqual(scaled_h1, base_h1 * 2.0, delta=0.6, msg=f"Offline copy {src.name} failed 200% scaling")
 
 
 if __name__ == "__main__":

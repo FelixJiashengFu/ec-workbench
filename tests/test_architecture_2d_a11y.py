@@ -587,6 +587,16 @@ class Architecture2DA11yBrowserTests(unittest.TestCase):
             spaced_h = self._assert_zero_overflows_and_clean_layout(page, f"{lang}/wcag-1.4.12")
             self.assertGreaterEqual(spaced_h, default_h)
 
+    def test_no_text_overflow_at_200_percent_root_font_size_in_zh_and_en(self) -> None:
+        for lang in ("zh", "en"):
+            page = self._open_page(f"?lang={lang}")
+            default_h = self._assert_zero_overflows_and_clean_layout(page, f"{lang}/16px")
+
+            page.evaluate("document.documentElement.style.fontSize = '32px'")
+            page.wait_for_timeout(180)
+            enlarged_h = self._assert_zero_overflows_and_clean_layout(page, f"{lang}/32px")
+            self.assertGreater(enlarged_h, default_h, f"{lang}: expected viewBox height to grow at 200% text size")
+
     def test_interactions_keyboard_activation_and_accessible_names(self) -> None:
         page = self._open_page("?lang=en")
 
