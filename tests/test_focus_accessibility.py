@@ -246,7 +246,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             self.assertIn('tabindex="0"', tag, f".table-wrap missing tabindex=0: {tag}")
 
         log_boxes = re.findall(r'<pre\b[^>]*class="[^"]*\blog-box\b[^"]*"[^>]*>', self.html)
-        self.assertEqual(len(log_boxes), 7)
+        self.assertEqual(len(log_boxes), 8)
         for tag in log_boxes:
             self.assertIn('tabindex="0"', tag, f".log-box missing tabindex=0: {tag}")
 
@@ -362,6 +362,21 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIsNotNone(apply_match, "missing updateApply in decimer.js")
         apply_body = apply_match.group(0)
         self.assertIn("window.ZaoFocus.setControlDisabled(clearAllBtn", apply_body)
+
+        # Predict filter reset button disables through ZaoFocus.setControlDisabled
+        # so keyboard focus moves into #pred-filter-bar instead of dropping to body.
+        pred_reset_match = re.search(
+            r"function updatePredictFilterResetUi\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(pred_reset_match, "missing updatePredictFilterResetUi in app.js")
+        pred_reset_body = pred_reset_match.group(0)
+        self.assertIn("ZaoFocus.setControlDisabled(resetBtn, count === 0", pred_reset_body)
+        self.assertIn('$("pred-sort-select")', pred_reset_body)
+        self.assertIn('container: $("pred-filter-bar")', pred_reset_body)
+        self.assertIn("preventScroll: true", pred_reset_body)
+        self.assertNotIn("resetBtn.disabled =", pred_reset_body)
 
         # #decimer-filter-empty has polite status live-region attributes in index.html.
         filter_empty_match = re.search(r'<p\b[^>]*id="decimer-filter-empty"[^>]*>', self.html)
@@ -543,13 +558,41 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn("window.ZaoFocus.restoreFocusFromIntent(focusIntent", inspect_body)
         self.assertNotIn('$("inspect-run").disabled = true', inspect_body)
 
-        # Flow 2: status() guards focus inside slot before overwriting slot.textContent.
+        # Flow 2: status(), setInspectorStatus(), and showInspectError() guard focus before mutating status slots.
         status_match = re.search(r"function status\(text = \"\", error = false\)\s*\{.*?\n  \}", studio_js, flags=re.S)
         self.assertIsNotNone(status_match, "missing status() in studio.js")
         status_body = status_match.group(0)
         self.assertIn("guardStatusFocus(slot)", status_body)
         self.assertLess(status_body.index("guardStatusFocus(slot)"), status_body.index("slot.textContent = text"))
         self.assertIn('[$("clear"), $("smarts"), $("find")]', studio_js)
+        self.assertIn('slot === $("inspect-status")', studio_js)
+        self.assertIn('[$("inspect-run"), $("ph-min"), $("inspect-close")]', studio_js)
+
+        inspector_status_match = re.search(
+            r"function setInspectorStatus\(text = \"\", error = false, \{ stale = false \} = \{\}\)\s*\{.*?\n  \}",
+            studio_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(inspector_status_match, "missing setInspectorStatus() in studio.js")
+        inspector_status_body = inspector_status_match.group(0)
+        self.assertIn("guardStatusFocus(info)", inspector_status_body)
+        self.assertLess(
+            inspector_status_body.index("guardStatusFocus(info)"),
+            inspector_status_body.index('info.textContent = ""'),
+        )
+
+        inspect_error_match = re.search(
+            r"function showInspectError\(message, retryable = false\)\s*\{.*?\n  \}",
+            studio_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(inspect_error_match, "missing showInspectError() in studio.js")
+        inspect_error_body = inspect_error_match.group(0)
+        self.assertIn("guardStatusFocus(info)", inspect_error_body)
+        self.assertLess(
+            inspect_error_body.index("guardStatusFocus(info)"),
+            inspect_error_body.index("info.replaceChildren("),
+        )
 
         # Flow 3 & 4: studio-viewer.js guards status.replaceChildren() and every window.ZaoFocus access.
         set_status_match = re.search(
@@ -760,6 +803,88 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
             "formula": "C2H6O",
             "ph_min": 6.4,
             "ph_max": 9.0,
+            "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
+            "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
+        })
+        expect(run_btn).to_be_enabled()
+        expect(page.locator("#inspect-close")).to_be_focused()
+
+    def test_inspector_retry_keeps_focus_in_dialog_and_restores_run_button(self) -> None:
+        page = self._open_studio_page()
+        held_routes = []
+
+        def handle_inspect(route):
+            held_routes.append(route)
+
+        page.route("**/api/studio/inspect", handle_inspect)
+        page.locator("#inspect").click()
+        expect(page.locator("#chem-inspector")).to_be_visible()
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_routes), 1)
+        # First request fails with HTTP 429 so .inspect-retry renders inside #inspect-status.
+        held_routes.pop().fulfill(status=429, json={"detail": "Too many requests"})
+        retry_btn = page.locator("#inspect-status .inspect-retry")
+        expect(retry_btn).to_be_visible()
+
+        # Activate Retry with Enter: focus must stay inside #chem-inspector while calculating,
+        # then return to #inspect-run once the retry finishes.
+        run_btn = page.locator("#inspect-run")
+        retry_btn.focus()
+        expect(retry_btn).to_be_focused()
+        retry_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_routes), 1)
+        expect(run_btn).to_be_disabled()
+        active_during = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inDialog: Boolean(document.getElementById("chem-inspector")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_during["inDialog"], active_during)
+        self.assertNotEqual(active_during["tag"], "BODY")
+        self.assertEqual(active_during["id"], "ph-min")
+
+        held_routes.pop().fulfill(json={
+            "formula": "C2H6O",
+            "ph_min": 6.4,
+            "ph_max": 8.4,
+            "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
+            "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
+        })
+        expect(run_btn).to_be_enabled()
+        expect(run_btn).to_be_focused()
+        expect(page.locator("#inspect-peaks")).to_contain_text("46.041865")
+
+        # Repeat with a new uncached pH range failing with HTTP 429, then user moves focus
+        # to #inspect-close during the retry; focus must not be stolen on completion.
+        page.locator("#ph-max").fill("9.2")
+        run_btn.click()
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_routes), 1)
+        held_routes.pop().fulfill(status=429, json={"detail": "Rate limited"})
+        expect(retry_btn).to_be_visible()
+        retry_btn.focus()
+        retry_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_routes), 1)
+        page.locator("#inspect-close").focus()
+        expect(page.locator("#inspect-close")).to_be_focused()
+        held_routes.pop().fulfill(json={
+            "formula": "C2H6O",
+            "ph_min": 6.4,
+            "ph_max": 9.2,
             "peaks": [{"nominal": 46, "mass": 46.041865, "intensity": 100}],
             "variants": [{"smiles": "CCO", "formula": "C2H6O", "charge": 0}],
         })

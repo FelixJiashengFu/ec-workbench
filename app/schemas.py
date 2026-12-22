@@ -125,6 +125,7 @@ class TrainRequest(BaseModel):
     y: list[Any] = Field(max_length=MAX_SMILES_PER_REQUEST)
     task_type: str = "regression"
     model_name: str = "zao_model"
+    on_conflict: Literal["version", "fail", "overwrite"] = "version"
     n_trials: int = Field(default=10, ge=5, le=200)
     cv: int = Field(default=5, ge=2, le=10)
     scoring: str | None = None
@@ -278,3 +279,6 @@ class QuantumRequest(BaseModel):
     method: Literal["HF", "PBE0", "B3LYP"] = "HF"
     basis: Literal["sto-3g", "6-31g*", "def2-svp"] = "6-31g*"
     esp: bool = Field(default=False, strict=True)
+    convergence: Literal["standard", "damped", "second_order"] = "standard"
+    batch_id: str | None = Field(default=None, max_length=64)
+    batch_label: str | None = Field(default=None, max_length=160)

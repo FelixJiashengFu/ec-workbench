@@ -524,6 +524,12 @@
                     <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-train-lib-rec" data-i18n="rec.dismiss">忽略</button>
                   </div>
                 </div>
+                <div id="train-name-conflict-bar" class="rec-clean-bar hidden">
+                  <span class="rec-clean-summary" id="train-name-conflict-summary"></span>
+                  <div class="rec-clean-actions">
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-apply-train-name-version" data-i18n="train.conflict_use_next_btn">使用新版本名</button>
+                  </div>
+                </div>
               </div>
 
               <div class="param-grid param-grid-2">
@@ -540,6 +546,10 @@
                     <option value="regression" data-i18n="train.task_reg">回归 (ZAORegressor)</option>
                     <option value="classification" data-i18n="train.task_clf">分类 (ZAOClassifier)</option>
                   </select>
+                </div>
+                <div id="tr-model-name-hint" class="model-name-hint span-2 hidden" aria-live="polite">
+                  <span id="tr-model-name-hint-text" class="model-name-hint-text"></span>
+                  <button type="button" class="btn btn-secondary btn-sm model-name-hint-btn" id="btn-apply-tr-model-version"></button>
                 </div>
                 <div class="param-field span-2">
                   <label for="tr-scoring" data-i18n="train.scoring">评估指标 (scoring)</label>
@@ -586,6 +596,15 @@
                 <label class="check-item"><input type="checkbox" id="tr-search-blocks" checked /> <span data-i18n="train.search_blocks">自动优选特征块</span></label>
                 <label class="check-item"><input type="checkbox" id="tr-use-mordred" /> <span data-i18n="train.use_mordred">启用 Mordred 1,613 维描述符（较慢且吃内存）</span></label>
               </fieldset>
+
+              <div id="train-overwrite-guard" class="rec-clean-bar train-overwrite-guard hidden" role="region" aria-label="模型名称冲突确认" data-i18n-aria-label="train.conflict_guard_aria">
+                <span id="train-overwrite-guard-text" class="rec-clean-summary"></span>
+                <div class="rec-clean-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-train-guard-version"></button>
+                  <button type="button" class="btn btn-danger-outline btn-sm" id="btn-train-guard-overwrite"></button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-train-guard-cancel" data-i18n="common.cancel">取消</button>
+                </div>
+              </div>
 
               <div class="action-row">
                 <button type="button" class="btn btn-primary" id="btn-run-train"><span data-i18n="train.run_btn">开始训练模型</span><kbd class="kbd-hint" aria-hidden="true">Ctrl+Enter</kbd></button>
@@ -655,7 +674,7 @@
 
               <div id="pred-model-summary" class="model-summary-strip hidden" role="status" aria-live="polite"></div>
 
-              <div id="predict-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+              <div id="predict-rec-card" class="rec-card hidden" role="region" aria-labelledby="predict-rec-title" aria-live="polite">
                 <div class="rec-header">
                   <div class="rec-title-wrap">
                     <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -885,7 +904,7 @@
               </span>
             </div>
 
-            <div id="scaffold-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+            <div id="scaffold-rec-card" class="rec-card hidden" role="region" aria-labelledby="scaffold-rec-title" aria-live="polite">
               <div class="rec-header">
                 <div class="rec-title-wrap">
                   <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1102,7 +1121,7 @@
               </div>
             </div>
 
-            <div id="egmof-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+            <div id="egmof-rec-card" class="rec-card hidden" role="region" aria-labelledby="egmof-rec-title" aria-live="polite">
               <div class="rec-header">
                 <div class="rec-title-wrap">
                   <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1381,7 +1400,7 @@
               </div>
             </div>
 
-            <div id="search-rec-card" class="rec-card hidden" role="region" aria-live="polite">
+            <div id="search-rec-card" class="rec-card hidden" role="region" aria-labelledby="search-rec-title" aria-live="polite">
               <div class="rec-header">
                 <div class="rec-title-wrap">
                   <svg class="rec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1629,7 +1648,7 @@
                   <span class="muted-text" id="cluster-hover-info" aria-live="polite" aria-atomic="true" data-i18n="cluster.pca_hover">悬停或点击散点查看分子；点击图例聚焦单簇</span>
                 </div>
                 <div id="cluster-svg-wrap" class="viz-wrap"></div>
-                <div id="cluster-scatter-key" class="cluster-scatter-key hidden" aria-label="特殊标记说明" data-i18n-aria-label="cluster.scatter_key_aria"></div>
+                <div id="cluster-scatter-key" class="cluster-scatter-key hidden" role="group" aria-label="特殊标记说明" data-i18n-aria-label="cluster.scatter_key_aria"></div>
                 <div class="cluster-legend" id="cluster-legend"></div>
                 <div id="cluster-legend-inspect-bar" class="cluster-legend-inspect-bar hidden">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-legend-inspect-cluster"></button>
@@ -1706,6 +1725,19 @@
               <h4 data-i18n="history.background_title">后台任务</h4>
               <div class="queue-list" id="queue-background-list"></div>
             </div>
+            <div id="queue-inspect-log-card" class="queue-inspect-log-card hidden" role="region" aria-label="只读任务日志" data-i18n-aria-label="queue.inspect_region_aria" aria-live="polite">
+              <div class="queue-inspect-log-head">
+                <div>
+                  <strong id="queue-inspect-log-title"></strong>
+                  <div class="muted-text" id="queue-inspect-log-hint" data-i18n="queue.inspect_readonly_hint">当前面板正在跟踪其他任务，此处以只读方式查看日志，不会中断活动任务。</div>
+                </div>
+                <div class="control-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-inspect-copy" data-i18n="history.copy_logs">复制日志</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-inspect-close" data-i18n="queue.inspect_close">关闭日志</button>
+                </div>
+              </div>
+              <pre id="queue-inspect-log-box" class="qn-log-box" tabindex="0"></pre>
+            </div>
           </div>
 
           <div class="metrics-strip" id="history-stats"></div>
@@ -1728,13 +1760,16 @@
                 <button type="button" class="btn btn-danger-outline btn-sm" id="btn-clear-history" data-i18n="history.clear_btn">清空历史</button>
               </div>
             </div>
-            <div id="history-compare-bar" class="history-compare-bar hidden" role="region" aria-live="polite">
+            <div id="history-compare-bar" class="history-compare-bar hidden" role="region" aria-label="任务对比栏" data-i18n-aria-label="history.compare_region_aria" aria-live="polite">
               <div class="history-compare-bar-info">
                 <strong id="history-compare-count"></strong>
                 <span id="history-compare-hint" class="muted-text"></span>
               </div>
               <div class="control-row">
                 <button type="button" class="btn btn-primary btn-sm" id="btn-history-compare" disabled></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-history-export-csv" data-i18n="history.export_csv">导出 CSV</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-history-export-json" data-i18n="history.export_json">导出 JSON</button>
+                <button type="button" class="btn btn-danger-outline btn-sm" id="btn-history-delete-selected" data-i18n="history.delete_selected">删除所选</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-history-clear-selection" data-i18n="history.compare_clear">清空选择</button>
               </div>
             </div>
@@ -1890,7 +1925,7 @@
           class="command-palette-input"
           role="combobox"
           aria-autocomplete="list"
-          aria-expanded="true"
+          aria-expanded="false"
           aria-controls="command-palette-list"
           autocomplete="off"
           spellcheck="false"
@@ -1902,8 +1937,8 @@
         <kbd>Esc</kbd>
       </div>
       <div id="command-palette-status" class="command-palette-status hidden" role="status" aria-live="polite"></div>
-      <ul id="command-palette-list" class="command-palette-list" role="listbox"></ul>
-      <div id="command-palette-empty" class="command-palette-empty hidden" data-i18n="cmd.empty">没有匹配的面板或操作</div>
+      <ul id="command-palette-list" class="command-palette-list" role="listbox" aria-label="命令面板结果" data-i18n-aria-label="cmd.results_aria"></ul>
+      <div id="command-palette-empty" class="command-palette-empty hidden" role="status" aria-live="polite" aria-atomic="true" data-i18n="cmd.empty">没有匹配的面板或操作</div>
       <div class="command-palette-footer">
         <span><kbd>↑</kbd><kbd>↓</kbd> <span data-i18n="cmd.footer_nav">选择</span></span>
         <span><kbd>Enter</kbd> <span data-i18n="cmd.footer_run">执行</span></span>
@@ -1921,6 +1956,8 @@
             <input type="checkbox" id="history-compare-diff-only" />
             <span data-i18n="history.compare_diff_only">仅看差异项</span>
           </label>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-export-csv" data-i18n="history.compare_export_csv">导出 CSV</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-export-md" data-i18n="history.compare_export_md">导出 Markdown</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-close" data-i18n="history.compare_close">关闭对比</button>
         </div>
       </div>
@@ -2031,7 +2068,7 @@
       </div>
       <p id="clean-preview-summary" class="clean-preview-summary"></p>
       <p id="clean-preview-scope-note" class="clean-preview-scope-note hidden"></p>
-      <div id="clean-preview-badges" class="clean-preview-badges" aria-label="Reason breakdown"></div>
+      <div id="clean-preview-badges" class="clean-preview-badges" role="group" aria-label="原因分布" data-i18n-aria-label="clean.preview_badges_aria"></div>
       <div id="clean-preview-body" class="clean-preview-body">
         <section id="clean-preview-removal-section" class="clean-preview-section hidden">
           <h3 id="clean-preview-removal-heading" class="clean-preview-section-title"></h3>
@@ -2087,15 +2124,31 @@
 
     <div class="decimer-body">
       <div id="decimer-status" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="decimer-progress" class="decimer-progress hidden">
+        <div class="decimer-progress-meta">
+          <span id="decimer-progress-queue" class="decimer-progress-queue"></span>
+          <span id="decimer-progress-count" class="decimer-progress-count muted-text"></span>
+          <span id="decimer-progress-elapsed" class="decimer-progress-elapsed muted-text">0:00</span>
+        </div>
+        <ol id="decimer-stages" class="decimer-stages">
+          <li data-stage="upload" data-i18n="decimer.stage_upload">上传</li>
+          <li data-stage="queued" data-i18n="decimer.stage_queued">排队</li>
+          <li data-stage="render" data-i18n="decimer.stage_render">渲染</li>
+          <li data-stage="segment" data-i18n="decimer.stage_segment">分割</li>
+          <li data-stage="recognise" data-i18n="decimer.stage_recognise">识别</li>
+          <li data-stage="check" data-i18n="decimer.stage_check">校验</li>
+          <li data-stage="crops" data-i18n="decimer.stage_crops">原图</li>
+        </ol>
+      </div>
       <div id="decimer-setup" class="hidden">
         <p data-i18n="decimer.setup">请先在项目根目录构建 Rust 识别工具，再重新打开此窗口。</p>
         <code id="decimer-command"></code>
       </div>
       <div id="decimer-upload" class="hidden">
         <div id="decimer-dropzone" class="decimer-dropzone">
-          <label for="decimer-file" class="field-label" data-i18n="decimer.formats">选择一个 PDF、PNG、JPEG、WebP 或 HEIC 文件</label>
-          <input id="decimer-file" type="file" disabled accept=".pdf,.png,.jpg,.jpeg,.webp,.heic" aria-describedby="decimer-drop-hint decimer-limits" />
-          <p id="decimer-drop-hint" class="muted-text decimer-drop-hint" data-i18n="decimer.drop_hint">拖放 PDF / 图片到此处，或按 Ctrl+V 粘贴截图</p>
+          <label for="decimer-file" class="field-label" data-i18n="decimer.formats">选择一个或多个 PDF、PNG、JPEG、WebP 或 HEIC 文件</label>
+          <input id="decimer-file" type="file" multiple disabled accept=".pdf,.png,.jpg,.jpeg,.webp,.heic" aria-describedby="decimer-drop-hint decimer-limits" />
+          <p id="decimer-drop-hint" class="muted-text decimer-drop-hint" data-i18n="decimer.drop_hint">拖放 PDF / 图片到此处，或按 Ctrl+V 粘贴截图（支持多文件）</p>
           <p id="decimer-picked" class="decimer-picked hidden" aria-live="polite"></p>
           <div id="decimer-preview" class="decimer-preview hidden"></div>
         </div>
@@ -2109,6 +2162,7 @@
         </label>
         <p class="muted-text" data-i18n="decimer.privacy">请勿向公共服务上传保密文件。仅在点击「发送并识别」后上传。</p>
         <div class="decimer-actions">
+          <button type="button" id="decimer-back-to-review" class="btn btn-secondary hidden" data-i18n="decimer.back_to_review">返回复核列表</button>
           <button type="button" id="decimer-start" class="btn btn-primary" disabled data-i18n="decimer.start">发送并识别</button>
           <button type="button" id="decimer-cancel" class="btn btn-secondary hidden" data-i18n="common.cancel">取消</button>
         </div>
@@ -2124,8 +2178,13 @@
             <button type="button" id="decimer-clear-selection" class="btn btn-secondary btn-sm" data-i18n="decimer.clear_selection">清空选择</button>
           </div>
           <div class="decimer-toolbar-group decimer-toolbar-filters">
+            <select id="decimer-sort" class="input-select input-sm" aria-label="排序方式" data-i18n-aria-label="decimer.sort_label">
+              <option value="order" data-i18n="decimer.sort_order">按文档顺序</option>
+              <option value="confidence-asc" data-i18n="decimer.sort_confidence_asc">最低置信度优先</option>
+            </select>
             <select id="decimer-page-filter" class="input-select input-sm hidden" aria-label="按页筛选" data-i18n-aria-label="decimer.page_filter_label"></select>
             <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
+            <button type="button" id="decimer-next-flagged" class="btn btn-secondary btn-sm" data-i18n="decimer.next_flagged">下一个标记项</button>
           </div>
         </div>
         <p id="decimer-filter-empty" class="muted-text decimer-filter-empty hidden" role="status" aria-live="polite" aria-atomic="true" data-i18n="decimer.flagged_empty">当前没有需要人工复核的标记项。</p>
@@ -2136,7 +2195,8 @@
 
     <div id="decimer-footer" class="decimer-actions hidden">
       <div class="decimer-footer-secondary">
-        <button type="button" id="decimer-reset" class="btn btn-secondary" data-i18n="decimer.reset">换个文件</button>
+        <button type="button" id="decimer-add-files" class="btn btn-secondary" data-i18n="decimer.add_files">添加更多文件</button>
+        <button type="button" id="decimer-reset" class="btn btn-secondary" data-i18n="decimer.reset">重新开始</button>
         <div id="decimer-selection-summary" class="decimer-selection-summary hidden">
           <span id="decimer-selection-count" class="muted-text decimer-selection-count" role="status" aria-live="polite" aria-atomic="true"></span>
           <button type="button" id="decimer-clear-all" class="btn btn-secondary btn-sm decimer-clear-all" disabled data-i18n="decimer.clear_all">清空全部</button>
@@ -2155,18 +2215,45 @@
       <div class="decimer-fields">
         <div class="decimer-row-head">
           <label><input type="checkbox" disabled /><strong></strong></label>
+          <span class="decimer-source-badge hidden"></span>
           <span class="decimer-confidence muted-text"></span>
         </div>
         <div class="decimer-flags"></div>
         <div class="decimer-name-row">
           <input class="input-text decimer-name-input" maxlength="128" autocomplete="off" />
           <button type="button" class="btn btn-secondary btn-sm decimer-edit-2d" data-i18n="decimer.edit_2d">2D 编辑</button>
+          <button type="button" class="btn btn-secondary btn-sm decimer-revert hidden" data-i18n="decimer.revert_ocr">还原 OCR</button>
         </div>
         <input type="text" class="input-text decimer-smiles-input" spellcheck="false" autocapitalize="off" autocomplete="off" />
         <span class="decimer-check" role="status" aria-live="polite"></span>
       </div>
     </div>
   </template>
+
+  <dialog id="recipe-review-dialog" class="recipe-review-dialog" aria-labelledby="recipe-review-title" aria-describedby="recipe-review-summary">
+    <form method="dialog" class="recipe-review-inner" id="recipe-review-form">
+      <div class="recipe-review-header">
+        <div>
+          <div class="eyebrow" data-i18n="chain.review_eyebrow">工作流配方 · 运行前确认</div>
+          <h2 id="recipe-review-title" data-i18n="chain.review_title">确认工作流配方参数</h2>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="recipe-review-close" data-i18n="common.close">关闭</button>
+      </div>
+      <p id="recipe-review-summary" class="recipe-review-summary"></p>
+      <div id="recipe-review-warnings" class="recipe-review-warnings hidden" role="status" aria-live="polite"></div>
+      <div id="recipe-review-steps" class="recipe-review-steps"></div>
+      <div class="recipe-review-footer">
+        <label class="recipe-review-pause-toggle" for="recipe-review-pause-toggle">
+          <input type="checkbox" id="recipe-review-pause-toggle" />
+          <span data-i18n="chain.review_pause_between_steps">步间暂停（步骤间确认后再继续）</span>
+        </label>
+        <div class="recipe-review-footer-actions">
+          <button type="button" class="btn btn-secondary" id="recipe-review-cancel" data-i18n="common.cancel">取消</button>
+          <button type="submit" class="btn btn-primary" id="recipe-review-confirm" data-i18n="chain.review_confirm">确认并启动</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="asset-action-dialog" class="asset-action-dialog" aria-labelledby="asset-action-title" aria-describedby="asset-action-desc">
     <form method="dialog" class="asset-action-form" id="asset-action-form">

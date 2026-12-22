@@ -742,6 +742,37 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-page-info")).to_contain_text("1 / 2")
         expect(self.page.locator("#pred-bridge-meta")).to_contain_text("105 of 105")
 
+        # Keyboard Enter and Space on focused #btn-pred-reset-filters disable the button
+        # and relocate focus to #pred-sort-select instead of dropping to document.body.
+        reset_btn = self.page.locator("#btn-pred-reset-filters")
+        sort_select = self.page.locator("#pred-sort-select")
+        min_input = self.page.locator("#pred-filter-min")
+
+        min_input.fill("1.0")
+        expect(reset_btn).to_be_enabled()
+        reset_btn.focus()
+        expect(reset_btn).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(reset_btn).to_be_disabled()
+        expect(sort_select).to_be_focused()
+
+        self.page.locator("#pred-filter-exclude-nan").check()
+        expect(reset_btn).to_be_enabled()
+        reset_btn.focus()
+        expect(reset_btn).to_be_focused()
+        self.page.keyboard.press("Space")
+        expect(reset_btn).to_be_disabled()
+        expect(sort_select).to_be_focused()
+
+        # Clearing a filter directly in #pred-filter-min disables #btn-pred-reset-filters
+        # without stealing focus away from #pred-filter-min.
+        min_input.focus()
+        min_input.fill("2.5")
+        expect(reset_btn).to_be_enabled()
+        min_input.fill("")
+        expect(reset_btn).to_be_disabled()
+        expect(min_input).to_be_focused()
+
         # Filter until zero rows match -> inline Reset filters button appears and restores full table
         self.page.locator("#pred-filter-min").fill("999")
         inline_reset = self.page.locator('#pred-result-tbody [data-action="reset-predict-filters"]')

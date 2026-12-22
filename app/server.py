@@ -860,7 +860,34 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
             "峰值显存": f"{res.get('peak_vram_mib', 0)} MiB",
         }
     elif kind == "quantum":
-        summary = {key: res[key] for key in ("model", "method", "basis", "electrons", "energy", "s2") if key in res}
+        summary = {}
+        for key in (
+            "name", "smiles", "model", "method", "basis", "electrons", "energy",
+            "homo_ev", "lumo_ev", "gap_ev", "s2", "cycles", "convergence", "max_cycle",
+        ):
+            if key in res and res[key] not in (None, ""):
+                val = res[key]
+                if key in ("homo_ev", "lumo_ev", "gap_ev"):
+                    val = sim.round_or_none(val, 4)
+                summary[key] = val
+        mult = res.get("multiplicity")
+        s2_val = res.get("s2")
+        if (
+            isinstance(mult, int)
+            and not isinstance(mult, bool)
+            and mult > 1
+            and isinstance(s2_val, (int, float))
+            and not isinstance(s2_val, bool)
+        ):
+            expected_s2 = (mult * mult - 1) / 4.0
+            s2_dev = abs(float(s2_val) - expected_s2)
+            summary["s2_expected"] = round(expected_s2, 4)
+            summary["s2_deviation"] = round(s2_dev, 4)
+            if s2_dev > 0.1:
+                summary["spin_contaminated"] = True
+        cycles_val = res.get("cycles")
+        if isinstance(cycles_val, int) and not isinstance(cycles_val, bool) and cycles_val >= 40:
+            summary["slow_convergence"] = True
     elif kind == "train":
         metrics = res.get("metrics") or res.get("cv_scores") or {}
         summary = {"任务类型": res.get("task_type"), "样本数": res.get("n_samples")}
@@ -1418,6 +1445,7 @@ def _register_cancellable_job(
     params: dict[str, Any] | None = None,
     replay: dict[str, Any] | None = None,
     queue: bool = True,
+    before_register_locked: Any = None,
 ) -> tuple[str, threading.Event, Any]:
     """Register a cancellable job, enforcing queue / active job capacity with HTTP 429."""
     job_id = uuid.uuid4().hex[:10]
@@ -1425,7 +1453,18 @@ def _register_cancellable_job(
     event = threading.Event()
     ticket = None
     limit = _job_lock.max_queue_size
+    resolved_params = dict(params or {})
+    resolved_replay = replay
     with _jobs_lock:
+        if before_register_locked is not None:
+            overrides = before_register_locked()
+            if isinstance(overrides, dict):
+                if overrides.get("label"):
+                    display_label = str(overrides["label"])
+                if isinstance(overrides.get("params"), dict):
+                    resolved_params = dict(overrides["params"])
+                if "replay" in overrides:
+                    resolved_replay = overrides["replay"]
         if limit is not None:
             active = sum(
                 1 for rec in _jobs.values() if rec.get("status") not in _TERMINAL_JOB_STATUSES
@@ -1463,8 +1502,8 @@ def _register_cancellable_job(
         _job_meta[job_id] = {
             "kind": kind,
             "engine": engine,
-            "params": dict(params or {}),
-            "replay": replay,
+            "params": resolved_params,
+            "replay": resolved_replay,
             "history_recorded": False,
         }
     return job_id, event, ticket
@@ -1528,6 +1567,7 @@ def _finish_job(
     *,
     result: Any = None,
     error: str | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> None:
     with _jobs_lock:
         job = _jobs.get(job_id)
@@ -1536,6 +1576,8 @@ def _finish_job(
                 job["result"] = result
             if error is not None:
                 job["error"] = error
+            if diagnostics is not None:
+                job["diagnostics"] = diagnostics
             job["status"] = status
             _jobs.move_to_end(job_id)
         _cancel_events.pop(job_id, None)
@@ -2153,6 +2195,102 @@ def start_encode(req: EncodeRequest):
     return {"job_id": job_id}
 
 
+_VERSION_SUFFIX_RE = re.compile(r"^(.*)_v(\d+)$")
+
+
+def _model_stem_exists_on_disk(stem: str) -> bool:
+    model_path = MODELS_DIR / f"{stem}.joblib"
+    return (
+        model_path.exists()
+        or (MODELS_DIR / f"{stem}.meta.json").exists()
+        or signature_path_for(model_path).exists()
+    )
+
+
+def _active_train_model_stems_locked() -> set[str]:
+    stems: set[str] = set()
+    for job_id, job in _jobs.items():
+        if job.get("status") in _TERMINAL_JOB_STATUSES:
+            continue
+        meta = _job_meta.get(job_id) or {}
+        if meta.get("kind") != "train":
+            continue
+        params = meta.get("params") or {}
+        replay = meta.get("replay") or {}
+        for candidate in (params.get("模型"), params.get("model_name"), replay.get("model_name")):
+            if isinstance(candidate, str) and candidate.strip():
+                stems.add(candidate.strip())
+    return stems
+
+
+def _next_versioned_model_stem(requested_stem: str, taken: set[str]) -> str:
+    match = _VERSION_SUFFIX_RE.match(requested_stem)
+    if match and match.group(1):
+        base = match.group(1)
+        version = max(2, int(match.group(2)) + 1)
+    else:
+        base = requested_stem
+        version = 2
+    while True:
+        candidate = f"{base}_v{version}"
+        if candidate not in taken and not _model_stem_exists_on_disk(candidate):
+            return candidate
+        version += 1
+
+
+def _read_existing_model_conflict_meta(stem: str, *, active_job: bool = False) -> dict[str, Any]:
+    meta_info: dict[str, Any] = {
+        "name": stem,
+        "active_job": active_job,
+    }
+    model_path = MODELS_DIR / f"{stem}.joblib"
+    if model_path.exists():
+        try:
+            st = model_path.stat()
+            meta_info["size_kb"] = round(st.st_size / 1024, 1)
+            meta_info["mtime"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))
+        except OSError:
+            pass
+    meta_path = MODELS_DIR / f"{stem}.meta.json"
+    if meta_path.exists():
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for key in ("task_type", "n_samples", "created_at", "source_dataset", "engine"):
+                    if key in raw and raw[key] is not None:
+                        meta_info[key] = raw[key]
+        except Exception:
+            pass
+    return meta_info
+
+
+def _resolve_train_model_stem_locked(requested_stem: str, on_conflict: str) -> str:
+    """Resolve train model_stem against MODELS_DIR + active train jobs while holding _jobs_lock."""
+    active_stems = _active_train_model_stems_locked()
+    is_active = requested_stem in active_stems
+    exists_on_disk = _model_stem_exists_on_disk(requested_stem)
+    has_conflict = is_active or exists_on_disk
+
+    if on_conflict == "overwrite":
+        return requested_stem
+    if on_conflict == "fail":
+        if has_conflict:
+            suggested = _next_versioned_model_stem(requested_stem, active_stems)
+            existing_meta = _read_existing_model_conflict_meta(requested_stem, active_job=is_active)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "model_name_conflict",
+                    "message": f"模型「{requested_stem}」已存在，请改用「{suggested}」或选择覆盖保存",
+                    "model_name": requested_stem,
+                    "suggested_model_name": suggested,
+                    "existing_model": existing_meta,
+                },
+            )
+        return requested_stem
+    return _next_versioned_model_stem(requested_stem, active_stems) if has_conflict else requested_stem
+
+
 @app.post("/api/train")
 def start_train(req: TrainRequest):
     if len(req.smiles) < req.cv or len(req.smiles) != len(req.y):
@@ -2184,13 +2322,11 @@ def start_train(req: TrainRequest):
         except sim.LibraryError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    model_stem = safe_filename(req.model_name, f"zao_{req.task_type}")
-    model_path = MODELS_DIR / f"{model_stem}.joblib"
-    meta_path = MODELS_DIR / f"{model_stem}.meta.json"
+    requested_stem = safe_filename(req.model_name, f"zao_{req.task_type}")
     source_dataset = (req.source_dataset or "").strip()[:256] or None
 
     params = {
-        "模型": model_stem,
+        "模型": requested_stem,
         "任务": req.task_type,
         "样本数": len(req.smiles),
         "n_trials": req.n_trials,
@@ -2205,7 +2341,7 @@ def start_train(req: TrainRequest):
         "smiles": req.smiles,
         "y": req.y,
         "task_type": req.task_type,
-        "model_name": model_stem,
+        "model_name": requested_stem,
         "n_trials": req.n_trials,
         "cv": req.cv,
         "scoring": scoring_arg,
@@ -2219,14 +2355,31 @@ def start_train(req: TrainRequest):
         "library": library_stem,
         **({"source_dataset": source_dataset} if source_dataset else {}),
     }
+    resolved_box: dict[str, str] = {}
+
+    def _resolve_stem_locked() -> dict[str, Any]:
+        stem = _resolve_train_model_stem_locked(requested_stem, req.on_conflict)
+        resolved_box["stem"] = stem
+        params["模型"] = stem
+        replay["model_name"] = stem
+        return {"label": f"训练 {stem}", "params": params, "replay": replay}
+
     job_id, cancel_event, ticket = _register_cancellable_job(
         "train",
-        label=f"训练 {model_stem}",
+        label=f"训练 {requested_stem}",
         engine=req.engine,
         replay=replay,
         params=params,
         queue=True,
+        before_register_locked=_resolve_stem_locked,
     )
+    model_stem = resolved_box["stem"]
+    conflict_resolved = model_stem != requested_stem
+    if conflict_resolved:
+        append_job_log(job_id, f"模型名称「{requested_stem}」已存在，已自动顺延保存为「{model_stem}」")
+
+    model_path = MODELS_DIR / f"{model_stem}.joblib"
+    meta_path = MODELS_DIR / f"{model_stem}.meta.json"
 
     staging_dir = MODELS_DIR / ".pending" / job_id
     staged_model = staging_dir / model_path.name
@@ -2281,6 +2434,7 @@ def start_train(req: TrainRequest):
                         wsl_payload,
                         cancel_event=cancel_event,
                     )
+                    res["model_name"] = model_stem
                     _set_job_progress(job_id, "saving", 3, 4, 90.0)
                 else:
                     append_job_log(
@@ -2526,7 +2680,12 @@ def start_train(req: TrainRequest):
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
     _start_job_worker(job_id, worker)
-    return {"job_id": job_id}
+    return {
+        "job_id": job_id,
+        "model_name": model_stem,
+        "requested_model_name": requested_stem,
+        "conflict_resolved": conflict_resolved,
+    }
 
 
 @app.post("/api/predict")
@@ -5142,14 +5301,30 @@ def quantum_calculate(req: QuantumRequest, request: Request):
     """Run one molecular single point with the same queue, cancellation and result history as Encode."""
     _require_host_control(request)
     try:
-        electrons = quantum.validate_geometry(req.atoms, req.charge, req.multiplicity, req.method, req.basis)
+        electrons = quantum.validate_geometry(
+            req.atoms, req.charge, req.multiplicity, req.method, req.basis, convergence=req.convergence
+        )
     except quantum.QuantumError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if quantum.interpreter() is None:
         raise HTTPException(status_code=503, detail="PySCF is not configured. See docs/WAVELENS.md.")
-    params = {"method": req.method, "basis": req.basis, "atoms": len(req.atoms), "electrons": electrons,
-              "charge": req.charge, "multiplicity": req.multiplicity, "esp": req.esp}
-    replay = {
+    params: dict[str, Any] = {
+        "name": req.name,
+        "smiles": req.smiles,
+        "method": req.method,
+        "basis": req.basis,
+        "atoms": len(req.atoms),
+        "electrons": electrons,
+        "charge": req.charge,
+        "multiplicity": req.multiplicity,
+        "esp": req.esp,
+        "convergence": req.convergence,
+    }
+    if req.batch_id:
+        params["batch_id"] = req.batch_id
+    if req.batch_label:
+        params["batch_label"] = req.batch_label
+    replay: dict[str, Any] = {
         "name": req.name,
         "smiles": req.smiles,
         "geometry": req.geometry,
@@ -5160,11 +5335,39 @@ def quantum_calculate(req: QuantumRequest, request: Request):
         "basis": req.basis,
         "esp": req.esp,
     }
+    if req.convergence != "standard":
+        replay["convergence"] = req.convergence
+    if req.batch_id:
+        replay["batch_id"] = req.batch_id
+    if req.batch_label:
+        replay["batch_label"] = req.batch_label
+    label_parts = ["WaveLens", req.name, f"{req.method}/{req.basis}", f"{electrons} e⁻"]
+    if req.batch_label:
+        label_parts.append(req.batch_label)
     job_id, cancel, ticket = _register_cancellable_job(
-        "quantum", label=f"WaveLens · {req.method}/{req.basis} · {electrons} e⁻", engine="PySCF", params=params, replay=replay,
+        "quantum", label=" · ".join(label_parts), engine="PySCF", params=params, replay=replay,
     )
+    max_cycle_logs = 140
+    cycle_logs_written = 0
 
-    def phase(step: str, percent: int) -> None:
+    def phase(step: str, percent: int, detail: dict[str, Any] | None = None) -> None:
+        nonlocal cycle_logs_written
+        if isinstance(detail, dict) and "cycle" in detail:
+            cycle = int(detail["cycle"])
+            total = int(detail.get("max_cycle") or 0)
+            _set_job_progress(job_id, step, current=cycle, total=total, percent=percent)
+            if cycle_logs_written < max_cycle_logs:
+                cycle_logs_written += 1
+                parts = [f"SCF cycle {cycle}/{total}" if total > 0 else f"SCF cycle {cycle}"]
+                if "energy" in detail:
+                    parts.append(f"E = {detail['energy']:.8f} Eh")
+                if "delta_e" in detail:
+                    parts.append(f"ΔE = {detail['delta_e']:+.2e} Eh")
+                append_job_log(job_id, " · ".join(parts))
+            elif cycle_logs_written == max_cycle_logs:
+                cycle_logs_written += 1
+                append_job_log(job_id, "SCF cycle log limit reached; remaining cycles summarized in progress bar.")
+            return
         _set_job_progress(job_id, step, percent=percent)
         append_job_log(job_id, f"PySCF · {step}")
 
@@ -5191,8 +5394,9 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                     _finish_cancelled_job(job_id, started_at=started)
                     return
                 error = str(exc) if isinstance(exc, quantum.QuantumError) else "Could not run the PySCF worker."
+                diagnostics = exc.diagnostics if isinstance(exc, quantum.QuantumError) else None
                 record_history(job_id, "quantum", "error", engine="PySCF", params=params, replay=replay, error=error, started_at=started)
-                _finish_job(job_id, "error", error=error)
+                _finish_job(job_id, "error", error=error, diagnostics=diagnostics)
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}

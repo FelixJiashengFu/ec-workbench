@@ -25,12 +25,22 @@ import {
     isBusy,
     loadShortcutPrefs,
 } from "./ui.mjs";
-import { frontier, EV, check, fieldKind, fieldRole, defaultFieldKey, resolveFieldKey } from "./model.mjs";
+import {
+    frontier,
+    EV,
+    check,
+    fieldKind,
+    fieldRole,
+    defaultFieldKey,
+    resolveFieldKey,
+    evaluateDiagnostics,
+} from "./model.mjs";
 import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
 import { display, updateAppearance, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
 import { slice, initSlice } from "./slice.mjs";
 import { dialogs } from "./dialogs.mjs";
 import { calculation } from "./calculate.mjs";
+import { normalizeBatchTriage } from "./batch.mjs";
 
 initStatic();
 translate();
@@ -53,6 +63,7 @@ let worker,
     cancelling = false,
     activeRenderRpcId = null,
     isoTimer = null,
+    mapLimitTimer = null,
     busyState = null,
     lastBusyKind = null,
     lastBusyQuartile = -1,
@@ -63,6 +74,7 @@ let worker,
     shortcutsEnabled = loadShortcutPrefs().enabled,
     trainHasData = false,
     bootDone = false,
+    defaultSamplePromise = null,
     restoringSnapshot = false,
     snapshotDirty = false,
     snapshotTimer = null,
@@ -70,6 +82,7 @@ let worker,
     lastBatchResults = [];
 const VALID_MODES = new Set(["single", "split", "diff", "slice", "map"]);
 const ISO_DEBOUNCE_MS = 120;
+const MAP_LIMIT_DEBOUNCE_MS = 50;
 const pending = new Map(),
     items = new Map();
 const entries = () => [...items.values()];
@@ -83,6 +96,12 @@ function cancelIsoDebounce() {
     if (isoTimer !== null) {
         clearTimeout(isoTimer);
         isoTimer = null;
+    }
+}
+function cancelMapLimitDebounce() {
+    if (mapLimitTimer !== null) {
+        clearTimeout(mapLimitTimer);
+        mapLimitTimer = null;
     }
 }
 function shouldKeepIso(prevKind, nextKind) {
@@ -347,7 +366,8 @@ function normalizeSnapshot(raw) {
         datasets.push(otherRef);
     }
     const batchRows = normalizeBatchRows(raw.lastBatchResults);
-    if (!datasets.length && !batchRows.length) return null;
+    const batchRun = normalizeBatchTriage(raw.batchRun);
+    if (!datasets.length && !batchRows.length && !batchRun) return null;
     const snapMode = VALID_MODES.has(raw.mode) ? raw.mode : "single";
     const fieldA = typeof raw.fieldA === "string" ? raw.fieldA.slice(0, 32) : "";
     const fieldB = typeof raw.fieldB === "string" ? raw.fieldB.slice(0, 32) : "";
@@ -361,6 +381,7 @@ function normalizeSnapshot(raw) {
         fieldB,
         spin,
         lastBatchResults: batchRows,
+        batchRun,
     };
 }
 function buildSnapshot() {
@@ -376,7 +397,8 @@ function buildSnapshot() {
         datasets.push(ref);
     }
     const batchRows = normalizeBatchRows(lastBatchResults);
-    if (!datasets.length && !batchRows.length) return null;
+    const batchRun = calcRef?.exportBatchState?.() || null;
+    if (!datasets.length && !batchRows.length && !batchRun) return null;
     return {
         datasets,
         activeRef: datasetRef(active()),
@@ -386,6 +408,7 @@ function buildSnapshot() {
         fieldB: String($("field-b")?.value || "").slice(0, 32),
         spin: $("spin")?.value === "β" ? "β" : "α",
         lastBatchResults: batchRows,
+        batchRun,
     };
 }
 function publishSnapshot(immediate = false) {
@@ -571,15 +594,37 @@ function selectOrbital(mo, where) {
         choose($("field-b"), fieldOptions(active()), mo.index);
         nextKind = fieldKind(active(), $("field-b").value);
     } else {
-        prevKind = fieldKind(active(), $("field-a").value);
+        const cur = active();
+        prevKind = fieldKind(cur, $("field-a").value);
         $("field-a").value = String(mo.index);
-        nextKind = fieldKind(active(), $("field-a").value);
+        if (cur?.unrestricted && mo.spin) {
+            $("spin").value = mo.spin;
+            refreshLedger(cur);
+        }
+        nextKind = fieldKind(cur, $("field-a").value);
     }
     markSnapshotDirty();
     schedulePreservingIso(prevKind, nextKind);
 }
+function activeSpin(m = active()) {
+    if (!m?.unrestricted) return "α";
+    const key = $("field-a")?.value;
+    const idx = Number(key);
+    if (key !== "" && Number.isInteger(idx) && m.mos?.[idx]?.spin) {
+        return m.mos[idx].spin;
+    }
+    return $("spin")?.value === "β" ? "β" : "α";
+}
+function followupDataset(target, action) {
+    if (!target || !action || !calcRef) return;
+    calcRef.open(null, {
+        dataset: target,
+        preferDataset: true,
+        ...(action.options || {}),
+    });
+}
 function refreshLedger(m = active()) {
-    if (m) ledger(entries(), m, activate, removeDataset, compareDataset);
+    if (m) ledger(entries(), m, activate, removeDataset, compareDataset, activeSpin(m), followupDataset);
 }
 function syncDatasetLists() {
     const cur = active();
@@ -609,7 +654,13 @@ function compareDataset(target, spin = "α") {
     if (!cur || !target || !available(cur) || !available(target)) return;
     const roleA = fieldRole(cur, $("field-a").value);
     const effectiveSpin = target.unrestricted ? spin : "α";
-    const bKey = resolveFieldKey(target, roleA, effectiveSpin, target.id === cur.id ? 1 : 0);
+    const sameUnrestrictedScalar = target.id === cur.id && target.unrestricted && roleA?.type === "scalar";
+    const bKey = resolveFieldKey(
+        target,
+        sameUnrestrictedScalar ? null : roleA,
+        effectiveSpin,
+        sameUnrestrictedScalar ? 0 : target.id === cur.id ? 1 : 0,
+    );
     const availableOpts = entries()
         .filter(available)
         .map((x) => [x.id, title(x)]);
@@ -856,6 +907,23 @@ function readings() {
         meshes = frame.meshes.flat(),
         pair = frame.comparison;
     if (m.warning) notes.push(m.warning);
+    const diag = evaluateDiagnostics(m);
+    if (diag.spinContaminated) {
+        notes.push(
+            t(
+                `检测到自旋污染：⟨S²⟩ = ${fmt(diag.actualS2, 4)}（理想值 ${fmt(diag.expectedS2, 4)}，偏差 ${fmt(diag.s2Deviation, 4)}）。请复核开壳层波函数与多重度。`,
+                `Spin contamination detected: ⟨S²⟩ = ${fmt(diag.actualS2, 4)} (ideal ${fmt(diag.expectedS2, 4)}, Δ = ${fmt(diag.s2Deviation, 4)}). Verify open-shell wavefunction and multiplicity.`,
+            ),
+        );
+    }
+    if (diag.slowConvergence) {
+        notes.push(
+            t(
+                `SCF 收敛较慢（耗时 ${diag.cycles} 步）。建议复核几何或改用阻尼 / 二阶 SCF。`,
+                `Slow SCF convergence (${diag.cycles} cycles). Review geometry or try a damped / second-order SCF preset.`,
+            ),
+        );
+    }
     if (s) {
         const kind = frame.grids[0].kind;
         if (mode === "diff") {
@@ -1083,6 +1151,7 @@ async function render() {
 }
 function schedule(auto = false, { silent = false } = {}) {
     cancelIsoDebounce();
+    cancelMapLimitDebounce();
     if (auto) {
         iso = null;
         isoLocked = false;
@@ -1103,6 +1172,7 @@ function cancelRender() {
     if (isBusy($("cancel-render"))) return;
     if (!rendering && isoTimer === null) return;
     cancelIsoDebounce();
+    cancelMapLimitDebounce();
     rerun = false;
     turn++;
     if (rendering) {
@@ -1122,6 +1192,10 @@ async function renderFile(type, fieldIndex = 0) {
     const captionText = $(fieldIndex === 1 ? "caption-b" : "caption-a").textContent;
     const label = title(m) + " " + captionText;
     return rpc(type, { renderId: frame.id, label, fieldIndex });
+}
+async function exportSliceCsv({ plane, layer }) {
+    check(frame && !rendering, t("等待计算完成", "Wait for calculation"));
+    return rpc("slice_csv", { renderId: frame.id, plane, layer, fieldIndex: 0 });
 }
 function setLanguage(lang) {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
@@ -1143,7 +1217,7 @@ function setLanguage(lang) {
     }
 }
 function bind() {
-    initSlice();
+    initSlice({ exportSliceCsv });
     initViewer();
     const ui = dialogs({
         active,
@@ -1286,8 +1360,16 @@ function bind() {
         };
     initTablist(document.querySelector(".tabs"), (tab) => panel(tab.dataset.panel));
     $("field-a").onchange = () => {
+        const cur = active();
+        if (cur?.unrestricted) {
+            const idx = Number($("field-a").value);
+            if ($("field-a").value !== "" && Number.isInteger(idx) && cur.mos?.[idx]?.spin) {
+                $("spin").value = cur.mos[idx].spin;
+            }
+            refreshLedger(cur);
+        }
         markSnapshotDirty();
-        schedulePreservingIso(lastKindA, fieldKind(active(), $("field-a").value));
+        schedulePreservingIso(lastKindA, fieldKind(cur, $("field-a").value));
     };
     $("field-b").onchange = () => {
         markSnapshotDirty();
@@ -1304,6 +1386,7 @@ function bind() {
             $("field-a").value = String(defaultKey(m, 0, spin));
             if (other() === m) $("field-b").value = String(defaultKey(m, 1, spin));
         }
+        refreshLedger(m);
         markSnapshotDirty();
         schedulePreservingIso(prevKind, fieldKind(m, $("field-a").value));
     };
@@ -1314,6 +1397,7 @@ function bind() {
         const extremum = Math.max(Math.abs(mapRange.min), Math.abs(mapRange.max));
         if (!Number.isFinite(extremum) || extremum <= 0) return;
         const limit = Number(extremum.toPrecision(3));
+        cancelMapLimitDebounce();
         $("map-limit").value = String(limit);
         caption();
         updateAppearance({ recolor: true });
@@ -1347,7 +1431,17 @@ function bind() {
             $("opacity-value").textContent = $("opacity").value + "%";
             if (!frame || rendering) return;
             if (id === "style" || id === "map-limit") caption();
-            if (mode !== "slice") updateAppearance({ recolor: id === "map-limit" });
+            if (mode === "slice") return;
+            if (id === "map-limit") {
+                cancelMapLimitDebounce();
+                mapLimitTimer = setTimeout(() => {
+                    mapLimitTimer = null;
+                    if (!frame || rendering || mode === "slice" || !(+$("map-limit").value > 0)) return;
+                    updateAppearance({ recolor: true });
+                }, MAP_LIMIT_DEBOUNCE_MS);
+                return;
+            }
+            updateAppearance({ recolor: false });
         };
     $("lang").onclick = () => setLanguage(en() ? "zh" : "en");
     const calc = calculation({
@@ -1363,14 +1457,17 @@ function bind() {
             syncStudioPlot();
             if (lastBatchResults.length || snapshotDirty) markSnapshotDirty(true);
         },
+        onBatchStateChange: () => {
+            markSnapshotDirty(true);
+        },
         clearInactive,
         activate,
     });
     calcRef = calc;
     function loadDefaultSample() {
-        if (bootDone || active() || entries().length > 0) return;
+        if (bootDone || active() || entries().length > 0) return defaultSamplePromise;
         bootDone = true;
-        sample("butadiene", false)
+        defaultSamplePromise = sample("butadiene", false)
             .then((m) => {
                 if (!active()) activate(m);
                 else {
@@ -1382,6 +1479,7 @@ function bind() {
                 notice(e.message);
                 setStageBusy(null);
             });
+        return defaultSamplePromise;
     }
     async function restoreFromSnapshot(rawSnapshot) {
         const snap = normalizeSnapshot(rawSnapshot);
@@ -1395,6 +1493,7 @@ function bind() {
             lastBatchResults = snap.lastBatchResults.map((r) => ({ ...r }));
             syncStudioPlot();
             const refMap = new Map();
+            const datasetByJobId = new Map();
             for (const ref of snap.datasets) {
                 try {
                     let loaded = null;
@@ -1403,9 +1502,24 @@ function bind() {
                     } else if (ref.kind === "sample") {
                         loaded = await sample(ref.sample, false);
                     }
-                    if (loaded) refMap.set(refKey(ref), loaded);
+                    if (loaded) {
+                        refMap.set(refKey(ref), loaded);
+                        if (ref.kind === "job") datasetByJobId.set(ref.jobId, loaded);
+                    }
                 } catch {
                     // Skip unavailable historical jobs during snapshot recovery.
+                }
+            }
+            for (const item of entries()) {
+                if (item.jobId && !datasetByJobId.has(item.jobId)) {
+                    datasetByJobId.set(item.jobId, item);
+                }
+            }
+            if (snap.batchRun) {
+                const restoredRun = calc.hydrateBatchState(snap.batchRun, { datasetByJobId });
+                if (restoredRun) {
+                    lastBatchResults = restoredRun.results.map((r) => ({ ...r }));
+                    syncStudioPlot();
                 }
             }
             const activeItem =
@@ -1416,6 +1530,7 @@ function bind() {
             if (!activeItem) {
                 bootDone = false;
                 restoringSnapshot = false;
+                if (snap.batchRun) snapshotDirty = true;
                 loadDefaultSample();
                 return;
             }
@@ -1451,7 +1566,7 @@ function bind() {
             syncStudioPlot();
         }
     }
-    $("compute").onclick = () => calc.open();
+    $("compute").onclick = () => calc.open(null, { preferDataset: "ifUnset" });
     $("map-compute-esp").onclick = () => calc.open(null, { esp: true, preferDataset: true });
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
@@ -1485,15 +1600,13 @@ function bind() {
                         await restoreFromSnapshot(msg.snapshot);
                     } else if (msg.kind === "wl-geometry") {
                         const outcome = await calc.open(msg);
-                        if (msg.batch) {
-                            emit({
-                                kind: "wl-geometry-ack",
-                                requestId: msg.requestId ?? null,
-                                status: outcome?.status || "opened",
-                                count: Array.isArray(msg.batch) ? msg.batch.length : 0,
-                                replaced: Boolean(outcome?.replaced),
-                            });
-                        }
+                        emit({
+                            kind: "wl-geometry-ack",
+                            requestId: msg.requestId ?? null,
+                            status: outcome?.status || "opened",
+                            count: Array.isArray(msg.batch) ? msg.batch.length : 1,
+                            replaced: Boolean(outcome?.replaced),
+                        });
                     } else if (msg.kind === "wl-replay") {
                         await calc.replay(msg.replay, { autoRun: Boolean(msg.autoRun) });
                     } else if (msg.kind === "wl-result") {
@@ -1511,10 +1624,52 @@ function bind() {
                         }
                     } else if (msg.kind === "wl-job") {
                         calc.watch(msg.job, { showLogs: Boolean(msg.showLogs) });
+                    } else if (msg.kind === "wl-command") {
+                        if (msg.command === "calculate") {
+                            if ($("dialog").open) $("dialog").close();
+                            await calc.open();
+                        } else if (msg.command === "mode" && VALID_MODES.has(msg.mode)) {
+                            if (!active() && defaultSamplePromise) {
+                                await defaultSamplePromise;
+                            }
+                            if ($("dialog").open) $("dialog").close();
+                            const cur = active();
+                            const grid = available(cur);
+                            const canMulti = Boolean(grid && other() && available(other()));
+                            const btn = document.querySelector(`[data-mode="${msg.mode}"]`);
+                            if (msg.mode === "slice" && (!grid || !btn || btn.disabled)) {
+                                notice(
+                                    t(
+                                        "当前体系没有可用于二维切片的网格或波函数数据。",
+                                        "The active system has no volumetric grid or basis data for Slice mode.",
+                                    ),
+                                );
+                            } else if (["split", "diff", "map"].includes(msg.mode) && (!canMulti || !btn || btn.disabled)) {
+                                notice(
+                                    t(
+                                        "切换到双窗对照、差分场或表面映射需要至少两个可用的场或数据集。",
+                                        "Compare, Difference, and Map modes require at least two available fields or datasets.",
+                                    ),
+                                );
+                            } else if (btn && !btn.disabled) {
+                                notice();
+                                btn.click();
+                            }
+                        } else if (
+                            msg.command === "sample" &&
+                            typeof msg.sample === "string" &&
+                            Object.hasOwn(samples, msg.sample)
+                        ) {
+                            bootDone = true;
+                            if ($("dialog").open) $("dialog").close();
+                            notice();
+                            await sample(msg.sample, true);
+                            markSnapshotDirty();
+                        }
                     }
                 })
                 .catch((err) => {
-                    if (msg?.kind === "wl-geometry" && msg.batch) {
+                    if (msg?.kind === "wl-geometry") {
                         emit({
                             kind: "wl-geometry-ack",
                             requestId: msg.requestId ?? null,
@@ -1545,6 +1700,15 @@ function bind() {
         ) {
             e.preventDefault();
             emit({ kind: "wl-shortcut", action: "palette" });
+            return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === "Enter") {
+            e.preventDefault();
+            if (embedded && local) {
+                emit({ kind: "wl-shortcut", action: "run" });
+            } else {
+                $("compute")?.click();
+            }
             return;
         }
         const target = e.target;

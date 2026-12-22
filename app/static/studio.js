@@ -8,9 +8,55 @@
   const state = {
     items: [], rows: [], visible: [], picked: new Set(), active: 0, ref: null, smarts: "", scaffold: "",
     wavelensReady: false, hasQmOnly: false,
+    colorBy: "state", showGuides: false, brushFilter: null,
     library: "", libraryLimit: 30, demo: false, subset: null, sort: "index", direction: 1, busy: false,
     dirty: false, originTarget: null,
   };
+  const RANGE_FIELDS = ["mw", "logp", "tpsa", "similarity", "qed", "qm_gap"];
+  function readRanges() {
+    const out = {};
+    for (const field of RANGE_FIELDS) {
+      out[field] = {
+        min: $("range-" + field + "-min")?.value ?? "",
+        max: $("range-" + field + "-max")?.value ?? "",
+      };
+    }
+    return out;
+  }
+  function applyRanges(ranges = {}) {
+    for (const field of RANGE_FIELDS) {
+      const pair = ranges?.[field] || {};
+      const minEl = $("range-" + field + "-min");
+      const maxEl = $("range-" + field + "-max");
+      if (minEl) minEl.value = pair.min ?? "";
+      if (maxEl) maxEl.value = pair.max ?? "";
+    }
+  }
+  function parseBound(el) {
+    if (!el) return null;
+    const raw = String(el.value ?? "").trim();
+    if (!raw) return null;
+    const val = Number(raw);
+    return Number.isFinite(val) ? val : null;
+  }
+  function countActiveRanges() {
+    let count = 0;
+    for (const field of RANGE_FIELDS) {
+      if (parseBound($("range-" + field + "-min")) != null || parseBound($("range-" + field + "-max")) != null) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+  function syncRangeToggle() {
+    const btn = $("toggle-ranges");
+    if (!btn) return;
+    const activeCount = countActiveRanges();
+    btn.setAttribute("aria-pressed", String(activeCount > 0));
+    btn.textContent = activeCount > 0
+      ? t(`范围筛选 (${activeCount})`, `Ranges (${activeCount})`)
+      : t("范围筛选", "Ranges");
+  }
   const UNDO_LIMIT = 20;
   const undoStack = [];
   const redoStack = [];
@@ -38,6 +84,9 @@
       scaffold: state.scaffold,
       wavelensReady: state.wavelensReady,
       hasQmOnly: state.hasQmOnly,
+      colorBy: state.colorBy,
+      showGuides: state.showGuides,
+      brushFilter: state.brushFilter ? new Set(state.brushFilter) : null,
       sort: state.sort,
       direction: state.direction,
       axisX: $("axis-x")?.value || "mw",
@@ -49,6 +98,7 @@
         passes: Boolean($("passes")?.checked),
         clean: Boolean($("clean")?.checked),
         matches: Boolean($("matches")?.checked),
+        ranges: readRanges(),
       },
       library: state.library,
       libraryLimit: state.libraryLimit,
@@ -161,9 +211,39 @@
         container: $("source-catalog"),
       });
     }
+    for (const btn of document.querySelectorAll("#inspect-variants button:not([data-inspect-action='copy'])")) {
+      if (btn.dataset.inspectAction === "add" && btn.closest("li.added")) continue;
+      setDisabled(btn, busy, {
+        fallbacks: [$("inspect-close")].filter(Boolean),
+        container: inspector,
+      });
+    }
+    if ($("catalog-preview-all")) {
+      setDisabled($("catalog-preview-all"), busy || !catalogHits.length, {
+        fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+        container: $("source-catalog"),
+      });
+    }
+    if (typeof updateCatalogToolbar === "function") updateCatalogToolbar();
+    if ($("clear-file")) {
+      setDisabled($("clear-file"), busy, {
+        fallbacks: [$("file"), $("lines"), $("dismiss")].filter(Boolean),
+        container: $("source-input"),
+      });
+    }
+    for (const id of ["conflict-clear-lines", "conflict-clear-file", "csv-smiles-col", "csv-name-col", "import-dedupe", "import-truncate"]) {
+      const el = $(id);
+      if (el) {
+        setDisabled(el, busy, {
+          fallbacks: [$("lines"), $("file"), $("dismiss")].filter(Boolean),
+          container: $("source-input"),
+        });
+      }
+    }
+    if (busy) cancelPrefetch();
     updateLibraryCompareButton();
     updateHistoryButtons();
-    renderDetail();
+    syncDetailControls();
     updateSelection(false);
     renderContext();
   }
@@ -251,6 +331,11 @@
         state.direction = 1;
       }
       state.hasQmOnly = false;
+      if (state.colorBy === "qm_gap") state.colorBy = "state";
+      const qmMin = $("range-qm_gap-min");
+      const qmMax = $("range-qm_gap-max");
+      if (qmMin) qmMin.value = "";
+      if (qmMax) qmMax.value = "";
     }
     for (const [key,label] of Object.entries(quantumAxes)) {
       if (available) axes[key]=label;
@@ -267,6 +352,7 @@
         }
       }
     }
+    syncColorByOptions();
     const clearBtn = $("clear-qm");
     if (clearBtn) {
       setHidden(clearBtn, !available, {
@@ -300,6 +386,25 @@
   let pendingSourceClose = false;
   let pendingSourceFocusOpener = null;
   let catalogAddedCount = 0;
+  const CATALOG_CACHE_LIMIT = 50;
+  const CATALOG_GATE_MS = 650;
+  const catalogCache = new Map();
+  let lastCatalogLookupAt = 0;
+  let catalogHits = [];
+  const catalogPreviewQueue = [];
+  let catalogPreviewActive = false;
+  let catalogPreviewController = null;
+  let catalogPreviewGen = 0;
+  const importDraft = {
+    file: null,
+    ext: "",
+    parsedCsv: null,
+    parsedJson: null,
+    parseController: null,
+    parseSeq: 0,
+    parsing: false,
+    parseError: "",
+  };
   const LIBRARY_PAGE_SIZE = 50;
   const libraryPicker = {
     stem: "", q: "", offset: 0, limit: LIBRARY_PAGE_SIZE, total: 0, filtered_total: 0, has_more: false, selected: null,
@@ -307,10 +412,35 @@
   let libraryPickerController = null;
   let libraryPickerSeq = 0;
   let libraryFilterTimer = null;
+  const SVG_CACHE_LIMIT = 64;
+  const DRAW_RETRY_DELAYS_MS = [150, 350, 700];
+  const DRAW_PREFETCH_DELAY_MS = 250;
   const svgCache = new Map();
   let drawController = null;
   let drawKey = "";
   let drawSeq = 0;
+  let hoverDrawController = null;
+  let hoverDrawTimer = null;
+  let hoverDrawSeq = 0;
+  let hoverActiveIndex = null;
+  let currentColorScale = null;
+  let prefetchTimer = null;
+  let prefetchController = null;
+  function getCachedSvg(key) {
+    if (!svgCache.has(key)) return null;
+    const value = svgCache.get(key);
+    svgCache.delete(key);
+    svgCache.set(key, value);
+    return value;
+  }
+  function setCachedSvg(key, value) {
+    if (svgCache.has(key)) svgCache.delete(key);
+    svgCache.set(key, value);
+    while (svgCache.size > SVG_CACHE_LIMIT) {
+      const oldest = svgCache.keys().next().value;
+      svgCache.delete(oldest);
+    }
+  }
   let plotFocusIndex = null;
   const plotMarkers = new Map();
   let plotAxes = { x: null, y: null };
@@ -335,15 +465,114 @@
     if (!slot || !activeEl || activeEl === slot || !slot.contains(activeEl)) return false;
     const fallbacks = slot === $("source-status")
       ? [$("dismiss"), $("lines"), $("keyword"), $("library-filter")]
-      : [$("clear"), $("smarts"), $("find")];
+      : slot === $("inspect-status")
+        ? [$("inspect-run"), $("ph-min"), $("inspect-close")]
+        : [$("clear"), $("smarts"), $("find")];
     for (const candidate of fallbacks) {
       if (focusElement(candidate)) return true;
     }
     return false;
   }
+  let sourceAnnounceFrame = null;
+  let sourceAnnounceTimer = null;
+  function scheduleAnnounceFrame(fn) {
+    if (typeof requestAnimationFrame === "function") return requestAnimationFrame(fn);
+    return setTimeout(fn, 0);
+  }
+  function cancelAnnounceFrame(id) {
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
+    else clearTimeout(id);
+  }
+  function cancelSourceAnnouncement() {
+    if (sourceAnnounceTimer !== null) {
+      clearTimeout(sourceAnnounceTimer);
+      sourceAnnounceTimer = null;
+    }
+    if (sourceAnnounceFrame !== null) {
+      cancelAnnounceFrame(sourceAnnounceFrame);
+      sourceAnnounceFrame = null;
+    }
+    const announcer = $("source-announcer");
+    if (announcer) announcer.textContent = "";
+  }
+  function formatSourceAnnouncement(kind, payload = {}) {
+    if (kind === "catalog") {
+      const count = Number(payload.count || 0);
+      if (count > 0) {
+        return t(
+          `找到 ${count} 个匹配结构`,
+          count === 1 ? "Found 1 matching structure" : `Found ${count} matching structures`
+        );
+      }
+      return t("没有结构匹配。", "No structures found.");
+    }
+    if (kind === "library") {
+      const count = Number(payload.count || 0);
+      const offset = Number(payload.offset || 0);
+      const total = Number(payload.total || 0);
+      const filteredTotal = Number(payload.filtered_total ?? total);
+      const q = String(payload.q || "");
+      if (!count) {
+        return total ? t(`0 / 共 ${total} 条`, `0 of ${total}`) : "";
+      }
+      const start = offset + 1;
+      const end = offset + count;
+      return filteredTotal !== total || q
+        ? t(
+            `显示 ${start}–${end} / ${filteredTotal}（共 ${total} 条）`,
+            `Showing ${start}–${end} of ${filteredTotal} (${total} total)`
+          )
+        : t(`显示 ${start}–${end} / ${total}`, `Showing ${start}–${end} of ${total}`);
+    }
+    return "";
+  }
+  function announceSourceStatus(message = "", { debounceMs = 0 } = {}) {
+    cancelSourceAnnouncement();
+    const text = String(message || "").trim();
+    const announcer = $("source-announcer");
+    if (!text || !announcer || !$("source")?.open || pendingSourceClose) return;
+    const commit = () => {
+      if (!$("source")?.open || pendingSourceClose) {
+        announcer.textContent = "";
+        return;
+      }
+      announcer.textContent = "";
+      sourceAnnounceFrame = scheduleAnnounceFrame(() => {
+        sourceAnnounceFrame = null;
+        if (!$("source")?.open || pendingSourceClose) {
+          announcer.textContent = "";
+          return;
+        }
+        announcer.textContent = text;
+      });
+    };
+    if (debounceMs > 0) {
+      sourceAnnounceTimer = setTimeout(() => {
+        sourceAnnounceTimer = null;
+        commit();
+      }, debounceMs);
+    } else {
+      commit();
+    }
+  }
+  function setSourceStatusVisual(text = "", error = false) {
+    const slot = $("source-status");
+    if (!slot) return;
+    guardStatusFocus(slot);
+    slot.removeAttribute("role");
+    slot.setAttribute("aria-live", "off");
+    slot.textContent = text;
+    slot.classList.toggle("error", error === true || error === "error");
+    slot.classList.toggle("warning", error === "warning");
+  }
   function status(text = "", error = false) {
     const slot = ($("source").open && !pendingSourceClose) ? $("source-status") : $("status");
     guardStatusFocus(slot);
+    if (slot === $("source-status")) {
+      slot.setAttribute("role", "status");
+      slot.removeAttribute("aria-live");
+      if (text) cancelSourceAnnouncement();
+    }
     slot.textContent = text;
     slot.classList.toggle("error", error === true || error === "error");
     slot.classList.toggle("warning", error === "warning");
@@ -508,6 +737,7 @@
   }
   function requestSourceClose() {
     if (!$("source").open) return;
+    cancelSourceAnnouncement();
     if (state.busy) {
       pendingSourceClose = true;
       return;
@@ -557,6 +787,7 @@
       syncBusyControls();
       if (pendingSourceClose) {
         pendingSourceClose = false;
+        cancelSourceAnnouncement();
         const opener = sourceOpener;
         sourceOpener = null;
         if ($("source").open) $("source").close();
@@ -671,11 +902,14 @@
     ["unique","passes","clean","matches"].forEach(id => $(id).checked = false);
     $("find").value = "";
     $("qed").value = 0;
+    applyRanges({});
     state.scaffold = "";
+    state.brushFilter = null;
     state.wavelensReady = false;
     state.hasQmOnly = false;
     state.sort = "index";
     state.direction = 1;
+    syncRangeToggle();
     syncPresetChips();
   }
   function normalizeMolecules(items, offset = 0) {
@@ -693,9 +927,28 @@
       if (!first.has(r.canonical)) first.set(r.canonical, i);
     });
   }
+  function copyQuantumFields(target, source) {
+    if (!target || !source) return;
+    for (const key of Object.keys(quantumAxes)) {
+      if (Number.isFinite(source[key])) target[key] = source[key];
+    }
+    if (typeof source.qm_source === "string" && source.qm_source.trim()) {
+      target.qm_source = source.qm_source.trim();
+    }
+  }
+  function findRowIndexBySmiles(rows, smiles, startIndex = 0) {
+    if (typeof smiles !== "string" || !smiles.trim()) return null;
+    const target = smiles.trim();
+    for (let i = startIndex; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r?.valid) continue;
+      if (r.canonical === target || (typeof r.smiles === "string" && r.smiles.trim() === target)) return r.index;
+    }
+    return null;
+  }
   async function analyze(items, {
     pattern = "", library = "", libraryLimit = null, demo = false, subset = null,
-    ref = 0, active = 0, warning = "", rescanOnly = false,
+    ref = 0, referenceSmiles = null, active = 0, warning = "", rescanOnly = false,
     keepOpen = false, preserveFilters = false, preservePicked = false,
     recordUndo = false, resetUndo = false, markDirty = null,
   } = {}) {
@@ -712,8 +965,12 @@
     if (recordUndo) pushUndo();
     else if (resetUndo) clearUndo();
     state.items = items.map((m,i) => ({...m,...molecules[i]}));
-    state.rows = rows.map((r,i) => ({...r,cosine:library ? items[i].cosine : null,source:items[i].source || "",
-      id:items[i].id || "",library_index:library ? items[i].index : null}));
+    state.rows = rows.map((r,i) => {
+      const row = {...r,cosine:library ? items[i].cosine : null,source:items[i].source || "",
+        id:items[i].id || "",library_index:library ? items[i].index : null};
+      copyQuantumFields(row, items[i]);
+      return row;
+    });
     Object.assign(state,{
       library,
       libraryLimit: library ? (libraryLimit || Math.max(1, Math.min(199, items.length - 1 || 30))) : state.libraryLimit,
@@ -731,7 +988,8 @@
     $("matches").disabled = !pattern;
     $("matches").checked = !!pattern;
     $("studio").classList.toggle("comparing",!!library);
-    reference(rows[ref]?.valid ? ref : rows.find(r => r.valid)?.index ?? null);
+    const resolvedRef = findRowIndexBySmiles(state.rows, referenceSmiles);
+    reference(resolvedRef != null ? resolvedRef : (rows[ref]?.valid ? ref : rows.find(r => r.valid)?.index ?? null));
     for (const id of ["axis-x","axis-y"]) {
       const opts = Object.entries(axes).filter(([k]) => (k !== "cosine" || library) && (k !== "similarity" || wasm || library));
       const current = $(id).value;
@@ -739,6 +997,7 @@
       $(id).value = rescanOnly && current ? current : library ? (id === "axis-x" ? "similarity" : "cosine")
         : current && current !== "cosine" && current !== "similarity" ? current : id === "axis-x" ? "mw" : "logp";
     }
+    syncColorByOptions();
     if (markDirty != null) setDirty(markDirty);
     syncSendMode();
     renderContext();
@@ -747,7 +1006,7 @@
   }
   async function add(items, warningOrOptions = "") {
     const opts = typeof warningOrOptions === "string" ? { warning: warningOrOptions } : (warningOrOptions || {});
-    const { warning = "", keepOpen = false, preserveFilters = true, preservePicked = true } = opts;
+    const { warning = "", keepOpen = false, preserveFilters = true, preservePicked = true, keepActive = false, smarts = "", reference: referenceSmiles = null } = opts;
     sourceTask?.signal.throwIfAborted();
     if (!items.length) throw new Error(t("未读到分子。","No molecules found."));
     if (state.library && !confirm(t("添加新结构会退出近邻对照，是否继续？","Leave neighbor comparison and start a new batch?"))) {
@@ -755,22 +1014,47 @@
     }
     if (state.demo || state.library || !state.rows.length) {
       const nextSubset = (state.demo || state.library) ? null : state.subset;
-      await analyze(items, { active: 0, subset: nextSubset, warning, keepOpen, preserveFilters: false, preservePicked: false, recordUndo: true, markDirty: true });
+      await analyze(items, {
+        active: 0, subset: nextSubset, warning, keepOpen,
+        pattern: smarts || "", referenceSmiles,
+        preserveFilters: false, preservePicked: false, recordUndo: true, markDirty: true,
+      });
       return true;
     }
     if (state.items.length + items.length > 200) throw new Error(t("请提供 1 至 200 个分子。","Provide 1–200 molecules."));
     const molecules = normalizeMolecules(items, state.items.length);
     wasm = await fp;
-    const activeSmarts = preserveFilters && state.smarts ? state.smarts : null;
-    const {rows} = await request("studio/analyze", {molecules, smarts:activeSmarts, draw:false, fingerprints:true, query:null});
+    const nextSmarts = smarts || (preserveFilters && state.smarts ? state.smarts : "");
+    const {rows} = await request("studio/analyze", {molecules, smarts:nextSmarts || null, draw:false, fingerprints:true, query:null});
     if (rows.length !== items.length) throw new Error(t("返回的分子数不一致。","Molecule count mismatch."));
     sourceTask?.signal.throwIfAborted();
+    let existingMatches = null;
+    if (smarts && smarts !== state.smarts && state.items.length) {
+      const existingMolecules = state.items.map(({ name, smiles }) => ({ name, smiles }));
+      const matched = await request("studio/match", { molecules: existingMolecules, smarts });
+      sourceTask?.signal.throwIfAborted();
+      existingMatches = matched.rows;
+    }
     if (!keepOpen && $("source").open) requestSourceClose();
     pushUndo();
     const active = state.items.length;
     const addedItems = items.map((m,i) => ({...m,...molecules[i]}));
-    const addedRows = rows.map((r,i) => ({...r,cosine:null,source:items[i].source || "",id:items[i].id || "",library_index:null}));
-    if (state.smarts && !preserveFilters) {
+    const addedRows = rows.map((r,i) => {
+      const row = {...r,cosine:null,source:items[i].source || "",id:items[i].id || "",library_index:null};
+      copyQuantumFields(row, items[i]);
+      return row;
+    });
+    if (smarts && smarts !== state.smarts) {
+      if (Array.isArray(existingMatches) && existingMatches.length === state.rows.length) {
+        state.rows.forEach((r, i) => {
+          r.match = existingMatches[i].match;
+          r.matched_atoms = Array.isArray(existingMatches[i].matched_atoms) ? existingMatches[i].matched_atoms : [];
+        });
+      }
+      state.smarts = smarts;
+      $("smarts").value = smarts;
+      $("matches").disabled = false;
+    } else if (state.smarts && !preserveFilters) {
       for (const r of state.rows) { r.match = null; r.matched_atoms = []; }
       state.smarts = "";
       $("smarts").value = "";
@@ -780,10 +1064,13 @@
     state.items = state.items.concat(addedItems);
     state.rows = state.rows.concat(addedRows);
     reindexAndDedupe(state.rows);
-    state.active = active;
+    syncQuantumAxes();
+    if (!keepActive || state.active < 0 || state.active >= state.rows.length) state.active = active;
     if (!preservePicked) state.picked.clear();
     if (!preserveFilters) resetFilters();
-    reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
+    const resolvedRef = findRowIndexBySmiles(state.rows, referenceSmiles, active)
+      ?? findRowIndexBySmiles(state.rows, referenceSmiles, 0);
+    reference(resolvedRef != null ? resolvedRef : (state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null));
     setDirty(true);
     status(warning || (wasm ? "" : t("无法加载 WebAssembly，多样性挑选已停用。","WebAssembly unavailable. Diversity picking disabled.")),!wasm || !!warning);
     render();
@@ -810,7 +1097,14 @@
   function visibleRows() {
     const text = $("find").value.trim().toLowerCase();
     const min = Math.max(0,Math.min(1,Number($("qed").value)));
+    const activeRanges = [];
+    for (const field of RANGE_FIELDS) {
+      const lo = parseBound($("range-" + field + "-min"));
+      const hi = parseBound($("range-" + field + "-max"));
+      if (lo != null || hi != null) activeRanges.push([field, lo, hi]);
+    }
     const rows = state.rows.filter(r => {
+      if (state.brushFilter && !state.brushFilter.has(r.index)) return false;
       if (text && ![r.name,r.smiles,r.canonical,r.inchikey,r.formula,r.id,r.scaffold].some(s => s?.toLowerCase().includes(text))) return false;
       if (state.scaffold && (!r.valid || r.scaffold !== state.scaffold)) return false;
       if (state.wavelensReady && (!r.valid || wavelensIssues(r).length > 0)) return false;
@@ -819,7 +1113,13 @@
       if ($("unique").checked && r.duplicate_of != null) return false;
       if ($("passes").checked && (!r.valid || r.lipinski_violations)) return false;
       if ($("clean").checked && (!r.valid || r.alerts.length)) return false;
-      return min === 0 || (r.valid && r.qed >= min);
+      if (min > 0 && (!r.valid || !Number.isFinite(r.qed) || r.qed < min)) return false;
+      for (const [field, lo, hi] of activeRanges) {
+        if (!r.valid || !Number.isFinite(r[field])) return false;
+        if (lo != null && r[field] < lo) return false;
+        if (hi != null && r[field] > hi) return false;
+      }
+      return true;
     });
     const key = state.sort;
     return rows.sort((a,b) => {
@@ -847,7 +1147,7 @@
   }
   function selected() { return state.rows.filter(r => r.valid && state.picked.has(r.index)); }
   function syncPlotState() {
-    if (!plotMarkers.size || !$("plot").firstElementChild) return;
+    if (!plotMarkers.size || !$("plot").querySelector("svg")) return;
     const x = plotAxes.x || $("axis-x").value;
     const y = plotAxes.y || $("axis-y").value;
     if (plotFocusIndex == null || !plotMarkers.has(plotFocusIndex)) {
@@ -1014,6 +1314,25 @@
       }
     }
     updateBatchCleanupButtons();
+    const plotActionsContainer = $("filter-selection")?.closest(".plot-actions") || $("studio");
+    const plotActionFallbacks = [$("invert-selection"), $("clear-brush-filter"), $("find"), $("clear")].filter(Boolean);
+    setDisabled($("filter-selection"), state.busy || totalPicked === 0, {
+      fallbacks: plotActionFallbacks,
+      container: plotActionsContainer,
+    });
+    setHidden($("clear-brush-filter"), !state.brushFilter, {
+      useAttribute: true,
+      fallbacks: [$("filter-selection"), $("invert-selection"), $("find")].filter(Boolean),
+      container: plotActionsContainer,
+    });
+    setDisabled($("clear-brush-filter"), state.busy || !state.brushFilter, {
+      fallbacks: plotActionFallbacks,
+      container: plotActionsContainer,
+    });
+    setDisabled($("invert-selection"), state.busy || visibleTotal === 0, {
+      fallbacks: [$("filter-selection"), $("find"), $("clear")].filter(Boolean),
+      container: plotActionsContainer,
+    });
     $("rows").querySelectorAll("input").forEach(el => { el.checked = state.picked.has(+el.value); });
     if (syncPlot) syncPlotState();
   }
@@ -1034,6 +1353,7 @@
   }
   function render() {
     cancelFilterRender();
+    syncRangeToggle();
     syncPresetChips();
     state.visible = visibleRows();
     const showing = new Set(state.visible.map(r => r.index));
@@ -1044,6 +1364,7 @@
       + "  ·  " + t("重复 ","Duplicates ") + state.rows.filter(r => r.duplicate_of != null).length
       + (state.ref != null ? "  ·  " + t("参照 ","Reference ") + state.rows[state.ref].name : "")
       + (state.scaffold ? "  ·  " + t("骨架 ","Scaffold ") + state.scaffold : "")
+      + (state.brushFilter ? "  ·  " + t("框选筛选 ", "Brush filter ") + state.brushFilter.size : "")
       + (state.smarts ? "  ·  SMARTS " + state.smarts : "");
     for (const btn of document.querySelectorAll("[data-sort]")) {
       const active = state.sort === btn.dataset.sort;
@@ -1098,10 +1419,53 @@
       fragment.append(tr);
     }
     $("rows").replaceChildren(fragment);
+    renderScaffoldStrip();
     renderDetail();
     updateSelection(false);
     plot();
   }
+  $("rows").addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+    const tr = e.target.closest?.("tr[data-index]");
+    if (!tr) return;
+    const rowEls = Array.from($("rows").children);
+    const pos = rowEls.indexOf(tr);
+    if (pos < 0) return;
+    const index = Number(tr.dataset.index);
+    const isCheckbox = e.target.matches?.('input[type="checkbox"]');
+    if (e.key === " " || e.key === "Spacebar") {
+      if (isCheckbox) return;
+      e.preventDefault();
+      if (state.rows[index]?.valid) {
+        if (state.picked.has(index)) state.picked.delete(index);
+        else state.picked.add(index);
+        updateSelection();
+      }
+      return;
+    }
+    let nextPos = null;
+    if (e.key === "ArrowDown") nextPos = Math.min(rowEls.length - 1, pos + 1);
+    else if (e.key === "ArrowUp") nextPos = Math.max(0, pos - 1);
+    else if (e.key === "Home") nextPos = 0;
+    else if (e.key === "End") nextPos = rowEls.length - 1;
+    if (nextPos === null) return;
+    e.preventDefault();
+    const nextTr = rowEls[nextPos];
+    const nextIndex = Number(nextTr.dataset.index);
+    focus(nextIndex, true);
+    if (e.shiftKey) {
+      const lo = Math.min(pos, nextPos), hi = Math.max(pos, nextPos);
+      for (let k = lo; k <= hi; k++) {
+        const idx = Number(rowEls[k].dataset.index);
+        if (state.rows[idx]?.valid) state.picked.add(idx);
+      }
+      updateSelection();
+    }
+    const targetControl = isCheckbox
+      ? (nextTr.querySelector('input[type="checkbox"]:not(:disabled)') || nextTr.querySelector("button"))
+      : nextTr.querySelector("button");
+    targetControl?.focus({ preventScroll: true });
+  });
   function clearDrawLoading() {
     const pic = $("picture");
     pic.classList.remove("loading");
@@ -1126,12 +1490,155 @@
     image.alt = r.name + " · " + r.canonical;
     $("picture").replaceChildren(image);
   }
+  function showDrawError(message = "") {
+    clearDrawLoading();
+    const box = node("div", null, "picture-error");
+    box.setAttribute("role", "alert");
+    const text = node("span", message || t("无法渲染结构图。", "Could not render structure."));
+    const retryBtn = action(t("重试", "Retry"), () => {
+      const active = state.rows[state.active];
+      if (!active || !active.valid) return;
+      requestRowDraw(active, { force: true });
+    });
+    retryBtn.className = "picture-retry-btn";
+    retryBtn.setAttribute("aria-label", t("重试渲染结构图", "Retry structure rendering"));
+    box.append(text, retryBtn);
+    $("picture").replaceChildren(box);
+  }
+  function sleepWithSignal(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      function onAbort() {
+        clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  async function fetchDrawSvg(smiles, smarts, signal, { allowRetry = true } = {}) {
+    const maxRetries = allowRetry ? DRAW_RETRY_DELAYS_MS.length : 0;
+    for (let attempt = 0; ; attempt++) {
+      const resp = await fetch("/api/studio/draw", {
+        method: "POST",
+        cache: "no-store",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({smiles, smarts: smarts || null}),
+        signal,
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        return data.svg || "";
+      }
+      if ((resp.status === 429 || resp.status === 503) && attempt < maxRetries) {
+        await sleepWithSignal(DRAW_RETRY_DELAYS_MS[attempt], signal);
+        continue;
+      }
+      const error = (await resp.json().catch(() => ({}))).detail;
+      const err = new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
+      err.httpStatus = resp.status;
+      throw err;
+    }
+  }
+  function cancelPrefetch() {
+    if (prefetchTimer != null) {
+      clearTimeout(prefetchTimer);
+      prefetchTimer = null;
+    }
+    prefetchController?.abort();
+    prefetchController = null;
+  }
+  function scheduleAdjacentPrefetch() {
+    cancelPrefetch();
+    if (state.busy || drawController || !state.visible.length) return;
+    const pos = state.visible.findIndex(row => row.index === state.active);
+    if (pos < 0) return;
+    const candidates = [];
+    for (const offset of [1, -1]) {
+      const neighbor = state.visible[pos + offset];
+      if (!neighbor?.valid) continue;
+      const neighborKey = neighbor.canonical + "\0" + state.smarts;
+      if (!svgCache.has(neighborKey) && !candidates.some(c => c.key === neighborKey)) {
+        candidates.push({ smiles: neighbor.canonical, smarts: state.smarts, key: neighborKey });
+      }
+    }
+    if (!candidates.length) return;
+    prefetchTimer = setTimeout(() => {
+      prefetchTimer = null;
+      if (state.busy || drawController || prefetchController) return;
+      const target = candidates.find(c => !svgCache.has(c.key) && c.smarts === state.smarts);
+      if (!target) return;
+      const controller = new AbortController();
+      prefetchController = controller;
+      fetchDrawSvg(target.smiles, target.smarts, controller.signal, { allowRetry: false })
+        .then(svg => {
+          if (prefetchController === controller) prefetchController = null;
+          if (controller.signal.aborted || !svg) return;
+          setCachedSvg(target.key, svg);
+        })
+        .catch(() => {
+          if (prefetchController === controller) prefetchController = null;
+        });
+    }, DRAW_PREFETCH_DELAY_MS);
+  }
   function abortDraw() {
+    cancelPrefetch();
     drawController?.abort();
     drawController = null;
     drawKey = "";
     drawSeq += 1;
     clearDrawLoading();
+  }
+  function requestRowDraw(r, { force = false } = {}) {
+    const key = r.canonical + "\0" + state.smarts;
+    const cached = force ? null : getCachedSvg(key);
+    if (cached) {
+      abortDraw();
+      showSvg(cached, r);
+      scheduleAdjacentPrefetch();
+      return;
+    }
+    const needFetch = force || !drawController || drawKey !== key;
+    if (!needFetch) {
+      showDrawLoading();
+      return;
+    }
+    abortDraw();
+    showDrawLoading();
+    const seq = drawSeq;
+    const controller = new AbortController();
+    drawController = controller;
+    drawKey = key;
+    fetchDrawSvg(r.canonical, state.smarts, controller.signal, { allowRetry: true })
+      .then(svg => {
+        if (seq !== drawSeq) return;
+        drawController = null;
+        drawKey = "";
+        if (svg) {
+          setCachedSvg(key, svg);
+          const active = state.rows[state.active];
+          if (active && active.valid && active.canonical === r.canonical) {
+            showSvg(svg, active);
+            scheduleAdjacentPrefetch();
+          } else {
+            clearDrawLoading();
+          }
+        } else {
+          showDrawError();
+        }
+      })
+      .catch(err => {
+        if (err?.name === "AbortError" || seq !== drawSeq) return;
+        drawController = null;
+        drawKey = "";
+        showDrawError();
+      });
   }
   function closeRenameForm({ restoreFocus = false } = {}) {
     const form = $("rename-form");
@@ -1173,6 +1680,7 @@
     if (!info) return;
     const isError = Boolean(error);
     const isStale = Boolean(stale) && !isError;
+    guardStatusFocus(info);
     info.textContent = "";
     info.classList.toggle("is-stale", isStale);
     info.classList.toggle("error", isError);
@@ -1274,6 +1782,7 @@
       setInspectorStatus(message, true);
       return;
     }
+    guardStatusFocus(info);
     info.classList.remove("is-stale");
     info.classList.add("error", "is-error");
     info.setAttribute("role", "alert");
@@ -1347,10 +1856,48 @@
         charge: v.charge,
       };
       const actions = node("span", null, "inspect-variant-actions");
-      const addBtn = action(t("添加为新行", "Add row"), () => {
-        if (state.busy) return;
-        inspector.close();
-        task(() => add([{ name: candName, smiles: v.smiles }]));
+      const addBtn = action(t("添加为新行", "Add row"), async () => {
+        if (state.busy || addBtn.disabled) return;
+        const hadFocus = document.activeElement === addBtn;
+        const replacesBatch = Boolean(state.demo || state.library || !state.rows.length);
+        let added = false;
+        let addError = "";
+        await task(async () => {
+          try {
+            added = await add([{ name: candName, smiles: v.smiles }], {
+              keepOpen: !replacesBatch,
+              preserveFilters: true,
+              preservePicked: true,
+              keepActive: !replacesBatch,
+            });
+          } catch (err) {
+            addError = err?.message || String(err);
+            throw err;
+          }
+        }, { restoreFocus: false });
+        if (replacesBatch && added && inspector.open) {
+          inspector.close();
+          return;
+        }
+        if (addError && inspector.open) {
+          setInspectorStatus(addError, true);
+          return;
+        }
+        if (added && inspector.open) {
+          item.classList.add("added");
+          addBtn.textContent = t("已添加", "Added");
+          addBtn.setAttribute("aria-label", t("已添加 · 候选 ", "Added · candidate ") + idx);
+          const variantAddButtons = Array.from($("inspect-variants").querySelectorAll('[data-inspect-action="add"]'));
+          const btnIdx = variantAddButtons.indexOf(addBtn);
+          const nextEnabled = variantAddButtons.slice(btnIdx + 1).find(b => !b.disabled);
+          const prevEnabled = variantAddButtons.slice(0, Math.max(0, btnIdx)).reverse().find(b => !b.disabled);
+          const fallbacks = [nextEnabled, prevEnabled, $("inspect-close")].filter(Boolean);
+          setDisabled(addBtn, true, { fallbacks, container: inspector });
+          if (hadFocus && (!document.activeElement || document.activeElement === document.body || !inspector.contains(document.activeElement))) {
+            fallbacks[0]?.focus?.();
+          }
+          setInspectorStatus(t(`已添加 ${candName} 为新行。`, `Added ${candName} as a new row.`));
+        }
       });
       addBtn.dataset.inspectAction = "add";
       addBtn.setAttribute("aria-label", t("添加为新行 · 候选 ", "Add row · candidate ") + idx);
@@ -1376,7 +1923,7 @@
         StudioViewer.open3D({ ...candRow, onQuantum: data => toWaveLens(candRow, data) });
       });
       view3dBtn.dataset.inspectAction = "3d";
-      view3dBtn.setAttribute("aria-label", t("三维构象 · 候选 ", "3D conformers · candidate ") + idx);
+      view3dBtn.setAttribute("aria-label", t("3D 构象 · 候选 ", "3D conformers · candidate ") + idx);
 
       const wlBtn = action("WaveLens", () => {
         if (state.busy) return;
@@ -1478,13 +2025,21 @@
     const controller = new AbortController();
     inspection = controller;
     const runBtn = $("inspect-run");
+    const info = $("inspect-status");
+    const activeBeforeSubmit = document.activeElement;
+    const startedInStatus = Boolean(
+      info && activeBeforeSubmit && activeBeforeSubmit !== info && info.contains(activeBeforeSubmit)
+    );
     const focusIntent =
       runBtn && window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
         ? window.ZaoFocus.captureFocusIntent(runBtn, inspector)
         : null;
+    if (focusIntent && startedInStatus) {
+      focusIntent.hadFocus = true;
+    }
     setDisabled(runBtn, true, { fallbacks: [$("ph-min"), $("inspect-close")], container: inspector });
     const activeAfterDisable = document.activeElement;
-    const handoffEl =
+    let handoffEl =
       runBtn &&
       activeAfterDisable &&
       activeAfterDisable !== runBtn &&
@@ -1496,6 +2051,16 @@
       setInspectStale(ph_min !== lastInspectMeta.ph_min || ph_max !== lastInspectMeta.ph_max);
     }
     setInspectorStatus(t("正在本机计算…", "Calculating locally…"));
+    if (startedInStatus) {
+      const activeAfterStatus = document.activeElement;
+      handoffEl =
+        activeAfterStatus &&
+        activeAfterStatus !== runBtn &&
+        activeAfterStatus !== document.body &&
+        activeAfterStatus !== document.documentElement
+          ? activeAfterStatus
+          : null;
+    }
     try {
       const result = await request("studio/inspect", { smiles, ph_min, ph_max }, {}, false, controller.signal);
       if (controller.signal.aborted || !inspector.open || smiles !== inspectedSmiles || inspection !== controller) return;
@@ -1509,12 +2074,12 @@
       if (inspection === controller) {
         inspection = null;
         if (!inspectIneligible) setDisabled(runBtn, false);
-        if (!inspectIneligible && inspector.open && focusIntent && focusIntent.hadFocus) {
+        if (!inspectIneligible && inspector.open && ((focusIntent && focusIntent.hadFocus) || startedInStatus)) {
           const activeNow = document.activeElement;
           const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
           const stillOnHandoff = Boolean(handoffEl && activeNow === handoffEl);
           if (activeIsBody || stillOnHandoff) {
-            if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
+            if (focusIntent && window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
               window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
                 preferredEl: runBtn,
                 container: inspector,
@@ -1552,19 +2117,8 @@
     if (current?.valid && !state.busy) openInspector(current);
   };
 
-  function renderDetail() {
-    closeRenameForm();
-    const stringsEl = $("strings");
-    const activeStringBtn = document.activeElement?.closest?.("#strings [data-string-action]");
-    const activeStringAction = activeStringBtn ? activeStringBtn.dataset.stringAction : "";
-    const activeStringIndex = activeStringBtn
-      ? Array.from(stringsEl.querySelectorAll("[data-string-action]")).indexOf(activeStringBtn)
-      : -1;
+  function syncDetailControls() {
     const r = state.rows[state.active];
-    $("name").textContent = r?.name || t("没有匹配的分子","No matching molecules");
-    $("counter").textContent = r ? "#" + (r.index + 1) : "";
-    for (const id of ["strings","picture","stats","notice"]) $(id).replaceChildren();
-    clearDrawLoading();
     const detailTools = $("reference")?.closest(".tools");
     const detailBusyFallbacks = [$("btn-theme-toggle"), $("close")].filter(Boolean);
     setDisabled($("edit"), state.busy || !r, {
@@ -1595,6 +2149,35 @@
       fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
       container: detailTools,
     });
+    const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
+    const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
+    setDisabled($("reference"), state.busy || !(canPivotLibrary || canSetLocalRef), {
+      fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
+      container: detailTools,
+    });
+    const stripBtn = $("keep-largest-fragment");
+    if (stripBtn) {
+      setDisabled(stripBtn, state.busy, {
+        fallbacks: [$("quantum"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
+        container: $("notice")?.closest(".detail") || $("studio"),
+      });
+    }
+  }
+
+  function renderDetail() {
+    closeRenameForm();
+    const stringsEl = $("strings");
+    const activeStringBtn = document.activeElement?.closest?.("#strings [data-string-action]");
+    const activeStringAction = activeStringBtn ? activeStringBtn.dataset.stringAction : "";
+    const activeStringIndex = activeStringBtn
+      ? Array.from(stringsEl.querySelectorAll("[data-string-action]")).indexOf(activeStringBtn)
+      : -1;
+    const r = state.rows[state.active];
+    $("name").textContent = r?.name || t("没有匹配的分子","No matching molecules");
+    $("counter").textContent = r ? "#" + (r.index + 1) : "";
+    for (const id of ["strings","picture","stats","notice"]) $(id).replaceChildren();
+    clearDrawLoading();
+    syncDetailControls();
     const qmIssues = r?.valid ? wavelensIssues(r) : [];
     const quantumBtn = $("quantum");
     if (quantumBtn) {
@@ -1608,12 +2191,6 @@
           )
         : t("发送至 WaveLens 进行波函数分析", "Open in WaveLens for wavefunction analysis");
     }
-    const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
-    const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
-    setDisabled($("reference"), state.busy || !(canPivotLibrary || canSetLocalRef), {
-      fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
-      container: detailTools,
-    });
     if (!r) {
       abortDraw();
       restoreStringActionFocus(activeStringAction, activeStringIndex);
@@ -1644,56 +2221,7 @@
       restoreStringActionFocus(activeStringAction, activeStringIndex);
       return;
     }
-    const key = r.canonical + "\0" + state.smarts;
-    const cached = svgCache.get(key);
-    if (cached) {
-      abortDraw();
-      showSvg(cached, r);
-    } else {
-      const needFetch = !drawController || drawKey !== key;
-      if (needFetch) {
-        abortDraw();
-        showDrawLoading();
-        const seq = drawSeq;
-        const controller = new AbortController();
-        drawController = controller;
-        drawKey = key;
-        fetch("/api/studio/draw", {
-          method: "POST",
-          cache: "no-store",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({smiles: r.canonical, smarts: state.smarts || null}),
-          signal: controller.signal,
-        }).then(async resp => {
-          if (!resp.ok) {
-            const error = (await resp.json().catch(() => ({}))).detail;
-            throw new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
-          }
-          return resp.json();
-        }).then(data => {
-          if (seq !== drawSeq) return;
-          drawController = null;
-          drawKey = "";
-          if (data.svg) {
-            svgCache.set(key, data.svg);
-            const active = state.rows[state.active];
-            if (active && active.valid && active.canonical === r.canonical) showSvg(data.svg, active);
-            else clearDrawLoading();
-          } else {
-            clearDrawLoading();
-            $("picture").textContent = t("无法渲染结构图。", "Could not render structure.");
-          }
-        }).catch(err => {
-          if (err?.name === "AbortError" || seq !== drawSeq) return;
-          drawController = null;
-          drawKey = "";
-          clearDrawLoading();
-          $("picture").textContent = t("无法渲染结构图。", "Could not render structure.");
-        });
-      } else {
-        showDrawLoading();
-      }
-    }
+    requestRowDraw(r);
     const noticeParts = [...nonQmTags(r), ...r.alerts];
     if (qmIssues.length) {
       noticeParts.push(t("WaveLens 预检受限：", "WaveLens: ") + formatWavelensIssues(qmIssues));
@@ -1712,18 +2240,37 @@
         noticeEl.append(stripBtn);
       }
     }
-    for (const [key,val] of [
-      [t("分子式","Formula"),r.formula],["MW",num(r.mw)],["cLogP",num(r.logp)],
-      ["TPSA / Å²",num(r.tpsa)],["HBD / HBA",r.hbd+" / "+r.hba],["QED",num(r.qed,3)],
-      ["Fsp³",num(r.fsp3,3)],[axes.rotors,r.rotors],[t("形式电荷","Formal charge"),r.charge],
-      [t("精确质量 / Da","Exact mass / Da"),num(r.exact_mass,4)],[axes.heavy_atoms,r.heavy_atoms],["Tanimoto",num(r.similarity,3)],
+    const refRow = state.ref != null && state.ref !== r.index && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
+    function appendStat(label, text, val = null, refVal = null, digits = 2) {
+      const pair = node("div");
+      const dd = node("dd", text);
+      if (refRow && Number.isFinite(val) && Number.isFinite(refVal)) {
+        const deltaEl = makeDeltaSpan(val, refVal, digits, "stat-delta");
+        if (deltaEl) dd.append(deltaEl);
+      }
+      pair.append(node("dt", label), dd);
+      $("stats").append(pair);
+    }
+    for (const [label, text, val, refVal, digits] of [
+      [t("分子式","Formula"), r.formula],
+      ["MW", num(r.mw), r.mw, refRow?.mw, 2],
+      ["cLogP", num(r.logp), r.logp, refRow?.logp, 2],
+      ["TPSA / Å²", num(r.tpsa), r.tpsa, refRow?.tpsa, 2],
+      ["HBD / HBA", r.hbd + " / " + r.hba],
+      ["QED", num(r.qed, 3), r.qed, refRow?.qed, 3],
+      ["Fsp³", num(r.fsp3, 3), r.fsp3, refRow?.fsp3, 3],
+      [axes.rotors, r.rotors, r.rotors, refRow?.rotors, 0],
+      [t("形式电荷","Formal charge"), r.charge, r.charge, refRow?.charge, 0],
+      [t("精确质量 / Da","Exact mass / Da"), num(r.exact_mass, 4), r.exact_mass, refRow?.exact_mass, 4],
+      [axes.heavy_atoms, r.heavy_atoms, r.heavy_atoms, refRow?.heavy_atoms, 0],
+      ["Tanimoto", num(r.similarity, 3)],
     ]) {
-      const pair = node("div"); pair.append(node("dt",key),node("dd",val)); $("stats").append(pair);
+      appendStat(label, text, val, refVal, digits);
     }
     identifier("SMILES", r.canonical, [], "smiles");
     if (Number.isFinite(r.qm_gap)) {
       for (const [key,label] of Object.entries(quantumAxes)) {
-        const pair=node("div");pair.append(node("dt",label),node("dd",num(r[key],4)));$("stats").append(pair);
+        appendStat(label, num(r[key], 4), r[key], refRow?.[key], 4);
       }
       identifier("WaveLens", r.qm_source, [], "wavelens");
     }
@@ -1744,6 +2291,455 @@
     }
     if (r.source) identifier(t("数据来源","Source"), r.source + " · " + r.id, [], "source");
     restoreStringActionFocus(activeStringAction, activeStringIndex);
+  }
+  const CAT_TOKENS = [
+    "var(--cat-0)", "var(--cat-1)", "var(--cat-2)", "var(--cat-3)",
+    "var(--cat-4)", "var(--cat-5)", "var(--cat-6)", "var(--cat-7)",
+  ];
+  const CONTINUOUS_COLOR_KEYS = new Set(["qed", "similarity", "mw", "logp", "tpsa", "qm_gap"]);
+  function formatSignedDelta(val, refVal, digits = 2) {
+    if (!Number.isFinite(val) || !Number.isFinite(refVal)) return null;
+    const raw = val - refVal;
+    const rounded = Math.abs(raw) < Math.pow(10, -(digits + 1)) ? 0 : raw;
+    const sign = rounded > 0 ? "+" : rounded < 0 ? "-" : "+";
+    return {
+      diff: rounded,
+      text: sign + Math.abs(rounded).toFixed(digits),
+      cls: rounded > 0 ? "is-pos" : rounded < 0 ? "is-neg" : "is-zero",
+    };
+  }
+  function makeDeltaSpan(val, refVal, digits = 2, baseClass = "stat-delta") {
+    const delta = formatSignedDelta(val, refVal, digits);
+    if (!delta) return null;
+    const span = node("span", delta.text, baseClass + " " + delta.cls);
+    span.dataset.delta = delta.text;
+    span.title = t("相对参照分子的差值", "Delta vs reference");
+    return span;
+  }
+  function aggregateScaffolds(rows = state.rows) {
+    const groups = new Map();
+    for (const r of rows) {
+      if (!r?.valid || !r.scaffold) continue;
+      let g = groups.get(r.scaffold);
+      if (!g) {
+        g = { scaffold: r.scaffold, count: 0, qedSum: 0, qedCount: 0, simSum: 0, simCount: 0, cleanCount: 0 };
+        groups.set(r.scaffold, g);
+      }
+      g.count += 1;
+      if (Number.isFinite(r.qed)) { g.qedSum += r.qed; g.qedCount += 1; }
+      if (Number.isFinite(r.similarity)) { g.simSum += r.similarity; g.simCount += 1; }
+      if (!r.alerts?.length) g.cleanCount += 1;
+    }
+    return [...groups.values()]
+      .map(g => ({
+        scaffold: g.scaffold,
+        count: g.count,
+        meanQed: g.qedCount ? g.qedSum / g.qedCount : null,
+        meanSim: g.simCount ? g.simSum / g.simCount : null,
+        cleanCount: g.cleanCount,
+      }))
+      .sort((a, b) => (b.count - a.count) || a.scaffold.localeCompare(b.scaffold));
+  }
+  function renderScaffoldStrip() {
+    const host = $("scaffold-chips");
+    const countEl = $("scaffold-strip-count");
+    if (!host || !countEl) return;
+    const series = aggregateScaffolds(state.rows);
+    const validCount = state.rows.filter(r => r.valid).length;
+    const acyclicCount = state.rows.filter(r => r.valid && !r.scaffold).length;
+    if (!series.length) {
+      countEl.textContent = validCount
+        ? t(`0 种环状骨架（${acyclicCount} 条无环）`, `0 ring scaffolds (${acyclicCount} acyclic)`)
+        : "";
+      host.replaceChildren(node("span", t("当前批次没有可聚合的 Murcko 环状骨架。", "No Murcko ring scaffolds in this batch."), "scaffold-empty"));
+      return;
+    }
+    countEl.textContent = t(
+      `${series.length} 种骨架${acyclicCount ? ` · ${acyclicCount} 条无环` : ""}`,
+      `${series.length} ${series.length === 1 ? "scaffold" : "scaffolds"}${acyclicCount ? ` · ${acyclicCount} acyclic` : ""}`
+    );
+    const frag = document.createDocumentFragment();
+    const topSeries = series.slice(0, 12);
+    topSeries.forEach((entry, idx) => {
+      const active = state.scaffold === entry.scaffold;
+      const chip = action("", () => {
+        state.scaffold = state.scaffold === entry.scaffold ? "" : entry.scaffold;
+        render();
+      });
+      chip.className = "scaffold-chip";
+      chip.dataset.scaffold = entry.scaffold;
+      chip.setAttribute("aria-pressed", String(active));
+      chip.title = `${entry.scaffold} · n=${entry.count} · QED ${num(entry.meanQed, 2)}${entry.meanSim != null ? " · Sim " + num(entry.meanSim, 2) : ""} · ${t("无警报", "Clean")} ${entry.cleanCount}/${entry.count}`;
+      if (state.colorBy === "scaffold") {
+        const dot = node("span", null, "scaffold-chip-dot");
+        dot.style.background = idx < CAT_TOKENS.length ? CAT_TOKENS[idx] : "var(--cat-other)";
+        dot.setAttribute("aria-hidden", "true");
+        chip.append(dot);
+      }
+      const metaParts = [
+        `n=${entry.count}`,
+        `QED ${num(entry.meanQed, 2)}`,
+      ];
+      if (entry.meanSim != null) metaParts.push(`Sim ${num(entry.meanSim, 2)}`);
+      metaParts.push(t(`清洁 ${entry.cleanCount}/${entry.count}`, `Clean ${entry.cleanCount}/${entry.count}`));
+      chip.append(
+        node("span", entry.scaffold, "scaffold-chip-smiles"),
+        node("span", metaParts.join(" · "), "scaffold-chip-meta")
+      );
+      frag.append(chip);
+    });
+    host.replaceChildren(frag);
+  }
+  function colorByOptions() {
+    const hasQm = state.rows.some(r => Number.isFinite(r.qm_gap));
+    const opts = [
+      ["state", t("默认状态", "Default state")],
+      ["qed", "QED"],
+      ...((wasm || state.library) ? [["similarity", "Tanimoto"]] : []),
+      ["mw", "MW"],
+      ["logp", "cLogP"],
+      ["tpsa", "TPSA"],
+      ...(hasQm ? [["qm_gap", "Δε / eV"]] : []),
+      ["scaffold", t("Murcko 骨架", "Murcko scaffold")],
+      ["lipinski", t("五规则违背", "Ro5 violations")],
+      ["alerts", t("PAINS 提醒", "PAINS alerts")],
+    ];
+    return opts;
+  }
+  function colorOptionLabel(key) {
+    const found = colorByOptions().find(([k]) => k === key);
+    return found ? found[1] : key;
+  }
+  function syncColorByOptions() {
+    const el = $("color-by");
+    if (!el) return;
+    const opts = colorByOptions();
+    el.replaceChildren(...opts.map(([k, label]) => new Option(label, k)));
+    if (!opts.some(([k]) => k === state.colorBy)) state.colorBy = "state";
+    el.value = state.colorBy;
+  }
+  function buildColorScale(mode, rows) {
+    if (!mode || mode === "state") {
+      return { mode: "state", kind: "state", colorFor: () => "", labelFor: () => "" };
+    }
+    if (CONTINUOUS_COLOR_KEYS.has(mode)) {
+      const vals = rows.map(r => r[mode]).filter(Number.isFinite);
+      const min = vals.length ? Math.min(...vals) : 0;
+      const max = vals.length ? Math.max(...vals) : 1;
+      const digits = (mode === "qed" || mode === "similarity") ? 3 : mode === "qm_gap" ? 2 : 1;
+      const hasMissing = rows.some(r => !Number.isFinite(r[mode]));
+      return {
+        mode,
+        kind: "continuous",
+        label: colorOptionLabel(mode),
+        min,
+        max,
+        digits,
+        hasValues: vals.length > 0,
+        hasMissing,
+        colorFor(r) {
+          const v = r?.[mode];
+          if (!Number.isFinite(v)) return "var(--cat-other)";
+          const u = max === min ? 0.5 : (v - min) / (max - min);
+          const pct = Math.round(Math.max(0, Math.min(1, u)) * 100);
+          return `color-mix(in srgb, var(--heat-hi) ${pct}%, var(--heat-lo))`;
+        },
+        labelFor(r) {
+          return `${colorOptionLabel(mode)} ${num(r?.[mode], digits)}`;
+        },
+      };
+    }
+    if (mode === "scaffold") {
+      const series = aggregateScaffolds(state.rows);
+      const top = series.slice(0, CAT_TOKENS.length);
+      const map = new Map(top.map((entry, idx) => [entry.scaffold, CAT_TOKENS[idx]]));
+      const items = top.map((entry, idx) => ({
+        key: entry.scaffold,
+        label: entry.scaffold.length > 18 ? entry.scaffold.slice(0, 17) + "…" : entry.scaffold,
+        fullLabel: entry.scaffold,
+        color: CAT_TOKENS[idx],
+        count: rows.filter(r => r.scaffold === entry.scaffold).length,
+        pressed: state.scaffold === entry.scaffold,
+        onClick() {
+          state.scaffold = state.scaffold === entry.scaffold ? "" : entry.scaffold;
+          render();
+        },
+      }));
+      const otherCount = rows.filter(r => !r.scaffold || !map.has(r.scaffold)).length;
+      if (otherCount > 0) {
+        items.push({
+          key: "__other__",
+          label: t("其他 / 无环", "Other / Acyclic"),
+          fullLabel: t("其他或无环分子", "Other or acyclic molecules"),
+          color: "var(--cat-other)",
+          count: otherCount,
+          pressed: false,
+          onClick() {
+            const ids = rows.filter(r => !r.scaffold || !map.has(r.scaffold)).map(r => r.index);
+            state.picked = new Set(ids);
+            updateSelection();
+          },
+        });
+      }
+      return {
+        mode,
+        kind: "categorical",
+        label: colorOptionLabel(mode),
+        items,
+        colorFor(r) {
+          return (r?.scaffold && map.get(r.scaffold)) || "var(--cat-other)";
+        },
+        labelFor(r) {
+          return t("骨架 ", "Scaffold ") + (r?.scaffold || t("无环", "Acyclic"));
+        },
+      };
+    }
+    if (mode === "lipinski") {
+      const bucket = r => !r?.valid ? -1 : r.lipinski_violations === 0 ? 0 : r.lipinski_violations === 1 ? 1 : 2;
+      const defs = [
+        { code: 0, label: t("0 违背", "0 Ro5"), color: "var(--cat-5)" },
+        { code: 1, label: t("1 违背", "1 Ro5"), color: "var(--cat-3)" },
+        { code: 2, label: t("2+ 违背", "2+ Ro5"), color: "var(--cat-7)" },
+      ];
+      const items = defs.map(d => ({
+        key: "ro5-" + d.code,
+        label: d.label,
+        fullLabel: d.label,
+        color: d.color,
+        count: rows.filter(r => bucket(r) === d.code).length,
+        pressed: d.code === 0 ? Boolean($("passes")?.checked) : false,
+        onClick() {
+          if (d.code === 0) {
+            $("passes").checked = !$("passes").checked;
+            render();
+          } else {
+            state.picked = new Set(rows.filter(r => bucket(r) === d.code).map(r => r.index));
+            updateSelection();
+          }
+        },
+      }));
+      return {
+        mode,
+        kind: "categorical",
+        label: colorOptionLabel(mode),
+        items,
+        colorFor(r) {
+          const b = bucket(r);
+          return b === 0 ? "var(--cat-5)" : b === 1 ? "var(--cat-3)" : b === 2 ? "var(--cat-7)" : "var(--cat-other)";
+        },
+        labelFor(r) {
+          return `Ro5 ×${r?.lipinski_violations ?? "—"}`;
+        },
+      };
+    }
+    if (mode === "alerts") {
+      const hasAlerts = r => Boolean(r?.alerts?.length);
+      const items = [
+        {
+          key: "pains-clean",
+          label: t("无 PAINS", "Clean"),
+          fullLabel: t("无 PAINS 提醒", "No PAINS alerts"),
+          color: "var(--cat-2)",
+          count: rows.filter(r => !hasAlerts(r)).length,
+          pressed: Boolean($("clean")?.checked),
+          onClick() {
+            $("clean").checked = !$("clean").checked;
+            render();
+          },
+        },
+        {
+          key: "pains-flagged",
+          label: t("含 PAINS", "PAINS"),
+          fullLabel: t("含 PAINS 提醒", "Has PAINS alerts"),
+          color: "var(--cat-7)",
+          count: rows.filter(hasAlerts).length,
+          pressed: false,
+          onClick() {
+            state.picked = new Set(rows.filter(hasAlerts).map(r => r.index));
+            updateSelection();
+          },
+        },
+      ];
+      return {
+        mode,
+        kind: "categorical",
+        label: colorOptionLabel(mode),
+        items,
+        colorFor(r) {
+          return hasAlerts(r) ? "var(--cat-7)" : "var(--cat-2)";
+        },
+        labelFor(r) {
+          return hasAlerts(r) ? `PAINS (${r.alerts.length})` : t("无 PAINS", "PAINS: Clean");
+        },
+      };
+    }
+    return { mode: "state", kind: "state", colorFor: () => "", labelFor: () => "" };
+  }
+  function renderColorLegend(scale) {
+    const host = $("plot-color-legend");
+    if (!host) return;
+    if (!scale || scale.kind === "state") {
+      host.hidden = true;
+      host.replaceChildren();
+      return;
+    }
+    host.hidden = false;
+    const frag = document.createDocumentFragment();
+    frag.append(node("span", scale.label + ":", "color-scale-label"));
+    if (scale.kind === "continuous") {
+      if (scale.hasValues) {
+        frag.append(
+          node("span", num(scale.min, scale.digits), "color-scale-num"),
+          node("span", null, "color-scale-bar"),
+          node("span", num(scale.max, scale.digits), "color-scale-num")
+        );
+      } else {
+        frag.append(node("span", t("无数值", "N/A"), "color-scale-num"));
+      }
+      if (scale.hasMissing) {
+        const naDot = node("span", null, "color-cat-dot");
+        naDot.style.background = "var(--cat-other)";
+        naDot.setAttribute("aria-hidden", "true");
+        const naWrap = node("span", null, "legend-item");
+        naWrap.append(naDot, node("span", t("缺失", "N/A")));
+        frag.append(naWrap);
+      }
+    } else if (scale.kind === "categorical") {
+      for (const item of scale.items) {
+        const btn = action("", item.onClick);
+        btn.className = "legend-cat-btn";
+        btn.dataset.legendKey = item.key;
+        btn.setAttribute("aria-pressed", String(Boolean(item.pressed)));
+        btn.title = `${item.fullLabel} (${item.count})`;
+        const dot = node("span", null, "color-cat-dot");
+        dot.style.background = item.color;
+        dot.setAttribute("aria-hidden", "true");
+        btn.append(dot, node("span", `${item.label} (${item.count})`));
+        frag.append(btn);
+      }
+    }
+    host.replaceChildren(frag);
+  }
+  function abortHoverDraw() {
+    if (hoverDrawTimer != null) {
+      clearTimeout(hoverDrawTimer);
+      hoverDrawTimer = null;
+    }
+    hoverDrawController?.abort();
+    hoverDrawController = null;
+    hoverDrawSeq += 1;
+  }
+  function ensureHoverCard() {
+    let card = $("plot-hover-card");
+    if (!card) {
+      card = node("div");
+      card.id = "plot-hover-card";
+      card.setAttribute("role", "tooltip");
+      card.hidden = true;
+    }
+    return card;
+  }
+  function hideHoverCard() {
+    abortHoverDraw();
+    hoverActiveIndex = null;
+    const card = $("plot-hover-card");
+    if (card) card.hidden = true;
+  }
+  function showHoverCard(index) {
+    const entry = plotMarkers.get(index);
+    const r = state.rows[index];
+    const host = $("plot");
+    if (!entry || !r?.valid || !host) {
+      hideHoverCard();
+      return;
+    }
+    if (hoverActiveIndex === index && !$("plot-hover-card")?.hidden) return;
+    abortHoverDraw();
+    hoverActiveIndex = index;
+    const card = ensureHoverCard();
+    if (card.parentElement !== host) host.append(card);
+    const x = plotAxes.x || $("axis-x").value;
+    const y = plotAxes.y || $("axis-y").value;
+    const refRow = state.ref != null && state.ref !== index && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
+    const thumb = node("div", null, "hover-thumb");
+    const cacheKey = r.canonical + "\0" + state.smarts;
+    const cachedSvg = getCachedSvg(cacheKey);
+    if (cachedSvg) {
+      const img = node("img");
+      img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(cachedSvg);
+      img.alt = r.name;
+      thumb.append(img);
+    } else {
+      thumb.textContent = t("加载结构…", "Loading…");
+      const seq = hoverDrawSeq;
+      hoverDrawTimer = setTimeout(() => {
+        hoverDrawTimer = null;
+        if (seq !== hoverDrawSeq || hoverActiveIndex !== index) return;
+        const controller = new AbortController();
+        hoverDrawController = controller;
+        fetch("/api/studio/draw", {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles: r.canonical, smarts: state.smarts || null }),
+          signal: controller.signal,
+        }).then(async resp => {
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          return resp.json();
+        }).then(data => {
+          if (seq !== hoverDrawSeq || hoverActiveIndex !== index) return;
+          hoverDrawController = null;
+          if (data.svg) {
+            setCachedSvg(cacheKey, data.svg);
+            const img = node("img");
+            img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(data.svg);
+            img.alt = r.name;
+            thumb.replaceChildren(img);
+          } else {
+            thumb.textContent = t("无结构图", "No preview");
+          }
+        }).catch(err => {
+          if (err?.name === "AbortError" || seq !== hoverDrawSeq) return;
+          hoverDrawController = null;
+          thumb.textContent = t("无结构图", "No preview");
+        });
+      }, 180);
+    }
+    const meta = node("div", null, "hover-meta");
+    const nameEl = node("div", (index === state.ref ? "◆ " : "") + r.name, "hover-name");
+    meta.append(nameEl);
+    const axisDigits = key => (key === "qed" || key === "similarity" || key === "cosine" || key === "fsp3") ? 3 : 2;
+    const addMetricRow = (label, key) => {
+      const row = node("div", `${label}: ${num(r[key], axisDigits(key))}`, "hover-row");
+      if (refRow && Number.isFinite(r[key]) && Number.isFinite(refRow[key])) {
+        const deltaEl = makeDeltaSpan(r[key], refRow[key], axisDigits(key), "hover-delta");
+        if (deltaEl) row.append(deltaEl);
+      }
+      meta.append(row);
+    };
+    addMetricRow(axes[x] || x, x);
+    if (y !== x) addMetricRow(axes[y] || y, y);
+    if (currentColorScale && currentColorScale.kind !== "state") {
+      if (currentColorScale.kind === "continuous" && currentColorScale.mode !== x && currentColorScale.mode !== y) {
+        addMetricRow(currentColorScale.label, currentColorScale.mode);
+      } else if (currentColorScale.kind === "categorical") {
+        meta.append(node("div", currentColorScale.labelFor(r), "hover-row"));
+      }
+    }
+    card.replaceChildren(thumb, meta);
+    card.hidden = false;
+    const w = host.clientWidth;
+    const h = host.clientHeight;
+    const cardW = card.offsetWidth;
+    const cardH = card.offsetHeight;
+    const pad = 6;
+    let left = entry.cx + 12;
+    if (left + cardW > w - pad) left = entry.cx - cardW - 12;
+    left = Math.max(pad, Math.min(left, Math.max(pad, w - cardW - pad)));
+    let top = entry.cy - cardH / 2;
+    top = Math.max(pad, Math.min(top, Math.max(pad, h - cardH - pad)));
+    card.style.left = Math.round(left) + "px";
+    card.style.top = Math.round(top) + "px";
   }
   function svgNode(tag, attrs) {
     const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -1787,26 +2783,31 @@
     marker.classList.toggle("chosen", isChosen);
     marker.classList.toggle("ref", isRef);
     marker.classList.toggle("active", isActive);
+    if (currentColorScale && currentColorScale.kind !== "state") {
+      marker.style.fill = currentColorScale.colorFor(r);
+      marker.dataset.colorEncoded = "true";
+    } else {
+      marker.style.fill = "";
+      delete marker.dataset.colorEncoded;
+    }
     marker.setAttribute("data-index", String(i));
     marker.setAttribute("role", "button");
     marker.setAttribute("tabindex", isTabTarget ? "0" : "-1");
     marker.setAttribute("aria-pressed", String(isChosen));
     const states = [isRef ? t("参照", "Reference") : t("候选", "Candidate")];
     if (isChosen) states.push(t("已选", "Selected"));
-    const labelText = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3) + " · " + states.join(", ");
+    const colorSuffix = currentColorScale && currentColorScale.kind !== "state"
+      ? " · " + currentColorScale.labelFor(r)
+      : "";
+    const labelText = r.name + " · " + axes[x] + " " + num(r[x],3) + " · " + axes[y] + " " + num(r[y],3) + " · " + states.join(", ") + colorSuffix;
     marker.setAttribute("aria-label", labelText);
-    let title = marker.querySelector("title");
-    if (!title) {
-      title = svgNode("title", {});
-      marker.append(title);
-    }
-    title.textContent = labelText;
   }
   function plot() {
     if (plotResizeFrame) {
       cancelAnimationFrame(plotResizeFrame);
       plotResizeFrame = 0;
     }
+    hideHoverCard();
     const host = $("plot");
     const prevFocused = document.activeElement?.closest?.("#plot [data-index]");
     const restoreIndex = prevFocused ? Number(prevFocused.dataset.index) : null;
@@ -1817,6 +2818,9 @@
     const x = $("axis-x").value, y = $("axis-y").value;
     plotAxes = { x, y };
     const valid = state.visible.filter(r => Number.isFinite(r[x]) && Number.isFinite(r[y]));
+    currentColorScale = buildColorScale(state.colorBy, valid);
+    host.classList.toggle("color-encoded", currentColorScale.kind !== "state");
+    renderColorLegend(currentColorScale);
     host.replaceChildren();
     if (!valid.length || !w || !h) return;
     const svg = svgNode("svg", {
@@ -1826,12 +2830,12 @@
       "aria-label": axes[x] + " × " + axes[y],
       "aria-describedby": "plot-legend",
     });
-    host.append(svg);
+    host.append(svg, ensureHoverCard());
     function axis(key, horizontal) {
       const values = valid.map(r => r[key]);
       const min = Math.min(...values), max = Math.max(...values);
       const pad = Math.max((max-min)*.08, max === min ? .5 : .001);
-      const span = max-min+2*pad, low = min-pad;
+      const span = max-min+2*pad, low = min-pad, high = low + span;
       const scale = v => horizontal ? 58+(w-86)*(v-low)/span : h-30-(h-48)*(v-low)/span;
       const steps = horizontal && w<440 ? 2 : 4;
       for (let i=0;i<=steps;i++) {
@@ -1845,9 +2849,35 @@
         label.textContent = num(value,span>20?0:span>2?1:span<.1?3:2);
         svg.append(label);
       }
-      return scale;
+      return { scale, low, high };
     }
-    const sx = axis(x,true), sy = axis(y,false);
+    const axX = axis(x, true), axY = axis(y, false);
+    const sx = axX.scale, sy = axY.scale;
+    if (state.showGuides) {
+      const drawGuide = (horizontal, val, domain, className, labelText) => {
+        if (!Number.isFinite(val) || val < domain.low || val > domain.high) return;
+        const pos = horizontal ? sy(val) : sx(val);
+        svg.append(svgNode("line", horizontal
+          ? { x1: 58, x2: w - 28, y1: pos, y2: pos, class: "plot-guide " + className, "aria-hidden": "true" }
+          : { x1: pos, x2: pos, y1: 18, y2: h - 30, class: "plot-guide " + className, "aria-hidden": "true" }));
+        if (labelText) {
+          const lbl = svgNode("text", horizontal
+            ? { x: w - 30, y: Math.max(26, pos - 4), "text-anchor": "end", class: "plot-guide-label", "aria-hidden": "true" }
+            : { x: Math.min(w - 32, pos + 4), y: 28, "text-anchor": "start", class: "plot-guide-label", "aria-hidden": "true" });
+          lbl.textContent = labelText;
+          svg.append(lbl);
+        }
+      };
+      const refRow = state.ref != null && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
+      if (refRow) {
+        drawGuide(false, refRow[x], axX, "guide-ref", t("参照", "Ref"));
+        drawGuide(true, refRow[y], axY, "guide-ref", "");
+      }
+      if (x === "mw") drawGuide(false, 500, axX, "guide-ro5", "MW 500");
+      if (y === "mw") drawGuide(true, 500, axY, "guide-ro5", "MW 500");
+      if (x === "logp") drawGuide(false, 5, axX, "guide-ro5", "cLogP 5");
+      if (y === "logp") drawGuide(true, 5, axY, "guide-ro5", "cLogP 5");
+    }
     const ordered = valid.slice().sort((a, b) => (a[x] - b[x]) || (a[y] - b[y]) || (a.index - b.index));
     const orderedIndices = ordered.map(r => r.index);
     const validSet = new Set(orderedIndices);
@@ -1867,9 +2897,34 @@
       svg.append(marker);
       plotMarkers.set(i, { el: marker, cx, cy });
     }
+    svg.addEventListener("pointerover", e => {
+      const m = e.target.closest?.(".plot-point[data-index]");
+      if (m) showHoverCard(Number(m.dataset.index));
+    });
+    svg.addEventListener("pointerout", e => {
+      const from = e.target.closest?.(".plot-point[data-index]");
+      if (!from) return;
+      const to = e.relatedTarget?.closest?.(".plot-point[data-index]");
+      if (!to) hideHoverCard();
+    });
+    svg.addEventListener("pointerleave", hideHoverCard);
+    svg.addEventListener("focusin", e => {
+      const m = e.target.closest?.(".plot-point[data-index]");
+      if (m) showHoverCard(Number(m.dataset.index));
+    });
+    svg.addEventListener("focusout", e => {
+      const to = e.relatedTarget?.closest?.(".plot-point[data-index]");
+      if (!to) hideHoverCard();
+    });
     svg.addEventListener("keydown", e => {
       const current = e.target.closest?.("[data-index]");
       if (!current) return;
+      if (e.key === "Escape" && !$("plot-hover-card")?.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        hideHoverCard();
+        return;
+      }
       const index = Number(current.dataset.index);
       const pos = orderedIndices.indexOf(index);
       if (pos < 0) return;
@@ -1909,6 +2964,7 @@
     svg.onpointerdown = e => {
       if (e.button !== 0) return;
       e.preventDefault();
+      hideHoverCard();
       const start = point(e), marker = e.target.closest?.("[data-index]"), index = marker?.dataset.index;
       const rect = svgNode("rect", { class: "brush", "aria-hidden": "true" });
       svg.append(rect);
@@ -1999,6 +3055,7 @@
   function abortLibraryPicker() {
     clearTimeout(libraryFilterTimer);
     libraryFilterTimer = null;
+    cancelSourceAnnouncement();
     libraryPickerController?.abort();
     libraryPickerController = null;
     libraryPickerSeq += 1;
@@ -2014,7 +3071,7 @@
   }
   function updateLibraryPager() {
     const info = $("library-page-info");
-    const { offset, total, filtered_total, has_more } = libraryPicker;
+    const { offset, total, filtered_total, has_more, q } = libraryPicker;
     const count = $("library-molecules").querySelectorAll(".library-mol-row").length;
     if (!libraryPicker.stem) {
       info.textContent = "";
@@ -2022,15 +3079,7 @@
       setDisabled($("library-next"), true, libraryControlOpts("next"));
       return;
     }
-    if (!count) {
-      info.textContent = total ? t(`0 / 共 ${total} 条`, `0 of ${total}`) : "";
-    } else {
-      const start = offset + 1;
-      const end = offset + count;
-      info.textContent = filtered_total !== total || libraryPicker.q
-        ? t(`显示 ${start}–${end} / ${filtered_total}（共 ${total} 条）`, `Showing ${start}–${end} of ${filtered_total} (${total} total)`)
-        : t(`显示 ${start}–${end} / ${total}`, `Showing ${start}–${end} of ${total}`);
-    }
+    info.textContent = formatSourceAnnouncement("library", { count, offset, total, filtered_total, q });
     setDisabled($("library-prev"), offset <= 0, libraryControlOpts("prev"));
     setDisabled($("library-next"), !has_more, libraryControlOpts("next"));
   }
@@ -2182,10 +3231,23 @@
       list.removeAttribute("aria-busy");
       restoreLibraryFocus(focusIntent, activeTrigger, handoffEl);
       status("");
+      const renderedCount = Array.isArray(data.molecules) ? data.molecules.length : 0;
+      if (renderedCount > 0) {
+        announceSourceStatus(formatSourceAnnouncement("library", {
+          count: renderedCount,
+          offset: libraryPicker.offset,
+          total: libraryPicker.total,
+          filtered_total: libraryPicker.filtered_total,
+          q: libraryPicker.q,
+        }));
+      } else {
+        cancelSourceAnnouncement();
+      }
     } catch (err) {
       if (err?.name === "AbortError" || seq !== libraryPickerSeq) return;
       libraryPickerController = null;
       libraryPicker.selected = null;
+      cancelSourceAnnouncement();
       setLibraryPickerStatus(err.message || String(err), { live: false });
       list.removeAttribute("aria-busy");
       updateLibraryPager();
@@ -2204,13 +3266,25 @@
     pendingSourceFocusOpener = null;
     for (const id of ["catalog","library","input"]) $("source-" + id).hidden = id !== mode;
     $("source-title").textContent = $(mode).textContent;
+    cancelSourceAnnouncement();
+    $("source-status").setAttribute("role", "status");
+    $("source-status").removeAttribute("aria-live");
     $("source-status").textContent = "";
-    $("source-status").classList.remove("error");
-    if (mode === "catalog") catalogAddedCount = 0;
+    $("source-status").classList.remove("error", "warning");
+    if (mode === "catalog") {
+      catalogAddedCount = 0;
+      refreshCatalogHitBadges();
+      updateCatalogToolbar();
+    } else if (mode === "input") {
+      updateImportPreview();
+    }
     $("source").showModal();
   }
   function cancelSource() {
     abortLibraryPicker();
+    cancelSourceAnnouncement();
+    abortCatalogPreviews();
+    abortImportParse();
     sourceTask?.abort();
     pendingSourceClose = false;
     const opener = sourceOpener;
@@ -2260,6 +3334,7 @@
   };
   $("library-filter").oninput = () => {
     clearTimeout(libraryFilterTimer);
+    cancelSourceAnnouncement();
     libraryPicker.q = $("library-filter").value.trim();
     libraryFilterTimer = setTimeout(() => loadLibraryMolecules({ offset: 0, triggerEl: $("library-filter") }), 150);
   };
@@ -2292,53 +3367,323 @@
     const response = await request("studio/neighbors?" + params);
     await analyze(response.molecules,{library:response.library, libraryLimit: limit, resetUndo: true, markDirty: false});
   });
+  function inferCatalogProvider(query) {
+    const trimmed = String(query || "").trim();
+    if (/^CHEMBL[0-9]{1,10}$/i.test(trimmed)) return "chembl";
+    if (/^[0-9]{1,10}$/.test(trimmed)) return "pubchem";
+    return null;
+  }
+  function catalogCacheKey(source, query) {
+    const trimmed = String(query || "").trim();
+    const norm = source === "chembl" && /^CHEMBL[0-9]{1,10}$/i.test(trimmed)
+      ? trimmed.toUpperCase()
+      : trimmed.replace(/\s+/g, " ").toLowerCase();
+    return source + "\0" + norm;
+  }
+  function delayAbortable(ms, signal) {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason || new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason || new DOMException("Aborted", "AbortError"));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  function findDuplicateRowForHit(item) {
+    if (!item || !state.rows.length) return null;
+    const hitKey = String(item.inchikey || "").trim().toUpperCase();
+    const hitSmiles = String(item.smiles || "").trim();
+    for (const r of state.rows) {
+      if (!r?.valid) continue;
+      if (hitKey && r.inchikey && r.inchikey.trim().toUpperCase() === hitKey) return r;
+      if (hitSmiles && (r.canonical === hitSmiles || (typeof r.smiles === "string" && r.smiles.trim() === hitSmiles))) return r;
+    }
+    return null;
+  }
+  function refreshCatalogHitBadges() {
+    for (const entry of catalogHits) {
+      const dup = findDuplicateRowForHit(entry.item);
+      if (dup) {
+        entry.dupBadge.hidden = false;
+        entry.dupBadge.textContent = t(`已在批次中 #${dup.index + 1}`, `Duplicate #${dup.index + 1}`);
+      } else {
+        entry.dupBadge.hidden = true;
+        entry.dupBadge.textContent = "";
+      }
+    }
+  }
+  function abortCatalogPreviews() {
+    catalogPreviewGen += 1;
+    catalogPreviewQueue.length = 0;
+    if (catalogPreviewController) {
+      catalogPreviewController.abort();
+      catalogPreviewController = null;
+    }
+    catalogPreviewActive = false;
+  }
+  function renderCatalogPreviewSvg(container, svg, name, smiles) {
+    const img = node("img");
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    img.alt = name ? `${name} · ${smiles}` : smiles;
+    container.replaceChildren(img);
+    container.dataset.loaded = "1";
+  }
+  function enqueueCatalogPreview(smiles, container, name) {
+    if (!smiles || !container || container.dataset.loaded === "1") return;
+    const key = smiles + "\0";
+    const cached = getCachedSvg(key);
+    if (cached) {
+      renderCatalogPreviewSvg(container, cached, name, smiles);
+      return;
+    }
+    container.textContent = t("正在渲染 2D 结构…", "Rendering 2D…");
+    if (catalogPreviewQueue.some(job => job.container === container)) return;
+    catalogPreviewQueue.push({ smiles, key, container, name, gen: catalogPreviewGen });
+    drainCatalogPreviewQueue();
+  }
+  async function drainCatalogPreviewQueue() {
+    if (catalogPreviewActive) return;
+    catalogPreviewActive = true;
+    try {
+      while (catalogPreviewQueue.length > 0) {
+        const job = catalogPreviewQueue.shift();
+        if (!job || job.gen !== catalogPreviewGen || !job.container.isConnected) continue;
+        const cached = getCachedSvg(job.key);
+        if (cached) {
+          renderCatalogPreviewSvg(job.container, cached, job.name, job.smiles);
+          continue;
+        }
+        let svg = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (job.gen !== catalogPreviewGen || !job.container.isConnected) break;
+          const controller = new AbortController();
+          catalogPreviewController = controller;
+          try {
+            const resp = await fetch("/api/studio/draw", {
+              method: "POST",
+              cache: "no-store",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ smiles: job.smiles, smarts: null }),
+              signal: controller.signal,
+            });
+            catalogPreviewController = null;
+            if (resp.status === 429 && attempt === 0) {
+              await delayAbortable(180, controller.signal);
+              continue;
+            }
+            if (!resp.ok) throw new Error("HTTP " + resp.status);
+            const data = await resp.json();
+            if (data.svg) {
+              svg = data.svg;
+              setCachedSvg(job.key, svg);
+            }
+            break;
+          } catch (err) {
+            catalogPreviewController = null;
+            if (err?.name === "AbortError" || job.gen !== catalogPreviewGen) return;
+            break;
+          }
+        }
+        if (job.gen !== catalogPreviewGen || !job.container.isConnected) continue;
+        if (svg) renderCatalogPreviewSvg(job.container, svg, job.name, job.smiles);
+        else job.container.textContent = t("无法渲染结构图。", "Could not render structure.");
+      }
+    } finally {
+      catalogPreviewController = null;
+      catalogPreviewActive = false;
+    }
+  }
+  function updateCatalogToolbar() {
+    const toolbar = $("catalog-toolbar");
+    const selectAll = $("catalog-select-all");
+    const previewAll = $("catalog-preview-all");
+    const addSelected = $("catalog-add-selected");
+    if (!toolbar || !selectAll || !addSelected) return;
+    const hasHits = catalogHits.length > 0;
+    toolbar.hidden = !hasHits;
+    if (!hasHits) return;
+    const eligible = catalogHits.filter(entry => !entry.added);
+    const chosen = eligible.filter(entry => entry.checkbox.checked);
+    selectAll.disabled = state.busy || eligible.length === 0;
+    selectAll.checked = eligible.length > 0 && chosen.length === eligible.length;
+    selectAll.indeterminate = chosen.length > 0 && chosen.length < eligible.length;
+    for (const entry of catalogHits) {
+      entry.checkbox.disabled = state.busy || entry.added;
+    }
+    if (previewAll) {
+      setDisabled(previewAll, state.busy || !hasHits, {
+        fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+        container: $("source-catalog"),
+      });
+    }
+    addSelected.textContent = chosen.length > 0
+      ? t(`加入已选 (${chosen.length})`, `Add selected (${chosen.length})`)
+      : t("加入已选", "Add selected");
+    setDisabled(addSelected, state.busy || chosen.length === 0, {
+      fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+      container: $("source-catalog"),
+    });
+  }
+  function markCatalogHitAdded(entry) {
+    entry.added = true;
+    entry.hit.classList.add("added");
+    entry.addBtn.textContent = t("已加入", "Added");
+    entry.checkbox.checked = false;
+    entry.checkbox.disabled = true;
+  }
+  function renderCatalogHits(source, molecules) {
+    abortCatalogPreviews();
+    catalogHits = [];
+    $("hits").replaceChildren();
+    for (const item of molecules) {
+      const hit = node("div", null, "hit");
+      const checkbox = node("input", null, "hit-check");
+      checkbox.type = "checkbox";
+      checkbox.setAttribute("aria-label", t(`选择 ${item.name}`, `Select ${item.name}`));
+      const link = node("a", (source === "pubchem" ? "CID " : "") + item.id);
+      link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+      const dupBadge = node("span", "", "hit-badge hit-badge-dup");
+      dupBadge.hidden = true;
+      const entry = { item, hit, checkbox, dupBadge, addBtn: null, details: null, previewBox: null, added: false };
+      checkbox.onchange = () => updateCatalogToolbar();
+      const addBtn = action(t("加入","Add"), async () => {
+        const hadFocus = document.activeElement === addBtn;
+        let added = false;
+        await task(async () => {
+          added = await add([item], { keepOpen: true, preserveFilters: true, preservePicked: true });
+          if (!added) return;
+          catalogAddedCount += 1;
+          markCatalogHitAdded(entry);
+          refreshCatalogHitBadges();
+          updateCatalogToolbar();
+          status(t(
+            `已加入 ${item.name}（本次共加入 ${catalogAddedCount} 个分子）`,
+            `Added ${item.name} (${catalogAddedCount} added this session)`
+          ));
+        }, { restoreFocus: false });
+        if (added) {
+          const hitButtons = Array.from($("hits").querySelectorAll(".hit button"));
+          const idx = hitButtons.indexOf(addBtn);
+          const nextEnabled = hitButtons.slice(idx + 1).find((btn) => !btn.disabled);
+          const prevEnabled = hitButtons.slice(0, Math.max(0, idx)).reverse().find((btn) => !btn.disabled);
+          const fallbacks = [nextEnabled, prevEnabled, $("keyword"), $("dismiss")].filter(Boolean);
+          setDisabled(addBtn, true, { fallbacks, container: $("source-catalog") });
+          if (hadFocus && (!document.activeElement || document.activeElement === document.body || document.activeElement === $("keyword") || document.activeElement === $("dismiss"))) {
+            fallbacks[0]?.focus?.();
+          }
+        }
+      });
+      entry.addBtn = addBtn;
+      const details = node("details", null, "hit-preview");
+      const summary = node("summary", t("2D 预览", "2D preview"));
+      const previewBox = node("div", "", "hit-preview-box");
+      details.append(summary, previewBox);
+      details.addEventListener("toggle", () => {
+        if (details.open) enqueueCatalogPreview(item.smiles, previewBox, item.name);
+      });
+      entry.details = details;
+      entry.previewBox = previewBox;
+      hit.append(checkbox, node("strong", item.name), link, dupBadge, addBtn, node("code", item.smiles), details);
+      $("hits").append(hit);
+      catalogHits.push(entry);
+    }
+    refreshCatalogHitBadges();
+    updateCatalogToolbar();
+  }
+  $("catalog-select-all")?.addEventListener("change", e => {
+    const checked = Boolean(e.target.checked);
+    for (const entry of catalogHits) {
+      if (!entry.added) entry.checkbox.checked = checked;
+    }
+    updateCatalogToolbar();
+  });
+  $("catalog-preview-all")?.addEventListener("click", () => {
+    for (const entry of catalogHits) {
+      if (!entry.details.open) entry.details.open = true;
+      else enqueueCatalogPreview(entry.item.smiles, entry.previewBox, entry.item.name);
+    }
+  });
+  $("catalog-add-selected")?.addEventListener("click", async () => {
+    const chosen = catalogHits.filter(entry => !entry.added && entry.checkbox.checked);
+    if (!chosen.length) return;
+    await task(async () => {
+      const added = await add(chosen.map(entry => entry.item), { keepOpen: true, preserveFilters: true, preservePicked: true });
+      if (!added) return;
+      catalogAddedCount += chosen.length;
+      for (const entry of chosen) {
+        markCatalogHitAdded(entry);
+        setDisabled(entry.addBtn, true, { fallbacks: [$("keyword"), $("dismiss")].filter(Boolean), container: $("source-catalog") });
+      }
+      refreshCatalogHitBadges();
+      updateCatalogToolbar();
+      status(t(
+        `已加入 ${chosen.length} 个分子（本次共加入 ${catalogAddedCount} 个分子）`,
+        `Added ${chosen.length} ${chosen.length === 1 ? "molecule" : "molecules"} (${catalogAddedCount} added this session)`
+      ));
+    }, { restoreFocus: false });
+  });
   $("lookup-form").onsubmit = e => {
     e.preventDefault();
     task(async () => {
-      $("hits").replaceChildren();
-      const source = $("provider").value;
       const query = $("keyword").value.trim();
+      if (!query) return;
+      const detected = inferCatalogProvider(query);
+      if (detected && $("provider").value !== detected) $("provider").value = detected;
+      const source = $("provider").value;
+      const cacheKey = catalogCacheKey(source, query);
+      if (catalogCache.has(cacheKey)) {
+        const cachedMolecules = catalogCache.get(cacheKey);
+        catalogCache.delete(cacheKey);
+        catalogCache.set(cacheKey, cachedMolecules);
+        renderCatalogHits(source, cachedMolecules);
+        const announcement = formatSourceAnnouncement("catalog", { count: cachedMolecules.length });
+        if (cachedMolecules.length) {
+          status(t("已命中本地缓存。", "Loaded cached results."));
+        } else {
+          setSourceStatusVisual(announcement);
+        }
+        announceSourceStatus(announcement);
+        return;
+      }
+      const waitMs = CATALOG_GATE_MS - (performance.now() - lastCatalogLookupAt);
+      if (lastCatalogLookupAt > 0 && waitMs > 0) {
+        status(t("正在等待限流间隔…", "Waiting for lookup rate limit…"));
+        await delayAbortable(waitMs, sourceTask?.signal);
+      }
+      lastCatalogLookupAt = performance.now();
       const {molecules} = await request("studio/lookup",{source,query},{"X-ZAO-Lookup":source});
       if (!$("source").open || source !== $("provider").value || query !== $("keyword").value.trim()) {
         status(); return;
       }
-      for (const item of molecules) {
-        const hit = node("div",null,"hit");
-        const link = node("a", (source === "pubchem" ? "CID " : "") + item.id);
-        link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer";
-        const addBtn = action(t("加入","Add"), async () => {
-          const hadFocus = document.activeElement === addBtn;
-          let added = false;
-          await task(async () => {
-            added = await add([item], { keepOpen: true, preserveFilters: true, preservePicked: true });
-            if (!added) return;
-            catalogAddedCount += 1;
-            hit.classList.add("added");
-            addBtn.textContent = t("已加入", "Added");
-            status(t(
-              `已加入 ${item.name}（本次共加入 ${catalogAddedCount} 个分子）`,
-              `Added ${item.name} (${catalogAddedCount} added this session)`
-            ));
-          }, { restoreFocus: false });
-          if (added) {
-            const hitButtons = Array.from($("hits").querySelectorAll(".hit button"));
-            const idx = hitButtons.indexOf(addBtn);
-            const nextEnabled = hitButtons.slice(idx + 1).find((btn) => !btn.disabled);
-            const prevEnabled = hitButtons.slice(0, Math.max(0, idx)).reverse().find((btn) => !btn.disabled);
-            const fallbacks = [nextEnabled, prevEnabled, $("keyword"), $("dismiss")].filter(Boolean);
-            setDisabled(addBtn, true, { fallbacks, container: $("source-catalog") });
-            if (hadFocus && (!document.activeElement || document.activeElement === document.body || document.activeElement === $("keyword") || document.activeElement === $("dismiss"))) {
-              fallbacks[0]?.focus?.();
-            }
-          }
-        });
-        hit.append(node("strong",item.name),link,addBtn,node("code",item.smiles));
-        $("hits").append(hit);
+      if (catalogCache.size >= CATALOG_CACHE_LIMIT) {
+        const oldestKey = catalogCache.keys().next().value;
+        if (oldestKey !== undefined) catalogCache.delete(oldestKey);
       }
-      status(molecules.length ? "" : t("没有结构匹配。","No structures found."));
+      catalogCache.set(cacheKey, molecules);
+      renderCatalogHits(source, molecules);
+      const announcement = formatSourceAnnouncement("catalog", { count: molecules.length });
+      if (molecules.length) {
+        status("");
+      } else {
+        setSourceStatusVisual(announcement);
+      }
+      announceSourceStatus(announcement);
     });
   };
-  for (const id of ["keyword","provider"]) $(id).oninput = () => $("hits").replaceChildren();
+  $("keyword").oninput = () => {
+    const detected = inferCatalogProvider($("keyword").value);
+    if (detected && $("provider").value !== detected) $("provider").value = detected;
+    cancelSourceAnnouncement();
+  };
 
   function parseLines(text) {
     return text.split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith("#")).map(s => {
@@ -2350,32 +3695,346 @@
       return {name:name.join(" "),smiles};
     });
   }
+  function parseStudioJsonText(text) {
+    const data = JSON.parse(text);
+    if (data.format !== "zao-studio/1" || !Array.isArray(data.rows))
+      throw new Error(t("请选择工作室导出的 JSON。","Choose a Studio JSON export."));
+    const molecules = data.rows.map(r => {
+      const item = {
+        name: r.name,
+        smiles: r.smiles,
+        source: r.source || "",
+        id: r.id || "",
+        inchikey: r.inchikey || "",
+      };
+      copyQuantumFields(item, r);
+      return item;
+    });
+    return {
+      molecules,
+      reference: typeof data.reference === "string" && data.reference.trim() ? data.reference.trim() : null,
+      smarts: typeof data.smarts === "string" ? data.smarts.trim() : "",
+    };
+  }
+  function isStandardSmilesHeader(col) {
+    return /^(smiles|smi|mol|canonical_smiles)$/i.test(String(col || "").trim());
+  }
+  function inferDefaultNameCol(columns, smilesCol) {
+    return columns.find(key => key !== smilesCol && /^(name|id|title|compound|molecule|名称|编号)$/i.test(key)) || "";
+  }
+  function getActiveImportFile() {
+    return importDraft.file || $("file")?.files?.[0] || null;
+  }
+  function remainingBatchCapacity() {
+    if (state.demo || state.library || !state.rows.length) return 200;
+    return Math.max(0, 200 - state.items.length);
+  }
+  function abortImportParse() {
+    importDraft.parseSeq += 1;
+    if (importDraft.parseController) {
+      importDraft.parseController.abort();
+      importDraft.parseController = null;
+    }
+    importDraft.parsing = false;
+  }
+  function clearImportFile({ focusTarget = null } = {}) {
+    abortImportParse();
+    importDraft.file = null;
+    importDraft.ext = "";
+    importDraft.parsedCsv = null;
+    importDraft.parsedJson = null;
+    importDraft.parseError = "";
+    if ($("file")) $("file").value = "";
+    if ($("file-selected-bar")) $("file-selected-bar").hidden = true;
+    if ($("file-selected-name")) $("file-selected-name").textContent = "";
+    if ($("csv-mapping")) $("csv-mapping").hidden = true;
+    updateImportPreview();
+    if (focusTarget) focusElement(focusTarget);
+  }
+  function getMappedCsvMolecules() {
+    const parsed = importDraft.parsedCsv;
+    if (!parsed) return [];
+    const smilesCol = $("csv-smiles-col")?.value || parsed.smiles_col || parsed.columns[0];
+    const nameCol = $("csv-name-col")?.value || "";
+    return parsed.rows.map(row => ({
+      name: nameCol ? String(row[nameCol] ?? "") : "",
+      smiles: String(row[smilesCol] ?? ""),
+    }));
+  }
+  function analyzeImportCandidates(rawMolecules) {
+    const remaining = remainingBatchCapacity();
+    const appending = !(state.demo || state.library || !state.rows.length);
+    const seenSmiles = new Set();
+    const seenKeys = new Set();
+    if (appending) {
+      for (const r of state.rows) {
+        if (!r?.valid) continue;
+        if (r.canonical) seenSmiles.add(r.canonical);
+        if (typeof r.smiles === "string" && r.smiles.trim()) seenSmiles.add(r.smiles.trim());
+        if (r.inchikey) seenKeys.add(r.inchikey.trim().toUpperCase());
+      }
+    }
+    let duplicateCount = 0;
+    const deduped = [];
+    for (const m of rawMolecules) {
+      const smi = String(m?.smiles || "").trim();
+      const key = String(m?.inchikey || "").trim().toUpperCase();
+      const isDup = Boolean((key && seenKeys.has(key)) || (smi && seenSmiles.has(smi)));
+      if (isDup) {
+        duplicateCount += 1;
+      } else {
+        if (smi) seenSmiles.add(smi);
+        if (key) seenKeys.add(key);
+        deduped.push(m);
+      }
+    }
+    const useDedupe = Boolean($("import-dedupe")?.checked);
+    const useTruncate = Boolean($("import-truncate")?.checked);
+    let effective = useDedupe ? deduped : rawMolecules.slice();
+    if (useTruncate) effective = effective.slice(0, remaining);
+    return {
+      total: rawMolecules.length,
+      duplicateCount,
+      remaining,
+      effective,
+      exceeds: effective.length > remaining,
+    };
+  }
+  function updateImportPreview() {
+    const file = getActiveImportFile();
+    const text = ($("lines")?.value || "").trim();
+    const hasConflict = Boolean(file && text);
+    const conflictEl = $("input-conflict");
+    if (conflictEl) conflictEl.hidden = !hasConflict;
+    const previewEl = $("import-preview");
+    const summaryEl = $("import-summary");
+    if (!previewEl || !summaryEl) return;
+    if (hasConflict || (!file && !text)) {
+      previewEl.hidden = true;
+      previewEl.classList.remove("is-over");
+      return;
+    }
+    if (file) {
+      if (importDraft.parsing) {
+        previewEl.hidden = false;
+        previewEl.classList.remove("is-over");
+        summaryEl.textContent = t("正在解析文件…", "Parsing file…");
+        if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = true;
+        if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = true;
+        return;
+      }
+      if (importDraft.parseError) {
+        previewEl.hidden = false;
+        previewEl.classList.add("is-over");
+        summaryEl.textContent = importDraft.parseError;
+        if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = true;
+        if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = true;
+        return;
+      }
+      if (!importDraft.parsedCsv && !importDraft.parsedJson) {
+        // Binary/chemistry formats (.sdf, .mol, .inchi, .selfies) are parsed server-side on submit.
+        previewEl.hidden = true;
+        previewEl.classList.remove("is-over");
+        return;
+      }
+    }
+    const rawMolecules = file
+      ? (importDraft.parsedJson ? importDraft.parsedJson.molecules : getMappedCsvMolecules())
+      : parseLines(text);
+    const stats = analyzeImportCandidates(rawMolecules);
+    previewEl.hidden = false;
+    previewEl.classList.toggle("is-over", stats.exceeds);
+    if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = false;
+    if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = false;
+    const baseText = t(
+      `已解析 ${stats.total} 条 · 重复 ${stats.duplicateCount} 条 · 剩余容量 ${stats.remaining} / 200`,
+      `${stats.total} parsed · ${stats.duplicateCount} duplicate · ${stats.remaining} / 200 remaining capacity`
+    );
+    const tailText = stats.effective.length !== stats.total
+      ? t(` · 将读取 ${stats.effective.length} 条`, ` · will load ${stats.effective.length}`)
+      : "";
+    const overText = stats.exceeds
+      ? t("（超出剩余容量，可勾选去重或截断）", " (exceeds remaining capacity — enable skip duplicates or truncate)")
+      : "";
+    summaryEl.textContent = baseText + tailText + overText;
+  }
+  function populateCsvMapping(data) {
+    const mappingEl = $("csv-mapping");
+    const smilesSel = $("csv-smiles-col");
+    const nameSel = $("csv-name-col");
+    const hintEl = $("csv-mapping-hint");
+    if (!mappingEl || !smilesSel || !nameSel) return;
+    const columns = Array.isArray(data.columns) ? data.columns : [];
+    const hasStandard = columns.some(isStandardSmilesHeader);
+    const defaultSmiles = data.smiles_col && columns.includes(data.smiles_col) ? data.smiles_col : (columns[0] || "");
+    const defaultName = inferDefaultNameCol(columns, defaultSmiles);
+    smilesSel.replaceChildren(...columns.map(col => new Option(col, col)));
+    if (defaultSmiles) smilesSel.value = defaultSmiles;
+    nameSel.replaceChildren(
+      new Option(t("（不使用名称列）", "(None)"), ""),
+      ...columns.map(col => new Option(col, col))
+    );
+    nameSel.value = defaultName;
+    if (hintEl) {
+      hintEl.textContent = hasStandard
+        ? t("已识别 CSV 列，可按需调整 SMILES 与名称列：", "CSV columns detected; adjust SMILES or name column if needed:")
+        : t("未检测到标准 SMILES 表头，请手动选择 SMILES 与名称列：", "Non-standard CSV headers detected; choose SMILES and name columns:");
+    }
+    mappingEl.hidden = columns.length === 0;
+  }
+  async function handleSelectedImportFile(file) {
+    abortImportParse();
+    importDraft.file = file || null;
+    importDraft.parsedCsv = null;
+    importDraft.parsedJson = null;
+    importDraft.parseError = "";
+    if ($("csv-mapping")) $("csv-mapping").hidden = true;
+    if (!file) {
+      if ($("file-selected-bar")) $("file-selected-bar").hidden = true;
+      if ($("file-selected-name")) $("file-selected-name").textContent = "";
+      updateImportPreview();
+      return;
+    }
+    if ($("file-selected-bar")) $("file-selected-bar").hidden = false;
+    if ($("file-selected-name")) $("file-selected-name").textContent = file.name;
+    const ext = file.name.split(".").pop().toLowerCase();
+    importDraft.ext = ext;
+    if (file.size > 5 * 1024 * 1024) {
+      importDraft.parseError = t("文件上限为 5 MiB。", "File limit is 5 MiB.");
+      updateImportPreview();
+      return;
+    }
+    const seq = importDraft.parseSeq;
+    if (ext === "json") {
+      importDraft.parsing = true;
+      updateImportPreview();
+      try {
+        const parsed = parseStudioJsonText(await file.text());
+        if (seq !== importDraft.parseSeq) return;
+        importDraft.parsedJson = parsed;
+      } catch (err) {
+        if (seq !== importDraft.parseSeq) return;
+        importDraft.parseError = err?.message || t("无法解析 Studio JSON。", "Could not parse Studio JSON.");
+      } finally {
+        if (seq === importDraft.parseSeq) {
+          importDraft.parsing = false;
+          updateImportPreview();
+        }
+      }
+      return;
+    }
+    if (ext === "csv" || ext === "smi") {
+      const controller = new AbortController();
+      importDraft.parseController = controller;
+      importDraft.parsing = true;
+      updateImportPreview();
+      try {
+        const form = new FormData();
+        form.set("file", file);
+        const data = await request("parse-csv", form, {}, false, controller.signal);
+        if (seq !== importDraft.parseSeq) return;
+        importDraft.parsedCsv = data;
+        populateCsvMapping(data);
+      } catch (err) {
+        if (err?.name === "AbortError" || seq !== importDraft.parseSeq) return;
+        importDraft.parseError = err?.message || t("CSV 解析失败。", "CSV parsing failed.");
+      } finally {
+        if (seq === importDraft.parseSeq) {
+          importDraft.parseController = null;
+          importDraft.parsing = false;
+          updateImportPreview();
+        }
+      }
+      return;
+    }
+    updateImportPreview();
+  }
   async function readFile(file) {
     if (file.size > 5 * 1024 * 1024) throw new Error(t("文件上限为 5 MiB。","File limit is 5 MiB."));
     const ext = file.name.split(".").pop().toLowerCase();
     if (ext === "json") {
-      const data = JSON.parse(await file.text());
-      if (data.format !== "zao-studio/1" || !Array.isArray(data.rows))
-        throw new Error(t("请选择工作室导出的 JSON。","Choose a Studio JSON export."));
-      return {molecules:data.rows.map(r => ({name:r.name,smiles:r.smiles}))};
+      if (importDraft.file === file && importDraft.parsedJson) return importDraft.parsedJson;
+      return parseStudioJsonText(await file.text());
     }
     const form = new FormData();
     form.set("file",file);
     if (["csv","smi"].includes(ext)) {
-      const data = await request("parse-csv",form);
-      const col = data.columns.find(key => /^(name|id|title|名称)$/i.test(key));
-      if (!data.columns.some(k => /^(smiles|smi|mol|canonical_smiles)$/i.test(k)))
-        throw new Error(t("CSV 需有 SMILES 列，或在编码面板中手动映射。","Add a SMILES column or map it in Encode first."));
-      return {molecules:data.rows.map(row => ({name:col ? row[col] : "", smiles:row[data.smiles_col] || ""}))};
+      const data = (importDraft.file === file && importDraft.parsedCsv)
+        ? importDraft.parsedCsv
+        : await request("parse-csv", form);
+      if (importDraft.file !== file || !importDraft.parsedCsv) {
+        importDraft.file = file;
+        importDraft.parsedCsv = data;
+        populateCsvMapping(data);
+      }
+      return { molecules: getMappedCsvMolecules() };
     }
     return request("studio/import",form);
   }
+  $("file")?.addEventListener("change", () => {
+    const file = $("file").files[0] || null;
+    handleSelectedImportFile(file);
+  });
+  $("lines")?.addEventListener("input", () => updateImportPreview());
+  $("csv-smiles-col")?.addEventListener("change", () => updateImportPreview());
+  $("csv-name-col")?.addEventListener("change", () => updateImportPreview());
+  $("import-dedupe")?.addEventListener("change", () => updateImportPreview());
+  $("import-truncate")?.addEventListener("change", () => updateImportPreview());
+  $("clear-file")?.addEventListener("click", () => clearImportFile({ focusTarget: $("file") }));
+  $("conflict-clear-file")?.addEventListener("click", () => clearImportFile({ focusTarget: $("lines") }));
+  $("conflict-clear-lines")?.addEventListener("click", () => {
+    $("lines").value = "";
+    updateImportPreview();
+    focusElement($("load-input") || $("file"));
+  });
+  const fileDropzone = $("file-dropzone");
+  if (fileDropzone) {
+    for (const evt of ["dragenter", "dragover"]) {
+      fileDropzone.addEventListener(evt, e => {
+        e.preventDefault();
+        if (state.busy) return;
+        fileDropzone.classList.add("is-dragover");
+      });
+    }
+    for (const evt of ["dragleave", "dragend"]) {
+      fileDropzone.addEventListener(evt, () => fileDropzone.classList.remove("is-dragover"));
+    }
+    fileDropzone.addEventListener("drop", e => {
+      e.preventDefault();
+      fileDropzone.classList.remove("is-dragover");
+      if (state.busy) return;
+      const dropped = e.dataTransfer?.files?.[0];
+      if (!dropped) return;
+      try {
+        const dt = new DataTransfer();
+        dt.items.add(dropped);
+        $("file").files = dt.files;
+      } catch {}
+      handleSelectedImportFile(dropped);
+    });
+  }
   $("load-input").onclick = () => task(async () => {
-    const file = $("file").files[0], text = $("lines").value.trim();
-    if (file && text) throw new Error(t("请选择文件或粘贴输入中的一种。","Choose either pasted text or a file."));
+    const file = getActiveImportFile(), text = $("lines").value.trim();
+    if (file && text) {
+      updateImportPreview();
+      throw new Error(t("请选择文件或粘贴输入中的一种。","Choose either pasted text or a file."));
+    }
     const data = file ? await readFile(file) : {molecules:parseLines(text)};
-    await add(data.molecules,data.warnings?.join(" "));
-    if (!$("source").open || pendingSourceClose) $("lines").value = $("file").value = "";
+    let molecules = data.molecules;
+    if (!file || ["csv", "smi", "json"].includes(file.name.split(".").pop().toLowerCase())) {
+      molecules = analyzeImportCandidates(molecules).effective;
+    }
+    await add(molecules, {
+      warning: data.warnings?.join(" ") || "",
+      smarts: data.smarts || "",
+      reference: data.reference || null,
+    });
+    if (!$("source").open || pendingSourceClose) {
+      $("lines").value = "";
+      if ($("import-dedupe")) $("import-dedupe").checked = false;
+      if ($("import-truncate")) $("import-truncate").checked = false;
+      clearImportFile();
+    }
   });
   async function replaceRowStructure(current, nextName, smiles) {
     if (state.library && !confirm(t("编辑后将退出近邻对照并保留这批结构，是否继续？",
@@ -2500,46 +4159,85 @@
         throw new Error(t("返回的分子数不一致。", "Molecule count mismatch."));
       }
       sourceTask?.signal.throwIfAborted();
-      const nextItems = state.items.map(item => ({ ...item }));
+      const changedList = [];
       const changedIndices = new Set();
       for (let k = 0; k < targetIndices.length; k++) {
         const idx = targetIndices[k];
         const res = strippedRows[k];
         if (res?.valid && res.changed && typeof res.smiles === "string" && res.smiles) {
-          nextItems[idx] = { ...nextItems[idx], smiles: res.smiles };
+          changedList.push({ idx, name: state.items[idx]?.name || state.rows[idx].name, smiles: res.smiles });
           changedIndices.add(idx);
         }
       }
-      if (!changedIndices.size) {
+      if (!changedList.length) {
         status(t("未发现可移除的游离反离子。", "No disconnected counterions were stripped."), "warning");
         return;
       }
-      const savedQm = new Map();
-      for (const r of state.rows) {
-        if (!changedIndices.has(r.index) && Number.isFinite(r.qm_gap)) {
-          const qm = {};
-          for (const key of quantumFields) qm[key] = r[key];
-          savedQm.set(r.index, qm);
+      if (state.demo || state.library) {
+        const nextItems = state.items.map(item => ({ ...item }));
+        for (const c of changedList) {
+          nextItems[c.idx] = { ...nextItems[c.idx], smiles: c.smiles };
         }
-      }
-      await analyze(nextItems, {
-        active: state.active,
-        ref: state.ref ?? 0,
-        pattern: state.smarts,
-        subset: state.subset,
-        preserveFilters: true,
-        preservePicked: true,
-        recordUndo: true,
-        markDirty: true,
-      });
-      if (savedQm.size) {
-        for (const [idx, qm] of savedQm) {
-          if (state.rows[idx]?.valid) Object.assign(state.rows[idx], qm);
+        const savedQm = new Map();
+        for (const r of state.rows) {
+          if (!changedIndices.has(r.index) && Number.isFinite(r.qm_gap)) {
+            const qm = {};
+            for (const key of quantumFields) qm[key] = r[key];
+            savedQm.set(r.index, qm);
+          }
+        }
+        await analyze(nextItems, {
+          active: state.active,
+          ref: state.ref ?? 0,
+          pattern: state.smarts,
+          subset: state.subset,
+          preserveFilters: true,
+          preservePicked: true,
+          recordUndo: true,
+          markDirty: true,
+        });
+        if (savedQm.size) {
+          for (const [idx, qm] of savedQm) {
+            if (state.rows[idx]?.valid) Object.assign(state.rows[idx], qm);
+          }
+          syncQuantumAxes();
+          render();
+        }
+      } else {
+        const deltaMolecules = normalizeMolecules(changedList.map(c => ({ name: c.name, smiles: c.smiles })));
+        wasm = await fp;
+        const { rows: updatedRows } = await request("studio/analyze", {
+          molecules: deltaMolecules,
+          smarts: state.smarts || null,
+          draw: false,
+          fingerprints: true,
+          query: null,
+        });
+        if (updatedRows.length !== changedList.length) {
+          throw new Error(t("返回的分子数不一致。", "Molecule count mismatch."));
+        }
+        sourceTask?.signal.throwIfAborted();
+        pushUndo();
+        for (let k = 0; k < changedList.length; k++) {
+          const { idx } = changedList[k];
+          const prev = state.rows[idx];
+          state.items[idx] = { ...state.items[idx], name: deltaMolecules[k].name, smiles: deltaMolecules[k].smiles };
+          state.rows[idx] = {
+            ...updatedRows[k],
+            cosine: null,
+            source: prev?.source || "",
+            id: prev?.id || "",
+            library_index: null,
+          };
         }
         syncQuantumAxes();
+        reindexAndDedupe(state.rows);
+        $("matches").disabled = !state.smarts;
+        reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
+        setDirty(true);
         render();
       }
-      const count = changedIndices.size;
+      const count = changedList.length;
       status(t(
         `已为 ${count} 条结构保留最大片段（可撤销）。`,
         `Kept largest fragment for ${count} ${count === 1 ? "row" : "rows"} (undoable).`
@@ -2581,6 +4279,13 @@
       if (indexMap.has(i)) nextPicked.add(indexMap.get(i));
     }
     state.picked = nextPicked;
+    if (state.brushFilter) {
+      const nextBrush = new Set();
+      for (const i of state.brushFilter) {
+        if (indexMap.has(i)) nextBrush.add(indexMap.get(i));
+      }
+      state.brushFilter = nextBrush.size ? nextBrush : null;
+    }
     state.ref = state.ref != null && indexMap.has(state.ref) ? indexMap.get(state.ref) : null;
     if (indexMap.has(state.active)) {
       state.active = indexMap.get(state.active);
@@ -2642,6 +4347,9 @@
     state.scaffold = snap.scaffold || "";
     state.wavelensReady = Boolean(snap.wavelensReady);
     state.hasQmOnly = Boolean(snap.hasQmOnly);
+    state.colorBy = snap.colorBy || "state";
+    state.showGuides = Boolean(snap.showGuides);
+    state.brushFilter = snap.brushFilter ? new Set(snap.brushFilter) : null;
     state.sort = snap.sort || "index";
     state.direction = snap.direction ?? 1;
     state.library = snap.library;
@@ -2654,6 +4362,9 @@
     if ($("unique")) $("unique").checked = Boolean(f.unique);
     if ($("passes")) $("passes").checked = Boolean(f.passes);
     if ($("clean")) $("clean").checked = Boolean(f.clean);
+    applyRanges(f.ranges || {});
+    syncRangeToggle();
+    $("toggle-guides")?.setAttribute("aria-pressed", String(state.showGuides));
     $("smarts").value = state.smarts;
     $("matches").disabled = !state.smarts;
     $("matches").checked = state.smarts ? (f.matches !== undefined ? Boolean(f.matches) : true) : false;
@@ -2716,7 +4427,7 @@
         typeof r.qm_source === "string" && r.qm_source.trim().length > 0 &&
         Object.keys(quantumAxes).every(k => Number.isFinite(r[k])));
   }
-  function applyQuantumRows(rows, { allowIndexFallback = false } = {}) {
+  function applyQuantumRows(rows, { allowIndexFallback = false, recordUndo = false, markDirty = false } = {}) {
     if (!validQuantumRows(rows)) return false;
     const byStructure = new Map();
     rows.forEach((r, idx) => {
@@ -2725,7 +4436,7 @@
       byStructure.get(key).push(idx);
     });
     const matchedIncoming = new Set();
-    const hits = [];
+    const pendingUpdates = [];
     for (const r of state.rows) {
       if (!r.valid) continue;
       const matchedIndices = byStructure.get(r.canonical) || byStructure.get(String(r.smiles || "").trim());
@@ -2737,16 +4448,22 @@
         matchedIncoming.add(r.index);
       }
       if (!data) continue;
-      for (const key of quantumFields) r[key] = data[key];
-      hits.push(r);
+      pendingUpdates.push({ row: r, data });
     }
-    if (!hits.length) {
+    if (!pendingUpdates.length) {
       status(t("无匹配结构。", "No matching structures."), true);
       return false;
+    }
+    if (recordUndo) pushUndo();
+    const hits = [];
+    for (const { row, data } of pendingUpdates) {
+      for (const key of quantumFields) row[key] = data[key];
+      hits.push(row);
     }
     syncQuantumAxes();
     $("axis-y").value = "qm_gap";
     state.active = hits[0].index;
+    if (markDirty) setDirty(true);
     const totalQm = state.rows.filter(r => Number.isFinite(r.qm_gap)).length;
     const matchedCount = matchedIncoming.size;
     const unmatchedCount = rows.length - matchedCount;
@@ -2767,7 +4484,7 @@
   }
   if (embedded) window.addEventListener("message",event=>{
     if (event.source!==parent || event.origin!==location.origin || event.data?.kind!=="studio-properties") return;
-    applyQuantumRows(event.data.rows, { allowIndexFallback: false });
+    applyQuantumRows(event.data.rows, { allowIndexFallback: false, recordUndo: true, markDirty: true });
   });
   $("clear-qm")?.addEventListener("click", () => {
     if (state.busy) return;
@@ -2826,6 +4543,54 @@
   };
   for (const id of ["unique","clean","passes","matches"]) $(id).oninput = render;
   for (const id of ["find","qed"]) $(id).oninput = scheduleFilterRender;
+  for (const field of RANGE_FIELDS) {
+    for (const bound of ["min", "max"]) {
+      const el = $("range-" + field + "-" + bound);
+      if (el) {
+        el.oninput = () => {
+          syncRangeToggle();
+          scheduleFilterRender();
+        };
+      }
+    }
+  }
+  $("toggle-ranges")?.addEventListener("click", () => {
+    const drawer = $("range-filters");
+    const btn = $("toggle-ranges");
+    if (!drawer || !btn) return;
+    drawer.hidden = !drawer.hidden;
+    btn.setAttribute("aria-expanded", String(!drawer.hidden));
+  });
+  $("color-by")?.addEventListener("change", () => {
+    state.colorBy = $("color-by").value || "state";
+    renderScaffoldStrip();
+    plot();
+  });
+  $("toggle-guides")?.addEventListener("click", () => {
+    state.showGuides = !state.showGuides;
+    $("toggle-guides").setAttribute("aria-pressed", String(state.showGuides));
+    plot();
+  });
+  $("filter-selection")?.addEventListener("click", () => {
+    if (state.busy || !state.picked.size) return;
+    state.brushFilter = new Set(state.picked);
+    render();
+  });
+  $("clear-brush-filter")?.addEventListener("click", () => {
+    if (state.busy || !state.brushFilter) return;
+    state.brushFilter = null;
+    render();
+  });
+  $("invert-selection")?.addEventListener("click", () => {
+    if (state.busy) return;
+    const visibleValid = state.visible.filter(r => r.valid);
+    if (!visibleValid.length) return;
+    for (const r of visibleValid) {
+      if (state.picked.has(r.index)) state.picked.delete(r.index);
+      else state.picked.add(r.index);
+    }
+    updateSelection();
+  });
   $("preset-druglike")?.addEventListener("click", () => {
     const active = isDrugLikeActive();
     $("unique").checked = !active;
@@ -2994,8 +4759,18 @@
     }
   };
   function closeStudio() {
-    if (state.dirty && !confirm(t("当前有未保存的分子编辑，确定放弃并返回工作台？",
-        "You have unsaved Studio edits. Discard changes and leave?"))) return;
+    const hasQm = hasQuantumData();
+    if (state.dirty || hasQm) {
+      const promptText = state.dirty && hasQm
+        ? t("当前有未保存的分子编辑和 WaveLens 量化列，确定放弃并返回工作台？",
+            "You have unsaved Studio edits and imported WaveLens QM columns. Discard changes and leave?")
+        : hasQm
+          ? t("当前包含已导入的 WaveLens 量化列，确定放弃并返回工作台？",
+              "You have imported WaveLens QM columns. Discard them and leave?")
+          : t("当前有未保存的分子编辑，确定放弃并返回工作台？",
+              "You have unsaved Studio edits. Discard changes and leave?");
+      if (!confirm(promptText)) return;
+    }
     setDirty(false);
     if (embedded) parent.postMessage({kind:"studio-close"},location.origin);
     else location.assign("/");
@@ -3027,7 +4802,7 @@
     });
   } else {
     window.addEventListener("beforeunload", e => {
-      if (!state.dirty) return;
+      if (!state.dirty && !hasQuantumData()) return;
       e.preventDefault();
       e.returnValue = "";
     });
@@ -3042,6 +4817,7 @@
     document.querySelectorAll("[data-ph]").forEach(el => el.placeholder = el.dataset.ph);
     document.querySelectorAll("[data-aria-en]").forEach(el => el.setAttribute("aria-label", el.dataset.ariaEn));
   }
+  syncColorByOptions();
   syncSendMode({ resetMode: true });
   render();
   if (embedded) {
@@ -3071,7 +4847,7 @@
           if (molecules.length) {
             await analyze(molecules, { subset, resetUndo: true, markDirty: false });
             if (validQuantumRows(pendingQmRows)) {
-              applyQuantumRows(pendingQmRows, { allowIndexFallback: true });
+              applyQuantumRows(pendingQmRows, { allowIndexFallback: true, recordUndo: false, markDirty: false });
             }
           } else {
             await demo();

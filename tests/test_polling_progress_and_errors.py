@@ -564,26 +564,44 @@ class PollingAndErrorBrowserTests(unittest.TestCase):
         self.hold_libraries = True
         self.hold_history = True
 
-        self.page.keyboard.press("Control+k")
         palette = self.page.locator("#command-palette")
+        palette_input = self.page.locator("#command-palette-input")
+        palette_list = self.page.locator("#command-palette-list")
         status = self.page.locator("#command-palette-status")
         empty = self.page.locator("#command-palette-empty")
 
+        # Before opening, combobox is collapsed, listbox has a localized accessible name,
+        # and empty-state element exposes polite live-region semantics.
+        expect(palette_input).to_have_attribute("aria-expanded", "false")
+        expect(palette_list).to_have_attribute("aria-label", "Command palette results")
+        expect(empty).to_have_attribute("role", "status")
+        expect(empty).to_have_attribute("aria-live", "polite")
+        expect(empty).to_have_attribute("aria-atomic", "true")
+
+        self.page.keyboard.press("Control+k")
+
         expect(palette).to_be_visible()
         expect(palette).to_have_attribute("aria-busy", "true")
+        expect(palette_input).to_have_attribute("aria-expanded", "true")
         expect(status).to_be_visible()
         expect(status).to_contain_text("Loading libraries and recent runs")
 
-        # Typing an unmatched query while cold-session assets are loading must not show the false empty state.
+        # Typing an unmatched query while cold-session assets are loading must collapse aria-expanded
+        # and must not show or announce the false empty state.
         self.page.fill("#command-palette-input", "unmatched_cold_asset_query")
+        expect(palette_input).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(palette_input.get_attribute("aria-activedescendant"))
         expect(empty).to_be_hidden()
         expect(status).to_be_visible()
 
-        # Closing mid-fetch must clear busy state safely without throwing when held fetches settle.
+        # Closing mid-fetch must clear busy state and collapse combobox safely without throwing when held fetches settle.
         self.page.keyboard.press("Escape")
         expect(palette).to_be_hidden()
         expect(palette).to_have_attribute("aria-busy", "false")
+        expect(palette_input).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(palette_input.get_attribute("aria-activedescendant"))
         expect(status).to_be_hidden()
+        expect(empty).to_be_hidden()
 
         self.hold_libraries = False
         while self.held_libraries_routes:
@@ -599,10 +617,47 @@ class PollingAndErrorBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Control+k")
         expect(palette).to_be_visible()
         expect(palette).to_have_attribute("aria-busy", "false")
+        expect(palette_input).to_have_attribute("aria-expanded", "true")
         expect(status).to_be_visible()
         expect(status).to_contain_text("Failed to load recent runs: History DB locked")
+
+        # Track text mutations on #command-palette-empty to confirm single announcement per empty transition.
+        self.page.evaluate("""() => {
+            const el = document.getElementById('command-palette-empty');
+            window.__cmdEmptyMutations = 0;
+            window.__cmdEmptyObserver = new MutationObserver(() => {
+                window.__cmdEmptyMutations += 1;
+            });
+            window.__cmdEmptyObserver.observe(el, { childList: true, characterData: true, subtree: true });
+        }""")
+
         self.page.fill("#command-palette-input", "unmatched_after_settled_query")
+        expect(palette_input).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(palette_input.get_attribute("aria-activedescendant"))
+        expect(status).to_be_visible()
         expect(empty).to_be_visible()
+        expect(empty).to_have_text("No matching panels, actions, or assets")
+
+        # Extra keystrokes while already in empty state must not re-announce.
+        mutations_after_first = self.page.evaluate("() => window.__cmdEmptyMutations")
+        self.assertGreaterEqual(mutations_after_first, 1)
+        self.page.fill("#command-palette-input", "unmatched_after_settled_query_more")
+        self.page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        mutations_after_second = self.page.evaluate("() => { window.__cmdEmptyObserver.disconnect(); return window.__cmdEmptyMutations; }")
+        self.assertEqual(mutations_after_second, mutations_after_first)
+
+        # Returning to a matching query expands combobox, restores active descendant, and hides empty banner.
+        self.page.fill("#command-palette-input", "")
+        expect(palette_input).to_have_attribute("aria-expanded", "true")
+        self.assertTrue(bool(palette_input.get_attribute("aria-activedescendant")))
+        expect(empty).to_be_hidden()
+
+        # Closing resets aria-expanded, clears aria-activedescendant, and keeps empty hidden.
+        self.page.keyboard.press("Escape")
+        expect(palette).to_be_hidden()
+        expect(palette_input).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(palette_input.get_attribute("aria-activedescendant"))
+        expect(empty).to_be_hidden()
 
 
 if __name__ == "__main__":

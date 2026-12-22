@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { finish, describe, fieldKind, fieldRole, defaultFieldKey, resolveFieldKey } from "../../app/static/wavelens/model.mjs";
-import { sortLedgerRows } from "../../app/static/wavelens/inspect.mjs";
+import { sortLedgerRows, ledgerFollowupAction } from "../../app/static/wavelens/inspect.mjs";
 
 function makeRestrictedMol({ name = "Mol", occEnergies = [-0.5, -0.3], virtEnergies = [0.1, 0.4], hasEsp = false, complete = true } = {}) {
     const mos = [
@@ -132,4 +132,30 @@ test("sortLedgerRows supports asc, desc, default order, and always places missin
     // Default insertion order
     const def = sortLedgerRows(rows, { key: null, dir: null }).map((r) => r.id);
     assert.deepEqual(def, ["a", "b", "c", "d"]);
+});
+
+test("ledgerFollowupAction recommends ESP, higher basis, or re-run based on dataset metadata", () => {
+    // Missing atoms -> null
+    assert.equal(ledgerFollowupAction({ atoms: [], hasEsp: false, meta: {} }), null);
+
+    // Without ESP -> recommends ESP
+    const noEsp = ledgerFollowupAction({ atoms: [{ z: 8, r: [0, 0, 0] }], hasEsp: false, meta: { basis: "6-31g*" } });
+    assert.equal(noEsp.kind, "esp");
+    assert.deepEqual(noEsp.options, { esp: true });
+
+    // With ESP at sto-3g -> recommends higher basis 6-31g*
+    const sto3gEsp = ledgerFollowupAction({ atoms: [{ z: 8, r: [0, 0, 0] }], hasEsp: true, meta: { basis: "STO-3G" } });
+    assert.equal(sto3gEsp.kind, "basis");
+    assert.equal(sto3gEsp.basis, "6-31g*");
+    assert.deepEqual(sto3gEsp.options, { basis: "6-31g*", esp: true });
+
+    // With ESP at 6-31g* -> recommends higher basis def2-svp
+    const splitValenceEsp = ledgerFollowupAction({ atoms: [{ z: 8, r: [0, 0, 0] }], hasEsp: true, meta: { basis: "6-31g(d)" } });
+    assert.equal(splitValenceEsp.kind, "basis");
+    assert.equal(splitValenceEsp.basis, "def2-svp");
+
+    // With ESP at def2-svp -> recommends generic re-run
+    const topBasisEsp = ledgerFollowupAction({ atoms: [{ z: 8, r: [0, 0, 0] }], hasEsp: true, meta: { basis: "def2-SVP" } });
+    assert.equal(topBasisEsp.kind, "rerun");
+    assert.deepEqual(topBasisEsp.options, { esp: true });
 });

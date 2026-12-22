@@ -43,6 +43,16 @@ function readRawCalcPrefs(storage) {
     }
 }
 
+export function readSavedCalcPrefs(storage = defaultStorage()) {
+    const raw = readRawCalcPrefs(storage);
+    return {
+        method: raw && ALLOWED_METHODS.has(raw.method) ? raw.method : null,
+        basis: raw && ALLOWED_BASES.has(raw.basis) ? raw.basis : null,
+        engine: raw && ALLOWED_ENGINES.has(raw.engine) ? raw.engine : null,
+        esp: raw && typeof raw.esp === "boolean" ? raw.esp : null,
+    };
+}
+
 export function loadCalcPrefs({ local: isLocal = local } = {}, storage = defaultStorage()) {
     const raw = readRawCalcPrefs(storage);
     const method = raw && ALLOWED_METHODS.has(raw.method) ? raw.method : isLocal ? "PBE0" : "HF";
@@ -113,8 +123,11 @@ export function add(el, ...children) {
 export function scrollBox(content, label) {
     const el = node("div", null, "scroll");
     el.tabIndex = 0;
-    el.setAttribute("role", "region");
-    if (label) el.setAttribute("aria-label", label);
+    const ariaLabel = typeof label === "string" ? label.trim() : "";
+    if (ariaLabel) {
+        el.setAttribute("role", "region");
+        el.setAttribute("aria-label", ariaLabel);
+    }
     if (Array.isArray(content)) el.append(...content);
     else if (content != null) el.append(content);
     return el;
@@ -388,9 +401,19 @@ export function choose(el, options, value) {
     if (value != null && options.some(([key]) => String(value) === String(key))) el.value = String(value);
 }
 let noticeTrigger = null;
-export function notice(text = "") {
+function ensureNoticeActions(box) {
+    let wrap = box.querySelector(".notice-actions");
+    if (!wrap) {
+        wrap = node("div", null, "notice-actions");
+        wrap.hidden = true;
+        box.insertBefore(wrap, box.lastElementChild);
+    }
+    return wrap;
+}
+export function notice(text = "", { actions = [] } = {}) {
     const box = $("notice");
     if (!box) return;
+    const wrap = ensureNoticeActions(box);
     if (text) {
         if (box.hidden && typeof document !== "undefined") {
             const active = document.activeElement;
@@ -399,6 +422,8 @@ export function notice(text = "") {
             }
         }
         box.firstElementChild.textContent = text;
+        wrap.replaceChildren(...actions);
+        wrap.hidden = !actions.length;
         box.hidden = false;
         announceAlert(text);
         return;
@@ -406,6 +431,8 @@ export function notice(text = "") {
     const trigger = noticeTrigger;
     noticeTrigger = null;
     hideWithFallback(box, true, [trigger, $("system")]);
+    wrap.replaceChildren();
+    wrap.hidden = true;
     box.firstElementChild.textContent = "";
 }
 export function modal(title) {

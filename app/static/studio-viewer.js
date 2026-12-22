@@ -76,10 +76,14 @@
     return { dialog, body, status, footer, closeBtn, signal: controller.signal };
   }
 
-  async function draw({ smiles = "", name = "", onApply }) {
+  async function draw({ smiles = "", name = "", referenceImage = null, onApply }) {
+    const validReference = typeof referenceImage === "string" && referenceImage.startsWith("data:image/png;base64,")
+      ? referenceImage
+      : null;
     const { dialog, body, status, footer, signal } = modal(
       "sv-draw", "OpenChemLib", t("绘制与编辑分子", "Draw or edit a molecule"),
     );
+    if (validReference) dialog.classList.add("sv-dialog-wide");
     const nameRow = node(body, "div", "sv-controls");
     const nameInput = node(nameRow, "input", "input-text");
     nameInput.type = "text";
@@ -96,10 +100,34 @@
     draft.placeholder = t("输入 SMILES 或在下方画图", "Enter SMILES or draw below");
     draft.value = smiles;
     draft.disabled = true;
-    const panel = node(body, "div", "sv-sketch");
+    let panel;
+    if (validReference) {
+      const workspace = node(body, "div", "sv-draw-workspace has-reference");
+      const refPane = node(workspace, "div", "sv-reference-pane");
+      const refHead = node(refPane, "div", "sv-reference-head");
+      node(refHead, "span", "", t("原图参考", "Original crop"));
+      let zoomed = false;
+      const zoomBtn = button(refHead, t("放大", "Zoom"), () => toggleZoom());
+      zoomBtn.classList.add("sv-reference-zoom");
+      zoomBtn.setAttribute("aria-pressed", "false");
+      function toggleZoom() {
+        zoomed = !zoomed;
+        refPane.classList.toggle("is-zoomed", zoomed);
+        zoomBtn.setAttribute("aria-pressed", String(zoomed));
+        zoomBtn.textContent = zoomed ? t("还原", "Reset zoom") : t("放大", "Zoom");
+      }
+      const refViewport = node(refPane, "div", "sv-reference-viewport");
+      const refImg = node(refViewport, "img", "sv-reference-img");
+      refImg.src = validReference;
+      refImg.alt = t("原始结构裁剪图", "Original structure crop");
+      refImg.addEventListener("click", toggleZoom);
+      panel = node(workspace, "div", "sv-sketch");
+    } else {
+      panel = node(body, "div", "sv-sketch");
+    }
     node(body, "div", "sv-note", t(
-      "选择左侧工具，在画布上点击或拖动绘制。输入 SMILES 后按回车载入。请核对电荷和立体化学。",
-      "Choose a tool and click or drag on the canvas. Press Enter to load typed SMILES. Check charges and stereochemistry.",
+      "选择左侧工具，在画布上点击或拖动绘制。输入 SMILES 后自动更新画布，也可按回车立即载入。请核对电荷和立体化学。",
+      "Choose a tool and click or drag on the canvas. Typed SMILES updates the canvas automatically, or press Enter to load immediately. Check charges and stereochemistry.",
     ));
     let editor, Molecule;
     try {
@@ -111,13 +139,25 @@
       status.textContent = t("无法加载本机结构编辑器。", "Could not load the local structure editor.");
       return;
     }
-    signal.addEventListener("abort", () => editor.destroy(), { once: true });
+    const SMILES_DEBOUNCE_MS = 320;
+    let loadTimer = null;
+    function clearLoadTimer() {
+      if (loadTimer != null) {
+        clearTimeout(loadTimer);
+        loadTimer = null;
+      }
+    }
+    signal.addEventListener("abort", () => {
+      clearLoadTimer();
+      editor.destroy();
+    }, { once: true });
     const canvases = panel.firstElementChild?.shadowRoot?.querySelectorAll("canvas");
     canvases?.[0]?.setAttribute("aria-label", t("绘图工具", "Drawing tools"));
     canvases?.[1]?.setAttribute("aria-label", t("分子画布", "Molecule drawing canvas"));
 
-    const load = button(field, t("载入", "Load"), loadDraft);
+    const load = button(field, t("载入", "Load"), () => loadDraft());
     button(footer, t("还原", "Reset"), () => {
+      clearLoadTimer();
       nameInput.value = name;
       draft.value = smiles;
       loadDraft();
@@ -138,11 +178,10 @@
     }
 
     let dirty = false;
+    let lastValidSmiles = "";
     function pending(value, { deferLoad = false } = {}) {
       dirty = value;
-      // Do not apply a previous drawing when the typed SMILES has changed.
-      panel.inert = value;
-      panel.classList.toggle("sv-pending", value);
+      // Keep the canvas interactive while typed SMILES is debouncing or invalid.
       setDisabled(apply, true, { fallbacks: [draft], container: dialog });
       if (!deferLoad) {
         setDisabled(load, !value, { fallbacks: [apply, draft], container: dialog });
@@ -154,6 +193,7 @@
       const mol = editor.getMolecule();
       setDisabled(apply, true, { fallbacks: [draft], container: dialog });
       if (!mol.getAllAtoms()) {
+        lastValidSmiles = "";
         draft.value = "";
         status.textContent = "";
         return;
@@ -162,16 +202,19 @@
         mol.validate();
         const result = mol.toIsomericSmiles();
         if (!result || mol.isFragment()) throw new Error();
-        draft.value = original || result;
+        lastValidSmiles = original || result;
+        draft.value = lastValidSmiles;
         status.textContent = "";
         apply.disabled = false;
       } catch {
-        draft.value = "";
+        if (lastValidSmiles) draft.value = lastValidSmiles;
         status.textContent = t("请检查原子价态、立体化学和未完成的结构。", "Check valence, stereochemistry and incomplete structures.");
       }
     }
 
     function loadDraft() {
+      clearLoadTimer();
+      if (!dialog.open) return;
       const text = draft.value.trim();
       try {
         if (text.length > 2048 || /[\s,]/.test(text)) throw new Error();
@@ -189,14 +232,26 @@
 
     draft.disabled = false;
     draft.addEventListener("input", () => {
+      clearLoadTimer();
       pending(true);
-      status.textContent = t("载入后更新画布。", "Load the text to update the canvas.");
+      status.textContent = t("正在同步结构…", "Syncing structure…");
+      loadTimer = setTimeout(() => {
+        loadTimer = null;
+        loadDraft();
+      }, SMILES_DEBOUNCE_MS);
     });
     draft.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.isComposing) loadDraft();
     });
     editor.setOnChangeListener(({ type, isUserEvent }) => {
-      if (type === "molecule" && isUserEvent) syncDrawing();
+      if (type === "molecule" && isUserEvent) {
+        clearLoadTimer();
+        if (dirty) {
+          dirty = false;
+          setDisabled(load, true, { fallbacks: [apply, draft], container: dialog });
+        }
+        syncDrawing();
+      }
     });
     loadDraft();
   }

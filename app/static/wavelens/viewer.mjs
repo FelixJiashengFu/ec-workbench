@@ -33,17 +33,37 @@ let lib,
     measuring = false,
     picks = [],
     appearanceFrame = null,
-    pendingRecolor = false;
+    pendingRecolor = false,
+    displayToken = 0;
 const stageColor = () => getComputedStyle($("stage")).getPropertyValue("--stage-bg").trim();
-const rgb = (x, limit) => {
+const yieldFrame = () => new Promise((r) => setTimeout(r, 0));
+
+function writeRgb(target, x, limit) {
     const q = Math.min(1, Math.abs(x) / limit);
-    const end = x < 0 ? [43, 94, 214] : [221, 55, 32];
-    return (
-        (Math.round(255 + q * (end[0] - 255)) << 16) +
-        (Math.round(255 + q * (end[1] - 255)) << 8) +
-        Math.round(255 + q * (end[2] - 255))
-    );
-};
+    const isNeg = x < 0;
+    target.r = Math.round(255 + q * ((isNeg ? 43 : 221) - 255)) / 255;
+    target.g = Math.round(255 + q * ((isNeg ? 94 : 55) - 255)) / 255;
+    target.b = Math.round(255 + q * ((isNeg ? 214 : 32) - 255)) / 255;
+    return target;
+}
+
+export function updateMeshColors(mesh, limit, buffer = null, colorLib = lib) {
+    const values = mesh?.colors;
+    if (!values?.length) return mesh.level > 0 ? PLUS : MINUS;
+    let colors = buffer;
+    if (!colors || colors.length !== values.length) {
+        colors = new Array(values.length);
+        const ColorCtor = colorLib?.Color;
+        const baseColor = !ColorCtor && colorLib?.CC?.color ? colorLib.CC.color(0) : null;
+        for (let i = 0; i < values.length; i++) {
+            colors[i] = ColorCtor ? new ColorCtor(0, 0, 0) : baseColor ? baseColor.clone() : { r: 0, g: 0, b: 0 };
+        }
+    }
+    for (let i = 0; i < values.length; i++) {
+        writeRgb(colors[i], values[i], limit);
+    }
+    return colors;
+}
 function cancelAppearanceFrame() {
     if (appearanceFrame !== null) {
         cancelAnimationFrame(appearanceFrame);
@@ -52,6 +72,7 @@ function cancelAppearanceFrame() {
     pendingRecolor = false;
 }
 export function clearModels() {
+    displayToken++;
     cancelAppearanceFrame();
     for (const o of observers) o.disconnect();
     observers = [];
@@ -156,14 +177,6 @@ function showPicks() {
     );
 }
 
-function surfaceColor(mesh, limit) {
-    return mesh.colors.length
-        ? Array.from(mesh.colors, (n) => lib.CC.color(rgb(n, limit)))
-        : mesh.level > 0
-          ? PLUS
-          : MINUS;
-}
-
 function addSurfaces(viewer, surfaces) {
     const shapes = [];
     const limit = Number($("map-limit").value);
@@ -179,16 +192,17 @@ function addSurfaces(viewer, surfaces) {
             vertexArr[j] = { x: vertices[i], y: vertices[i + 1], z: vertices[i + 2] };
             normalArr[j] = { x: normals[i], y: normals[i + 1], z: normals[i + 2] };
         }
+        const colorBuffer = mesh.colors.length ? updateMeshColors(mesh, limit) : null;
         const shape = viewer.addCustom({
             vertexArr,
             normalArr,
             faceArr: faces,
-            color: surfaceColor(mesh, limit),
+            color: colorBuffer || (mesh.level > 0 ? PLUS : MINUS),
             opacity,
             wireframe,
             hidden,
         });
-        shapes.push({ shape, mesh });
+        shapes.push({ shape, mesh, colorBuffer });
     }
     return shapes;
 }
@@ -200,9 +214,13 @@ function applyViewAppearance(view, recolor = false) {
     const wireframe = $("wire").checked;
     const limit = Number($("map-limit").value);
     if (view.item?.atoms?.length) view.viewer.setStyle({}, styles[styleVal]);
-    for (const { shape, mesh } of view.shapes) {
+    for (const entry of view.shapes) {
+        const { shape, mesh } = entry;
         const spec = { opacity, wireframe, hidden };
-        if (recolor && mesh.colors.length && limit > 0) spec.color = surfaceColor(mesh, limit);
+        if (recolor && mesh.colors.length && limit > 0) {
+            entry.colorBuffer = updateMeshColors(mesh, limit, entry.colorBuffer);
+            spec.color = entry.colorBuffer;
+        }
         shape.updateStyle(spec);
     }
     view.viewer.render();
@@ -310,13 +328,20 @@ export async function display(scene, resetView = false) {
             views.push({ viewer, item: null, surfaces: null, shapes: [] });
         }
     }
+    const token = ++displayToken;
+    const isStale = () => token !== displayToken;
     if (old?.items[0] !== scene.items[0]) picks = [];
     prevScene = scene;
-    views.forEach((view, i) => {
+    for (let i = 0; i < views.length; i++) {
+        if (i > 0) {
+            await yieldFrame();
+            if (isStale()) return;
+        }
+        const view = views[i];
         view.viewer.setViewChangeCallback(null);
         paint(view, scene.items[i], scene.meshes[i], i, fresh);
         if (resetView || old?.items[i] !== scene.items[i]) reset(view.viewer, i);
-    });
+    }
     if (need === 2) {
         // Share orientation, not origins: centering a different molecule at A's origin can hide it.
         let updating = false;

@@ -274,6 +274,65 @@ class StudioBrowserTests(unittest.TestCase):
 
                 self.page.keyboard.press("Escape")
 
+    def test_inspector_candidate_actions_preserve_label_in_name_across_locales(self):
+        def inspect(route):
+            data = route.request.post_data_json
+            route.fulfill(json={
+                "formula": "C2H4O2", "ph_min": data["ph_min"], "ph_max": data["ph_max"],
+                "peaks": [{"nominal": 60, "mass": 60.021129, "intensity": 100}],
+                "variants": [
+                    {"smiles": "CC(=O)O", "formula": "C2H4O2", "charge": 0},
+                    {"smiles": "CC(=O)[O-]", "formula": "C2H3O2-", "charge": -1},
+                ],
+            })
+
+        self.page.route("**/api/studio/inspect", inspect)
+
+        cases = [
+            ("en", "3D conformers · candidate "),
+            ("zh", "3D 构象 · 候选 "),
+        ]
+        for lang, expected_3d_prefix in cases:
+            with self.subTest(lang=lang):
+                if lang == "zh":
+                    self.page.goto("http://workbench.test/?lang=zh")
+                    expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+                    self.page.locator("#encode-smiles-input").fill(DRAFT)
+                    self.page.locator("#btn-studio-encode").click()
+                    expect(self.studio.locator("#rows tr")).to_have_count(5)
+
+                st = self.studio
+                st.locator("#inspect").click()
+
+                buttons_3d = st.locator('#inspect-variants button[data-inspect-action="3d"]')
+                expect(buttons_3d).to_have_count(2)
+                for idx in range(2):
+                    btn = buttons_3d.nth(idx)
+                    expect(btn).to_have_text("3D")
+                    expected_label = f"{expected_3d_prefix}{idx + 1}"
+                    expect(btn).to_have_attribute("aria-label", expected_label)
+                    aria_label = btn.get_attribute("aria-label") or ""
+                    self.assertTrue(
+                        aria_label.startswith("3D"),
+                        f"3D button aria-label in {lang} should start with '3D': {aria_label!r}",
+                    )
+
+                all_buttons = st.locator("#inspect-variants button[data-inspect-action]")
+                expect(all_buttons).to_have_count(10)
+                for i in range(all_buttons.count()):
+                    btn = all_buttons.nth(i)
+                    visible = btn.inner_text().strip()
+                    aria_label = btn.get_attribute("aria-label") or ""
+                    self.assertTrue(visible, f"Candidate button {i} in {lang} has empty visible text")
+                    self.assertIn(
+                        visible.lower(),
+                        aria_label.lower(),
+                        f"Candidate button {i} in {lang} violated Label in Name: "
+                        f"visible={visible!r}, aria-label={aria_label!r}",
+                    )
+
+                self.page.keyboard.press("Escape")
+
     def tearDown(self):
         self.assertEqual(self.errors, [])
 
@@ -383,6 +442,28 @@ class StudioBrowserTests(unittest.TestCase):
                     {"index": 2, "name": "Aspirin", "smiles": "CCO", "cosine": 0.88},
                 ]
             return route.fulfill(json={"library": lib, "valid_count": 59, "molecules": mols})
+        if path == "/api/parse-csv":
+            import io
+            raw = req.post_data_buffer or b""
+            text = raw.decode("utf-8", errors="replace")
+            # Extract multipart file body between blank line and closing boundary.
+            parts = text.split("\r\n\r\n", 1)
+            body = parts[1].rsplit("\r\n--", 1)[0] if len(parts) == 2 else text
+            reader = csv.DictReader(io.StringIO(body.lstrip("\r\n"), newline=""))
+            columns = [c.strip() for c in (reader.fieldnames or [])]
+            rows = [dict(r) for r in reader]
+            smiles_col = next(
+                (c for c in columns if c.lower() in ("smiles", "smi", "canonical_smiles", "mol")),
+                columns[0] if columns else "",
+            )
+            return route.fulfill(json={
+                "columns": columns,
+                "row_count": len(rows),
+                "smiles_col": smiles_col,
+                "target_candidates": [c for c in columns if c != smiles_col],
+                "target_profiles": {},
+                "rows": rows,
+            })
         if path == "/api/presets":
             if self.presets_hook is not None:
                 return self.presets_hook(route)
@@ -2600,11 +2681,14 @@ class StudioBrowserTests(unittest.TestCase):
         expect(lookup_btn).to_be_enabled()
         expect(lookup_btn).to_be_focused()
 
-        # Manual focus move during #lookup-form submit is preserved.
+        # Manual focus move during #lookup-form submit is preserved (use a distinct uncached query).
+        self.studio.locator("#keyword").fill("CHEMBL113")
+        lookup_btn.focus()
         lookup_btn.press("Enter")
         expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
         self.studio.locator("#provider").focus()
         expect(self.studio.locator("#provider")).to_be_focused()
+        self.page.wait_for_timeout(700)
         route, _ = held_lookup.pop()
         self.lookup_hook = None
         route.fulfill(json={"molecules": self.lookup_hits})
@@ -2901,12 +2985,30 @@ class StudioBrowserTests(unittest.TestCase):
         expect(copy1).to_have_text("Copy")
         expect(status_el).to_have_text("Copied candidate 2")
 
-        # Add row promotes candidate into Studio with Undo support
-        items.nth(0).locator('[data-inspect-action="add"]').click()
-        expect(st.locator("#chem-inspector")).to_be_hidden()
+        # Add row promotes candidate into Studio while keeping #chem-inspector open and parent row active
+        add0 = items.nth(0).locator('[data-inspect-action="add"]')
+        add1 = items.nth(1).locator('[data-inspect-action="add"]')
+        add0.click()
+        expect(st.locator("#chem-inspector")).to_be_visible()
+        expect(add0).to_have_text("Added")
+        expect(add0).to_be_disabled()
+        expect(status_el).to_contain_text("Added Seed (q=-1)")
         expect(self.rows).to_have_count(6)
-        expect(st.locator("#name")).to_have_text("Seed (q=-1)")
-        expect(st.locator("#picture img")).to_have_attribute("alt", "Seed (q=-1) · CC[O-]")
+        expect(st.locator("#name")).to_have_text("Seed")
+
+        # Immediately add a second protonation variant without reopening #chem-inspector
+        add1.click()
+        expect(st.locator("#chem-inspector")).to_be_visible()
+        expect(add1).to_have_text("Added")
+        expect(add1).to_be_disabled()
+        expect(status_el).to_contain_text("Added Seed (q=+1)")
+        expect(self.rows).to_have_count(7)
+        expect(st.locator("#name")).to_have_text("Seed")
+
+        st.locator("#inspect-close").click()
+        expect(st.locator("#chem-inspector")).to_be_hidden()
+        st.locator("#undo").click()
+        expect(self.rows).to_have_count(6)
         st.locator("#undo").click()
         expect(self.rows).to_have_count(5)
         expect(st.locator("#name")).to_have_text("Seed")
@@ -2944,6 +3046,7 @@ class StudioBrowserTests(unittest.TestCase):
         expect(items).to_have_count(2)
         items.nth(1).locator('[data-inspect-action="wavelens"]').click()
         expect(st.locator("#chem-inspector")).to_be_hidden()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
         wl_msgs = self.page.evaluate("() => window.__wlMessages")
         self.assertEqual(len(wl_msgs), 1)
         self.assertEqual(wl_msgs[0]["smiles"], "CC[OH2+]")
@@ -3207,3 +3310,1110 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#undo").click()
         expect(hint).to_contain_text("2 salts, 1 non-neutral, 1 over 48 atoms")
         expect(self.studio.locator("#keep-largest-fragment-batch")).to_be_visible()
+
+    def _load_triage_batch(self):
+        """Load a 4-molecule batch with rich descriptors, scaffolds, Ro5, and PAINS alerts."""
+        custom_rows = [
+            {
+                "index": 0, "name": "RefBenz", "smiles": "Cc1ccccc1", "canonical": "Cc1ccccc1", "valid": True,
+                "formula": "C7H8", "inchi": "", "inchikey": "AAA", "charge": 0,
+                "mw": 220.0, "exact_mass": 220.0500, "logp": 2.0, "tpsa": 40.0, "hbd": 1, "hba": 2,
+                "rotors": 2, "fsp3": 0.25, "heavy_atoms": 14, "scaffold": "c1ccccc1",
+                "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                "qed": 0.80, "similarity": None, "bits": [1, 2, 3, 4], "duplicate_of": None,
+                "match": None, "matched_atoms": [], "svg": "",
+            },
+            {
+                "index": 1, "name": "BenzPains", "smiles": "Oc1ccccc1O", "canonical": "Oc1ccccc1O", "valid": True,
+                "formula": "C6H6O2", "inchi": "", "inchikey": "BBB", "charge": 0,
+                "mw": 340.0, "exact_mass": 340.1000, "logp": 3.5, "tpsa": 65.0, "hbd": 2, "hba": 3,
+                "rotors": 4, "fsp3": 0.40, "heavy_atoms": 18, "scaffold": "c1ccccc1",
+                "unspecified_stereo": 0, "alerts": ["catechol_A"], "lipinski_violations": 1,
+                "qed": 0.50, "similarity": None, "bits": [1, 2, 5, 6], "duplicate_of": None,
+                "match": None, "matched_atoms": [], "svg": "",
+            },
+            {
+                "index": 2, "name": "PyrHeavy", "smiles": "CCc1ccncc1", "canonical": "CCc1ccncc1", "valid": True,
+                "formula": "C7H9N", "inchi": "", "inchikey": "CCC", "charge": 0,
+                "mw": 560.0, "exact_mass": 560.2000, "logp": 6.0, "tpsa": 95.0, "hbd": 1, "hba": 4,
+                "rotors": 6, "fsp3": 0.15, "heavy_atoms": 26, "scaffold": "c1ccncc1",
+                "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 2,
+                "qed": 0.30, "similarity": None, "bits": [1, 7, 8, 9], "duplicate_of": None,
+                "match": None, "matched_atoms": [], "svg": "",
+            },
+            {
+                "index": 3, "name": "AcyclicLow", "smiles": "CCCCO", "canonical": "CCCCO", "valid": True,
+                "formula": "C4H10O", "inchi": "", "inchikey": "DDD", "charge": 0,
+                "mw": 150.0, "exact_mass": 150.0200, "logp": 1.0, "tpsa": 20.0, "hbd": 1, "hba": 1,
+                "rotors": 3, "fsp3": 0.90, "heavy_atoms": 8, "scaffold": "",
+                "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                "qed": 0.70, "similarity": None, "bits": [10, 11, 12], "duplicate_of": None,
+                "match": None, "matched_atoms": [], "svg": "",
+            },
+        ]
+
+        def hook(req):
+            return {"rows": [dict(r) for r in custom_rows[:len(req["molecules"])]]}
+
+        self.analyze_hook = hook
+        self.presets_hook = lambda route: route.fulfill(json={"encode_presets": {"classic_drugs": {"items": [
+            {"name": r["name"], "smiles": r["smiles"]} for r in custom_rows
+        ]}}})
+        st = self.studio
+        self.page.once("dialog", lambda d: d.accept())
+        st.locator("#demo").click()
+        expect(self.rows).to_have_count(4)
+        expect(st.locator("#name")).to_have_text("RefBenz")
+
+    def test_color_by_encoding_legend_and_guide_lines(self):
+        self._load_triage_batch()
+        st = self.studio
+        plot = st.locator("#plot")
+        legend = st.locator("#plot-color-legend")
+        expect(legend).to_be_hidden()
+
+        # Continuous color encoding (QED)
+        st.locator("#color-by").select_option("qed")
+        expect(plot).to_have_class(re.compile(r"\bcolor-encoded\b"))
+        expect(legend).to_be_visible()
+        expect(legend.locator(".color-scale-bar")).to_have_count(1)
+        expect(legend).to_contain_text("0.300")
+        expect(legend).to_contain_text("0.800")
+        ref_marker = plot.locator('polygon.plot-point.ref[data-index="0"][data-shape="diamond"]')
+        expect(ref_marker).to_have_attribute("data-color-encoded", "true")
+        self.assertIn("color-mix", ref_marker.evaluate("el => el.style.fill"))
+        # Selecting a point still swaps to square shape while preserving color encoding
+        self.rows.filter(has_text="BenzPains").get_by_role("checkbox").check()
+        chosen_marker = plot.locator('rect.plot-point.chosen[data-index="1"][data-shape="square"]')
+        expect(chosen_marker).to_have_count(1)
+        expect(chosen_marker).to_have_attribute("data-color-encoded", "true")
+
+        # Categorical: Murcko scaffold + interactive legend click filters table
+        st.locator("#color-by").select_option("scaffold")
+        expect(legend.locator("button.legend-cat-btn")).to_have_count(3)
+        legend.locator('button.legend-cat-btn[data-legend-key="c1ccccc1"]').click()
+        expect(self.rows).to_have_count(2)
+        expect(st.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+        legend.locator('button.legend-cat-btn[data-legend-key="c1ccccc1"]').click()
+        expect(self.rows).to_have_count(4)
+
+        # Categorical: Ro5 violations and PAINS alerts
+        st.locator("#color-by").select_option("lipinski")
+        expect(legend).to_contain_text("0 Ro5 (2)")
+        expect(legend).to_contain_text("1 Ro5 (1)")
+        expect(legend).to_contain_text("2+ Ro5 (1)")
+        st.locator("#color-by").select_option("alerts")
+        expect(legend).to_contain_text("Clean (3)")
+        expect(legend).to_contain_text("PAINS (1)")
+
+        # Toggle optional guide lines (Ref crosshairs + Lipinski MW 500 & cLogP 5)
+        guides_btn = st.locator("#toggle-guides")
+        expect(guides_btn).to_have_attribute("aria-pressed", "false")
+        guides_btn.click()
+        expect(guides_btn).to_have_attribute("aria-pressed", "true")
+        expect(plot.locator("svg line.plot-guide.guide-ref")).to_have_count(2)
+        expect(plot.locator("svg line.plot-guide.guide-ro5")).to_have_count(2)
+        for i in range(plot.locator("svg line.plot-guide").count()):
+            expect(plot.locator("svg line.plot-guide").nth(i)).to_have_attribute("aria-hidden", "true")
+        guides_btn.click()
+        expect(plot.locator("svg line.plot-guide")).to_have_count(0)
+
+    def test_hover_card_cached_instant_and_debounced_abortable_fetch(self):
+        st = self.studio
+        card = st.locator("#plot-hover-card")
+        expect(card).to_be_hidden()
+
+        # 1. Focusing the already-cached active molecule (Seed, index 0) shows 2D preview immediately without extra /draw.
+        draws_before = len(self.draws)
+        seed_marker = st.locator('#plot .plot-point[data-index="0"]')
+        seed_marker.focus()
+        expect(card).to_be_visible()
+        expect(card).to_contain_text("Seed")
+        expect(card.locator(".hover-thumb img")).to_have_count(1)
+        self.assertEqual(len(self.draws), draws_before)
+
+        # 2. Moving to uncached Near (index 2) and immediately pressing Escape cancels the debounced fetch.
+        near_marker = st.locator('#plot .plot-point[data-index="2"]')
+        near_marker.focus()
+        expect(card).to_be_visible()
+        expect(card).to_contain_text("Near")
+        expect(card).to_contain_text("+2.00")
+        expect(card.locator(".hover-thumb")).to_contain_text("Loading")
+        self.page.keyboard.press("Escape")
+        expect(card).to_be_hidden()
+        self.page.wait_for_timeout(260)
+        self.assertEqual(len(self.draws), draws_before)
+
+        # 3. Moving focus back onto uncached Near and waiting >200ms fetches /api/studio/draw and renders the <img>.
+        seed_marker.focus()
+        near_marker.focus()
+        expect(card.locator(".hover-thumb img")).to_have_count(1)
+        self.assertEqual(len(self.draws), draws_before + 1)
+        self.assertEqual(self.draws[-1]["smiles"], "CCN")
+
+    def test_multi_property_range_filters_undo_redo_and_reset(self):
+        self._load_triage_batch()
+        st = self.studio
+
+        # Inject QM values for 3 molecules so qm_gap range filter is also available.
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "Cc1ccccc1", qm_gap: 6.20, qm_homo: -6.5, qm_lumo: -0.3, qm_source: "PySCF" },
+                    { smiles: "Oc1ccccc1O", qm_gap: 4.80, qm_homo: -5.8, qm_lumo: -1.0, qm_source: "PySCF" },
+                    { smiles: "CCc1ccncc1", qm_gap: 3.10, qm_homo: -5.2, qm_lumo: -2.1, qm_source: "PySCF" },
+                ],
+            }, location.origin);
+        }""")
+        expect(st.locator("#clear-qm")).to_be_visible()
+
+        # Open collapsible range drawer and filter by MW, cLogP, TPSA, Tanimoto, QED, qm_gap.
+        toggle = st.locator("#toggle-ranges")
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(st.locator("#range-filters")).to_be_visible()
+
+        st.locator("#range-mw-min").fill("200")
+        st.locator("#range-mw-max").fill("400")
+        expect(self.rows).to_have_count(2)
+        expect(st.locator("#plot .plot-point")).to_have_count(2)
+        expect(toggle).to_contain_text("Ranges (1)")
+
+        st.locator("#range-tpsa-min").fill("50")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("BenzPains")
+
+        # Trigger an undoable rename while ranges are set, then Reset, then Undo to verify snapshot restoration.
+        st.locator("#rename").click()
+        st.locator("#rename-input").fill("BenzPainsEdited")
+        st.locator("#rename-save").click()
+        expect(self.rows.nth(0)).to_contain_text("BenzPainsEdited")
+
+        # Reset clears all ranges and restores all 4 rows.
+        st.locator("#clear").click()
+        expect(self.rows).to_have_count(4)
+        expect(st.locator("#range-mw-min")).to_have_value("")
+        expect(st.locator("#range-tpsa-min")).to_have_value("")
+
+        # Filter by qm_gap range
+        st.locator("#range-qm_gap-min").fill("4.5")
+        st.locator("#range-qm_gap-max").fill("6.5")
+        expect(self.rows).to_have_count(2)
+        st.locator("#clear").click()
+        expect(self.rows).to_have_count(4)
+
+        # Undo restores the snapshot with MW + TPSA ranges intact.
+        st.locator("#undo").click()
+        expect(st.locator("#range-mw-min")).to_have_value("200")
+        expect(st.locator("#range-tpsa-min")).to_have_value("50")
+        expect(self.rows).to_have_count(1)
+
+    def test_plot_brush_filter_to_selection_and_invert_selection(self):
+        st = self.studio
+        svg = st.locator("#plot svg")
+        filter_btn = st.locator("#filter-selection")
+        clear_brush_btn = st.locator("#clear-brush-filter")
+        invert_btn = st.locator("#invert-selection")
+
+        expect(filter_btn).to_be_disabled()
+        expect(clear_brush_btn).to_be_hidden()
+        expect(invert_btn).to_be_enabled()
+
+        # Drag a brush box over the first two markers (Seed & Repeat)
+        p0 = svg.locator('[data-index="0"]').bounding_box()
+        p1 = svg.locator('[data-index="1"]').bounding_box()
+        self.page.mouse.move(min(p0["x"], p1["x"]) - 10, min(p0["y"], p1["y"]) - 10)
+        self.page.mouse.down()
+        self.page.mouse.move(max(p0["x"] + p0["width"], p1["x"] + p1["width"]) + 10, max(p0["y"] + p0["height"], p1["y"] + p1["height"]) + 10, steps=5)
+        self.page.mouse.up()
+
+        expect(st.locator("#rows input:checked")).to_have_count(2)
+        expect(filter_btn).to_be_enabled()
+
+        # Filter to selection narrows table & plot to brushed subset
+        filter_btn.click()
+        expect(self.rows).to_have_count(2)
+        expect(svg.locator(".plot-point")).to_have_count(2)
+        expect(st.locator("#caption")).to_contain_text("Brush filter 2")
+        expect(clear_brush_btn).to_be_visible()
+
+        # Clear brush filter restores all 5 rows
+        clear_brush_btn.click()
+        expect(self.rows).to_have_count(5)
+        expect(clear_brush_btn).to_be_hidden()
+
+        # Invert selection flips state.picked across the 4 visible valid molecules (2 -> 2 others)
+        invert_btn.click()
+        expect(st.locator("#rows input:checked")).to_have_count(2)
+        expect(self.rows.filter(has_text="Seed").get_by_role("checkbox")).not_to_be_checked()
+        expect(self.rows.filter(has_text="Near").get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.filter(has_text="Ring").get_by_role("checkbox")).to_be_checked()
+
+    def test_murcko_scaffold_strip_aggregation_and_filtering(self):
+        self._load_triage_batch()
+        st = self.studio
+        strip = st.locator("#scaffold-strip")
+        expect(st.locator("#scaffold-strip-count")).to_contain_text("2 scaffolds")
+        expect(st.locator("#scaffold-strip-count")).to_contain_text("1 acyclic")
+
+        strip.locator("summary").click()
+        chips = st.locator("#scaffold-chips .scaffold-chip")
+        expect(chips).to_have_count(2)
+        # Sorted by count desc: c1ccccc1 (n=2, mean QED 0.65, Clean 1/2) then c1ccncc1 (n=1, QED 0.30, Clean 1/1)
+        expect(chips.nth(0)).to_contain_text("c1ccccc1")
+        expect(chips.nth(0)).to_contain_text("n=2")
+        expect(chips.nth(0)).to_contain_text("QED 0.65")
+        expect(chips.nth(0)).to_contain_text("Clean 1/2")
+        expect(chips.nth(1)).to_contain_text("c1ccncc1")
+        expect(chips.nth(1)).to_contain_text("n=1")
+
+        # Clicking chip filters table & plot and updates #caption
+        chips.nth(0).click()
+        expect(chips.nth(0)).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(2)
+        expect(st.locator("#caption")).to_contain_text("Scaffold c1ccccc1")
+
+        # Clicking again clears scaffold filter
+        chips.nth(0).click()
+        expect(self.rows).to_have_count(4)
+
+    def test_detail_stats_signed_reference_deltas(self):
+        self._load_triage_batch()
+        st = self.studio
+
+        # Inject QM data on reference (RefBenz) and candidate (BenzPains)
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "Cc1ccccc1", qm_gap: 6.20, qm_homo: -6.50, qm_lumo: -0.30, qm_source: "PySCF" },
+                    { smiles: "Oc1ccccc1O", qm_gap: 4.80, qm_homo: -5.80, qm_lumo: -1.00, qm_source: "PySCF" },
+                ],
+            }, location.origin);
+        }""")
+        expect(st.locator("#clear-qm")).to_be_visible()
+
+        # Reference molecule itself shows no deltas
+        self.rows.filter(has_text="RefBenz").click()
+        expect(st.locator("#name")).to_have_text("RefBenz")
+        expect(st.locator("#stats .stat-delta")).to_have_count(0)
+
+        # Non-reference candidate shows signed deltas for descriptors and QM values
+        self.rows.filter(has_text="BenzPains").click()
+        expect(st.locator("#name")).to_have_text("BenzPains")
+        stats = st.locator("#stats")
+        expect(stats.locator(".stat-delta")).to_have_count(12)
+        expect(stats).to_contain_text("+120.00")   # MW: 340 - 220
+        expect(stats).to_contain_text("+1.50")     # cLogP: 3.5 - 2.0
+        expect(stats).to_contain_text("+25.00")    # TPSA: 65 - 40
+        expect(stats).to_contain_text("-0.300")    # QED: 0.50 - 0.80
+        expect(stats).to_contain_text("+0.150")    # Fsp3: 0.40 - 0.25
+        expect(stats).to_contain_text("-1.4000")   # qm_gap: 4.80 - 6.20
+        expect(stats).to_contain_text("+0.7000")   # qm_homo: -5.80 - (-6.50)
+        expect(stats).to_contain_text("-0.7000")   # qm_lumo: -1.00 - (-0.30)
+
+    def test_source_dialog_polite_announcer_covers_catalog_library_repeats_and_cancellation(self):
+        announcer = self.studio.locator("#source-announcer")
+        source_status = self.studio.locator("#source-status")
+        picker_status = self.studio.locator("#library-molecules-status")
+
+        # 1. Persistent .sr-only live region is mounted inside #source with ARIA22 attributes and no tabindex.
+        expect(announcer).to_have_count(1)
+        expect(announcer).to_have_class(re.compile(r"\bsr-only\b"))
+        expect(announcer).to_have_attribute("role", "status")
+        expect(announcer).to_have_attribute("aria-live", "polite")
+        expect(announcer).to_have_attribute("aria-atomic", "true")
+        self.assertIsNone(announcer.evaluate("el => el.getAttribute('tabindex')"))
+        self.assertFalse(announcer.evaluate("el => el.hidden"))
+
+        # 2. Catalog search with 2 matches announces count via #source-announcer while #source-status clears.
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+        ]
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("analgesic")
+        lookup_btn = self.studio.locator("#lookup-form button")
+        lookup_btn.focus()
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#hits .hit")).to_have_count(2)
+        expect(source_status).to_have_text("")
+        expect(announcer).to_have_text("Found 2 matching structures")
+        expect(lookup_btn).to_be_focused()
+
+        # 3. Repeated search with identical result count clears and rewrites #source-announcer on a new frame.
+        announcer.evaluate("""el => {
+            window.__sourceAnnounceHistory = [];
+            window.__sourceAnnounceObserver = new MutationObserver(() => {
+                window.__sourceAnnounceHistory.push(el.textContent);
+            });
+            window.__sourceAnnounceObserver.observe(el, { childList: true, characterData: true, subtree: true });
+        }""")
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#hits .hit")).to_have_count(2)
+        expect(announcer).to_have_text("Found 2 matching structures")
+        history = announcer.evaluate("""() => {
+            window.__sourceAnnounceObserver?.disconnect();
+            return window.__sourceAnnounceHistory || [];
+        }""")
+        self.assertIn("", history)
+        self.assertEqual(history[-1], "Found 2 matching structures")
+
+        # 4. Catalog search with zero matches speaks once via #source-announcer while #source-status is visual-only.
+        self.lookup_hits = []
+        self.studio.locator("#keyword").fill("no-such-compound")
+        lookup_btn.press("Enter")
+        expect(self.studio.locator("#hits .hit")).to_have_count(0)
+        expect(announcer).to_have_text("No structures found.")
+        expect(source_status).to_have_text("No structures found.")
+        expect(source_status).to_have_attribute("aria-live", "off")
+        self.assertIsNone(source_status.evaluate("el => el.getAttribute('role')"))
+
+        # 5. Catalog lookup error speaks via #source-status (role=status) and keeps #source-announcer silent.
+        self.lookup_hook = lambda route, _payload: route.fulfill(status=500, json={"detail": "Catalog service offline"})
+        self.studio.locator("#keyword").fill("error-case")
+        lookup_btn.press("Enter")
+        expect(source_status).to_have_text("Catalog service offline")
+        expect(source_status).to_have_attribute("role", "status")
+        expect(announcer).to_have_text("")
+        self.lookup_hook = None
+
+        # Dismissing #source clears #source-announcer.
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        expect(announcer).to_have_text("")
+
+        # 6. Library picker initial load, pagination, and filtering announce localized range & total without moving focus.
+        all_mols = [
+            {"index": i, "name": "Aspirin" if i == 2 else f"Mol_{i + 1:03d}", "ok": True}
+            for i in range(120)
+        ]
+        fail_next_library = False
+
+        def library_hook(route, _stem, q, offset, limit):
+            nonlocal fail_next_library
+            if fail_next_library:
+                fail_next_library = False
+                return route.fulfill(status=500, json={"detail": "Library unavailable"})
+            filtered = [m for m in all_mols if not q or q.lower() in m["name"].lower()]
+            chunk = filtered[offset : offset + limit]
+            return route.fulfill(json={
+                "library": "demo_lib",
+                "total": len(all_mols),
+                "filtered_total": len(filtered),
+                "offset": offset,
+                "limit": limit,
+                "has_more": offset + len(chunk) < len(filtered),
+                "molecules": chunk,
+            })
+
+        self.library_mol_hook = library_hook
+        self.studio.locator("#library").click()
+        expect(self.studio.locator("#library-molecules .library-mol-row")).to_have_count(50)
+        expect(self.studio.locator("#library-page-info")).to_have_text("Showing 1–50 of 120")
+        expect(announcer).to_have_text("Showing 1–50 of 120")
+        expect(picker_status).to_be_hidden()
+        expect(source_status).to_have_text("")
+
+        next_btn = self.studio.locator("#library-next")
+        next_btn.focus()
+        next_btn.press("Enter")
+        expect(self.studio.locator("#library-page-info")).to_have_text("Showing 51–100 of 120")
+        expect(announcer).to_have_text("Showing 51–100 of 120")
+        expect(next_btn).to_be_focused()
+
+        filter_input = self.studio.locator("#library-filter")
+        filter_input.focus()
+        filter_input.fill("Aspirin")
+        filter_input.press("Enter")
+        expect(self.studio.locator("#library-page-info")).to_have_text("Showing 1–1 of 1 (120 total)")
+        expect(announcer).to_have_text("Showing 1–1 of 1 (120 total)")
+        expect(filter_input).to_be_focused()
+
+        # Zero-match library filter speaks once via #library-molecules-status, leaving #source-announcer empty.
+        filter_input.fill("NoSuchLibraryMol")
+        filter_input.press("Enter")
+        expect(picker_status).to_be_visible()
+        expect(picker_status).to_have_text("No matching library molecules.")
+        expect(picker_status).to_have_attribute("role", "status")
+        expect(announcer).to_have_text("")
+        expect(filter_input).to_be_focused()
+
+        # Library fetch error speaks once via #source-status; #library-molecules-status and #source-announcer do not duplicate.
+        fail_next_library = True
+        filter_input.fill("BrokenFilter")
+        filter_input.press("Enter")
+        expect(source_status).to_have_text("Library unavailable")
+        expect(source_status).to_have_attribute("role", "status")
+        expect(picker_status).to_have_attribute("aria-live", "off")
+        expect(announcer).to_have_text("")
+
+        # 7. Closing #source cancels pending queued announcements and prevents stale speech.
+        held = []
+        self.library_mol_hook = lambda route, _s, _q, _o, _l: held.append(route)
+        filter_input.fill("Aspirin")
+        filter_input.press("Enter")
+        self.assertEqual(len(held), 1)
+        self.studio.locator("#dismiss").click()
+        expect(self.studio.locator("#source")).to_be_hidden()
+        held.pop().fulfill(json={
+            "library": "demo_lib",
+            "total": 120,
+            "filtered_total": 1,
+            "offset": 0,
+            "limit": 50,
+            "has_more": False,
+            "molecules": [{"index": 2, "name": "Aspirin", "ok": True}],
+        })
+        self.page.wait_for_timeout(120)
+        expect(announcer).to_have_text("")
+
+    def test_source_dialog_polite_announcer_localizes_zh_messages(self):
+        # Verify Chinese (default) localization in standalone Studio page.
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+        ]
+        self.page.goto("http://workbench.test/static/studio.html?lang=zh", wait_until="load")
+        announcer = self.page.locator("#source-announcer")
+
+        self.page.locator("#catalog").click()
+        self.page.locator("#keyword").fill("aspirin")
+        self.page.locator("#lookup-form button").click()
+        expect(self.page.locator("#hits .hit")).to_have_count(2)
+        expect(announcer).to_have_text("找到 2 个匹配结构")
+
+        self.lookup_hits = []
+        self.page.locator("#keyword").fill("none")
+        self.page.locator("#lookup-form button").click()
+        expect(announcer).to_have_text("没有结构匹配。")
+        self.page.locator("#dismiss").click()
+
+        self.page.locator("#library").click()
+        expect(self.page.locator("#library-molecules .library-mol-row")).to_have_count(50)
+        expect(announcer).to_have_text("显示 1–50 / 60")
+
+    def test_rows_keyboard_navigation_and_selection(self):
+        row_buttons = self.studio.locator("#rows tr td:nth-child(2) button")
+        row_buttons.nth(0).focus()
+        expect(row_buttons.nth(0)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Seed")
+
+        # ArrowDown moves focus and updates detail panel
+        self.page.keyboard.press("ArrowDown")
+        expect(row_buttons.nth(1)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Repeat")
+
+        # Space toggles checkbox on focused valid row
+        self.page.keyboard.press("Space")
+        expect(self.rows.nth(1).get_by_role("checkbox")).to_be_checked()
+        self.page.keyboard.press("Space")
+        expect(self.rows.nth(1).get_by_role("checkbox")).not_to_be_checked()
+
+        # Shift+ArrowDown selects range and advances focus
+        self.page.keyboard.press("Shift+ArrowDown")
+        expect(row_buttons.nth(2)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Near")
+        expect(self.rows.nth(1).get_by_role("checkbox")).to_be_checked()
+        expect(self.rows.nth(2).get_by_role("checkbox")).to_be_checked()
+
+        # End jumps to last row (Broken, invalid); Space does not select invalid row
+        self.page.keyboard.press("End")
+        expect(row_buttons.nth(4)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Broken")
+        self.page.keyboard.press("Space")
+        expect(self.rows.nth(4).get_by_role("checkbox")).not_to_be_checked()
+
+        # Home jumps back to first row; ArrowUp stays clamped at top
+        self.page.keyboard.press("Home")
+        expect(row_buttons.nth(0)).to_be_focused()
+        expect(self.studio.locator("#name")).to_have_text("Seed")
+        self.page.keyboard.press("ArrowUp")
+        expect(row_buttons.nth(0)).to_be_focused()
+
+    def test_unrelated_task_disables_controls_without_clearing_detail_dom(self):
+        # Capture references to current detail DOM nodes before starting an unrelated task.
+        self.studio.locator("#studio").evaluate("""() => {
+            window.__detailNodes = {
+                img: document.querySelector("#picture img"),
+                statsFirst: document.querySelector("#stats > div"),
+                stringsFirst: document.querySelector("#strings > div"),
+            };
+        }""")
+        held_lookup = []
+        self.lookup_hook = lambda route, payload: held_lookup.append((route, payload))
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("CHEMBL25")
+        self.studio.locator("#lookup-form button").click()
+
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        expect(self.studio.locator("#edit")).to_be_disabled()
+        expect(self.studio.locator("#view")).to_be_disabled()
+        same_during_busy = self.studio.locator("#studio").evaluate("""() => (
+            document.querySelector("#picture img") === window.__detailNodes.img &&
+            document.querySelector("#stats > div") === window.__detailNodes.statsFirst &&
+            document.querySelector("#strings > div") === window.__detailNodes.stringsFirst
+        )""")
+        self.assertTrue(same_during_busy)
+
+        route, _ = held_lookup.pop()
+        self.lookup_hook = None
+        route.fulfill(json={"molecules": self.lookup_hits})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        expect(self.studio.locator("#edit")).to_be_enabled()
+        same_after_busy = self.studio.locator("#studio").evaluate("""() => (
+            document.querySelector("#picture img") === window.__detailNodes.img &&
+            document.querySelector("#stats > div") === window.__detailNodes.statsFirst &&
+            document.querySelector("#strings > div") === window.__detailNodes.stringsFirst
+        )""")
+        self.assertTrue(same_after_busy)
+        self.studio.locator("#dismiss").click()
+
+    def test_draw_429_retries_retry_button_lru_eviction_and_idle_prefetch(self):
+        # 1. Transient HTTP 429 recovers automatically with bounded backoff retries.
+        ccn_attempts = {"count": 0}
+        ring_attempts = {"count": 0, "fail": True}
+
+        def flaky_draws(route, payload):
+            if payload["smiles"] == "CCN":
+                ccn_attempts["count"] += 1
+                if ccn_attempts["count"] <= 2:
+                    return route.fulfill(status=429, json={"detail": "Busy"})
+            if payload["smiles"] == "c1ccccc1" and ring_attempts["fail"]:
+                ring_attempts["count"] += 1
+                return route.fulfill(status=429, json={"detail": "Busy"})
+            if payload["smiles"] == "c1ccccc1":
+                ring_attempts["count"] += 1
+            return route.fulfill(json=draw_fixture(payload))
+
+        self.draw_hook = flaky_draws
+        self.rows.filter(has_text="Near").click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Near · CCN")
+        self.assertEqual(ccn_attempts["count"], 3)
+
+        # 2. Persistent HTTP 429 exhausts retries and renders an accessible Retry button.
+        ring_attempts["count"] = 0
+        self.rows.filter(has_text="Ring").click()
+        retry_btn = self.studio.locator("#picture .picture-retry-btn")
+        expect(retry_btn).to_be_visible()
+        expect(retry_btn).to_have_text("Retry")
+        expect(retry_btn).to_have_attribute("aria-label", "Retry structure rendering")
+        self.assertEqual(ring_attempts["count"], 4)
+
+        ring_attempts["fail"] = False
+        retry_btn.click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "Ring · c1ccccc1")
+        self.assertEqual(ring_attempts["count"], 5)
+
+        # 3. Idle prefetch fetches adjacent uncached row, but never while busy.
+        self.draw_hook = None
+        held_lookup = []
+        self.lookup_hook = lambda route, payload: held_lookup.append((route, payload))
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "P0", smiles: "CCCC" },
+                    { name: "P1", smiles: "CCCCC" },
+                    { name: "P2", smiles: "CCCCCC" },
+                    { name: "P3", smiles: "CCCCCCC" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(4)
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "P0 · CCCC")
+        # Enter busy state via catalog lookup, then verify P2 (CCCCCC) is NOT prefetched while busy.
+        self.studio.locator("#catalog").click()
+        self.studio.locator("#keyword").fill("CHEMBL25")
+        self.studio.locator("#lookup-form button").click()
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "true")
+        self.draws.clear()
+        self.page.wait_for_timeout(400)
+        self.assertEqual(self.draws, [])
+        route, _ = held_lookup.pop()
+        self.lookup_hook = None
+        route.fulfill(json={"molecules": self.lookup_hits})
+        expect(self.studio.locator("#studio")).to_have_attribute("aria-busy", "false")
+        self.studio.locator("#dismiss").click()
+        # Focus P2 while idle -> adjacent P3 (CCCCCCC) is prefetched automatically
+        self.rows.nth(2).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "P2 · CCCCCC")
+        self.page.wait_for_timeout(450)
+        self.assertIn("CCCCCCC", [d["smiles"] for d in self.draws])
+
+        # 4. svgCache evicts least recently used entry beyond SVG_CACHE_LIMIT (64).
+        mols = [{"name": f"L{i}", "smiles": "N" + "C" * (i + 1)} for i in range(66)]
+        self.draws.clear()
+        self.page.evaluate("""(mols) => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: mols,
+            }, location.origin);
+        }""", mols)
+        expect(self.rows).to_have_count(66)
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "L0 · NC")
+        # Visit L1..L63 (total 64 entries: L0..L63, evicting any earlier entries)
+        for i in range(1, 64):
+            self.rows.nth(i).click()
+            expect(self.studio.locator("#picture img")).to_have_attribute("alt", f"L{i} · N{'C' * (i + 1)}")
+        # Touch L0 so L1 becomes the LRU entry
+        self.rows.nth(0).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "L0 · NC")
+        # Visit L64 -> evicts L1, keeps L0
+        self.rows.nth(64).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", f"L64 · N{'C' * 65}")
+        draws_before_l0 = len(self.draws)
+        # L0 is still cached (no draw request for NC)
+        self.rows.nth(0).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "L0 · NC")
+        self.assertNotIn("NC", [d["smiles"] for d in self.draws[draws_before_l0:]])
+        # L1 was evicted -> triggers a fresh draw request for NCC
+        draws_before_l1 = len(self.draws)
+        self.rows.nth(1).click()
+        expect(self.studio.locator("#picture img")).to_have_attribute("alt", "L1 · NCC")
+        self.assertIn("NCC", [d["smiles"] for d in self.draws[draws_before_l1:]])
+
+    def test_counterion_strip_incremental_analyze_preserves_qm_and_renders_once(self):
+        self.page.evaluate("""() => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "Clean1", smiles: "CCO" },
+                    { name: "Salt1", smiles: "CCN.Cl" },
+                    { name: "Clean2", smiles: "c1ccccc1" },
+                    { name: "Salt2", smiles: "CCCCCC.[Na+]" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(4)
+        # Attach QM columns to untouched Clean1 and Clean2
+        self.page.evaluate("""() => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" },
+                    { smiles: "c1ccccc1", qm_homo: -6.8, qm_lumo: 1.9, qm_gap: 8.7, qm_source: "PBE0/6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows.filter(has_text="Clean1").locator("td.qm-gap")).to_have_text("9.40")
+        expect(self.rows.filter(has_text="Clean2").locator("td.qm-gap")).to_have_text("8.70")
+
+        # Select both salts and observe #rows DOM replacement count during stripCounterions
+        self.rows.filter(has_text="Salt1").get_by_role("checkbox").check()
+        self.rows.filter(has_text="Salt2").get_by_role("checkbox").check()
+        self.studio.locator("#studio").evaluate("""() => {
+            window.__rowsRenderCount = 0;
+            const tbody = document.getElementById("rows");
+            const orig = tbody.replaceChildren.bind(tbody);
+            tbody.replaceChildren = (...args) => {
+                window.__rowsRenderCount += 1;
+                return orig(...args);
+            };
+        }""")
+        batches_before = len(self.batches)
+        self.studio.locator("#keep-largest-fragment-batch").click()
+        expect(self.studio.locator("#status")).to_contain_text("Kept largest fragment for 2 rows")
+
+        # Only the 2 changed rows were sent to /api/studio/analyze, QM columns preserved, 1 render pass
+        self.assertEqual(len(self.batches), batches_before + 1)
+        self.assertEqual(len(self.batches[-1]["molecules"]), 2)
+        self.assertEqual([m["smiles"] for m in self.batches[-1]["molecules"]], ["CCN", "CCCCCC"])
+        expect(self.rows.filter(has_text="Clean1").locator("td.qm-gap")).to_have_text("9.40")
+        expect(self.rows.filter(has_text="Clean2").locator("td.qm-gap")).to_have_text("8.70")
+        render_count = self.studio.locator("#studio").evaluate("() => window.__rowsRenderCount")
+        self.assertEqual(render_count, 1)
+
+    def test_live_wavelens_qm_writeback_pushes_undo_sets_dirty_and_guards_close_escape(self):
+        dialogs = []
+        decision = {"accept": False}
+
+        def on_dialog(dialog):
+            dialogs.append(dialog.message)
+            if decision["accept"]:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+
+        self.page.on("dialog", on_dialog)
+        expect(self.studio.locator("#undo")).to_be_disabled()
+
+        # Live studio-properties message pushes undo and marks Studio dirty.
+        self.page.evaluate("""() => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [{ smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" }],
+            }, location.origin);
+        }""")
+        expect(self.studio.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("#undo")).to_be_enabled()
+
+        # Clicking #close prompts; dismissing keeps Studio open.
+        self.studio.locator("#close").click()
+        self.assertEqual(len(dialogs), 1)
+        self.assertIn("QM", dialogs[-1])
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Pressing Escape inside Studio prompts; dismissing keeps Studio open.
+        self.studio.locator("#draw").focus()
+        self.page.keyboard.press("Escape")
+        self.assertEqual(len(dialogs), 2)
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # Undo reverses the QM import and restores clean state (close requires no confirmation).
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(self.studio.locator("#undo")).to_be_disabled()
+        self.studio.locator("#close").click()
+        self.assertEqual(len(dialogs), 2)
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+
+        # Initial studio-start hydration with pendingQmRows does NOT mark Studio dirty or push undo.
+        self.page.evaluate("""() => {
+            window.__dirtyMsgs = [];
+            window.__closeMsgs = 0;
+            const frame = document.createElement("iframe");
+            frame.id = "test-hydrated-studio";
+            frame.style.width = "1000px";
+            frame.style.height = "700px";
+            document.body.append(frame);
+            window.addEventListener("message", (e) => {
+                if (e.source !== frame.contentWindow) return;
+                if (e.data?.kind === "studio-ready") {
+                    frame.contentWindow.postMessage({
+                        kind: "studio-start",
+                        target: "encode",
+                        molecules: [{ name: "Seed", smiles: "CCO" }],
+                        pendingQmRows: [{ smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" }],
+                    }, location.origin);
+                } else if (e.data?.kind === "studio-dirty") {
+                    window.__dirtyMsgs.push(e.data.dirty);
+                } else if (e.data?.kind === "studio-close") {
+                    window.__closeMsgs += 1;
+                }
+            });
+            frame.src = "/static/studio.html?lang=en";
+        }""")
+        hydrated = self.page.frame_locator("#test-hydrated-studio")
+        expect(hydrated.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(hydrated.locator("#undo")).to_be_disabled()
+        dirty_msgs = self.page.evaluate("() => window.__dirtyMsgs")
+        self.assertNotIn(True, dirty_msgs)
+        # Closing still prompts because QM columns are present.
+        hydrated.locator("#close").click()
+        self.assertEqual(len(dialogs), 3)
+        self.assertEqual(self.page.evaluate("() => window.__closeMsgs"), 0)
+        decision["accept"] = True
+        hydrated.locator("#close").click()
+        self.page.wait_for_function("() => window.__closeMsgs === 1")
+
+    def test_catalog_auto_routing_cache_preserve_hits_and_rate_gate(self):
+        import time
+
+        gate_timestamps = []
+        rate_limited = []
+
+        def gated_lookup(route, payload):
+            now = time.monotonic()
+            if gate_timestamps and now - gate_timestamps[-1] < 0.58:
+                rate_limited.append(now - gate_timestamps[-1])
+                return route.fulfill(status=429, json={"detail": "Wait one second before the next lookup."})
+            gate_timestamps.append(now)
+            if payload["source"] == "chembl":
+                return route.fulfill(json={"molecules": [{
+                    "source": "chembl", "id": "CHEMBL25", "name": "Aspirin",
+                    "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+                    "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                    "url": "https://www.ebi.ac.uk/chembl/explore/compound/CHEMBL25",
+                }]})
+            return route.fulfill(json={"molecules": [{
+                "source": "pubchem", "id": "2244", "name": "CID 2244",
+                "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+                "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244",
+            }]})
+
+        self.lookup_hook = gated_lookup
+        st = self.studio
+        st.locator("#catalog").click()
+        expect(st.locator("#provider")).to_have_value("pubchem")
+
+        # Typing CHEMBL25 auto-switches provider to chembl without issuing any network call.
+        st.locator("#keyword").fill("CHEMBL25")
+        expect(st.locator("#provider")).to_have_value("chembl")
+        self.assertEqual(self.lookups, [])
+
+        # Submit sends matching X-ZAO-Lookup: chembl header.
+        st.locator("#lookup-form button").click()
+        expect(st.locator("#hits .hit")).to_have_count(1)
+        expect(st.locator("#hits")).to_contain_text("Aspirin")
+        self.assertEqual(self.lookups, [("POST", "chembl", {"source": "chembl", "query": "CHEMBL25"})])
+
+        # Editing keyword to 2244 switches provider to pubchem while keeping previous hits visible.
+        st.locator("#keyword").fill("2244")
+        expect(st.locator("#provider")).to_have_value("pubchem")
+        expect(st.locator("#hits .hit")).to_have_count(1)
+        expect(st.locator("#hits")).to_contain_text("Aspirin")
+
+        # Submitting 2244 immediately after respects the 0.6s server gate (zero HTTP 429s) and sends X-ZAO-Lookup: pubchem.
+        st.locator("#lookup-form button").click()
+        expect(st.locator("#hits")).to_contain_text("CID 2244")
+        self.assertEqual(rate_limited, [])
+        self.assertEqual(self.lookups[-1], ("POST", "pubchem", {"source": "pubchem", "query": "2244"}))
+        self.assertEqual(len(self.lookups), 2)
+
+        # Re-running cached CHEMBL25 returns immediately without any network call.
+        st.locator("#keyword").fill("CHEMBL25")
+        expect(st.locator("#provider")).to_have_value("chembl")
+        st.locator("#lookup-form button").click()
+        expect(st.locator("#hits")).to_contain_text("Aspirin")
+        expect(st.locator("#source-status")).to_contain_text("cached")
+        self.assertEqual(len(self.lookups), 2)
+
+    def test_catalog_duplicate_badges_batch_add_and_sequential_2d_previews(self):
+        # Give Ring (c1ccccc1) a known InChIKey in state.rows so we test both inchikey and canonical SMILES matching.
+        self.studio.locator("#close").click()
+        expect(self.page.locator("#studio-shell")).to_be_hidden()
+
+        def analyze_with_inchikey(payload):
+            result = analysis_fixture(payload)
+            for r in result["rows"]:
+                if r.get("canonical") == "c1ccccc1":
+                    r["inchikey"] = "UHOVQNZJYSORNB-UHFFFAOYSA-N"
+            return result
+
+        self.analyze_hook = analyze_with_inchikey
+        self.page.locator("#btn-studio-encode").click()
+        expect(self.rows).to_have_count(5)
+
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "702", "name": "Ethanol", "inchikey": "LFQSCWFLJHTTHZ-UHFFFAOYSA-N",
+             "smiles": "CCO", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/702"},
+            {"source": "pubchem", "id": "241", "name": "BenzeneAlt", "inchikey": "UHOVQNZJYSORNB-UHFFFAOYSA-N",
+             "smiles": "C1=CC=CC=C1", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/241"},
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "RYYVLZVUVIJVGH-UHFFFAOYSA-N",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+            {"source": "pubchem", "id": "3672", "name": "Ibuprofen", "inchikey": "HEFNNWSXXWATRW-UHFFFAOYSA-N",
+             "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/3672"},
+            {"source": "pubchem", "id": "1983", "name": "Acetaminophen", "inchikey": "RZVAJINKPMORJF-UHFFFAOYSA-N",
+             "smiles": "CC(=O)Nc1ccc(O)cc1", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/1983"},
+        ]
+
+        # Enforce strict concurrency <= 1 on /api/studio/draw.
+        in_flight = 0
+        max_in_flight = 0
+        draw_429s = 0
+
+        def strict_draw(route, payload):
+            nonlocal in_flight, max_in_flight, draw_429s
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if in_flight > 1:
+                    draw_429s += 1
+                    return route.fulfill(status=429, json={"detail": "Molecular studio is busy."})
+                return route.fulfill(json=draw_fixture(payload))
+            finally:
+                in_flight -= 1
+
+        self.draw_hook = strict_draw
+        st = self.studio
+        st.locator("#catalog").click()
+        st.locator("#keyword").fill("common")
+        st.locator("#lookup-form button").click()
+        hits = st.locator("#hits .hit")
+        expect(hits).to_have_count(6)
+
+        # Duplicate badges match both canonical SMILES (Ethanol -> #1) and InChIKey (BenzeneAlt -> #4).
+        expect(hits.nth(0).locator(".hit-badge-dup")).to_be_visible()
+        expect(hits.nth(0).locator(".hit-badge-dup")).to_contain_text("Duplicate #1")
+        expect(hits.nth(1).locator(".hit-badge-dup")).to_be_visible()
+        expect(hits.nth(1).locator(".hit-badge-dup")).to_contain_text("Duplicate #4")
+        expect(hits.nth(2).locator(".hit-badge-dup")).to_be_hidden()
+
+        # Preview all 6 hits sequentially without triggering HTTP 429.
+        st.locator("#catalog-preview-all").click()
+        expect(st.locator("#hits .hit-preview-box img")).to_have_count(6)
+        self.assertEqual(draw_429s, 0)
+        self.assertEqual(max_in_flight, 1)
+
+        # Select 3 hits and click Add selected -> sends exactly ONE POST /api/studio/analyze request.
+        batches_before = len(self.batches)
+        hits.nth(2).locator(".hit-check").check()
+        hits.nth(3).locator(".hit-check").check()
+        hits.nth(4).locator(".hit-check").check()
+        add_selected = st.locator("#catalog-add-selected")
+        expect(add_selected).to_be_enabled()
+        expect(add_selected).to_have_text("Add selected (3)")
+        add_selected.click()
+
+        expect(self.rows).to_have_count(8)
+        self.assertEqual(len(self.batches), batches_before + 1)
+        self.assertEqual(len(self.batches[-1]["molecules"]), 3)
+        expect(st.locator("#source-status")).to_contain_text("Added 3 molecules")
+        expect(hits.nth(2).locator("button")).to_have_text("Added")
+        expect(hits.nth(3).locator("button")).to_have_text("Added")
+        expect(hits.nth(4).locator("button")).to_have_text("Added")
+
+    def test_import_csv_nonstandard_headers_drag_drop_clear_and_conflict_resolution(self):
+        st = self.studio
+        st.locator("#input").click()
+        expect(st.locator("#source")).to_be_visible()
+
+        csv_bytes = b"Structure,CompoundLabel,Notes\r\nCC(=O)C,Acetone,Solvent\r\nCC(=O)O,AceticAcid,Acid\r\n"
+
+        # Fill pasted text AND select a CSV file -> conflict banner appears with inline reset buttons.
+        st.locator("#lines").fill("Ethanol,CCO")
+        st.locator("#file").set_input_files({"name": "custom.csv", "mimeType": "text/csv", "buffer": csv_bytes})
+        expect(st.locator("#input-conflict")).to_be_visible()
+        expect(st.locator("#file-selected-bar")).to_be_visible()
+        expect(st.locator("#file-selected-name")).to_have_text("custom.csv")
+
+        # Click inline Clear pasted text to resolve conflict.
+        st.locator("#conflict-clear-lines").click()
+        expect(st.locator("#input-conflict")).to_be_hidden()
+        expect(st.locator("#lines")).to_have_value("")
+
+        # Non-standard CSV header ("Structure") displays inline column pickers.
+        expect(st.locator("#csv-mapping")).to_be_visible()
+        expect(st.locator("#csv-smiles-col")).to_have_value("Structure")
+        expect(st.locator("#import-preview")).to_be_visible()
+        expect(st.locator("#import-summary")).to_contain_text("2 parsed")
+        expect(st.locator("#import-summary")).to_contain_text("195 / 200 remaining capacity")
+
+        # Explicit Clear file button resets file and hides pickers.
+        st.locator("#clear-file").click()
+        expect(st.locator("#file-selected-bar")).to_be_hidden()
+        expect(st.locator("#csv-mapping")).to_be_hidden()
+        expect(st.locator("#import-preview")).to_be_hidden()
+
+        # Drag-and-drop file selection onto #file-dropzone works and re-opens column pickers.
+        st.locator("#file-dropzone").evaluate("""(el, text) => {
+            const dt = new DataTransfer();
+            dt.items.add(new File([text], "dropped.csv", { type: "text/csv" }));
+            el.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+        }""", csv_bytes.decode("utf-8"))
+        expect(st.locator("#file-selected-name")).to_have_text("dropped.csv")
+        expect(st.locator("#csv-mapping")).to_be_visible()
+        st.locator("#csv-name-col").select_option("CompoundLabel")
+
+        # Import succeeds without redirecting to Encode.
+        st.locator("#load-input").click()
+        expect(st.locator("#source")).to_be_hidden()
+        expect(self.rows).to_have_count(7)
+        expect(self.rows.filter(has_text="Acetone")).to_have_count(1)
+        expect(self.rows.filter(has_text="AceticAcid")).to_have_count(1)
+
+    def test_import_capacity_preview_dedupe_and_truncate_over_200(self):
+        st = self.studio
+        st.locator("#input").click()
+        # 5 existing rows -> remaining capacity is 195 / 200.
+        # Build 210 lines: 10 duplicates of existing CCO + 200 unique molecules.
+        lines = ["Dup_" + str(i) + ",CCO" for i in range(10)] + [f"New_{i},C{'C' * (i % 4)}({i})O" for i in range(200)]
+        st.locator("#lines").fill("\n".join(lines))
+
+        expect(st.locator("#import-preview")).to_be_visible()
+        expect(st.locator("#import-preview")).to_have_class(re.compile(r"\bis-over\b"))
+        expect(st.locator("#import-summary")).to_contain_text("210 parsed")
+        expect(st.locator("#import-summary")).to_contain_text("10 duplicate")
+        expect(st.locator("#import-summary")).to_contain_text("195 / 200 remaining capacity")
+
+        # Enable skip duplicates and truncate to fit remaining capacity (195).
+        st.locator("#import-dedupe").check()
+        st.locator("#import-truncate").check()
+        expect(st.locator("#import-preview")).not_to_have_class(re.compile(r"\bis-over\b"))
+        expect(st.locator("#import-summary")).to_contain_text("will load 195")
+
+        st.locator("#load-input").click()
+        expect(st.locator("#source")).to_be_hidden()
+        expect(self.rows).to_have_count(200)
+        self.assertEqual(len(self.batches[-1]["molecules"]), 195)
+
+    def test_studio_json_export_and_reimport_restores_reference_smarts_and_qm(self):
+        import json
+
+        st = self.studio
+        # Set Near (CCN) as reference.
+        self.rows.filter(has_text="Near").click()
+        st.locator("#reference").click()
+        expect(self.rows.filter(has_text="Near").locator("td").nth(2)).to_have_text("1.000")
+
+        # Apply SMARTS filter "N".
+        st.locator("#smarts").fill("N")
+        st.locator("#search button[type='submit']").click()
+        expect(st.locator("#matches")).to_be_checked()
+
+        # Deliver QM values via studio-properties postMessage.
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [
+                    { smiles: "CCO", qm_gap: 5.42, qm_homo: -6.78, qm_lumo: -1.36, qm_source: "PBE0 / 6-31g*" },
+                    { smiles: "CCN", qm_gap: 4.10, qm_homo: -5.65, qm_lumo: -1.55, qm_source: "PBE0 / 6-31g*" },
+                    { smiles: "c1ccccc1", qm_gap: 6.25, qm_homo: -7.12, qm_lumo: -0.87, qm_source: "PBE0 / 6-31g*" },
+                ],
+            }, location.origin);
+        }""")
+        expect(st.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+
+        # Uncheck Matches only so all valid rows are visible & selected for export, while keeping smarts="N".
+        st.locator("#matches").uncheck()
+        st.locator("#all").check()
+        st.locator("#format").select_option("JSON")
+        with self.page.expect_download() as download:
+            st.locator("#download").click()
+        exported_text = download.value.path().read_text(encoding="utf-8")
+        exported = json.loads(exported_text)
+        self.assertEqual(exported["format"], "zao-studio/1")
+        self.assertEqual(exported["reference"], "CCN")
+        self.assertEqual(exported["smarts"], "N")
+        self.assertTrue(any(r.get("qm_gap") == 4.10 for r in exported["rows"]))
+
+        # Reset Studio to Demo so we re-import into a clean state.
+        self.presets_hook = lambda route: route.fulfill(json={
+            "encode_presets": {"classic_drugs": {"items": [{"name": "DemoMol", "smiles": "CC"}]}}
+        })
+        self.page.on("dialog", lambda d: d.accept())
+        st.locator("#demo").click()
+        expect(self.rows).to_have_count(1)
+        expect(st.locator("#studio")).not_to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(st.locator("#smarts")).to_have_value("")
+
+        # Re-import exported zao-studio/1 JSON.
+        st.locator("#input").click()
+        st.locator("#file").set_input_files({
+            "name": "zao-studio.json",
+            "mimeType": "application/json",
+            "buffer": exported_text.encode("utf-8"),
+        })
+        expect(st.locator("#import-preview")).to_be_visible()
+        st.locator("#load-input").click()
+        expect(st.locator("#source")).to_be_hidden()
+
+        # Verify smarts, reference, and qm_* columns & axes are all restored.
+        expect(st.locator("#smarts")).to_have_value("N")
+        expect(st.locator("#studio")).to_have_class(re.compile(r"\bhas-qm\b"))
+        expect(st.locator("th.qcol").first).to_be_visible()
+        expect(st.locator('#axis-y option[value="qm_gap"]')).to_have_count(1)
+        expect(st.locator('#axis-y option[value="qm_homo"]')).to_have_count(1)
+        expect(st.locator('#axis-y option[value="qm_lumo"]')).to_have_count(1)
+
+        # Uncheck Matches only to verify all exported rows and Near as reference (Tanimoto 1.000).
+        st.locator("#matches").uncheck()
+        expect(self.rows.filter(has_text="Near").locator("td").nth(2)).to_have_text("1.000")
+        expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(0)).to_have_text("4.10")
+        expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(1)).to_have_text("-5.65")
+        expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(2)).to_have_text("-1.55")
+        expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(0)).to_have_text("6.25")

@@ -92,8 +92,57 @@ class Architecture2DContrastAndLayoutStaticTests(unittest.TestCase):
         self.assertIsNotNone(dimmed_rule)
         rule_body = dimmed_rule.group(1)
         self.assertIn("fill: var(--secondary)", rule_body)
-        self.assertIn("stroke: var(--border)", rule_body)
+        self.assertIn("stroke: var(--border-dimmed)", rule_body)
         self.assertRegex(rule_body, r"stroke-dasharray\s*:")
+        self.assertIn("stroke-width: 1.5px", rule_body)
+
+    def test_dimmed_stroke_tokens_and_arrow_marker_meet_wcag_non_text_contrast(self) -> None:
+        light = _parse_css_vars(self.html, ":root")
+        dark = _parse_css_vars(self.html, "html.dark")
+
+        self.assertEqual(light["--border"].lower(), "#cfdae4")
+        self.assertEqual(dark["--border"].lower(), "#31415b")
+        self.assertEqual(light["--border-dimmed"].lower(), "#6b798c")
+        self.assertEqual(light["--edge-dimmed"].lower(), "#6b798c")
+        self.assertEqual(dark["--border-dimmed"].lower(), "#6e809b")
+        self.assertEqual(dark["--edge-dimmed"].lower(), "#6e809b")
+
+        self.assertRegex(
+            self.html,
+            re.compile(r'<marker[^>]*id="arrow-dimmed"[^>]*>.*?fill="var\(--edge-dimmed\)"', re.S),
+        )
+        self.assertNotIn('edge.setAttribute("opacity", "0.28")', self.html)
+        self.assertNotIn('"0.35"', self.html)
+
+        light_expectations = [
+            ("--background", 3.73),
+            ("--secondary", 3.93),
+            ("--card", 4.15),
+        ]
+        for token_name in ("--border-dimmed", "--edge-dimmed"):
+            fg = _hex_to_rgb(light[token_name])
+            for surface, min_ratio in light_expectations:
+                cr = _contrast_ratio(fg, _hex_to_rgb(light[surface]))
+                self.assertGreaterEqual(
+                    round(cr, 2),
+                    min_ratio,
+                    f"light {token_name} on {surface} contrast {cr:.2f} < {min_ratio}",
+                )
+
+        dark_expectations = [
+            ("--background", 4.55),
+            ("--secondary", 3.59),
+            ("--card", 4.00),
+        ]
+        for token_name in ("--border-dimmed", "--edge-dimmed"):
+            fg = _hex_to_rgb(dark[token_name])
+            for surface, min_ratio in dark_expectations:
+                cr = _contrast_ratio(fg, _hex_to_rgb(dark[surface]))
+                self.assertGreaterEqual(
+                    round(cr, 2),
+                    min_ratio,
+                    f"dark {token_name} on {surface} contrast {cr:.2f} < {min_ratio}",
+                )
 
     def test_ensemble_banner_tokens_and_theme_contrast_meet_wcag_aa(self) -> None:
         light = _parse_css_vars(self.html, ":root")
@@ -314,6 +363,144 @@ class Architecture2DA11yBrowserTests(unittest.TestCase):
             dimmed = self._assert_all_nodes_full_opacity_and_contrast(page, f"{theme}/filter-all")
             self.assertEqual(dimmed, 0)
 
+    def test_dimmed_nodes_edges_focus_and_decorative_borders_in_both_themes(self) -> None:
+        page = self._open_page("?lang=en")
+
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                page.locator("#toggle-theme").click()
+                page.wait_for_timeout(200)
+
+            expected_border = "#cfdae4" if theme == "light" else "#31415b"
+            expected_dimmed = "#6b798c" if theme == "light" else "#6e809b"
+
+            # Select a node to dim unconnected nodes and edges
+            page.locator('.node-group[data-id="ensemble_tx"]').click()
+            page.wait_for_timeout(200)
+
+            sel_report = page.evaluate("""() => {
+                const cs = getComputedStyle(document.documentElement);
+                const dimmedRect = document.querySelector('.node-group.is-dimmed .node-rect');
+                const dimmedNode = document.querySelector('.node-group.is-dimmed');
+                const activeEdge = Array.from(document.querySelectorAll('#edges-layer .edge'))
+                    .find((e) => e.getAttribute('marker-end') === 'url(#arrow-active)');
+                const dimmedEdges = Array.from(document.querySelectorAll('#edges-layer .edge'))
+                    .filter((e) => e.getAttribute('marker-end') === 'url(#arrow-dimmed)');
+                const arrowDimmedPath = document.querySelector('#arrow-dimmed path');
+                const cardBorder = getComputedStyle(document.querySelector('.card')).borderTopColor;
+                const pillBorder = getComputedStyle(document.querySelector('.pill')).borderTopColor;
+                const laneStroke = getComputedStyle(document.querySelector('.lane-rect')).stroke;
+                return {
+                    borderToken: cs.getPropertyValue('--border').trim(),
+                    borderDimmedToken: cs.getPropertyValue('--border-dimmed').trim(),
+                    edgeDimmedToken: cs.getPropertyValue('--edge-dimmed').trim(),
+                    focusRingToken: cs.getPropertyValue('--focus-ring').trim(),
+                    dimmedNodeId: dimmedNode ? dimmedNode.dataset.id : null,
+                    dimmedRectStroke: dimmedRect ? getComputedStyle(dimmedRect).stroke : null,
+                    dimmedRectDash: dimmedRect ? getComputedStyle(dimmedRect).strokeDasharray : null,
+                    activeEdgeStrokeWidth: activeEdge ? activeEdge.getAttribute('stroke-width') : null,
+                    activeEdgeOpacity: activeEdge ? activeEdge.getAttribute('opacity') : null,
+                    dimmedEdgeCount: dimmedEdges.length,
+                    dimmedEdgeOpacities: [...new Set(dimmedEdges.map((e) => e.getAttribute('opacity')))],
+                    dimmedEdgeWidths: [...new Set(dimmedEdges.map((e) => e.getAttribute('stroke-width')))],
+                    dimmedEdgeStrokes: [...new Set(dimmedEdges.map((e) => getComputedStyle(e).stroke))],
+                    arrowDimmedFill: arrowDimmedPath ? getComputedStyle(arrowDimmedPath).fill : null,
+                    cardBorder,
+                    pillBorder,
+                    laneStroke,
+                };
+            }""")
+
+            self.assertEqual(sel_report["borderToken"].lower(), expected_border)
+            self.assertEqual(sel_report["borderDimmedToken"].lower(), expected_dimmed)
+            self.assertEqual(sel_report["edgeDimmedToken"].lower(), expected_dimmed)
+            self.assertGreater(sel_report["dimmedEdgeCount"], 0)
+            self.assertEqual(sel_report["dimmedEdgeOpacities"], ["1"])
+            self.assertEqual(sel_report["dimmedEdgeWidths"], ["1.2"])
+            self.assertEqual(sel_report["activeEdgeStrokeWidth"], "2.6")
+            self.assertEqual(sel_report["activeEdgeOpacity"], "1")
+
+            expected_dimmed_rgb = _hex_to_rgb(expected_dimmed)
+            expected_border_rgb = _hex_to_rgb(expected_border)
+            for rgb_str in (
+                sel_report["dimmedRectStroke"],
+                sel_report["arrowDimmedFill"],
+                *sel_report["dimmedEdgeStrokes"],
+            ):
+                m = re.match(r"rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\)", rgb_str or "")
+                self.assertIsNotNone(m, f"Unexpected color string: {rgb_str}")
+                self.assertEqual(tuple(int(x) for x in m.groups()), expected_dimmed_rgb)
+
+            for decorative_str in (
+                sel_report["cardBorder"],
+                sel_report["pillBorder"],
+                sel_report["laneStroke"],
+            ):
+                m = re.match(r"rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\)", decorative_str or "")
+                self.assertIsNotNone(m, f"Unexpected decorative color string: {decorative_str}")
+                self.assertEqual(tuple(int(x) for x in m.groups()), expected_border_rgb)
+
+            # Keyboard focus on a dimmed node displays --focus-ring (:focus-visible)
+            page.locator("#zoom-reset").focus()
+            page.keyboard.press("Tab")
+            page.wait_for_timeout(250)
+            focused_info = page.evaluate("""() => {
+                const el = document.activeElement;
+                const rect = el && el.querySelector('.node-rect');
+                return {
+                    isDimmed: el ? el.classList.contains('is-dimmed') : false,
+                    matchesFocusVisible: el ? el.matches(':focus-visible') : false,
+                    outlineColor: el ? getComputedStyle(el).outlineColor : null,
+                    rectStroke: rect ? getComputedStyle(rect).stroke : null,
+                };
+            }""")
+            self.assertTrue(focused_info["isDimmed"], "Expected Tab after #zoom-reset to focus a dimmed node")
+            self.assertTrue(focused_info["matchesFocusVisible"])
+            for focus_color in (focused_info["outlineColor"], focused_info["rectStroke"]):
+                fm = re.match(r"rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\)", focus_color or "")
+                self.assertIsNotNone(fm, f"Unexpected focus color: {focus_color}")
+                self.assertEqual(
+                    tuple(int(x) for x in fm.groups()),
+                    _hex_to_rgb(sel_report["focusRingToken"]),
+                )
+
+            # Stage filter 'prep' uses full-opacity dimmed edges and #arrow-dimmed
+            page.locator('.stage-filter[data-filter="prep"]').click()
+            page.wait_for_timeout(150)
+            filter_report = page.evaluate("""() => {
+                const edges = Array.from(document.querySelectorAll('#edges-layer .edge'));
+                return {
+                    count: edges.length,
+                    opacities: [...new Set(edges.map((e) => e.getAttribute('opacity')))],
+                    widths: [...new Set(edges.map((e) => e.getAttribute('stroke-width')))],
+                    markers: [...new Set(edges.map((e) => e.getAttribute('marker-end')))],
+                    strokes: [...new Set(edges.map((e) => getComputedStyle(e).stroke))],
+                };
+            }""")
+            self.assertGreater(filter_report["count"], 0)
+            self.assertEqual(filter_report["opacities"], ["1"])
+            self.assertEqual(filter_report["widths"], ["1.2"])
+            self.assertEqual(filter_report["markers"], ["url(#arrow-dimmed)"])
+            for rgb_str in filter_report["strokes"]:
+                m = re.match(r"rgb\(\s*(\d+),\s*(\d+),\s*(\d+)\)", rgb_str or "")
+                self.assertIsNotNone(m)
+                self.assertEqual(tuple(int(x) for x in m.groups()), expected_dimmed_rgb)
+
+            # Reset stage filter to 'all' restores default --muted-foreground edges and #arrow
+            page.locator('.stage-filter[data-filter="all"]').click()
+            page.wait_for_timeout(150)
+            reset_report = page.evaluate("""() => {
+                const edges = Array.from(document.querySelectorAll('#edges-layer .edge'));
+                return {
+                    opacities: [...new Set(edges.map((e) => e.getAttribute('opacity')))],
+                    widths: [...new Set(edges.map((e) => e.getAttribute('stroke-width')))],
+                    markers: [...new Set(edges.map((e) => e.getAttribute('marker-end')))],
+                };
+            }""")
+            self.assertEqual(reset_report["opacities"], ["1"])
+            self.assertEqual(reset_report["widths"], ["1.8"])
+            self.assertEqual(reset_report["markers"], ["url(#arrow)"])
+
     def _assert_zero_overflows_and_clean_layout(self, page, label: str) -> None:
         report = page.evaluate(
             """() => {
@@ -399,6 +586,16 @@ class Architecture2DA11yBrowserTests(unittest.TestCase):
             page.wait_for_timeout(120)
             spaced_h = self._assert_zero_overflows_and_clean_layout(page, f"{lang}/wcag-1.4.12")
             self.assertGreaterEqual(spaced_h, default_h)
+
+    def test_no_text_overflow_at_200_percent_root_font_size_in_zh_and_en(self) -> None:
+        for lang in ("zh", "en"):
+            page = self._open_page(f"?lang={lang}")
+            default_h = self._assert_zero_overflows_and_clean_layout(page, f"{lang}/16px")
+
+            page.evaluate("document.documentElement.style.fontSize = '32px'")
+            page.wait_for_timeout(180)
+            enlarged_h = self._assert_zero_overflows_and_clean_layout(page, f"{lang}/32px")
+            self.assertGreater(enlarged_h, default_h, f"{lang}: expected viewBox height to grow at 200% text size")
 
     def test_interactions_keyboard_activation_and_accessible_names(self) -> None:
         page = self._open_page("?lang=en")

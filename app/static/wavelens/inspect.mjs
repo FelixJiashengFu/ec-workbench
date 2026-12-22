@@ -1,4 +1,4 @@
-import { BOHR, EV, formula, frontier, symbols, difference, norm } from "./model.mjs";
+import { BOHR, EV, formula, frontier, symbols, difference, norm, evaluateDiagnostics } from "./model.mjs";
 import { $, all, node, button, add, scrollBox, t, fmt, csv, local, embedded, preserveFocus } from "./ui.mjs";
 
 export const samples = {
@@ -378,6 +378,23 @@ export function inspect(m, selectOrbital, changed = false) {
     q.replaceChildren();
     const label = (i) => symbols[m.atoms[i].z] + (i + 1);
     const coord = m.atoms.map((a, i) => [label(i), ...a.r.map((x) => fmt(x * BOHR, 4))]);
+    const diag = evaluateDiagnostics(m);
+    const convergenceLabel = (value) => {
+        if (value === "damped") return t("阻尼 + 能级移动", "Damped + level shift");
+        if (value === "second_order") return t("二阶牛顿 (SOSCF)", "Second-order (SOSCF)");
+        if (value === "standard") return t("标准 DIIS", "Standard DIIS");
+        return null;
+    };
+    const s2Text =
+        meta.s2 == null
+            ? null
+            : diag.expectedS2 != null
+              ? `${fmt(meta.s2, 5)} (${t("理想", "ideal")} ${fmt(diag.expectedS2, 4)}, Δ ${fmt(diag.s2Deviation, 4)})${diag.spinContaminated ? " · " + t("⚠ 自旋污染", "⚠ Spin contamination") : ""}`
+              : fmt(meta.s2, 5);
+    const cyclesText =
+        diag.cycles == null
+            ? null
+            : `${diag.cycles}${diag.maxCycle ? " / " + diag.maxCycle : ""}${diag.slowConvergence ? " · " + t("⚠ 收敛较慢", "⚠ Slow convergence") : ""}`;
     list(s, [
         [t("来源", "Source"), meta.program || m.format],
         [t("方法", "Method"), method(m)],
@@ -386,7 +403,9 @@ export function inspect(m, selectOrbital, changed = false) {
         [t("电子数", "Electrons"), meta.electrons],
         [t("电荷", "Charge"), meta.charge],
         [t("多重度", "Multiplicity"), meta.multiplicity],
-        ["⟨S²⟩", meta.s2 != null ? fmt(meta.s2, 5) : null],
+        ["⟨S²⟩", s2Text],
+        [t("SCF 步数", "SCF cycles"), cyclesText],
+        [t("SCF 策略", "SCF preset"), convergenceLabel(diag.convergence)],
         ["E / Eh", meta.energy != null ? fmt(meta.energy, 8) : null],
         ["|μ| / D", meta.dipole ? fmt(norm(meta.dipole), 4) : null],
         ["SMILES", meta.smiles],
@@ -395,6 +414,26 @@ export function inspect(m, selectOrbital, changed = false) {
         [t("通道数", "Channels"), m.grid?.channels.length],
         [t("网格", "Grid"), m.grid?.dims.join(" × ")],
     ]);
+    if (diag.spinContaminated || diag.slowConvergence) {
+        const summaryWarnings = [];
+        if (diag.spinContaminated) {
+            summaryWarnings.push(
+                t(
+                    `自旋污染警告：实测 ⟨S²⟩ = ${fmt(diag.actualS2, 4)}，理想值 ${fmt(diag.expectedS2, 4)}（Δ = ${fmt(diag.s2Deviation, 4)}）。`,
+                    `Spin contamination warning: actual ⟨S²⟩ = ${fmt(diag.actualS2, 4)} vs ideal ${fmt(diag.expectedS2, 4)} (Δ = ${fmt(diag.s2Deviation, 4)}).`,
+                ),
+            );
+        }
+        if (diag.slowConvergence) {
+            summaryWarnings.push(
+                t(
+                    `SCF 收敛较慢：共耗时 ${diag.cycles} 步。`,
+                    `Slow SCF convergence: completed in ${diag.cycles} cycles.`,
+                ),
+            );
+        }
+        s.append(node("p", summaryWarnings.join(" "), "diag-note"));
+    }
     if (meta.charge && meta.dipole)
         s.append(
             node(
@@ -467,6 +506,7 @@ const LEDGER_COLUMNS = [
     { key: "gap", type: "number", label: () => "Δε / eV" },
     { key: "energy", type: "number", label: () => "E / Eh" },
     { key: "dipole", type: "number", label: () => "|μ| / D" },
+    { key: "diagnostics", type: "text", label: () => t("诊断", "Diagnostics") },
 ];
 export function sortLedgerRows(rows, sortState) {
     const ordered = rows.slice();
@@ -490,16 +530,58 @@ export function sortLedgerRows(rows, sortState) {
     });
     return ordered;
 }
-export function ledger(molecules, m, activate, remove = null, compare = null) {
+const FOLLOWUP_BASES = ["sto-3g", "6-31g*", "def2-svp"];
+
+function normalizeFollowupBasis(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const lower = raw.trim().toLowerCase();
+    if (lower === "6-31g(d)") return "6-31g*";
+    return FOLLOWUP_BASES.find((b) => b === lower) || null;
+}
+
+export function ledgerFollowupAction(x) {
+    if (!x || !Array.isArray(x.atoms) || !x.atoms.length) return null;
+    if (!x.hasEsp) {
+        return {
+            kind: "esp",
+            zh: "算 ESP",
+            en: "Run ESP",
+            options: { esp: true },
+        };
+    }
+    const curBasis = normalizeFollowupBasis(x.meta?.basis);
+    const idx = curBasis ? FOLLOWUP_BASES.indexOf(curBasis) : -1;
+    if (idx >= 0 && idx < FOLLOWUP_BASES.length - 1) {
+        const nextBasis = FOLLOWUP_BASES[idx + 1];
+        return {
+            kind: "basis",
+            basis: nextBasis,
+            zh: `升基组 ${nextBasis}`,
+            en: `Higher ${nextBasis}`,
+            options: { basis: nextBasis, esp: true },
+        };
+    }
+    return {
+        kind: "rerun",
+        zh: "重算",
+        en: "Re-run",
+        options: { esp: Boolean(x.hasEsp) },
+    };
+}
+
+export function ledger(molecules, m, activate, remove = null, compare = null, activeSpin = "α", followup = null) {
     const csvHeaders = LEDGER_COLUMNS.map((c) => c.label());
-    const hasActions = Boolean(remove || compare);
+    const hasActions = Boolean(remove || compare || followup);
+    const currentSpin = activeSpin === "β" ? "β" : "α";
     const items = [];
     let order = 0;
     for (const x of molecules) {
         const spins = x.unrestricted ? ["α", "β"] : ["α"];
         const canCompare = Boolean(x.grid || x.hasBasis);
+        const nextAction = followup ? ledgerFollowupAction(x) : null;
         for (let si = 0; si < spins.length; si++) {
             const spin = spins[si];
+            const isSameActiveSpin = x.id === m.id && (!x.unrestricted || spin === currentSpin);
             const { h, l, gap } = frontier(x.mos, spin);
             const nameText = title(x);
             const methodText = method(x);
@@ -507,6 +589,27 @@ export function ledger(molecules, m, activate, remove = null, compare = null) {
             const lumoVal = l ? l.energy * EV : null;
             const energyVal = x.meta.energy ?? null;
             const dipoleVal = x.meta.dipole ? norm(x.meta.dipole) : null;
+            const diag = evaluateDiagnostics(x);
+            let diagText = "—";
+            let diagWarn = false;
+            if (diag.spinContaminated && diag.slowConvergence) {
+                diagText = t(
+                    `⚠ 自旋污染 (Δ${fmt(diag.s2Deviation, 2)}) · 收敛慢 (${diag.cycles})`,
+                    `⚠ Spin contam. (Δ${fmt(diag.s2Deviation, 2)}) · Slow SCF (${diag.cycles})`,
+                );
+                diagWarn = true;
+            } else if (diag.spinContaminated) {
+                diagText = t(
+                    `⚠ 自旋污染 (Δ${fmt(diag.s2Deviation, 2)})`,
+                    `⚠ Spin contam. (Δ${fmt(diag.s2Deviation, 2)})`,
+                );
+                diagWarn = true;
+            } else if (diag.slowConvergence) {
+                diagText = t(`⚠ 收敛慢 (${diag.cycles} 步)`, `⚠ Slow SCF (${diag.cycles})`);
+                diagWarn = true;
+            } else if (diag.cycles != null) {
+                diagText = `${diag.cycles} ${t("步", "cyc")}`;
+            }
             const values = [
                 nameText,
                 methodText,
@@ -516,26 +619,37 @@ export function ledger(molecules, m, activate, remove = null, compare = null) {
                 gap,
                 energyVal,
                 dipoleVal,
+                diagText,
             ];
             const rowBtn = button(nameText, () => activate(x, spin));
             rowBtn.dataset.focusKey = "row:" + x.id + ":" + spin;
-            if (x.id === m.id) rowBtn.setAttribute("aria-current", "true");
+            if (isSameActiveSpin) rowBtn.setAttribute("aria-current", "true");
+            const diagCell = diagWarn ? node("span", diagText, "diag-badge diag-warn") : diagText;
             const cells = [
                 rowBtn,
                 ...values.slice(1, 3),
-                ...values.slice(3).map((v, i) => fmt(v, i === 3 ? 7 : 4)),
+                ...values.slice(3, 8).map((v, i) => fmt(v, i === 3 ? 7 : 4)),
+                diagCell,
             ];
             if (hasActions) {
                 const actionWrap = node("div", null, "row-actions");
                 if (compare) {
                     const cmp = button(t("对照", "Compare"), () => compare(x, spin), "row-compare");
                     cmp.dataset.focusKey = "cmp:" + x.id + ":" + spin;
-                    cmp.disabled = x.id === m.id || !canCompare;
+                    cmp.disabled = isSameActiveSpin || !canCompare;
                     cmp.setAttribute(
                         "aria-label",
                         t("对照 ", "Compare with ") + nameText + (x.unrestricted ? " (" + spin + ")" : ""),
                     );
                     actionWrap.append(cmp);
+                }
+                if (followup && nextAction && si === 0) {
+                    const label = t(nextAction.zh, nextAction.en);
+                    const nextBtn = button(label, () => followup(x, nextAction), "row-followup");
+                    nextBtn.dataset.focusKey = "followup:" + x.id;
+                    nextBtn.dataset.followupKind = nextAction.kind;
+                    nextBtn.setAttribute("aria-label", label + " · " + nameText);
+                    actionWrap.append(nextBtn);
                 }
                 if (remove && si === 0) {
                     const rm = button(t("移除", "Remove"), () => remove(x.id), "row-remove");
@@ -558,6 +672,7 @@ export function ledger(molecules, m, activate, remove = null, compare = null) {
                     gap,
                     energy: energyVal,
                     dipole: dipoleVal,
+                    diagnostics: diagText === "—" ? "" : diagText,
                 },
                 source: [...values, x.meta.smiles, x.meta.charge, x.meta.multiplicity, x.digest],
             });
@@ -584,7 +699,7 @@ export function ledger(molecules, m, activate, remove = null, compare = null) {
                 if (ledgerSort.key !== col.key) ledgerSort = { key: col.key, dir: "asc" };
                 else if (ledgerSort.dir === "asc") ledgerSort = { key: col.key, dir: "desc" };
                 else ledgerSort = { key: null, dir: null };
-                ledger(molecules, m, activate, remove, compare);
+                ledger(molecules, m, activate, remove, compare, currentSpin, followup);
             },
             "sort-btn" + (activeDir ? " sorted" : ""),
         );

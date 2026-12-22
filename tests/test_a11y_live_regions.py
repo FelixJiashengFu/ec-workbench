@@ -135,6 +135,30 @@ class LiveRegionMarkupTests(unittest.TestCase):
         self.assertIn("sr-only", hint["attrs"].get("class", "").split())
         self.assertEqual(hint["attrs"].get("data-i18n"), "scaffold.send_train_disabled")
 
+    def test_command_palette_listbox_combobox_and_empty_live_region_markup(self) -> None:
+        for el_id in ("command-palette-input", "command-palette-list", "command-palette-empty"):
+            self.assertIn(el_id, self.parsed.by_id, f"Missing #{el_id} in index.html")
+
+        input_attrs = self.parsed.by_id["command-palette-input"]["attrs"]
+        self.assertEqual(input_attrs.get("role"), "combobox")
+        self.assertEqual(input_attrs.get("aria-expanded"), "false")
+        self.assertEqual(input_attrs.get("aria-controls"), "command-palette-list")
+
+        list_attrs = self.parsed.by_id["command-palette-list"]["attrs"]
+        self.assertEqual(list_attrs.get("role"), "listbox")
+        self.assertTrue((list_attrs.get("aria-label") or "").strip())
+        self.assertEqual(list_attrs.get("data-i18n-aria-label"), "cmd.results_aria")
+
+        empty_attrs = self.parsed.by_id["command-palette-empty"]["attrs"]
+        self.assertEqual(empty_attrs.get("role"), "status")
+        self.assertEqual(empty_attrs.get("aria-live"), "polite")
+        self.assertEqual(empty_attrs.get("aria-atomic"), "true")
+        self.assertEqual(empty_attrs.get("data-i18n"), "cmd.empty")
+        self.assertIn("hidden", empty_attrs.get("class", "").split())
+
+        i18n_js = I18N_JS.read_text(encoding="utf-8")
+        self.assertEqual(i18n_js.count('"cmd.results_aria"'), 2)
+
 
 class LiveRegionWiringTests(unittest.TestCase):
     def test_app_js_wires_announcer_and_guards(self) -> None:
@@ -190,6 +214,47 @@ class LiveRegionWiringTests(unittest.TestCase):
         body = set_lang_match.group(1)
         self.assertIn("translate()", body)
         self.assertLess(body.index("translate()"), body.index("renderBusy()"))
+
+    def test_app_js_wires_command_palette_aria_expanded_and_empty_announcement(self) -> None:
+        app_js = APP_JS.read_text(encoding="utf-8")
+        self.assertIn("emptyAnnounced: false", app_js)
+        self.assertIn("cancelAnnounce(commandPalette.empty)", app_js)
+        self.assertIn('announceTo(commandPalette.empty, t("cmd.empty"))', app_js)
+        self.assertIn('commandPalette.input.setAttribute("aria-expanded", "false")', app_js)
+        self.assertIn('commandPalette.input.setAttribute("aria-expanded", "true")', app_js)
+        self.assertGreaterEqual(app_js.count("resetCommandPaletteAriaOnClose()"), 2)
+
+    def test_studio_source_dialog_has_persistent_polite_announcer_and_wiring(self) -> None:
+        studio_html = (STATIC / "studio.html").read_text(encoding="utf-8")
+        studio_js = (STATIC / "studio.js").read_text(encoding="utf-8")
+
+        dialog_match = re.search(r'<dialog id="source"[^>]*>([\s\S]*?)</dialog>', studio_html)
+        self.assertIsNotNone(dialog_match, "Missing #source dialog in studio.html")
+        parser = _ElementCollector()
+        parser.feed(dialog_match.group(0))
+        self.assertIn("source-announcer", parser.by_id, "Missing #source-announcer inside #source dialog")
+        announcer = parser.by_id["source-announcer"]["attrs"]
+        self.assertIn("sr-only", announcer.get("class", "").split())
+        self.assertNotIn("hidden", announcer)
+        self.assertNotIn("tabindex", announcer)
+        self.assertEqual(announcer.get("role"), "status")
+        self.assertEqual(announcer.get("aria-live"), "polite")
+        self.assertEqual(announcer.get("aria-atomic"), "true")
+
+        self.assertIn("function formatSourceAnnouncement(", studio_js)
+        self.assertIn("function announceSourceStatus(", studio_js)
+        self.assertIn("function cancelSourceAnnouncement(", studio_js)
+        self.assertIn("function setSourceStatusVisual(", studio_js)
+        self.assertIn('formatSourceAnnouncement("catalog"', studio_js)
+        self.assertIn('formatSourceAnnouncement("library"', studio_js)
+
+        abort_match = re.search(r"function abortLibraryPicker\(\)\s*\{([\s\S]*?)\n  \}", studio_js)
+        self.assertIsNotNone(abort_match, "Missing abortLibraryPicker() in studio.js")
+        self.assertIn("cancelSourceAnnouncement()", abort_match.group(1))
+
+        cancel_match = re.search(r"function cancelSource\(\)\s*\{([\s\S]*?)\n  \}", studio_js)
+        self.assertIsNotNone(cancel_match, "Missing cancelSource() in studio.js")
+        self.assertIn("cancelSourceAnnouncement()", cancel_match.group(1))
 
 
 if __name__ == "__main__":

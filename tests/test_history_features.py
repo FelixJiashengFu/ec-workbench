@@ -236,6 +236,88 @@ class HistorySearchPaginationSidecarTests(unittest.TestCase):
         self.assertIsNone(history.load_log_sidecar(self.jobs, "log_c"))
         self.assertFalse(orphan.exists())
 
+    def test_project_record_quantum_projects_name_and_smiles_without_cloning_replay(self):
+        from unittest import mock
+
+        legacy_atoms = [["O", 0.0, 0.0, 0.0], ["H", 0.757, 0.586, 0.0], ["H", -0.757, 0.586, 0.0]]
+        rec_legacy = history.build_record(
+            "q_legacy",
+            "quantum",
+            "done",
+            params={"method": "B3LYP", "basis": "6-31g*", "atoms": 3, "electrons": 10},
+            summary={"model": "RKS", "method": "B3LYP", "basis": "6-31g*"},
+            replay={
+                "name": "Water",
+                "smiles": "O",
+                "atoms": legacy_atoms,
+                "method": "B3LYP",
+                "basis": "6-31g*",
+            },
+        )
+        rec_new = history.build_record(
+            "q_new",
+            "quantum",
+            "done",
+            params={"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "method": "PBE0", "basis": "def2-svp"},
+            summary={"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "model": "RKS", "method": "PBE0", "basis": "def2-svp"},
+            replay={
+                "name": "OtherName",
+                "smiles": "C",
+                "atoms": legacy_atoms,
+                "method": "PBE0",
+                "basis": "def2-svp",
+            },
+        )
+        for idx, rec in enumerate((rec_legacy, rec_new)):
+            history.save_record(self.jobs, rec)
+            p = history.history_dir(self.jobs) / f"{rec['job_id']}.json"
+            os.utime(p, (1_700_000_100 + idx, 1_700_000_100 + idx))
+
+        # Warm the cache first
+        history.query_records_with_stats(self.jobs, limit=50)
+
+        cloned_values = []
+        orig_clone = history._clone_json_value
+
+        def spy_clone(val):
+            cloned_values.append(val)
+            return orig_clone(val)
+
+        with mock.patch.object(history, "_clone_json_value", side_effect=spy_clone):
+            slim_recs, _stats, total = history.query_records_with_stats(
+                self.jobs, limit=50, include_replay=False
+            )
+
+        self.assertEqual(total, 2)
+        by_id = {r["job_id"]: r for r in slim_recs}
+        for r in slim_recs:
+            self.assertNotIn("replay", r)
+            self.assertTrue(r["has_replay"])
+
+        # Legacy record gets name and smiles projected from replay into params
+        self.assertEqual(by_id["q_legacy"]["params"]["name"], "Water")
+        self.assertEqual(by_id["q_legacy"]["params"]["smiles"], "O")
+        # Newer record preserves params values instead of overwriting from replay
+        self.assertEqual(by_id["q_new"]["params"]["name"], "Aspirin")
+        self.assertEqual(by_id["q_new"]["params"]["smiles"], "CC(=O)Oc1ccccc1C(=O)O")
+
+        # Bulk replay dict and Cartesian atoms array must never be cloned
+        self.assertFalse(
+            any(isinstance(v, dict) and "atoms" in v and isinstance(v["atoms"], list) for v in cloned_values),
+            "quantum replay dict must not be cloned when include_replay=False",
+        )
+        self.assertFalse(
+            any(isinstance(v, list) and v == legacy_atoms for v in cloned_values),
+            "quantum replay atoms array must not be cloned when include_replay=False",
+        )
+
+        # Mutating projected params must not leak into cached records
+        by_id["q_legacy"]["params"]["name"] = "Mutated"
+        full_recs, _, _ = history.query_records_with_stats(self.jobs, limit=50, include_replay=True)
+        full_by_id = {r["job_id"]: r for r in full_recs}
+        self.assertNotIn("name", full_by_id["q_legacy"]["params"])
+        self.assertEqual(full_by_id["q_legacy"]["replay"]["name"], "Water")
+
 
 @unittest.skipUnless(HAS_FASTAPI, "fastapi not installed")
 class BackendHistoryAndModelEndpointTests(unittest.TestCase):
@@ -692,6 +774,25 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
         self.assertEqual(cif_summary, {"成功": "2 / 3"})
         self.assertEqual(cif_outputs, [{"folder": "outputs", "name": "egmof_cifs_1.zip"}])
 
+        q_summary, q_outputs = self.server.summarize_result(
+            "quantum",
+            {
+                "name": "Aspirin",
+                "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                "model": "RKS",
+                "method": "B3LYP",
+                "basis": "6-31g*",
+                "electrons": 94,
+                "energy": -648.12,
+            },
+        )
+        self.assertEqual(q_summary["name"], "Aspirin")
+        self.assertEqual(q_summary["smiles"], "CC(=O)Oc1ccccc1C(=O)O")
+        self.assertEqual(q_summary["model"], "RKS")
+        self.assertEqual(q_summary["method"], "B3LYP")
+        self.assertEqual(q_summary["basis"], "6-31g*")
+        self.assertEqual(q_outputs, [])
+
     def test_get_history_result_completeness_check_and_legacy_fallback(self):
         from fastapi import HTTPException
 
@@ -803,6 +904,38 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
         gen_full_resp = self.server.get_history_result("gen_full")
         self.assertEqual(gen_full_resp["source"], "sidecar")
         self.assertEqual(len(gen_full_resp["result"]["linkers"]), 1)
+
+    def test_summarize_result_quantum_frontier_metrics_and_legacy_fallback(self):
+        summary, outputs = self.server.summarize_result(
+            "quantum",
+            {
+                "name": "Aspirin",
+                "model": "RKS",
+                "method": "B3LYP",
+                "basis": "6-31g*",
+                "electrons": 94,
+                "energy": -648.712345,
+                "homo_ev": -6.543219,
+                "lumo_ev": -1.234567,
+                "gap_ev": 5.308652,
+                "s2": 0.0,
+            },
+        )
+        self.assertEqual(outputs, [])
+        self.assertEqual(summary["name"], "Aspirin")
+        self.assertEqual(summary["homo_ev"], -6.5432)
+        self.assertEqual(summary["lumo_ev"], -1.2346)
+        self.assertEqual(summary["gap_ev"], 5.3087)
+        self.assertEqual(summary["energy"], -648.712345)
+
+        # Legacy quantum result without name or orbital gap fields still summarizes cleanly
+        legacy_summary, _ = self.server.summarize_result(
+            "quantum",
+            {"model": "RHF", "method": "HF", "basis": "sto-3g", "electrons": 10, "energy": -74.96, "s2": 0.0},
+        )
+        self.assertNotIn("name", legacy_summary)
+        self.assertNotIn("gap_ev", legacy_summary)
+        self.assertEqual(legacy_summary["energy"], -74.96)
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser regressions")
@@ -2496,6 +2629,321 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         expect(self.page.locator("#history-compare-bar")).to_be_hidden()
         expect(self.page.locator("#history-list .empty-state")).to_be_visible()
         self.assertEqual(self.page.evaluate("document.querySelectorAll('.history-select-cb:checked').length"), 0)
+
+    def test_quantum_batch_grouping_replay_compare_and_exports(self):
+        self.records = [
+            {
+                "job_id": "qm_b1_aspirin",
+                "kind": "quantum",
+                "kind_label": "波函数",
+                "status": "done",
+                "engine": "PySCF",
+                "params": {
+                    "name": "Aspirin",
+                    "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                    "method": "B3LYP",
+                    "basis": "6-31g*",
+                    "batch_id": "wl-batch-demo1",
+                    "batch_label": "B3LYP/6-31g* · 2",
+                },
+                "summary": {
+                    "name": "Aspirin",
+                    "model": "RKS",
+                    "method": "B3LYP",
+                    "basis": "6-31g*",
+                    "electrons": 94,
+                    "energy": -648.7123,
+                    "homo_ev": -6.5432,
+                    "lumo_ev": -1.2346,
+                    "gap_ev": 5.3086,
+                    "s2": 0.0,
+                },
+                "outputs": [],
+                "has_replay": True,
+                "finished_text": "2026-12-21 10:01:00",
+                "duration_sec": 12.4,
+            },
+            {
+                "job_id": "qm_b1_caffeine",
+                "kind": "quantum",
+                "kind_label": "波函数",
+                "status": "done",
+                "engine": "PySCF",
+                "params": {
+                    "name": "Caffeine",
+                    "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+                    "method": "B3LYP",
+                    "basis": "6-31g*",
+                    "batch_id": "wl-batch-demo1",
+                    "batch_label": "B3LYP/6-31g* · 2",
+                },
+                "summary": {
+                    "name": "Caffeine",
+                    "model": "RKS",
+                    "method": "B3LYP",
+                    "basis": "6-31g*",
+                    "electrons": 102,
+                    "energy": -680.125,
+                    "homo_ev": -5.81,
+                    "lumo_ev": -0.95,
+                    "gap_ev": 4.86,
+                    "s2": 0.01,
+                },
+                "outputs": [],
+                "has_replay": True,
+                "finished_text": "2026-12-21 10:02:00",
+                "duration_sec": 15.0,
+            },
+            {
+                "job_id": "qm_legacy_water",
+                "kind": "quantum",
+                "kind_label": "波函数",
+                "status": "done",
+                "engine": "PySCF",
+                "params": {"method": "HF", "basis": "sto-3g"},
+                "summary": {"model": "RHF", "energy": -74.96, "s2": 0.0},
+                "outputs": [],
+                "has_replay": False,
+                "finished_text": "2026-12-21 09:00:00",
+                "duration_sec": 1.2,
+            },
+        ]
+
+        self.page.click("#tab-btn-history")
+        expect(self.page.locator('.history-item[data-id="qm_b1_aspirin"] .badge-batch')).to_contain_text("B3LYP/6-31g* · 2 (2)")
+        expect(self.page.locator('.history-item[data-id="qm_b1_aspirin"]')).to_contain_text("Aspirin")
+        expect(self.page.locator('.history-item[data-id="qm_b1_aspirin"]')).to_contain_text("5.3086 eV")
+        # Legacy record renders cleanly without batch badge
+        expect(self.page.locator('.history-item[data-id="qm_legacy_water"] .badge-batch')).to_have_count(0)
+
+        # Open details and click Select batch -> selects both batch runs
+        self.page.click('.history-item[data-id="qm_b1_aspirin"] summary')
+        self.page.click('.history-item[data-id="qm_b1_aspirin"] [data-select-batch="wl-batch-demo1"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+        expect(self.page.locator("#history-compare-count")).to_contain_text("2")
+        expect(self.page.locator("#btn-history-compare")).to_be_enabled()
+
+        # Test History compare-bar CSV and JSON client exports
+        with self.page.expect_download() as dl_csv:
+            self.page.click("#btn-history-export-csv")
+        csv_text = Path(dl_csv.value.path()).read_text(encoding="utf-8")
+        self.assertIn("qm_b1_aspirin", csv_text)
+        self.assertIn("Aspirin", csv_text)
+        self.assertIn("5.3086", csv_text)
+
+        with self.page.expect_download() as dl_json:
+            self.page.click("#btn-history-export-json")
+        exported_json = json.loads(Path(dl_json.value.path()).read_text(encoding="utf-8"))
+        self.assertEqual([r["job_id"] for r in exported_json], ["qm_b1_aspirin", "qm_b1_caffeine"])
+
+        # Open Compare Drawer -> verify readable headers, quantum units & polarity, and CSV/MD export
+        self.page.click("#btn-history-compare")
+        expect(self.page.locator("#history-compare-drawer")).to_be_visible()
+        headers = self.page.locator("#history-compare-body thead th")
+        expect(headers.nth(1).locator(".compare-col-title")).to_have_text("Aspirin")
+        expect(headers.nth(1)).to_contain_text("qm_b1_aspirin")
+        expect(headers.nth(2).locator(".compare-col-title")).to_have_text("Caffeine")
+        expect(headers.nth(2)).to_contain_text("qm_b1_caffeine")
+
+        def row_delta(field_text: str):
+            row = self.page.locator("#history-compare-body tbody tr", has=self.page.locator("th", has_text=field_text)).first
+            return row.locator("td").nth(1).locator(".compare-delta")
+
+        # Caffeine vs Aspirin: energy lower (-31.4127 Ha -> better), gap_ev lower (-0.4486 eV -> worse), s2 higher (+0.01 -> worse)
+        expect(row_delta("energy")).to_have_class("compare-delta better")
+        expect(row_delta("energy")).to_contain_text("Ha")
+        expect(row_delta("gap_ev")).to_have_class("compare-delta worse")
+        expect(row_delta("gap_ev")).to_contain_text("eV")
+        expect(row_delta("s2")).to_have_class("compare-delta worse")
+
+        with self.page.expect_download() as dl_cmp_csv:
+            self.page.click("#btn-history-compare-export-csv")
+        cmp_csv = Path(dl_cmp_csv.value.path()).read_text(encoding="utf-8")
+        self.assertIn("Aspirin (qm_b1_aspirin)", cmp_csv)
+        self.assertIn("5.3086 eV", cmp_csv)
+
+        with self.page.expect_download() as dl_cmp_md:
+            self.page.click("#btn-history-compare-export-md")
+        cmp_md = Path(dl_cmp_md.value.path()).read_text(encoding="utf-8")
+        self.assertIn("| Field | Aspirin (`qm_b1_aspirin`) | Caffeine (`qm_b1_caffeine`) |", cmp_md)
+        self.assertIn("5.3086 eV", cmp_md)
+
+        self.page.click("#btn-history-compare-close")
+        expect(self.page.locator("#history-compare-drawer")).to_be_hidden()
+
+        # Verify Replay batch sends wl-geometry batch message with all batch molecules to WaveLens
+        stub_html = """<!doctype html><html><body><script>
+            window.__received = [];
+            window.addEventListener('message', (e) => {
+                window.__received.push(e.data);
+                if (e.data && e.data.kind === 'wl-geometry' && e.data.requestId) {
+                    window.parent.postMessage({
+                        kind: 'wl-geometry-ack',
+                        requestId: e.data.requestId,
+                        status: 'opened',
+                        count: Array.isArray(e.data.batch) ? e.data.batch.length : 0,
+                    }, location.origin);
+                }
+            });
+            window.parent.postMessage({ kind: 'wl-ready' }, location.origin);
+        </script></body></html>"""
+        self.page.route(
+            "**/wavelens.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html", body=stub_html),
+        )
+        self.page.click('.history-item[data-id="qm_b1_aspirin"] [data-replay-batch="qm_b1_aspirin"]')
+        expect(self.page.locator("#panel-wavelens")).to_have_class("tab-panel active")
+        expect(self.page.locator("#global-toast")).to_contain_text("2 molecule(s)")
+        received = self.page.frame_locator("#wavelens-frame").locator("body").evaluate("() => window.__received")
+        geo_msgs = [m for m in received if isinstance(m, dict) and m.get("kind") == "wl-geometry"]
+        self.assertTrue(geo_msgs, f"Expected wl-geometry batch message, got {received}")
+        self.assertEqual(
+            geo_msgs[-1]["batch"],
+            [
+                {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"},
+                {"name": "Caffeine", "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"},
+            ],
+        )
+
+    def test_kind_chip_prunes_mixed_selection_and_bulk_delete(self):
+        self.records = [
+            {
+                "job_id": "tr_1",
+                "kind": "train",
+                "kind_label": "模型训练",
+                "status": "done",
+                "engine": "windows",
+                "params": {"model_name": "sol_v1"},
+                "summary": {"r2": 0.88},
+                "outputs": [],
+                "finished_text": "2026-12-21 10:00:00",
+                "duration_sec": 5.0,
+            },
+            {
+                "job_id": "qm_1",
+                "kind": "quantum",
+                "kind_label": "波函数",
+                "status": "done",
+                "engine": "PySCF",
+                "params": {"name": "Water", "smiles": "O"},
+                "summary": {"name": "Water", "gap_ev": 12.1},
+                "outputs": [],
+                "finished_text": "2026-12-21 10:01:00",
+                "duration_sec": 2.0,
+            },
+            {
+                "job_id": "qm_2",
+                "kind": "quantum",
+                "kind_label": "波函数",
+                "status": "done",
+                "engine": "PySCF",
+                "params": {"name": "Methane", "smiles": "C"},
+                "summary": {"name": "Methane", "gap_ev": 14.3},
+                "outputs": [],
+                "finished_text": "2026-12-21 10:02:00",
+                "duration_sec": 2.5,
+            },
+        ]
+        self.page.click("#tab-btn-history")
+        self.page.check('.history-select-cb[data-select-id="tr_1"]')
+        expect(self.page.locator("#history-compare-count")).to_contain_text("1")
+
+        # Click Quantum kind chip -> prunes incompatible 'train' selection
+        self.page.click('#history-kind-chips .chip[data-kind="quantum"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+
+        # Select both quantum runs -> Compare stays enabled (no mixed-kind error)
+        self.page.check('.history-select-cb[data-select-id="qm_1"]')
+        self.page.check('.history-select-cb[data-select-id="qm_2"]')
+        expect(self.page.locator("#btn-history-compare")).to_be_enabled()
+        expect(self.page.locator("#history-compare-hint")).not_to_contain_text("mixed")
+
+        # Bulk delete selected runs via DELETE /api/history/{job_id}
+        self.page.on("dialog", lambda d: d.accept())
+        self.page.click("#btn-history-delete-selected")
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+        expect(self.page.locator('.history-item[data-id="qm_1"]')).to_have_count(0)
+        expect(self.page.locator('.history-item[data-id="qm_2"]')).to_have_count(0)
+        self.assertEqual([r["job_id"] for r in self.records], ["tr_1"])
+
+    def test_queue_running_actions_and_readonly_queued_log_inspection(self):
+        self.queue = {
+            "running": {
+                "job_id": "enc_active_1",
+                "kind": "encode",
+                "label": "Encode 10 molecules",
+                "job_status": "running",
+                "running_sec": 4.0,
+                "cancellable": True,
+                "progress": {"phase": "encoding", "current": 3, "total": 10, "percent": 30},
+            },
+            "queued": [
+                {
+                    "job_id": "enc_queued_2",
+                    "kind": "encode",
+                    "label": "Encode 8 molecules",
+                    "position": 1,
+                    "waiting_sec": 12.0,
+                    "cancellable": True,
+                }
+            ],
+            "background": [],
+            "total": 2,
+            "active_total": 2,
+        }
+        self.page.route(
+            "**/api/jobs/enc_active_1",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "enc_active_1",
+                    "kind": "encode",
+                    "status": "running",
+                    "progress": {"phase": "encoding", "current": 3, "total": 10, "percent": 30},
+                    "logs": ["[10:00:01] Active encode job running"],
+                }),
+            ),
+        )
+        self.page.route(
+            "**/api/jobs/enc_queued_2",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "enc_queued_2",
+                    "kind": "encode",
+                    "status": "queued",
+                    "logs": ["[10:00:05] Queued encode job waiting in slot #1"],
+                }),
+            ),
+        )
+
+        # Attach an active poller for enc_active_1 by simulating a persisted active encode job
+        self.page.evaluate(
+            """() => {
+                sessionStorage.setItem('zao_active_jobs_v1', JSON.stringify({ encode: 'enc_active_1' }));
+            }"""
+        )
+        self.page.reload()
+        self.page.click("#tab-btn-history")
+        expect(self.page.locator("#btn-queue-copy-log")).to_be_visible()
+        expect(self.page.locator("#btn-queue-jump-panel")).to_be_visible()
+
+        # Click Log on queued job enc_queued_2 -> opens read-only log card without leaving Queue or hijacking active poller
+        self.page.click('[data-queue-inspect="enc_queued_2"]')
+        expect(self.page.locator("#queue-inspect-log-card")).to_be_visible()
+        expect(self.page.locator("#queue-inspect-log-box")).to_contain_text("Queued encode job waiting in slot #1")
+        expect(self.page.locator("#panel-history")).to_have_class("tab-panel active")
+        # Active poller for encode slot still belongs to enc_active_1
+        saved_jobs = self.page.evaluate("JSON.parse(sessionStorage.getItem('zao_active_jobs_v1') || '{}')")
+        self.assertEqual(saved_jobs.get("encode"), "enc_active_1")
+
+        # Close read-only log card, then test Jump to panel button on running job
+        self.page.click("#btn-queue-inspect-close")
+        expect(self.page.locator("#queue-inspect-log-card")).to_be_hidden()
+        self.page.click("#btn-queue-jump-panel")
+        expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
 
 
 if __name__ == "__main__":
