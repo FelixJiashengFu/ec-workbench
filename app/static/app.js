@@ -300,12 +300,20 @@
     }
   }
 
+  function cancelAnnounce(el) {
+    if (!el) return;
+    const prevFrame = announceFrames.get(el);
+    if (prevFrame) {
+      cancelFrame(prevFrame);
+      announceFrames.delete(el);
+    }
+  }
+
   function announceTo(el, msg) {
     if (!el) return;
     const text = msg == null ? "" : String(msg).trim();
     if (!text) return;
-    const prevFrame = announceFrames.get(el);
-    if (prevFrame) cancelFrame(prevFrame);
+    cancelAnnounce(el);
     el.textContent = "";
     const id = scheduleFrame(() => {
       announceFrames.delete(el);
@@ -22159,7 +22167,20 @@
     refreshToken: 0,
     loadingAssets: false,
     statusError: "",
+    emptyAnnounced: false,
   };
+
+  function resetCommandPaletteEmptyState() {
+    cancelAnnounce(commandPalette.empty);
+    commandPalette.emptyAnnounced = false;
+    commandPalette.empty?.classList.add("hidden");
+  }
+
+  function resetCommandPaletteAriaOnClose() {
+    resetCommandPaletteEmptyState();
+    commandPalette.input?.setAttribute("aria-expanded", "false");
+    commandPalette.input?.removeAttribute("aria-activedescendant");
+  }
 
   function syncCommandPaletteStatus() {
     if (commandPalette.dialog) {
@@ -22791,12 +22812,22 @@
 
     if (!filtered.length) {
       commandPalette.list.innerHTML = "";
-      commandPalette.empty?.classList.toggle("hidden", Boolean(commandPalette.loadingAssets));
+      commandPalette.input.setAttribute("aria-expanded", "false");
       commandPalette.input.removeAttribute("aria-activedescendant");
+      if (commandPalette.loadingAssets) {
+        resetCommandPaletteEmptyState();
+      } else {
+        commandPalette.empty?.classList.remove("hidden");
+        if (!commandPalette.emptyAnnounced) {
+          commandPalette.emptyAnnounced = true;
+          announceTo(commandPalette.empty, t("cmd.empty"));
+        }
+      }
       return;
     }
 
-    commandPalette.empty?.classList.add("hidden");
+    resetCommandPaletteEmptyState();
+    commandPalette.input.setAttribute("aria-expanded", "true");
     let lastGroup = "";
     const parts = [];
     filtered.forEach((item, idx) => {
@@ -22898,6 +22929,7 @@
     commandPalette.refreshToken += 1;
     commandPalette.loadingAssets = false;
     commandPalette.statusError = "";
+    resetCommandPaletteEmptyState();
     syncCommandPaletteStatus();
     if (commandPalette.input) commandPalette.input.value = "";
     renderCommandPaletteList();
@@ -22916,6 +22948,7 @@
     commandPalette.refreshToken += 1;
     commandPalette.loadingAssets = false;
     commandPalette.statusError = "";
+    resetCommandPaletteAriaOnClose();
     syncCommandPaletteStatus();
     commandPalette.restoreOnClose = restoreFocus;
     if (typeof dlg.close === "function") {
@@ -22946,6 +22979,7 @@
     commandPalette.refreshToken += 1;
     commandPalette.loadingAssets = false;
     commandPalette.statusError = "";
+    resetCommandPaletteAriaOnClose();
     syncCommandPaletteStatus();
     const prev = commandPalette.prevFocus;
     const shouldRestore = commandPalette.restoreOnClose;
