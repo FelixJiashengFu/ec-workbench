@@ -1440,6 +1440,7 @@ def _register_cancellable_job(
     params: dict[str, Any] | None = None,
     replay: dict[str, Any] | None = None,
     queue: bool = True,
+    before_register_locked: Any = None,
 ) -> tuple[str, threading.Event, Any]:
     """Register a cancellable job, enforcing queue / active job capacity with HTTP 429."""
     job_id = uuid.uuid4().hex[:10]
@@ -1447,7 +1448,18 @@ def _register_cancellable_job(
     event = threading.Event()
     ticket = None
     limit = _job_lock.max_queue_size
+    resolved_params = dict(params or {})
+    resolved_replay = replay
     with _jobs_lock:
+        if before_register_locked is not None:
+            overrides = before_register_locked()
+            if isinstance(overrides, dict):
+                if overrides.get("label"):
+                    display_label = str(overrides["label"])
+                if isinstance(overrides.get("params"), dict):
+                    resolved_params = dict(overrides["params"])
+                if "replay" in overrides:
+                    resolved_replay = overrides["replay"]
         if limit is not None:
             active = sum(
                 1 for rec in _jobs.values() if rec.get("status") not in _TERMINAL_JOB_STATUSES
@@ -1485,8 +1497,8 @@ def _register_cancellable_job(
         _job_meta[job_id] = {
             "kind": kind,
             "engine": engine,
-            "params": dict(params or {}),
-            "replay": replay,
+            "params": resolved_params,
+            "replay": resolved_replay,
             "history_recorded": False,
         }
     return job_id, event, ticket
@@ -2178,6 +2190,102 @@ def start_encode(req: EncodeRequest):
     return {"job_id": job_id}
 
 
+_VERSION_SUFFIX_RE = re.compile(r"^(.*)_v(\d+)$")
+
+
+def _model_stem_exists_on_disk(stem: str) -> bool:
+    model_path = MODELS_DIR / f"{stem}.joblib"
+    return (
+        model_path.exists()
+        or (MODELS_DIR / f"{stem}.meta.json").exists()
+        or signature_path_for(model_path).exists()
+    )
+
+
+def _active_train_model_stems_locked() -> set[str]:
+    stems: set[str] = set()
+    for job_id, job in _jobs.items():
+        if job.get("status") in _TERMINAL_JOB_STATUSES:
+            continue
+        meta = _job_meta.get(job_id) or {}
+        if meta.get("kind") != "train":
+            continue
+        params = meta.get("params") or {}
+        replay = meta.get("replay") or {}
+        for candidate in (params.get("模型"), params.get("model_name"), replay.get("model_name")):
+            if isinstance(candidate, str) and candidate.strip():
+                stems.add(candidate.strip())
+    return stems
+
+
+def _next_versioned_model_stem(requested_stem: str, taken: set[str]) -> str:
+    match = _VERSION_SUFFIX_RE.match(requested_stem)
+    if match and match.group(1):
+        base = match.group(1)
+        version = max(2, int(match.group(2)) + 1)
+    else:
+        base = requested_stem
+        version = 2
+    while True:
+        candidate = f"{base}_v{version}"
+        if candidate not in taken and not _model_stem_exists_on_disk(candidate):
+            return candidate
+        version += 1
+
+
+def _read_existing_model_conflict_meta(stem: str, *, active_job: bool = False) -> dict[str, Any]:
+    meta_info: dict[str, Any] = {
+        "name": stem,
+        "active_job": active_job,
+    }
+    model_path = MODELS_DIR / f"{stem}.joblib"
+    if model_path.exists():
+        try:
+            st = model_path.stat()
+            meta_info["size_kb"] = round(st.st_size / 1024, 1)
+            meta_info["mtime"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))
+        except OSError:
+            pass
+    meta_path = MODELS_DIR / f"{stem}.meta.json"
+    if meta_path.exists():
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for key in ("task_type", "n_samples", "created_at", "source_dataset", "engine"):
+                    if key in raw and raw[key] is not None:
+                        meta_info[key] = raw[key]
+        except Exception:
+            pass
+    return meta_info
+
+
+def _resolve_train_model_stem_locked(requested_stem: str, on_conflict: str) -> str:
+    """Resolve train model_stem against MODELS_DIR + active train jobs while holding _jobs_lock."""
+    active_stems = _active_train_model_stems_locked()
+    is_active = requested_stem in active_stems
+    exists_on_disk = _model_stem_exists_on_disk(requested_stem)
+    has_conflict = is_active or exists_on_disk
+
+    if on_conflict == "overwrite":
+        return requested_stem
+    if on_conflict == "fail":
+        if has_conflict:
+            suggested = _next_versioned_model_stem(requested_stem, active_stems)
+            existing_meta = _read_existing_model_conflict_meta(requested_stem, active_job=is_active)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "model_name_conflict",
+                    "message": f"模型「{requested_stem}」已存在，请改用「{suggested}」或选择覆盖保存",
+                    "model_name": requested_stem,
+                    "suggested_model_name": suggested,
+                    "existing_model": existing_meta,
+                },
+            )
+        return requested_stem
+    return _next_versioned_model_stem(requested_stem, active_stems) if has_conflict else requested_stem
+
+
 @app.post("/api/train")
 def start_train(req: TrainRequest):
     if len(req.smiles) < req.cv or len(req.smiles) != len(req.y):
@@ -2209,13 +2317,11 @@ def start_train(req: TrainRequest):
         except sim.LibraryError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    model_stem = safe_filename(req.model_name, f"zao_{req.task_type}")
-    model_path = MODELS_DIR / f"{model_stem}.joblib"
-    meta_path = MODELS_DIR / f"{model_stem}.meta.json"
+    requested_stem = safe_filename(req.model_name, f"zao_{req.task_type}")
     source_dataset = (req.source_dataset or "").strip()[:256] or None
 
     params = {
-        "模型": model_stem,
+        "模型": requested_stem,
         "任务": req.task_type,
         "样本数": len(req.smiles),
         "n_trials": req.n_trials,
@@ -2230,7 +2336,7 @@ def start_train(req: TrainRequest):
         "smiles": req.smiles,
         "y": req.y,
         "task_type": req.task_type,
-        "model_name": model_stem,
+        "model_name": requested_stem,
         "n_trials": req.n_trials,
         "cv": req.cv,
         "scoring": scoring_arg,
@@ -2244,14 +2350,31 @@ def start_train(req: TrainRequest):
         "library": library_stem,
         **({"source_dataset": source_dataset} if source_dataset else {}),
     }
+    resolved_box: dict[str, str] = {}
+
+    def _resolve_stem_locked() -> dict[str, Any]:
+        stem = _resolve_train_model_stem_locked(requested_stem, req.on_conflict)
+        resolved_box["stem"] = stem
+        params["模型"] = stem
+        replay["model_name"] = stem
+        return {"label": f"训练 {stem}", "params": params, "replay": replay}
+
     job_id, cancel_event, ticket = _register_cancellable_job(
         "train",
-        label=f"训练 {model_stem}",
+        label=f"训练 {requested_stem}",
         engine=req.engine,
         replay=replay,
         params=params,
         queue=True,
+        before_register_locked=_resolve_stem_locked,
     )
+    model_stem = resolved_box["stem"]
+    conflict_resolved = model_stem != requested_stem
+    if conflict_resolved:
+        append_job_log(job_id, f"模型名称「{requested_stem}」已存在，已自动顺延保存为「{model_stem}」")
+
+    model_path = MODELS_DIR / f"{model_stem}.joblib"
+    meta_path = MODELS_DIR / f"{model_stem}.meta.json"
 
     staging_dir = MODELS_DIR / ".pending" / job_id
     staged_model = staging_dir / model_path.name
@@ -2306,6 +2429,7 @@ def start_train(req: TrainRequest):
                         wsl_payload,
                         cancel_event=cancel_event,
                     )
+                    res["model_name"] = model_stem
                     _set_job_progress(job_id, "saving", 3, 4, 90.0)
                 else:
                     append_job_log(
@@ -2551,7 +2675,12 @@ def start_train(req: TrainRequest):
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
     _start_job_worker(job_id, worker)
-    return {"job_id": job_id}
+    return {
+        "job_id": job_id,
+        "model_name": model_stem,
+        "requested_model_name": requested_stem,
+        "conflict_resolved": conflict_resolved,
+    }
 
 
 @app.post("/api/predict")

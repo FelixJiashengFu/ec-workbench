@@ -102,6 +102,7 @@
 | `y` | `list[Any]` | 必填 | 回归值或分类标签 |
 | `task_type` | `str` | `"regression"` | `regression` / `classification` |
 | `model_name` | `str` | `"zao_model"` | 保存到 `models/` |
+| `on_conflict` | `str` | `"version"` | 重名冲突策略：`version`（自动顺延 `_v2`/`_v3`）、`fail`（返回 HTTP 409 与建议名称）、`overwrite`（显式覆盖原模型） |
 | `n_trials` | `int` | `10` | `5–200`，Optuna 试验次数 |
 | `cv` | `int` | `5` | `2–10`，内折数 |
 | `scoring` | `str \| null` | `null` | 自定义评分指标，`auto` 使用引擎默认值 |

@@ -125,6 +125,7 @@ class TrainRequest(BaseModel):
     y: list[Any] = Field(max_length=MAX_SMILES_PER_REQUEST)
     task_type: str = "regression"
     model_name: str = "zao_model"
+    on_conflict: Literal["version", "fail", "overwrite"] = "version"
     n_trials: int = Field(default=10, ge=5, le=200)
     cv: int = Field(default=5, ge=2, le=10)
     scoring: str | None = None

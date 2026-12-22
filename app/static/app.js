@@ -1672,8 +1672,17 @@
       return {};
     });
     if (!res.ok) {
-      const err = new Error(data.detail || data.error || `HTTP ${res.status}`);
+      const detail = data.detail;
+      const msg =
+        typeof detail === "string"
+          ? detail
+          : detail && typeof detail === "object" && typeof detail.message === "string"
+            ? detail.message
+            : data.error || `HTTP ${res.status}`;
+      const err = new Error(msg);
       err.status = res.status;
+      err.detail = detail;
+      err.data = data;
       throw err;
     }
     return data;
@@ -3839,8 +3848,180 @@
   }
 
   bindDirtyTracking("encode", ["enc-batch", "enc-chunk", "enc-jobs"]);
-  bindDirtyTracking("train", ["tr-task-type", "tr-scoring", "tr-cv", "tr-jobs", "tr-batch"]);
+  bindDirtyTracking("train", ["tr-model-name", "tr-task-type", "tr-scoring", "tr-cv", "tr-jobs", "tr-batch"]);
   bindDirtyTracking("scaffold", ["scaf-param"]);
+
+  function sanitizeModelStem(raw, fallback = "zao_model") {
+    const cleaned = String(raw || "")
+      .trim()
+      .replace(/[^A-Za-z0-9_.\-\u4e00-\u9fff]+/g, "_")
+      .replace(/^[_.]+|[_.]+$/g, "");
+    return cleaned || fallback;
+  }
+
+  function resolveUniqueModelStem(rawStem, modelsByName = state.modelsByName, fallback = "zao_model") {
+    const stem = sanitizeModelStem(rawStem, fallback);
+    const map = modelsByName || {};
+    if (!Object.prototype.hasOwnProperty.call(map, stem)) return stem;
+    const match = /^(.*)_v(\d+)$/.exec(stem);
+    const base = match && match[1] ? match[1] : stem;
+    let ver = match && match[1] ? Math.max(2, Number(match[2]) + 1) : 2;
+    while (Object.prototype.hasOwnProperty.call(map, `${base}_v${ver}`)) {
+      ver += 1;
+    }
+    return `${base}_v${ver}`;
+  }
+
+  function deriveContextualModelName({ fileName = "", sourceLabel = "", targetCol = "", taskType = "" } = {}) {
+    let rawSource = String(fileName || sourceLabel || "").trim();
+    rawSource = rawSource
+      .replace(/\.(csv|tsv|txt|sdf|smi|smiles|xlsx?)$/i, "")
+      .replace(/\s*[·•|]\s*(train|训练|holdout|留出集|split|划分)\b.*$/i, "")
+      .trim();
+    const sourceStem = sanitizeModelStem(rawSource, "");
+    const rawTarget = String(targetCol || "").trim();
+    const targetStem =
+      rawTarget && !/^(target|y|label)$/i.test(rawTarget)
+        ? sanitizeModelStem(rawTarget, "")
+        : "";
+    let combined = "";
+    if (sourceStem && targetStem) {
+      const srcLower = sourceStem.toLowerCase();
+      const tgtLower = targetStem.toLowerCase();
+      combined = srcLower.includes(tgtLower) ? sourceStem : `${sourceStem}_${targetStem}`;
+    } else {
+      combined = sourceStem || targetStem || `zao_${taskType || "model"}`;
+    }
+    if (combined.length > 64) {
+      combined = combined.slice(0, 64).replace(/[_.]+$/g, "");
+    }
+    return resolveUniqueModelStem(combined, state.modelsByName, `zao_${taskType || "model"}`);
+  }
+
+  function formatModelCollisionMeta(model) {
+    if (!model || typeof model !== "object") return "";
+    const parts = [];
+    if (model.n_samples !== undefined && model.n_samples !== null && Number(model.n_samples) > 0) {
+      parts.push(t("train.conflict_meta_samples", { n: Number(model.n_samples) }));
+    }
+    const ts = model.created_at || model.mtime || "";
+    if (ts) parts.push(String(ts));
+    if (!parts.length) return "";
+    return currentLang() === "zh" ? `（${parts.join(" · ")}）` : ` (${parts.join(" · ")})`;
+  }
+
+  function getTrainModelNameCollision() {
+    const input = $("tr-model-name");
+    if (!input) return null;
+    const taskType = $("tr-task-type")?.value || "regression";
+    const stem = sanitizeModelStem(input.value || "zao_model", `zao_${taskType}`);
+    const existing = state.modelsByName?.[stem];
+    if (!existing) return null;
+    const suggestedName = resolveUniqueModelStem(stem, state.modelsByName, `zao_${taskType}`);
+    return {
+      stem,
+      existing,
+      suggestedName,
+      metaText: formatModelCollisionMeta(existing),
+    };
+  }
+
+  function hideTrainOverwriteGuard({ restoreFocus = false } = {}) {
+    const guard = $("train-overwrite-guard");
+    if (!guard) return;
+    const wasOpen = !guard.classList.contains("hidden");
+    ZaoFocus.setElementHidden(guard, true, {
+      fallbacks: [$("tr-model-name"), $("btn-run-train"), $("panel-train")],
+    });
+    if (restoreFocus && wasOpen) {
+      $("tr-model-name")?.focus();
+    }
+  }
+
+  function showTrainOverwriteGuard(collision, { focus = true } = {}) {
+    const guard = $("train-overwrite-guard");
+    const textEl = $("train-overwrite-guard-text");
+    const versionBtn = $("btn-train-guard-version");
+    const overwriteBtn = $("btn-train-guard-overwrite");
+    if (!guard || !textEl || !versionBtn || !overwriteBtn || !collision) return;
+    textEl.textContent = t("train.conflict_guard_text", {
+      name: collision.stem,
+      meta: collision.metaText,
+    });
+    versionBtn.textContent = t("train.conflict_guard_version_btn", { next: collision.suggestedName });
+    versionBtn.dataset.suggestedName = collision.suggestedName;
+    overwriteBtn.textContent = t("train.conflict_guard_overwrite_btn", { name: collision.stem });
+    overwriteBtn.dataset.overwriteName = collision.stem;
+    ZaoFocus.setElementHidden(guard, false);
+    if (focus) {
+      focusProgrammatic(versionBtn);
+    }
+  }
+
+  function renderTrainModelNameCollisionHint() {
+    const hint = $("tr-model-name-hint");
+    const textEl = $("tr-model-name-hint-text");
+    const applyBtn = $("btn-apply-tr-model-version");
+    const collision = getTrainModelNameCollision();
+    if (hint && textEl && applyBtn) {
+      if (collision) {
+        textEl.textContent = t("train.conflict_hint", {
+          name: collision.stem,
+          meta: collision.metaText,
+        });
+        applyBtn.textContent = t("train.conflict_use_next_btn", { next: collision.suggestedName });
+        applyBtn.dataset.suggestedName = collision.suggestedName;
+        ZaoFocus.setElementHidden(hint, false);
+      } else {
+        textEl.textContent = "";
+        applyBtn.textContent = "";
+        delete applyBtn.dataset.suggestedName;
+        ZaoFocus.setElementHidden(hint, true, {
+          fallbacks: [$("tr-model-name"), $("panel-train")],
+        });
+      }
+    }
+    const guard = $("train-overwrite-guard");
+    if (guard && !guard.classList.contains("hidden")) {
+      if (collision) {
+        showTrainOverwriteGuard(collision, { focus: false });
+      } else {
+        hideTrainOverwriteGuard();
+      }
+    }
+    return collision;
+  }
+
+  function applySuggestedTrainModelName(suggestedName, { focusInput = false, notify = true } = {}) {
+    const input = $("tr-model-name");
+    if (!input || !suggestedName) return;
+    input.value = suggestedName;
+    hideTrainOverwriteGuard();
+    renderTrainModelNameCollisionHint();
+    renderTrainRecommendations();
+    saveWorkbenchState();
+    if (notify) {
+      showToast(t("train.conflict_applied_toast", { name: suggestedName }));
+    }
+    if (focusInput) {
+      input.focus();
+    }
+  }
+
+  function maybeApplyContextualModelName(context, { force = false } = {}) {
+    const input = $("tr-model-name");
+    if (!input) return false;
+    if (!force && state.dirtyFields.train.has("tr-model-name")) {
+      renderTrainModelNameCollisionHint();
+      renderTrainRecommendations();
+      return false;
+    }
+    input.value = deriveContextualModelName(context);
+    hideTrainOverwriteGuard();
+    renderTrainModelNameCollisionHint();
+    renderTrainRecommendations();
+    return true;
+  }
   bindDirtyTracking("search", ["search-topk", "search-min-score"]);
   bindDirtyTracking("egmof", ["egmof-steps", "egmof-cap-mode"]);
   bindDirtyTracking("cluster", ["cluster-k", "cluster-pick", "cluster-max"]);
@@ -4116,10 +4297,11 @@
       state.trainLibrarySuggestion.matched > 0
         ? state.trainLibrarySuggestion
         : null;
+    const collision = getTrainModelNameCollision();
     if (
       !card ||
       state.dismissedRecs.train ||
-      (!hw && !tp && !pf && !libRec && !state.trainPreflightLoading && !state.trainPreflightError)
+      (!hw && !tp && !pf && !libRec && !collision && !state.trainPreflightLoading && !state.trainPreflightError)
     ) {
       if (card) {
         ZaoFocus.setElementHidden(card, true, {
@@ -4224,6 +4406,17 @@
       }
     }
 
+    if (collision) {
+      bullets.push({
+        text: t("train.conflict_rec_bullet", {
+          name: collision.stem,
+          meta: collision.metaText,
+          next: collision.suggestedName,
+        }),
+        warn: true,
+      });
+    }
+
     if (hw) {
       bullets.push({
         text: t("rec.hw_train", {
@@ -4234,7 +4427,7 @@
       });
     }
 
-    if (!bullets.length && !libRec && !hasCleanUndo("train")) {
+    if (!bullets.length && !libRec && !collision && !hasCleanUndo("train")) {
       ZaoFocus.setElementHidden(card, true, {
         fallbacks: [$("panel-train"), $("main-content")],
       });
@@ -4311,6 +4504,27 @@
       } else {
         libSummary.textContent = "";
         ZaoFocus.setElementHidden(libBar, true, {
+          container: card,
+        });
+      }
+    }
+    const conflictBar = $("train-name-conflict-bar");
+    const conflictSummary = $("train-name-conflict-summary");
+    const conflictBtn = $("btn-apply-train-name-version");
+    if (conflictBar && conflictSummary && conflictBtn) {
+      if (collision) {
+        conflictSummary.textContent = t("train.conflict_rec_summary", {
+          name: collision.stem,
+          meta: collision.metaText,
+          next: collision.suggestedName,
+        });
+        conflictBtn.textContent = t("train.conflict_use_next_btn", { next: collision.suggestedName });
+        conflictBtn.dataset.suggestedName = collision.suggestedName;
+        ZaoFocus.setElementHidden(conflictBar, false);
+      } else {
+        conflictSummary.textContent = "";
+        delete conflictBtn.dataset.suggestedName;
+        ZaoFocus.setElementHidden(conflictBar, true, {
           container: card,
         });
       }
@@ -6599,6 +6813,8 @@
     const sel = $("pred-model-select");
     const prev = sel.value;
     state.modelsByName = Object.fromEntries((models || []).map((m) => [m.name, m]));
+    renderTrainModelNameCollisionHint();
+    renderTrainRecommendations();
     const sig = JSON.stringify({
       lang: currentLang(),
       models: state.savedModels.map((m) => [
@@ -10360,7 +10576,7 @@
     }
   }
 
-  function triggerTrainCsvPreflight({ autoDetectTask = false, notify = false } = {}) {
+  function triggerTrainCsvPreflight({ autoDetectTask = false, notify = false, updateModelName = false } = {}) {
     if (!state.trainCsvData) return;
     const sCol = $("train-smiles-col").value;
     const tCol = $("train-target-col").value;
@@ -10377,6 +10593,14 @@
       rawNames.push(`Row_${idx + 1}`);
     });
     rebuildTrainDataset({ autoDetectTask, notify });
+    if (updateModelName) {
+      maybeApplyContextualModelName({
+        fileName: state.trainCsvFileName,
+        targetCol: tCol,
+        taskType: $("tr-task-type").value,
+      });
+      saveWorkbenchState();
+    }
     runTrainPreflight(rawSmiles, rawY, rawNames);
   }
 
@@ -10400,7 +10624,12 @@
     $("tr-task-type").value = "regression";
     $("tr-scoring").value = "auto";
     syncTrainScoringOptions({ notify: false, persist: false });
-    $("tr-model-name").value = "esol_solubility_model";
+    if (!state.dirtyFields.train.has("tr-model-name")) {
+      $("tr-model-name").value = resolveUniqueModelStem("esol_solubility_model");
+    }
+    hideTrainOverwriteGuard();
+    renderTrainModelNameCollisionHint();
+    renderTrainRecommendations();
     $("tr-cv").value = "5";
     $("train-csv-mapper").classList.add("hidden");
     const autodetectEl = $("tr-task-autodetect");
@@ -10438,7 +10667,7 @@
             $("train-target-col").value = data.target_candidates[0];
           }
           $("train-csv-mapper").classList.remove("hidden");
-          triggerTrainCsvPreflight({ autoDetectTask: true, notify: true });
+          triggerTrainCsvPreflight({ autoDetectTask: true, notify: true, updateModelName: true });
         } catch (err) {
           showToast(err.message, "error");
         } finally {
@@ -10459,7 +10688,39 @@
   attachFileDropzone(trainFileLabel?.closest(".toolbar-row"), trainFileInput, handleTrainFile);
 
   $("train-smiles-col").addEventListener("change", () => triggerTrainCsvPreflight({ autoDetectTask: false, notify: false }));
-  $("train-target-col").addEventListener("change", () => triggerTrainCsvPreflight({ autoDetectTask: true, notify: false }));
+  $("train-target-col").addEventListener("change", () => triggerTrainCsvPreflight({ autoDetectTask: true, notify: false, updateModelName: true }));
+  $("tr-model-name")?.addEventListener("input", () => {
+    hideTrainOverwriteGuard();
+    renderTrainModelNameCollisionHint();
+    renderTrainRecommendations();
+  });
+  $("tr-model-name")?.addEventListener("change", () => {
+    hideTrainOverwriteGuard();
+    renderTrainModelNameCollisionHint();
+    renderTrainRecommendations();
+  });
+  $("btn-apply-tr-model-version")?.addEventListener("click", () => {
+    const next = $("btn-apply-tr-model-version")?.dataset.suggestedName || getTrainModelNameCollision()?.suggestedName;
+    if (next) applySuggestedTrainModelName(next, { focusInput: true });
+  });
+  $("btn-apply-train-name-version")?.addEventListener("click", () => {
+    const next = $("btn-apply-train-name-version")?.dataset.suggestedName || getTrainModelNameCollision()?.suggestedName;
+    if (next) applySuggestedTrainModelName(next, { focusInput: true });
+  });
+  $("btn-train-guard-version")?.addEventListener("click", () => {
+    const next = $("btn-train-guard-version")?.dataset.suggestedName || getTrainModelNameCollision()?.suggestedName;
+    if (next) {
+      applySuggestedTrainModelName(next, { notify: false });
+    }
+    void submitTrainJob({ onConflict: "version" });
+  });
+  $("btn-train-guard-overwrite")?.addEventListener("click", () => {
+    hideTrainOverwriteGuard();
+    void submitTrainJob({ onConflict: "overwrite" });
+  });
+  $("btn-train-guard-cancel")?.addEventListener("click", () => {
+    hideTrainOverwriteGuard({ restoreFocus: true });
+  });
   $("tr-task-type").addEventListener("change", () => {
     const autodetectEl = $("tr-task-autodetect");
     if (autodetectEl) autodetectEl.classList.add("hidden");
@@ -10526,7 +10787,7 @@
 
   $("btn-cancel-train").addEventListener("click", () => cancelJob(activeJobIds.train, $("btn-cancel-train")));
 
-  async function submitTrainJob({ fromChain = false, chainId = null } = {}) {
+  async function submitTrainJob({ fromChain = false, chainId = null, autoRun = false, onConflict = null } = {}) {
     if (fromChain && !isChainActive(chainId)) return null;
     if (isSlotBusy("train")) {
       if (fromChain) {
@@ -10545,6 +10806,17 @@
       return null;
     }
     clearFieldError($("train-file-input"));
+    const isAuto = Boolean(fromChain || autoRun);
+    const conflictPolicy = onConflict || (isAuto ? "version" : null);
+    if (!conflictPolicy) {
+      const collision = getTrainModelNameCollision();
+      if (collision) {
+        showTrainOverwriteGuard(collision, { focus: true });
+        return null;
+      }
+    }
+    hideTrainOverwriteGuard();
+    const resolvedConflictPolicy = conflictPolicy || "version";
     const btn = $("btn-run-train");
     const useZaoNow = $("tr-use-zao").checked;
     if (useZaoNow && !$("tr-library-select")?.value && trainAutoMatchRunner.isPending()) {
@@ -10589,7 +10861,7 @@
           : state.trainCsvFileName || null;
 
     try {
-      const { job_id } = await apiJson("/api/train", {
+      const trainResp = await apiJson("/api/train", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -10598,6 +10870,7 @@
           y: state.trainDataset.y,
           task_type: $("tr-task-type").value,
           model_name: $("tr-model-name").value || "zao_model",
+          on_conflict: resolvedConflictPolicy,
           n_trials: Number($("tr-trials").value) || 10,
           cv: Number($("tr-cv").value) || 5,
           scoring: scoringVal && scoringVal !== "auto" ? scoringVal : null,
@@ -10611,6 +10884,16 @@
           source_dataset: sourceDataset,
         }),
       });
+      const job_id = trainResp.job_id;
+      if (trainResp.model_name && $("tr-model-name") && $("tr-model-name").value !== trainResp.model_name) {
+        $("tr-model-name").value = trainResp.model_name;
+        renderTrainModelNameCollisionHint();
+        renderTrainRecommendations();
+        saveWorkbenchState();
+      }
+      if (trainResp.conflict_resolved && trainResp.model_name && !fromChain) {
+        showToast(t("train.conflict_autoversion_toast", { name: trainResp.model_name }), "info");
+      }
       refreshQueue();
       if (fromChain) {
         if (isChainActive(chainId) && state.workflowChain.waitingForSlot === "train") {
@@ -15270,6 +15553,7 @@
             molecules: partitions.trainRows.map((r) => ({ name: r.name, smiles: r.smiles, target: r.target })),
             targetCol: partitions.targetCol,
             sourceLabel: `${t("nav.scaffold")} · Train`,
+            sourceDatasetName: state.scaffoldCsvFileName || "",
             autoRun: true,
             recipeId: "scaffold_train_holdout",
             chain: [
@@ -15659,7 +15943,7 @@
         saveWorkbenchState();
       }
     }
-    const jobId = await submitTrainJob({ fromChain, chainId });
+    const jobId = await submitTrainJob({ fromChain, chainId, autoRun: true });
     if (!jobId) {
       if (chainId && isChainActive(chainId) && state.workflowChain.status !== "paused") {
         pauseWorkflowChain(t("chain.step_failed", { step: chainStepLabel("train") }), {
@@ -16309,6 +16593,18 @@
       state.trainDataset = { smiles, y, names };
       $("train-csv-mapper")?.classList.add("hidden");
       state.lastTrainDatasetInfo = { mode: "handoff", count: smiles.length, tCol, source };
+      if (payload.modelName && !state.dirtyFields.train.has("tr-model-name")) {
+        $("tr-model-name").value = resolveUniqueModelStem(String(payload.modelName));
+      } else {
+        maybeApplyContextualModelName({
+          fileName: payload.sourceDatasetName || "",
+          sourceLabel: source,
+          targetCol: tCol,
+          taskType: $("tr-task-type").value,
+        });
+      }
+      hideTrainOverwriteGuard();
+      renderTrainModelNameCollisionHint();
       renderTrainDatasetStatus();
       saveWorkbenchState();
       saveTrainDatasetSnapshot();
@@ -21234,7 +21530,12 @@
     }
 
     if (kind === "train") {
-      if (replay.model_name) $("tr-model-name").value = String(replay.model_name);
+      if (replay.model_name) {
+        state.dirtyFields.train.delete("tr-model-name");
+        $("tr-model-name").value = resolveUniqueModelStem(String(replay.model_name));
+      }
+      hideTrainOverwriteGuard();
+      renderTrainModelNameCollisionHint();
       if (replay.task_type) {
         $("tr-task-type").value = String(replay.task_type);
         state.dirtyFields.train.add("tr-task-type");
@@ -21301,7 +21602,7 @@
         );
         if (preflightOutcome?.stale) return;
         showToast(t(autoRun ? "history.toast_rerun" : "history.toast_loaded", { panel: panelName }));
-        if (autoRun) $("btn-run-train").click();
+        if (autoRun) submitTrainJob({ autoRun: true, onConflict: "version" });
       } else {
         state.lastTrainDatasetInfo = { mode: "missing" };
         renderTrainDatasetStatus();
@@ -21997,6 +22298,7 @@
       }
     } else if (panelId === "panel-train") {
       renderHwAutoAppliedBadge();
+      renderTrainModelNameCollisionHint();
       renderTrainRecommendations();
       if (state.lastSystem && state.lastSystemOk) {
         renderModelsDropdown(state.lastSystem.models || [], null, true);
