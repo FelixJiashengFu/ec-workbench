@@ -113,8 +113,11 @@ export function add(el, ...children) {
 export function scrollBox(content, label) {
     const el = node("div", null, "scroll");
     el.tabIndex = 0;
-    el.setAttribute("role", "region");
-    if (label) el.setAttribute("aria-label", label);
+    const ariaLabel = typeof label === "string" ? label.trim() : "";
+    if (ariaLabel) {
+        el.setAttribute("role", "region");
+        el.setAttribute("aria-label", ariaLabel);
+    }
     if (Array.isArray(content)) el.append(...content);
     else if (content != null) el.append(content);
     return el;

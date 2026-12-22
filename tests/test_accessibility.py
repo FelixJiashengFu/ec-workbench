@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import html
+from html.parser import HTMLParser
 import json
 import re
 import shutil
@@ -22,6 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER_PY = ROOT / "app" / "server.py"
 STATIC = ROOT / "app" / "static"
 INDEX_HTML = STATIC / "index.html"
+WAVELENS_HTML = STATIC / "wavelens.html"
+STUDIO_HTML = STATIC / "studio.html"
+I18N_JS = STATIC / "i18n.js"
+WAVELENS_UI_MJS = STATIC / "wavelens" / "ui.mjs"
 APP_JS = STATIC / "app.js"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
@@ -166,6 +171,143 @@ class ChartAndLiveRegionTests(unittest.TestCase):
             self.assertIn(".viz-wrap svg rect:focus-visible", css, f"{name} missing rect:focus-visible")
             self.assertIn(".viz-wrap svg circle:focus-visible", css, f"{name} missing circle:focus-visible")
             self.assertIn(".viz-wrap svg .chart-mark.is-focused", css, f"{name} missing .chart-mark.is-focused")
+
+
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+
+
+class _RegionAuditParser(HTMLParser):
+    """Collect all role='region' elements and ID-indexed text/labels from static HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.regions: list[dict[str, object]] = []
+        self.elements_by_id: dict[str, dict[str, object]] = {}
+        self._stack: list[tuple[str, str | None]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        elem_id = attr_map.get("id")
+        if elem_id:
+            self.elements_by_id[elem_id] = {
+                "tag": tag,
+                "aria_label": attr_map.get("aria-label"),
+                "data_i18n": attr_map.get("data-i18n"),
+                "text_parts": [],
+            }
+        role_tokens = (attr_map.get("role") or "").split()
+        if "region" in role_tokens:
+            self.regions.append({
+                "tag": tag,
+                "id": elem_id or "",
+                "aria_label": attr_map.get("aria-label"),
+                "aria_labelledby": attr_map.get("aria-labelledby"),
+                "data_i18n_aria_label": attr_map.get("data-i18n-aria-label"),
+                "line": self.getpos()[0],
+            })
+        if tag not in _VOID_HTML_TAGS:
+            self._stack.append((tag, elem_id))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag not in _VOID_HTML_TAGS and self._stack and self._stack[-1][0] == tag:
+            self._stack.pop()
+
+    def handle_data(self, data: str) -> None:
+        for _, elem_id in self._stack:
+            if elem_id and elem_id in self.elements_by_id:
+                self.elements_by_id[elem_id]["text_parts"].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag:
+                del self._stack[idx:]
+                break
+
+
+class RegionLandmarkNamingTests(unittest.TestCase):
+    """Static HTML and helper guards ensuring every role='region' has an accessible name."""
+
+    def _parse(self, path: Path) -> _RegionAuditParser:
+        parser = _RegionAuditParser()
+        parser.feed(path.read_text(encoding="utf-8"))
+        parser.close()
+        return parser
+
+    def test_all_static_html_regions_have_accessible_names(self):
+        for path, require_static_ref_text in (
+            (INDEX_HTML, True),
+            (WAVELENS_HTML, True),
+            (STUDIO_HTML, False),
+        ):
+            with self.subTest(file=path.name):
+                parser = self._parse(path)
+                self.assertGreater(len(parser.regions), 0, f"{path.name} expected at least one role='region'")
+                for reg in parser.regions:
+                    aria_label = (reg["aria_label"] or "").strip()
+                    labelledby = (reg["aria_labelledby"] or "").strip()
+                    desc = f"{path.name}:{reg['line']} <{reg['tag']} id={reg['id']!r}>"
+                    self.assertTrue(
+                        aria_label or labelledby,
+                        f"{desc} declares role='region' without aria-label or aria-labelledby",
+                    )
+                    if labelledby:
+                        for ref_id in labelledby.split():
+                            self.assertIn(
+                                ref_id,
+                                parser.elements_by_id,
+                                f"{desc} aria-labelledby references missing id {ref_id!r}",
+                            )
+                            if require_static_ref_text:
+                                ref = parser.elements_by_id[ref_id]
+                                ref_text = "".join(ref["text_parts"]).strip()
+                                ref_aria = (ref["aria_label"] or "").strip()
+                                self.assertTrue(
+                                    ref_text or ref_aria,
+                                    f"{desc} aria-labelledby target #{ref_id} has empty accessible name",
+                                )
+
+    def test_workbench_advisor_cards_and_history_compare_bar_wiring(self):
+        parser = self._parse(INDEX_HTML)
+        regions_by_id = {reg["id"]: reg for reg in parser.regions if reg["id"]}
+        for prefix in ("encode", "train", "predict", "scaffold", "egmof", "search", "cluster"):
+            card_id = f"{prefix}-rec-card"
+            title_id = f"{prefix}-rec-title"
+            self.assertIn(card_id, regions_by_id, f"Missing region #{card_id}")
+            self.assertEqual(
+                regions_by_id[card_id]["aria_labelledby"],
+                title_id,
+                f"#{card_id} must reference #{title_id} via aria-labelledby",
+            )
+            self.assertIn(title_id, parser.elements_by_id)
+            self.assertEqual(parser.elements_by_id[title_id]["data_i18n"], "rec.title")
+
+        compare_bar = regions_by_id.get("history-compare-bar")
+        self.assertIsNotNone(compare_bar, "Missing region #history-compare-bar")
+        self.assertEqual(compare_bar["data_i18n_aria_label"], "history.compare_region_aria")
+        self.assertTrue((compare_bar["aria_label"] or "").strip())
+
+        dicts = _node_eval(f"console.log(JSON.stringify(require({json.dumps(str(I18N_JS))}).DICTS))")
+        zh_label = dicts["zh"].get("history.compare_region_aria", "").strip()
+        en_label = dicts["en"].get("history.compare_region_aria", "").strip()
+        self.assertTrue(zh_label, "zh missing history.compare_region_aria")
+        self.assertTrue(en_label, "en missing history.compare_region_aria")
+        self.assertEqual(compare_bar["aria_label"], zh_label)
+        self.assertNotRegex(en_label, r"[\u4e00-\u9fff]")
+
+    def test_wavelens_scrollbox_omits_region_role_when_label_missing(self):
+        ui_src = WAVELENS_UI_MJS.read_text(encoding="utf-8")
+        match = re.search(r"export function scrollBox\([^)]*\)\s*\{[^}]*\}", ui_src, flags=re.S)
+        self.assertIsNotNone(match, "Missing scrollBox in wavelens/ui.mjs")
+        body = match.group(0)
+        # Ensure setAttribute("role", "region") is guarded by the trimmed label check, not unconditional.
+        self.assertRegex(
+            body,
+            r"if\s*\(\s*ariaLabel\s*\)\s*\{[^}]*setAttribute\(\"role\",\s*\"region\"\)[^}]*setAttribute\(\"aria-label\",\s*ariaLabel\)",
+        )
 
 
 def _parse_rgb_or_hex(color: str) -> tuple[float, float, float, float]:
@@ -1465,6 +1607,52 @@ class ContrastComputedStyleTests(unittest.TestCase):
             return getComputedStyle(results).transitionProperty;
         }""")
         self.assertEqual(rm_transition_prop, "none")
+
+    def test_workbench_region_landmarks_have_localized_names_in_both_locales(self):
+        page = self._open_page("light")
+
+        def audit_regions():
+            return page.evaluate("""() => {
+                const unnamed = [];
+                const named = {};
+                for (const el of document.querySelectorAll('[role="region"]')) {
+                    const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+                    const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+                    let resolvedName = ariaLabel;
+                    if (!resolvedName && labelledBy) {
+                        const parts = [];
+                        for (const id of labelledBy.split(/\\s+/)) {
+                            const ref = document.getElementById(id);
+                            if (!ref) { parts.length = 0; break; }
+                            const text = (ref.textContent || '').trim() || (ref.getAttribute('aria-label') || '').trim();
+                            if (!text) { parts.length = 0; break; }
+                            parts.push(text);
+                        }
+                        resolvedName = parts.join(' ').trim();
+                    }
+                    if (!resolvedName) {
+                        unnamed.push({ id: el.id || '', className: el.className || '' });
+                    } else if (el.id) {
+                        named[el.id] = resolvedName;
+                    }
+                }
+                return { unnamed, named };
+            }""")
+
+        en_res = audit_regions()
+        self.assertEqual(en_res["unnamed"], [], f"English locale unnamed regions: {en_res['unnamed']}")
+        for card_id in ("predict-rec-card", "scaffold-rec-card", "egmof-rec-card", "search-rec-card"):
+            self.assertTrue(en_res["named"].get(card_id), f"en missing name for #{card_id}")
+            self.assertNotRegex(en_res["named"][card_id], r"[\u4e00-\u9fff]")
+        self.assertEqual(en_res["named"].get("history-compare-bar"), "Run comparison bar")
+
+        # Toggle to Chinese and verify all regions remain named and localized.
+        page.locator("#btn-lang-toggle").click()
+        zh_res = audit_regions()
+        self.assertEqual(zh_res["unnamed"], [], f"Chinese locale unnamed regions: {zh_res['unnamed']}")
+        for card_id in ("predict-rec-card", "scaffold-rec-card", "egmof-rec-card", "search-rec-card"):
+            self.assertRegex(zh_res["named"].get(card_id, ""), r"[\u4e00-\u9fff]")
+        self.assertEqual(zh_res["named"].get("history-compare-bar"), "任务对比栏")
 
 
 if __name__ == "__main__":
