@@ -1440,6 +1440,11 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.assertEqual(self.search_payloads[-1]["query_names"], ["Hit1", "Hit2", "Hit3", "Hit4", "Hit5"])
         expect(self.page.locator("#dl-search-csv")).to_be_visible()
 
+    def _confirm_recipe_review(self):
+        expect(self.page.locator("#recipe-review-dialog")).to_be_visible()
+        self.page.locator("#recipe-review-confirm").click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_hidden()
+
     def test_encode_for_clustering_chains_automatically_to_cluster(self):
         self.page.locator("#tab-btn-train").click()
         self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
@@ -1447,6 +1452,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
 
         expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
         expect(self.page.locator("#cluster-results")).to_be_visible()
@@ -1465,6 +1471,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#workflow-chain-text")).to_contain_text("Cluster")
@@ -1489,6 +1496,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
         expect(self.page.locator("#global-toast")).to_contain_text("busy")
         self.assertEqual(len(self.encode_payloads), 1)
@@ -1514,6 +1522,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#encode-results")).to_be_visible()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
@@ -1557,6 +1566,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         self.page.locator("#btn-cancel-chain").click()
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
@@ -1665,6 +1675,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         # Hold train briefly to verify banner text, then release to complete holdout predict
         self.hold_train_running = True
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#workflow-chain-text")).to_contain_text("Train")
@@ -1687,6 +1698,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.hold_train_running = True
         self.page.locator("#tab-btn-scaffold").click()
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         self.page.locator("#btn-cancel-chain").click()
         expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
@@ -1708,6 +1720,9 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
 
         self.hold_train_running = True
         self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_visible()
+        expect(self.page.locator("#recipe-review-confirm")).to_have_text("确认并启动")
+        self.page.locator("#recipe-review-confirm").click()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#workflow-chain-text")).to_contain_text("模型训练")
         expect(self.page.locator("#workflow-chain-text")).to_contain_text("留出预测")
@@ -1722,6 +1737,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
 
         self.page.locator("#btn-cancel-encode").click()
@@ -1737,10 +1753,21 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#encode-results")).to_be_visible()
-        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
         self.assertEqual(self.cluster_payloads, [])
+
+        # Adjust inputs and retry in place -> completes step 1 and advances to Cluster
+        self.encode_valid_count = 3
+        self.page.locator("#encode-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-retry-chain").click()
+        expect(self.page.locator("#panel-cluster")).to_have_class("tab-panel active")
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.assertEqual(len(self.cluster_payloads), 1)
 
     def test_scaffold_diagnostics_seed_and_train_holdout_guards(self):
         # 1. Unlabeled split omits diagnostics card and seed input appears only in shuffle mode
@@ -1807,15 +1834,15 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#scaffold-warnings-banner")).to_contain_text("Holdout split 'Test'")
         self.assertIsNone(chain_btn.get_attribute("aria-disabled"))
 
-        dialogs = []
-        self.page.once("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
         chain_btn.click()
-        self.assertEqual(len(dialogs), 1)
-        self.assertIn("Test", dialogs[0])
+        expect(self.page.locator("#recipe-review-dialog")).to_be_visible()
+        expect(self.page.locator("#recipe-review-warnings")).to_contain_text("Test")
+        self.page.locator("#recipe-review-cancel").click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_hidden()
         self.assertEqual(len(self.train_payloads), 0)
 
-        self.page.once("dialog", lambda d: (dialogs.append(d.message), d.accept()))
         chain_btn.click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#pred-results")).to_be_visible()
         self.assertEqual(len(self.train_payloads), 1)
         self.assertEqual(len(self.predict_payloads), 1)
@@ -1929,6 +1956,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#encode-status-badge")).to_have_text("Running")
         self.page.wait_for_timeout(150)
@@ -1957,6 +1985,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
 
         self.hold_train_running = True
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#train-status-badge")).to_have_text("Training")
         self.page.wait_for_timeout(150)
@@ -1991,6 +2020,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#scaffold-results")).to_be_visible()
 
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#pred-results")).to_be_visible()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         expect(self.page.locator("#pred-library-select")).to_have_value("demo_lib")
@@ -2002,6 +2032,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-scaffold").click()
         self.hold_train_running = True
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#train-status-badge")).to_have_text("Training")
         self.hold_train_running = False
@@ -2056,6 +2087,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
 
         # Clean tr-cv -> awaits preflight and submits recommended_cv=3
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#pred-results")).to_be_visible()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         self.assertEqual(self.train_payloads[-1]["cv"], 3)
@@ -2066,6 +2098,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-scaffold").click()
         self.hold_train_running = True
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#train-status-badge")).to_have_text("Training")
         self.hold_train_running = False
@@ -2078,6 +2111,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         prev_train_count = len(self.train_payloads)
         self.page.locator("#tab-btn-scaffold").click()
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
         expect(self.page.locator("#btn-retry-chain")).to_be_visible()
@@ -2107,6 +2141,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#scaffold-results")).to_be_visible()
 
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
         expect(self.page.locator("#workflow-chain-text")).to_contain_text("Temporary GPU OOM")
@@ -2140,6 +2175,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#encode-status-badge")).to_have_text("Running")
         self.page.wait_for_timeout(150)
@@ -2190,6 +2226,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#scaffold-results")).to_be_visible()
 
         self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
         expect(self.page.locator("#btn-retry-chain")).to_be_visible()
         self.assertEqual(len(self.predict_payloads), 0)
@@ -2222,6 +2259,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
         expect(self.page.locator("#cluster-library")).to_have_value("predict_cluster_20261212")
 
@@ -2245,6 +2283,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         self.page.locator("#chain-pause-toggle").check()
         expect(self.page.locator("#chain-pause-toggle")).to_be_checked()
@@ -2298,6 +2337,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#tab-btn-encode").click()
         self.page.locator("#encode-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
         self.page.locator("#btn-encode-chain-search").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#panel-search")).to_have_class("tab-panel active")
         expect(self.page.locator("#search-results")).to_be_visible()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
@@ -2314,6 +2354,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#train-dataset-status")).to_contain_text("4")
         self.page.locator("#pred-smiles-input").fill("")
         self.page.locator("#btn-train-chain-predict").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-checkpoint")
         expect(self.page.locator("#btn-continue-chain")).to_be_visible()
 
@@ -2329,6 +2370,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#btn-extract-linkers").click()
         expect(self.page.locator("#egmof-linker-results")).to_be_visible()
         self.page.locator("#btn-send-zao-encode-predict").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#pred-results")).to_be_visible()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         expect(self.page.locator("#workflow-chain-steps")).to_contain_text("predict_cluster_20261212")
@@ -2451,6 +2493,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.hold_encode_running = True
         self.page.locator("#tab-btn-encode").click()
         enc_btn.click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         for btn in (enc_btn, train_btn, scaf_btn, egmof_btn):
             expect(btn).to_have_attribute("aria-disabled", "true")
@@ -2529,6 +2572,7 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-results")).to_be_visible()
 
         self.page.locator("#btn-pred-to-cluster").click()
+        self._confirm_recipe_review()
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         self.page.locator("#chain-pause-toggle").check()
 
@@ -2583,6 +2627,123 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         self.page.locator("#btn-retry-chain").click()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         expect(steps_el.locator(".workflow-chain-step-link")).to_have_count(2)
+
+    def test_recipe_review_modal_overrides_checkpoint_and_stale_inputs(self):
+        # 1. Encode -> Search: verify hidden params shown, Escape cancels without submitting, inline edits propagate
+        self.page.locator("#tab-btn-encode").click()
+        self.page.locator("#encode-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#enc-conformers").fill("8")
+        self.page.locator("#enc-batch").fill("12")
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#search-topk").fill("7")
+        self.page.locator("#tab-btn-encode").click()
+
+        # Launch via Command Palette -> opens review modal, submits nothing until confirmed
+        self.page.keyboard.press("Control+k")
+        self.page.locator("#command-palette-input").fill("encode_to_search")
+        self.page.locator("#cmd-recipe-encode_to_search").click()
+        dlg = self.page.locator("#recipe-review-dialog")
+        expect(dlg).to_be_visible()
+        expect(self.page.locator("#recipe-review-field-enc-conformers")).to_have_value("8")
+        expect(self.page.locator("#recipe-review-field-enc-batch")).to_have_value("12")
+        expect(self.page.locator("#recipe-review-field-search-topk")).to_have_value("7")
+        self.assertEqual(len(self.encode_payloads), 0)
+
+        # Escape cancels cleanly without submitting
+        self.page.keyboard.press("Escape")
+        expect(dlg).to_be_hidden()
+        self.assertEqual(len(self.encode_payloads), 0)
+
+        # Open via button, edit overrides, enable pre-run pause-between-steps checkpoint, and confirm
+        self.page.locator("#btn-encode-chain-search").click()
+        expect(dlg).to_be_visible()
+        self.page.locator("#recipe-review-field-prefix").fill("custom_search_prefix")
+        self.page.locator("#recipe-review-field-enc-conformers").fill("6")
+        self.page.locator("#recipe-review-field-queryIndex").fill("1")
+        self.page.locator("#recipe-review-field-search-topk").fill("5")
+        self.page.locator("#recipe-review-pause-toggle").check()
+        self.page.locator("#recipe-review-confirm").click()
+        expect(dlg).to_be_hidden()
+
+        # Encode submits with overridden prefix & conformers, then pauses at checkpoint before Search
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-checkpoint")
+        expect(self.page.locator("#chain-pause-toggle")).to_be_checked()
+        expect(self.page.locator("#btn-continue-chain")).to_be_visible()
+        self.assertEqual(len(self.encode_payloads), 1)
+        self.assertEqual(self.encode_payloads[0]["save_prefix"], "custom_search_prefix")
+        self.assertEqual(self.encode_payloads[0]["num_conformers"], 6)
+        self.assertEqual(len(self.search_payloads), 0)
+
+        # Continue runs Search with overridden top_k=5
+        self.page.locator("#btn-continue-chain").click()
+        expect(self.page.locator("#search-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.assertEqual(len(self.search_payloads), 1)
+        self.assertEqual(self.search_payloads[0]["top_k"], 5)
+        self.page.locator("#btn-dismiss-chain").click()
+        expect(self.page.locator("#workflow-chain-banner")).to_be_hidden()
+
+        # 2. Train -> Predict: flags stale #pred-smiles-input and clears it when toggle is checked
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("4")
+        self.page.locator("#pred-smiles-input").fill("Stale1,CCO\nStale2,CCC")
+        self.page.locator("#btn-train-chain-predict").click()
+        expect(dlg).to_be_visible()
+        expect(self.page.locator("#recipe-review-warnings")).to_contain_text("2 SMILES")
+        # Pause toggle persists from previous run; uncheck it to verify clearing SMILES alone forces checkpoint
+        expect(self.page.locator("#recipe-review-pause-toggle")).to_be_checked()
+        self.page.locator("#recipe-review-pause-toggle").uncheck()
+        self.page.locator("#recipe-review-field-clearPredSmiles").check()
+        self.page.locator("#recipe-review-field-tr-model-name").fill("reviewed_model")
+        self.page.locator("#recipe-review-confirm").click()
+
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-checkpoint")
+        expect(self.page.locator("#pred-smiles-input")).to_have_value("")
+        self.assertEqual(self.train_payloads[-1]["model_name"], "reviewed_model")
+        self.assertEqual(len(self.predict_payloads), 0)
+        self.page.locator("#btn-dismiss-chain").click()
+
+    def test_missing_train_model_name_pauses_chain_and_allows_retry(self):
+        omit_model_name = {"active": True}
+
+        def flaky_train_job(route):
+            if omit_model_name["active"]:
+                return route.fulfill(json={
+                    "id": "train_job",
+                    "status": "done",
+                    "logs": ["Done without model"],
+                    "result": {
+                        "task_type": "regression",
+                        "model_name": "",
+                        "metrics": {"r2": 0.5, "rmse": 0.3, "mae": 0.2},
+                    },
+                })
+            return route.fallback()
+
+        self.page.route("**/api/jobs/train_job", flaky_train_job)
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        self._confirm_recipe_review()
+
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
+        expect(self.page.locator("#btn-retry-chain")).to_be_visible()
+        self.assertEqual(len(self.predict_payloads), 0)
+
+        # Fix response and retry -> Train returns model_name and advances to Holdout Predict
+        omit_model_name["active"] = False
+        self.page.locator("#btn-retry-chain").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.assertEqual(len(self.predict_payloads), 1)
 
 
 if __name__ == "__main__":

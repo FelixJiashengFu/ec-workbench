@@ -15458,7 +15458,7 @@
           target: "encode",
           payload: {
             molecules,
-            prefix: "predict_cluster",
+            prefix: options.prefix || "predict_cluster",
             autoRun: true,
             recipeId: "predict_encode_cluster",
             chain: [{ target: "cluster", autoRun: true }],
@@ -15538,7 +15538,7 @@
             showToast(t("scaffold.train_holdout_collapsed_hint"), "error");
             return null;
           }
-          if (partitions.testMissingClasses.length > 0) {
+          if (partitions.testMissingClasses.length > 0 && !options.confirmMissingClasses) {
             const ok = confirm(
               t("scaffold.confirm_holdout_missing_classes", {
                 missing: partitions.testMissingClasses.join(", "),
@@ -15620,6 +15620,10 @@
           showToast(t("chain.recipe_need_encode_smiles"), "error");
           return null;
         }
+        const queryIndex =
+          Number.isInteger(options.queryIndex) && options.queryIndex >= 0
+            ? options.queryIndex
+            : 0;
         return {
           target: "encode",
           payload: {
@@ -15627,7 +15631,7 @@
             prefix: options.prefix || $("enc-prefix")?.value || "zao_embeddings",
             autoRun: true,
             recipeId: "encode_to_search",
-            chain: [{ target: "search", autoRun: true, payload: { queryIndex: 0 } }],
+            chain: [{ target: "search", autoRun: true, payload: { queryIndex } }],
             toast: t("chain.toast_recipe_encode_search"),
           },
         };
@@ -15768,6 +15772,10 @@
           showToast(t("chain.recipe_need_egmof_linkers"), "error");
           return null;
         }
+        const modelName =
+          options.modelName !== undefined
+            ? String(options.modelName || "")
+            : ($("pred-model-select")?.value || "");
         return {
           target: "encode",
           payload: {
@@ -15781,7 +15789,7 @@
                 autoRun: true,
                 payload: {
                   molecules,
-                  modelName: options.modelName || $("pred-model-select")?.value || "",
+                  modelName,
                 },
               },
             ],
@@ -15892,6 +15900,710 @@
     });
   }
 
+  let activeRecipeReviewState = null;
+
+  function buildEncodeReviewParams() {
+    const chunk = Number($("enc-chunk")?.value) || 200;
+    const jobs = Number($("enc-jobs")?.value) || 4;
+    return [
+      t("chain.review_param_chunk", { v: chunk }),
+      t("chain.review_param_jobs", { v: jobs }),
+    ];
+  }
+
+  function buildEncodeReviewFields(defaultPrefix) {
+    return [
+      {
+        id: "prefix",
+        kind: "text",
+        label: t("chain.review_field_prefix"),
+        value: defaultPrefix,
+        domId: "enc-prefix",
+        optionKey: "prefix",
+      },
+      {
+        id: "enc-conformers",
+        kind: "number",
+        label: t("chain.review_field_conformers"),
+        value: String(Number($("enc-conformers")?.value) || 10),
+        min: 1,
+        max: 50,
+        step: 1,
+        domId: "enc-conformers",
+      },
+      {
+        id: "enc-batch",
+        kind: "number",
+        label: t("chain.review_field_batch"),
+        value: String(Number($("enc-batch")?.value) || 16),
+        min: 1,
+        max: 256,
+        step: 1,
+        domId: "enc-batch",
+      },
+    ];
+  }
+
+  function buildTrainReviewFields() {
+    return [
+      {
+        id: "tr-model-name",
+        kind: "text",
+        label: t("chain.review_field_model_name"),
+        value: $("tr-model-name")?.value || "zao_model",
+        domId: "tr-model-name",
+      },
+      {
+        id: "tr-trials",
+        kind: "number",
+        label: t("chain.review_field_trials"),
+        value: String(Number($("tr-trials")?.value) || 10),
+        min: 1,
+        max: 200,
+        step: 1,
+        domId: "tr-trials",
+      },
+      {
+        id: "tr-cv",
+        kind: "number",
+        label: t("chain.review_field_cv"),
+        value: String(Number($("tr-cv")?.value) || 5),
+        min: 2,
+        max: 20,
+        step: 1,
+        domId: "tr-cv",
+      },
+    ];
+  }
+
+  function buildTrainReviewParams(inferredTask = null) {
+    const taskRaw = inferredTask || $("tr-task-type")?.value || "regression";
+    const taskLabel =
+      taskRaw === "classification"
+        ? t("chain.review_val_classification")
+        : t("chain.review_val_regression");
+    const scoringRaw = $("tr-scoring")?.value || "auto";
+    const scoringLabel = scoringRaw === "auto" ? t("chain.review_val_auto") : scoringRaw;
+    const useZao = Boolean($("tr-use-zao")?.checked);
+    const useMordred = Boolean($("tr-use-mordred")?.checked);
+    const featParts = [];
+    if (useZao) featParts.push("ZAO");
+    if (useMordred) featParts.push("Mordred");
+    const featLabel = featParts.length ? featParts.join("+") : t("chain.review_val_none");
+    const searchBlocks = $("tr-search-blocks")?.checked
+      ? t("chain.review_val_on")
+      : t("chain.review_val_off");
+    const batch = Number($("tr-batch")?.value) || 16;
+    const jobs = Number($("tr-jobs")?.value) || 4;
+    const lib = useZao ? ($("tr-library-select")?.value || "") : "";
+    const params = [
+      t("chain.review_param_task", { v: taskLabel }),
+      t("chain.review_param_scoring", { v: scoringLabel }),
+      t("chain.review_param_features", { v: featLabel }),
+      t("chain.review_param_search_blocks", { v: searchBlocks }),
+      t("chain.review_param_batch", { v: batch }),
+      t("chain.review_param_jobs", { v: jobs }),
+    ];
+    if (lib) {
+      params.push(t("chain.review_param_library", { v: lib }));
+    }
+    return params;
+  }
+
+  function buildRecipeReviewModel(recipeId, options = {}, readiness = null) {
+    const recipe = WORKFLOW_RECIPES[recipeId];
+    if (!recipe) return null;
+    const title = t(recipe.labelKey);
+    const stepFlow = recipe.steps.map((s) => chainStepLabel(s.target)).join(" → ");
+    const summary = t("chain.review_summary_flow", {
+      steps: recipe.steps.length,
+      flow: stepFlow,
+    });
+    const warnings = [];
+    const steps = [];
+
+    if (recipeId === "predict_encode_cluster") {
+      const count = Array.isArray(options.molecules)
+        ? options.molecules.length
+        : getVisiblePredictRows().filter((r) => state.predictSelected.has(r.index)).length;
+      const defaultPrefix = options.prefix || "predict_cluster";
+      steps.push({
+        index: 1,
+        target: "encode",
+        title: t("chain.review_step_heading", { index: 1, step: chainStepLabel("encode") }),
+        inputSummary: t("chain.review_input_molecules", { n: count }),
+        fields: buildEncodeReviewFields(defaultPrefix),
+        params: buildEncodeReviewParams(),
+      });
+      steps.push({
+        index: 2,
+        target: "cluster",
+        title: t("chain.review_step_heading", { index: 2, step: chainStepLabel("cluster") }),
+        inputSummary: t("chain.review_input_encoded_lib"),
+        fields: [
+          {
+            id: "cluster-k",
+            kind: "number",
+            label: t("chain.review_field_cluster_k"),
+            value: String(Number($("cluster-k")?.value) || 6),
+            min: 2,
+            max: 100,
+            step: 1,
+            domId: "cluster-k",
+          },
+          {
+            id: "cluster-pick",
+            kind: "number",
+            label: t("chain.review_field_cluster_pick"),
+            value: String(Number($("cluster-pick")?.value) || 12),
+            min: 1,
+            max: 500,
+            step: 1,
+            domId: "cluster-pick",
+          },
+        ],
+        params: [
+          t("chain.review_param_seed", { v: Number($("cluster-seed")?.value) || 0 }),
+          t("chain.review_param_max", { v: Number($("cluster-max")?.value) || 4000 }),
+        ],
+      });
+    } else if (recipeId === "scaffold_train_holdout") {
+      const partitions = options.partitions || getScaffoldTrainHoldoutPartitions();
+      const trainCount = partitions?.trainRows?.length || 0;
+      const testCount = partitions?.testRows?.length || 0;
+      const targetCol = partitions?.targetCol || "target";
+      const sourceLabel = `${t("nav.scaffold")} · Train`;
+      const inferredTask = partitions?.trainRows?.length
+        ? inferClientTargetProfile(
+            partitions.trainRows.map((r) => r.target),
+            targetCol
+          )?.inferred_task
+        : null;
+      if (readiness?.warning && readiness?.reason) {
+        warnings.push({ level: "warn", text: readiness.reason });
+      }
+      steps.push({
+        index: 1,
+        target: "train",
+        title: t("chain.review_step_heading", { index: 1, step: chainStepLabel("train") }),
+        inputSummary: t("chain.review_input_train", {
+          n: trainCount,
+          target: targetCol,
+          source: sourceLabel,
+        }),
+        fields: buildTrainReviewFields(),
+        params: buildTrainReviewParams(inferredTask),
+      });
+      steps.push({
+        index: 2,
+        target: "predict",
+        title: t("chain.review_step_heading", { index: 2, step: chainStepLabel("predict") }),
+        inputSummary: t("chain.review_input_holdout", { n: testCount, target: targetCol }),
+        fields: [],
+        params: [],
+      });
+    } else if (recipeId === "encode_to_search") {
+      const lines = typeof options.lines === "string" ? options.lines : ($("encode-smiles-input")?.value || "");
+      const { smiles } = parseSmilesLines(lines);
+      const defaultPrefix = options.prefix || $("enc-prefix")?.value || "zao_embeddings";
+      const defaultQueryIdx =
+        Number.isInteger(options.queryIndex) && options.queryIndex >= 0 ? options.queryIndex : 0;
+      steps.push({
+        index: 1,
+        target: "encode",
+        title: t("chain.review_step_heading", { index: 1, step: chainStepLabel("encode") }),
+        inputSummary: t("chain.review_input_molecules", { n: smiles.length }),
+        fields: buildEncodeReviewFields(defaultPrefix),
+        params: buildEncodeReviewParams(),
+      });
+      steps.push({
+        index: 2,
+        target: "search",
+        title: t("chain.review_step_heading", { index: 2, step: chainStepLabel("search") }),
+        inputSummary: t("chain.review_input_encoded_lib"),
+        fields: [
+          {
+            id: "queryIndex",
+            kind: "number",
+            label: t("chain.review_field_query_index"),
+            value: String(defaultQueryIdx),
+            min: 0,
+            max: Math.max(0, smiles.length - 1),
+            step: 1,
+            optionKey: "queryIndex",
+          },
+          {
+            id: "search-topk",
+            kind: "number",
+            label: t("chain.review_field_topk"),
+            value: String(Number($("search-topk")?.value) || 12),
+            min: 1,
+            max: 200,
+            step: 1,
+            domId: "search-topk",
+          },
+          {
+            id: "search-min-score",
+            kind: "number",
+            label: t("chain.review_field_min_score"),
+            value: String($("search-min-score")?.value ?? "-1"),
+            min: -1,
+            max: 1,
+            step: 0.05,
+            domId: "search-min-score",
+          },
+          {
+            id: "search-exclude-self",
+            kind: "checkbox",
+            label: t("chain.review_field_exclude_self"),
+            checked: Boolean($("search-exclude-self")?.checked),
+            domId: "search-exclude-self",
+          },
+        ],
+        params: [],
+      });
+    } else if (recipeId === "train_to_predict") {
+      const ds = options.dataset || state.trainDataset;
+      const count = Array.isArray(ds?.smiles) ? ds.smiles.length : 0;
+      const targetCol = state.lastTrainDatasetInfo?.tCol || state.trainTargetProfile?.column || "target";
+      const sourceLabel = state.trainCsvFileName || state.lastTrainDatasetInfo?.source || t("nav.train");
+      const existingPredRaw = ($("pred-smiles-input")?.value || "").trim();
+      const existingPredCount = existingPredRaw ? parseSmilesLines(existingPredRaw).smiles.length : 0;
+      const predFields = [];
+      if (existingPredCount > 0) {
+        warnings.push({
+          level: "warn",
+          text: t("chain.review_warn_stale_pred_smiles", { n: existingPredCount }),
+        });
+        predFields.push({
+          id: "clearPredSmiles",
+          kind: "checkbox",
+          label: t("chain.review_clear_pred_smiles", { n: existingPredCount }),
+          checked: false,
+          action: "clearPredSmiles",
+        });
+      } else {
+        warnings.push({
+          level: "info",
+          text: t("chain.review_note_empty_pred_smiles"),
+        });
+      }
+      steps.push({
+        index: 1,
+        target: "train",
+        title: t("chain.review_step_heading", { index: 1, step: chainStepLabel("train") }),
+        inputSummary: t("chain.review_input_train", {
+          n: count,
+          target: targetCol,
+          source: sourceLabel,
+        }),
+        fields: buildTrainReviewFields(),
+        params: buildTrainReviewParams(),
+      });
+      steps.push({
+        index: 2,
+        target: "predict",
+        title: t("chain.review_step_heading", { index: 2, step: chainStepLabel("predict") }),
+        inputSummary: t("chain.review_input_new_model"),
+        fields: predFields,
+        params: [],
+      });
+    } else if (recipeId === "egmof_encode_predict") {
+      let count = 0;
+      if (Array.isArray(options.molecules)) {
+        count = options.molecules.length;
+      } else {
+        const linkers = state.egmofExtracted?.linkers || [];
+        const onlyEligible = Boolean($("egmof-only-eligible")?.checked);
+        const pool = onlyEligible ? linkers.filter((item) => item.inspection?.eligible) : linkers;
+        count = pool.filter((item) => state.egmofLinkerSelected.has(item.index)).length;
+      }
+      const defaultPrefix = options.prefix || "egmof_linkers_zao";
+      const predSel = $("pred-model-select");
+      const currentModel =
+        options.modelName !== undefined ? String(options.modelName || "") : (predSel?.value || "");
+      const modelOptions = [{ value: "", label: t("chain.review_model_choose") }];
+      if (predSel) {
+        Array.from(predSel.options).forEach((opt) => {
+          if (opt.value) {
+            modelOptions.push({ value: opt.value, label: opt.textContent || opt.value });
+          }
+        });
+      }
+      if (currentModel && !modelOptions.some((o) => o.value === currentModel)) {
+        modelOptions.push({ value: currentModel, label: currentModel });
+      }
+      if (currentModel) {
+        warnings.push({
+          level: "warn",
+          text: t("chain.review_warn_preselected_model", { model: currentModel }),
+        });
+      } else {
+        warnings.push({
+          level: "info",
+          text: t("chain.review_warn_no_pred_model"),
+        });
+      }
+      steps.push({
+        index: 1,
+        target: "encode",
+        title: t("chain.review_step_heading", { index: 1, step: chainStepLabel("encode") }),
+        inputSummary: t("chain.review_input_linkers", { n: count }),
+        fields: buildEncodeReviewFields(defaultPrefix),
+        params: buildEncodeReviewParams(),
+      });
+      steps.push({
+        index: 2,
+        target: "predict",
+        title: t("chain.review_step_heading", { index: 2, step: chainStepLabel("predict") }),
+        inputSummary: t("chain.review_input_encoded_linkers", { n: count }),
+        fields: [
+          {
+            id: "modelName",
+            kind: "select",
+            label: t("chain.review_field_target_model"),
+            value: currentModel,
+            options: modelOptions,
+            wide: true,
+            domId: "pred-model-select",
+            optionKey: "modelName",
+          },
+        ],
+        params: [],
+      });
+    }
+
+    return { recipeId, title, summary, warnings, steps };
+  }
+
+  function renderRecipeReviewDialog(model) {
+    const titleEl = $("recipe-review-title");
+    const summaryEl = $("recipe-review-summary");
+    const warningsEl = $("recipe-review-warnings");
+    const stepsEl = $("recipe-review-steps");
+    if (!model || !stepsEl) return;
+
+    if (titleEl) titleEl.textContent = model.title;
+    if (summaryEl) summaryEl.textContent = model.summary;
+
+    if (warningsEl) {
+      warningsEl.innerHTML = "";
+      if (model.warnings.length) {
+        model.warnings.forEach((w) => {
+          const item = document.createElement("div");
+          item.className = `recipe-review-warning${w.level === "info" ? " is-info" : ""}`;
+          item.textContent = w.text;
+          warningsEl.appendChild(item);
+        });
+        warningsEl.classList.remove("hidden");
+      } else {
+        warningsEl.classList.add("hidden");
+      }
+    }
+
+    stepsEl.innerHTML = "";
+    model.steps.forEach((step) => {
+      const card = document.createElement("section");
+      card.className = "recipe-review-step";
+      card.dataset.reviewStepTarget = step.target;
+
+      const head = document.createElement("div");
+      head.className = "recipe-review-step-head";
+      const h3 = document.createElement("h3");
+      h3.className = "recipe-review-step-title";
+      h3.textContent = step.title;
+      const inputSpan = document.createElement("span");
+      inputSpan.className = "recipe-review-step-input";
+      inputSpan.textContent = step.inputSummary;
+      head.appendChild(h3);
+      head.appendChild(inputSpan);
+      card.appendChild(head);
+
+      if (step.fields && step.fields.length) {
+        const fieldsWrap = document.createElement("div");
+        fieldsWrap.className = "recipe-review-fields";
+        step.fields.forEach((field) => {
+          const inputId = `recipe-review-field-${field.id}`;
+          if (field.kind === "checkbox") {
+            const label = document.createElement("label");
+            label.className = "recipe-review-check-field";
+            label.htmlFor = inputId;
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.id = inputId;
+            cb.checked = Boolean(field.checked);
+            cb.dataset.reviewFieldId = field.id;
+            const span = document.createElement("span");
+            span.textContent = field.label;
+            label.appendChild(cb);
+            label.appendChild(span);
+            fieldsWrap.appendChild(label);
+            return;
+          }
+          const wrap = document.createElement("div");
+          wrap.className = `recipe-review-field${field.wide ? " is-wide" : ""}`;
+          const label = document.createElement("label");
+          label.htmlFor = inputId;
+          label.textContent = field.label;
+          wrap.appendChild(label);
+
+          if (field.kind === "select") {
+            const sel = document.createElement("select");
+            sel.id = inputId;
+            sel.className = "input-select";
+            sel.dataset.reviewFieldId = field.id;
+            (field.options || []).forEach((opt) => {
+              const o = document.createElement("option");
+              o.value = opt.value;
+              o.textContent = opt.label;
+              sel.appendChild(o);
+            });
+            sel.value = field.value ?? "";
+            wrap.appendChild(sel);
+          } else {
+            const inp = document.createElement("input");
+            inp.type = field.kind === "number" ? "number" : "text";
+            inp.id = inputId;
+            inp.className = "input-text";
+            inp.dataset.reviewFieldId = field.id;
+            inp.value = field.value ?? "";
+            if (field.min !== undefined) inp.min = String(field.min);
+            if (field.max !== undefined) inp.max = String(field.max);
+            if (field.step !== undefined) inp.step = String(field.step);
+            inp.autocomplete = "off";
+            wrap.appendChild(inp);
+          }
+          fieldsWrap.appendChild(wrap);
+        });
+        card.appendChild(fieldsWrap);
+      }
+
+      if (step.params && step.params.length) {
+        const paramsWrap = document.createElement("div");
+        paramsWrap.className = "recipe-review-params";
+        step.params.forEach((pText) => {
+          const chip = document.createElement("span");
+          chip.className = "recipe-review-param-chip";
+          chip.textContent = pText;
+          paramsWrap.appendChild(chip);
+        });
+        card.appendChild(paramsWrap);
+      }
+
+      stepsEl.appendChild(card);
+    });
+  }
+
+  function applyRecipeReviewOverrides(model) {
+    const overrides = { confirmMissingClasses: true };
+    if (!model) return overrides;
+    let shouldSaveState = false;
+
+    model.steps.forEach((step) => {
+      (step.fields || []).forEach((field) => {
+        const el = $(`recipe-review-field-${field.id}`);
+        if (!el) return;
+        if (field.action === "clearPredSmiles") {
+          if (el.checked) {
+            const predInput = $("pred-smiles-input");
+            if (predInput) {
+              predInput.value = "";
+              predictImporter.reset();
+              renderPredictHoldoutBadge();
+              savePredictHoldoutSnapshot();
+              shouldSaveState = true;
+            }
+          }
+          return;
+        }
+        if (field.kind === "checkbox") {
+          const checked = Boolean(el.checked);
+          if (field.domId && $(field.domId)) {
+            $(field.domId).checked = checked;
+            shouldSaveState = true;
+          }
+          return;
+        }
+        const rawVal = el.value;
+        if (field.optionKey === "prefix") {
+          const trimmed = rawVal.trim();
+          if (trimmed) {
+            overrides.prefix = trimmed;
+            if (field.domId && $(field.domId)) {
+              $(field.domId).value = trimmed;
+              shouldSaveState = true;
+            }
+          }
+          return;
+        }
+        if (field.optionKey === "queryIndex") {
+          const parsed = Number.parseInt(rawVal, 10);
+          overrides.queryIndex = Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+          return;
+        }
+        if (field.optionKey === "modelName") {
+          overrides.modelName = rawVal || "";
+          if (field.domId && $(field.domId)) {
+            const domSel = $(field.domId);
+            if (!rawVal || Array.from(domSel.options).some((o) => o.value === rawVal)) {
+              domSel.value = rawVal || "";
+              shouldSaveState = true;
+            }
+          }
+          return;
+        }
+        if (field.domId && $(field.domId)) {
+          const targetEl = $(field.domId);
+          const prevVal = targetEl.value;
+          const nextVal = field.kind === "number" ? rawVal.trim() : rawVal.trim();
+          if (nextVal !== "" && nextVal !== prevVal) {
+            targetEl.value = nextVal;
+            if (field.domId === "tr-cv") {
+              state.dirtyFields.train.add("tr-cv");
+            }
+            shouldSaveState = true;
+          }
+        }
+      });
+    });
+
+    if (shouldSaveState) {
+      saveWorkbenchState();
+    }
+    return overrides;
+  }
+
+  function openRecipeReviewDialog(recipeId, options = {}, readiness = null) {
+    const dialog = $("recipe-review-dialog");
+    const form = $("recipe-review-form");
+    const closeBtn = $("recipe-review-close");
+    const cancelBtn = $("recipe-review-cancel");
+    const confirmBtn = $("recipe-review-confirm");
+    const pauseToggle = $("recipe-review-pause-toggle");
+    if (!dialog) {
+      return Promise.resolve({
+        overrides: { confirmMissingClasses: true },
+        pauseBetweenSteps: Boolean($("chain-pause-toggle")?.checked),
+      });
+    }
+
+    if (activeRecipeReviewState?.finish) {
+      activeRecipeReviewState.finish(null);
+    }
+
+    const triggerEl = options.triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const containerEl = triggerEl?.closest?.(".card, .tab-panel") || document.querySelector(".tab-panel.active");
+    const focusIntent = ZaoFocus.captureFocusIntent(triggerEl, containerEl);
+
+    const model = buildRecipeReviewModel(recipeId, options, readiness);
+    if (!model) return Promise.resolve(null);
+    renderRecipeReviewDialog(model);
+
+    if (pauseToggle) {
+      const initialPause =
+        typeof options.pauseBetweenSteps === "boolean"
+          ? options.pauseBetweenSteps
+          : Boolean($("chain-pause-toggle")?.checked);
+      pauseToggle.checked = initialPause;
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+
+      const finish = (confirmed) => {
+        if (settled) return;
+        settled = true;
+        const currentModel = activeRecipeReviewState?.model || model;
+        if (activeRecipeReviewState?.finish === finish) {
+          activeRecipeReviewState = null;
+        }
+        form?.removeEventListener("submit", onSubmit);
+        cancelBtn?.removeEventListener("click", onCancel);
+        closeBtn?.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onDialogCancel);
+        dialog.removeEventListener("click", onBackdropClick);
+
+        let result = null;
+        if (confirmed) {
+          const pauseBetweenSteps = Boolean(pauseToggle?.checked);
+          const bannerToggle = $("chain-pause-toggle");
+          if (bannerToggle) {
+            bannerToggle.checked = pauseBetweenSteps;
+          }
+          const overrides = applyRecipeReviewOverrides(currentModel);
+          saveWorkbenchState();
+          result = { overrides, pauseBetweenSteps };
+        }
+
+        if (dialog.open) {
+          dialog.close(confirmed ? "confirm" : "cancel");
+        }
+
+        if (!confirmed) {
+          if (focusIntent) {
+            ZaoFocus.restoreFocusFromIntent(focusIntent, {
+              preferredEl: triggerEl,
+              container: containerEl,
+              fallbackEl: triggerEl || document.querySelector(".tab-panel.active") || $("main-content"),
+              force: true,
+            });
+          } else if (triggerEl) {
+            ZaoFocus.focusProgrammatic(triggerEl);
+          }
+        }
+        resolve(result);
+      };
+
+      const onSubmit = (e) => {
+        e.preventDefault();
+        finish(true);
+      };
+      const onCancel = () => finish(false);
+      const onDialogCancel = (e) => {
+        e.preventDefault();
+        finish(false);
+      };
+      const onBackdropClick = (e) => {
+        if (e.target === dialog) {
+          finish(false);
+        }
+      };
+
+      activeRecipeReviewState = {
+        recipeId,
+        options,
+        readiness,
+        model,
+        finish,
+      };
+
+      form?.addEventListener("submit", onSubmit);
+      cancelBtn?.addEventListener("click", onCancel);
+      closeBtn?.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onDialogCancel);
+      dialog.addEventListener("click", onBackdropClick);
+
+      if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute("open", "");
+      }
+      if (confirmBtn) {
+        ZaoFocus.focusProgrammatic(confirmBtn);
+      }
+    });
+  }
+
+  function rerenderOpenRecipeReviewDialog() {
+    const dialog = $("recipe-review-dialog");
+    if (!dialog?.open || !activeRecipeReviewState) return;
+    const { recipeId, options, readiness } = activeRecipeReviewState;
+    const nextModel = buildRecipeReviewModel(recipeId, options, readiness);
+    if (!nextModel) return;
+    activeRecipeReviewState.model = nextModel;
+    renderRecipeReviewDialog(nextModel);
+  }
+
   async function runWorkflowRecipe(recipeId, options = {}) {
     const recipe = WORKFLOW_RECIPES[recipeId];
     if (!recipe) return false;
@@ -15900,9 +16612,25 @@
       showToast(readiness.reason || t("chain.already_active"), "error");
       return false;
     }
-    const spec = recipe.prepare(options);
+
+    let effectiveOptions = options;
+    let pauseBetweenSteps =
+      typeof options.pauseBetweenSteps === "boolean" ? options.pauseBetweenSteps : null;
+
+    if (options.skipReview !== true) {
+      const reviewResult = await openRecipeReviewDialog(recipeId, options, readiness);
+      if (!reviewResult) return false;
+      effectiveOptions = { ...options, ...reviewResult.overrides };
+      pauseBetweenSteps = reviewResult.pauseBetweenSteps;
+    }
+
+    const spec = recipe.prepare(effectiveOptions);
     if (!spec || !spec.target) return false;
-    return handoffToPanel(spec.target, spec.payload);
+    const payload = { ...spec.payload };
+    if (typeof pauseBetweenSteps === "boolean") {
+      payload.pauseBetweenSteps = pauseBetweenSteps;
+    }
+    return handoffToPanel(spec.target, payload);
   }
 
   async function runChainedTrainPreflightAndSubmit(smiles, y, names, { fromChain = false, chainId = null } = {}) {
@@ -16283,8 +17011,9 @@
     if (!isChainBoundToJob("encode", jobId)) return;
     const stem = (res?.output_npy_name || "").replace(/\.npy$/i, "");
     if (!stem || !res?.valid_count || res.valid_count <= 0) {
-      clearWorkflowChain();
-      showToast(t("chain.aborted_zero_valid"), "error");
+      const msg = t("chain.paused_zero_valid");
+      pauseWorkflowChain(msg, { i18nKey: "chain.paused_zero_valid" });
+      showToast(msg, "error");
       return;
     }
     await advanceWorkflowChain("encode", res, jobId, stem);
@@ -16295,8 +17024,9 @@
     const chainId = state.workflowChain.chainId;
     const modelName = res?.model_name;
     if (!modelName) {
-      clearWorkflowChain();
-      showToast(t("chain.aborted_no_model"), "error");
+      const msg = t("chain.paused_no_model");
+      pauseWorkflowChain(msg, { i18nKey: "chain.paused_no_model" });
+      showToast(msg, "error");
       return;
     }
     const hasNext = Boolean(state.workflowChain.steps[state.workflowChain.currentIndex + 1]);
@@ -16387,7 +17117,10 @@
             { target: "encode", autoRun: Boolean(payload.autoRun), handoffApplied: true, payload: { lines, prefix: payload.prefix || "" } },
             ...payload.chain,
           ],
-          { recipeId: payload.recipeId || null }
+          {
+            recipeId: payload.recipeId || null,
+            pauseBetweenSteps: typeof payload.pauseBetweenSteps === "boolean" ? payload.pauseBetweenSteps : null,
+          }
         );
       } else if (payload.fromChain && chainId) {
         markCurrentChainStepHandoffApplied(chainId, "encode");
@@ -16501,7 +17234,10 @@
       if (startingChain) {
         chainId = startWorkflowChain(
           [{ target: "predict", autoRun: Boolean(payload.autoRun), handoffApplied: true }, ...payload.chain],
-          { recipeId: payload.recipeId || null }
+          {
+            recipeId: payload.recipeId || null,
+            pauseBetweenSteps: typeof payload.pauseBetweenSteps === "boolean" ? payload.pauseBetweenSteps : null,
+          }
         );
       } else if (payload.fromChain && chainId) {
         markCurrentChainStepHandoffApplied(chainId, "predict");
@@ -16621,7 +17357,10 @@
             },
             ...payload.chain,
           ],
-          { recipeId: payload.recipeId || null }
+          {
+            recipeId: payload.recipeId || null,
+            pauseBetweenSteps: typeof payload.pauseBetweenSteps === "boolean" ? payload.pauseBetweenSteps : null,
+          }
         );
       } else if (payload.fromChain && chainId) {
         markCurrentChainStepHandoffApplied(chainId, "train");
@@ -22941,10 +23680,10 @@
         subHint,
         hint: stepFlow,
         keywords: `${label} ${recipe.id} ${recipe.keywords || ""} ${badgeText} ${subHint} recipe workflow chain 配方 工作流 串联`.toLowerCase(),
-        run: () => {
+        run: (ctx = {}) => {
           const latest = evaluateRecipeReadiness(recipe.id);
           if (latest.ready) {
-            return runWorkflowRecipe(recipe.id);
+            return runWorkflowRecipe(recipe.id, { triggerEl: ctx.triggerEl || null });
           }
           if (latest.status === "missing" && recipe.sourceTabId) {
             activateTab(recipe.sourceTabId, { focusTarget: "panel" });
@@ -23320,8 +24059,9 @@
   function executeCommandPaletteIndex(idx) {
     const item = commandPalette.items[idx];
     if (!item) return;
+    const triggerEl = commandPalette.prevFocus;
     closeCommandPalette(false);
-    item.run();
+    item.run({ triggerEl });
   }
 
   commandPalette.dialog?.addEventListener("close", () => {
@@ -23548,6 +24288,7 @@
       refreshToastOnLangChange();
       rerenderAllRecoveryBanners();
       renderWorkflowChainBanner();
+      rerenderOpenRecipeReviewDialog();
       if (commandPalette.dialog?.open) {
         renderCommandPaletteList();
       }
