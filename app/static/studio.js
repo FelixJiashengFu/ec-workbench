@@ -1376,7 +1376,7 @@
         StudioViewer.open3D({ ...candRow, onQuantum: data => toWaveLens(candRow, data) });
       });
       view3dBtn.dataset.inspectAction = "3d";
-      view3dBtn.setAttribute("aria-label", t("三维构象 · 候选 ", "3D conformers · candidate ") + idx);
+      view3dBtn.setAttribute("aria-label", t("3D 构象 · 候选 ", "3D conformers · candidate ") + idx);
 
       const wlBtn = action("WaveLens", () => {
         if (state.busy) return;

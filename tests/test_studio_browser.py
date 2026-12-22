@@ -274,6 +274,65 @@ class StudioBrowserTests(unittest.TestCase):
 
                 self.page.keyboard.press("Escape")
 
+    def test_inspector_candidate_actions_preserve_label_in_name_across_locales(self):
+        def inspect(route):
+            data = route.request.post_data_json
+            route.fulfill(json={
+                "formula": "C2H4O2", "ph_min": data["ph_min"], "ph_max": data["ph_max"],
+                "peaks": [{"nominal": 60, "mass": 60.021129, "intensity": 100}],
+                "variants": [
+                    {"smiles": "CC(=O)O", "formula": "C2H4O2", "charge": 0},
+                    {"smiles": "CC(=O)[O-]", "formula": "C2H3O2-", "charge": -1},
+                ],
+            })
+
+        self.page.route("**/api/studio/inspect", inspect)
+
+        cases = [
+            ("en", "3D conformers · candidate "),
+            ("zh", "3D 构象 · 候选 "),
+        ]
+        for lang, expected_3d_prefix in cases:
+            with self.subTest(lang=lang):
+                if lang == "zh":
+                    self.page.goto("http://workbench.test/?lang=zh")
+                    expect(self.page.locator("#zao-version-pill")).to_have_text("v0.8.0")
+                    self.page.locator("#encode-smiles-input").fill(DRAFT)
+                    self.page.locator("#btn-studio-encode").click()
+                    expect(self.studio.locator("#rows tr")).to_have_count(5)
+
+                st = self.studio
+                st.locator("#inspect").click()
+
+                buttons_3d = st.locator('#inspect-variants button[data-inspect-action="3d"]')
+                expect(buttons_3d).to_have_count(2)
+                for idx in range(2):
+                    btn = buttons_3d.nth(idx)
+                    expect(btn).to_have_text("3D")
+                    expected_label = f"{expected_3d_prefix}{idx + 1}"
+                    expect(btn).to_have_attribute("aria-label", expected_label)
+                    aria_label = btn.get_attribute("aria-label") or ""
+                    self.assertTrue(
+                        aria_label.startswith("3D"),
+                        f"3D button aria-label in {lang} should start with '3D': {aria_label!r}",
+                    )
+
+                all_buttons = st.locator("#inspect-variants button[data-inspect-action]")
+                expect(all_buttons).to_have_count(10)
+                for i in range(all_buttons.count()):
+                    btn = all_buttons.nth(i)
+                    visible = btn.inner_text().strip()
+                    aria_label = btn.get_attribute("aria-label") or ""
+                    self.assertTrue(visible, f"Candidate button {i} in {lang} has empty visible text")
+                    self.assertIn(
+                        visible.lower(),
+                        aria_label.lower(),
+                        f"Candidate button {i} in {lang} violated Label in Name: "
+                        f"visible={visible!r}, aria-label={aria_label!r}",
+                    )
+
+                self.page.keyboard.press("Escape")
+
     def tearDown(self):
         self.assertEqual(self.errors, [])
 
