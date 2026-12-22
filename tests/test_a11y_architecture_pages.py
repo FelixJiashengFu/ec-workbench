@@ -223,11 +223,45 @@ class Architecture2DAccessibilityTests(unittest.TestCase):
             self.html,
             r'data-id="rdkit"[^>]*>\s*<rect\b[^>]*stroke="var\(--control-border\)"',
         )
+
     def test_segmented_toolbar_wraps_and_reduces_mobile_padding(self) -> None:
         seg_css = _extract_css_block(self.html, ".seg")
         self.assertRegex(seg_css, r"flex-wrap\s*:\s*wrap")
         self.assertRegex(seg_css, r"max-width\s*:\s*100%")
         self.assertIn("@media (max-width: 480px)", self.html)
+
+    def test_flow_toggle_action_button_omits_aria_pressed_and_announces_status(self) -> None:
+        flow_btn_match = re.search(r'<button\b[^>]*id="toggle-flow"[^>]*>', self.html)
+        self.assertIsNotNone(flow_btn_match)
+        self.assertNotIn("aria-pressed", flow_btn_match.group(0))
+
+        for lang in ("zh", "en"):
+            section = _extract_ui_text_section(self.html, lang)
+            for key in ("status_flow_paused", "status_flow_resumed"):
+                self.assertRegex(section, rf'{key}\s*:\s*"[^"]+"')
+
+        apply_lang_match = re.search(r"function\s+applyLang\(lang\)\s*\{(.*?)\n\s{6}\}", self.html, flags=re.S)
+        self.assertIsNotNone(apply_lang_match)
+        self.assertNotIn("aria-pressed", apply_lang_match.group(1))
+
+        set_flow_match = re.search(
+            r"function\s+setFlowPaused\(paused,\s*announce\s*=\s*false\)\s*\{(.*?)\n\s{6}\}",
+            self.html,
+            flags=re.S,
+        )
+        self.assertIsNotNone(set_flow_match)
+        self.assertNotIn("aria-pressed", set_flow_match.group(1))
+        self.assertIn("status_flow_paused", set_flow_match.group(1))
+        self.assertIn("status_flow_resumed", set_flow_match.group(1))
+        self.assertIn("liveStatus.textContent", set_flow_match.group(1))
+
+        click_match = re.search(
+            r'getElementById\("toggle-flow"\)\.addEventListener\("click",\s*\(\)\s*=>\s*\{(.*?)\n\s{6}\}\);',
+            self.html,
+            flags=re.S,
+        )
+        self.assertIsNotNone(click_match)
+        self.assertIn("setFlowPaused(!flowPaused, true)", click_match.group(1))
 
 
 def _find_chromium_executable() -> str | None:
@@ -382,6 +416,77 @@ class ArchitecturePagesBrowserTests(unittest.TestCase):
         expect(page.locator("#live-status")).to_have_text("Diagram zoom: 110%")
         page.locator('.stage-filter[data-filter="backbone"]').click()
         expect(page.locator("#live-status")).to_have_text("Stage filter: 223M Backbone")
+
+    def test_2d_flow_button_omits_aria_pressed_and_announces_toggles(self) -> None:
+        page = self._open_page(ARCH_2D_HTML)
+        flow_btn = page.locator("#toggle-flow")
+        live = page.locator("#live-status")
+
+        # Initial load (no reduced motion): action label in zh, no aria-pressed, silent status
+        expect(flow_btn).to_have_text("暂停流动")
+        self.assertIsNone(flow_btn.get_attribute("aria-pressed"))
+        expect(live).to_have_text("")
+
+        # Click to pause -> action label swaps to Resume, announces paused in zh, still no aria-pressed
+        flow_btn.click()
+        expect(flow_btn).to_have_text("恢复流动")
+        self.assertIsNone(flow_btn.get_attribute("aria-pressed"))
+        expect(live).to_have_text("已暂停张量流动动画")
+
+        # Language switch while paused updates label without emitting a spurious announcement
+        page.evaluate('() => { document.getElementById("live-status").textContent = ""; }')
+        page.locator("#toggle-lang").click()
+        expect(flow_btn).to_have_text("Resume Flow")
+        self.assertIsNone(flow_btn.get_attribute("aria-pressed"))
+        expect(live).to_have_text("")
+
+        # Click to resume in English -> action label swaps to Pause Flow, announces resumed in en
+        flow_btn.click()
+        expect(flow_btn).to_have_text("Pause Flow")
+        self.assertIsNone(flow_btn.get_attribute("aria-pressed"))
+        expect(live).to_have_text("Tensor flow animation resumed")
+
+        # Click to pause in English -> action label swaps to Resume Flow, announces paused in en
+        flow_btn.click()
+        expect(flow_btn).to_have_text("Resume Flow")
+        self.assertIsNone(flow_btn.get_attribute("aria-pressed"))
+        expect(live).to_have_text("Tensor flow animation paused")
+
+        # Language switch while running updates label silently
+        flow_btn.click()
+        expect(flow_btn).to_have_text("Pause Flow")
+        page.evaluate('() => { document.getElementById("live-status").textContent = ""; }')
+        page.locator("#toggle-lang").click()
+        expect(flow_btn).to_have_text("暂停流动")
+        self.assertIsNone(flow_btn.get_attribute("aria-pressed"))
+        expect(live).to_have_text("")
+
+        # Click to resume in zh after pausing
+        flow_btn.click()
+        expect(live).to_have_text("已暂停张量流动动画")
+        flow_btn.click()
+        expect(live).to_have_text("已恢复张量流动动画")
+        self.assertIsNone(flow_btn.get_attribute("aria-pressed"))
+
+        # Initial load under prefers-reduced-motion: reduce starts paused silently without aria-pressed
+        for query, expected_label in (("", "恢复流动"), ("?lang=en", "Resume Flow")):
+            rm_ctx = self.browser.new_context(
+                viewport={"width": 1280, "height": 860},
+                reduced_motion="reduce",
+            )
+            self.addCleanup(rm_ctx.close)
+            rm_page = rm_ctx.new_page()
+            rm_page.set_default_timeout(5000)
+            rm_errors: list[str] = []
+            rm_page.on("pageerror", lambda err, bucket=rm_errors: bucket.append(str(err)))
+            rm_page.goto(f"{ARCH_2D_HTML.resolve().as_uri()}{query}")
+
+            rm_flow = rm_page.locator("#toggle-flow")
+            expect(rm_flow).to_have_text(expected_label)
+            self.assertIsNone(rm_flow.get_attribute("aria-pressed"))
+            expect(rm_page.locator("#arch-svg")).to_have_class(re.compile(r"\bflow-paused\b"))
+            expect(rm_page.locator("#live-status")).to_have_text("")
+            self.assertEqual(rm_errors, [])
 
     @staticmethod
     def _parse_rgb(color: str) -> tuple[float, float, float]:
