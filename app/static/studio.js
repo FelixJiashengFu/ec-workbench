@@ -335,7 +335,9 @@
     if (!slot || !activeEl || activeEl === slot || !slot.contains(activeEl)) return false;
     const fallbacks = slot === $("source-status")
       ? [$("dismiss"), $("lines"), $("keyword"), $("library-filter")]
-      : [$("clear"), $("smarts"), $("find")];
+      : slot === $("inspect-status")
+        ? [$("inspect-run"), $("ph-min"), $("inspect-close")]
+        : [$("clear"), $("smarts"), $("find")];
     for (const candidate of fallbacks) {
       if (focusElement(candidate)) return true;
     }
@@ -1173,6 +1175,7 @@
     if (!info) return;
     const isError = Boolean(error);
     const isStale = Boolean(stale) && !isError;
+    guardStatusFocus(info);
     info.textContent = "";
     info.classList.toggle("is-stale", isStale);
     info.classList.toggle("error", isError);
@@ -1274,6 +1277,7 @@
       setInspectorStatus(message, true);
       return;
     }
+    guardStatusFocus(info);
     info.classList.remove("is-stale");
     info.classList.add("error", "is-error");
     info.setAttribute("role", "alert");
@@ -1478,13 +1482,21 @@
     const controller = new AbortController();
     inspection = controller;
     const runBtn = $("inspect-run");
+    const info = $("inspect-status");
+    const activeBeforeSubmit = document.activeElement;
+    const startedInStatus = Boolean(
+      info && activeBeforeSubmit && activeBeforeSubmit !== info && info.contains(activeBeforeSubmit)
+    );
     const focusIntent =
       runBtn && window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
         ? window.ZaoFocus.captureFocusIntent(runBtn, inspector)
         : null;
+    if (focusIntent && startedInStatus) {
+      focusIntent.hadFocus = true;
+    }
     setDisabled(runBtn, true, { fallbacks: [$("ph-min"), $("inspect-close")], container: inspector });
     const activeAfterDisable = document.activeElement;
-    const handoffEl =
+    let handoffEl =
       runBtn &&
       activeAfterDisable &&
       activeAfterDisable !== runBtn &&
@@ -1496,6 +1508,16 @@
       setInspectStale(ph_min !== lastInspectMeta.ph_min || ph_max !== lastInspectMeta.ph_max);
     }
     setInspectorStatus(t("正在本机计算…", "Calculating locally…"));
+    if (startedInStatus) {
+      const activeAfterStatus = document.activeElement;
+      handoffEl =
+        activeAfterStatus &&
+        activeAfterStatus !== runBtn &&
+        activeAfterStatus !== document.body &&
+        activeAfterStatus !== document.documentElement
+          ? activeAfterStatus
+          : null;
+    }
     try {
       const result = await request("studio/inspect", { smiles, ph_min, ph_max }, {}, false, controller.signal);
       if (controller.signal.aborted || !inspector.open || smiles !== inspectedSmiles || inspection !== controller) return;
@@ -1509,12 +1531,12 @@
       if (inspection === controller) {
         inspection = null;
         if (!inspectIneligible) setDisabled(runBtn, false);
-        if (!inspectIneligible && inspector.open && focusIntent && focusIntent.hadFocus) {
+        if (!inspectIneligible && inspector.open && ((focusIntent && focusIntent.hadFocus) || startedInStatus)) {
           const activeNow = document.activeElement;
           const activeIsBody = !activeNow || activeNow === document.body || activeNow === document.documentElement;
           const stillOnHandoff = Boolean(handoffEl && activeNow === handoffEl);
           if (activeIsBody || stillOnHandoff) {
-            if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
+            if (focusIntent && window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
               window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
                 preferredEl: runBtn,
                 container: inspector,
