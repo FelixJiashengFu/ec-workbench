@@ -2087,15 +2087,31 @@
 
     <div class="decimer-body">
       <div id="decimer-status" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="decimer-progress" class="decimer-progress hidden">
+        <div class="decimer-progress-meta">
+          <span id="decimer-progress-queue" class="decimer-progress-queue"></span>
+          <span id="decimer-progress-count" class="decimer-progress-count muted-text"></span>
+          <span id="decimer-progress-elapsed" class="decimer-progress-elapsed muted-text">0:00</span>
+        </div>
+        <ol id="decimer-stages" class="decimer-stages">
+          <li data-stage="upload" data-i18n="decimer.stage_upload">上传</li>
+          <li data-stage="queued" data-i18n="decimer.stage_queued">排队</li>
+          <li data-stage="render" data-i18n="decimer.stage_render">渲染</li>
+          <li data-stage="segment" data-i18n="decimer.stage_segment">分割</li>
+          <li data-stage="recognise" data-i18n="decimer.stage_recognise">识别</li>
+          <li data-stage="check" data-i18n="decimer.stage_check">校验</li>
+          <li data-stage="crops" data-i18n="decimer.stage_crops">原图</li>
+        </ol>
+      </div>
       <div id="decimer-setup" class="hidden">
         <p data-i18n="decimer.setup">请先在项目根目录构建 Rust 识别工具，再重新打开此窗口。</p>
         <code id="decimer-command"></code>
       </div>
       <div id="decimer-upload" class="hidden">
         <div id="decimer-dropzone" class="decimer-dropzone">
-          <label for="decimer-file" class="field-label" data-i18n="decimer.formats">选择一个 PDF、PNG、JPEG、WebP 或 HEIC 文件</label>
-          <input id="decimer-file" type="file" disabled accept=".pdf,.png,.jpg,.jpeg,.webp,.heic" aria-describedby="decimer-drop-hint decimer-limits" />
-          <p id="decimer-drop-hint" class="muted-text decimer-drop-hint" data-i18n="decimer.drop_hint">拖放 PDF / 图片到此处，或按 Ctrl+V 粘贴截图</p>
+          <label for="decimer-file" class="field-label" data-i18n="decimer.formats">选择一个或多个 PDF、PNG、JPEG、WebP 或 HEIC 文件</label>
+          <input id="decimer-file" type="file" multiple disabled accept=".pdf,.png,.jpg,.jpeg,.webp,.heic" aria-describedby="decimer-drop-hint decimer-limits" />
+          <p id="decimer-drop-hint" class="muted-text decimer-drop-hint" data-i18n="decimer.drop_hint">拖放 PDF / 图片到此处，或按 Ctrl+V 粘贴截图（支持多文件）</p>
           <p id="decimer-picked" class="decimer-picked hidden" aria-live="polite"></p>
           <div id="decimer-preview" class="decimer-preview hidden"></div>
         </div>
@@ -2109,6 +2125,7 @@
         </label>
         <p class="muted-text" data-i18n="decimer.privacy">请勿向公共服务上传保密文件。仅在点击「发送并识别」后上传。</p>
         <div class="decimer-actions">
+          <button type="button" id="decimer-back-to-review" class="btn btn-secondary hidden" data-i18n="decimer.back_to_review">返回复核列表</button>
           <button type="button" id="decimer-start" class="btn btn-primary" disabled data-i18n="decimer.start">发送并识别</button>
           <button type="button" id="decimer-cancel" class="btn btn-secondary hidden" data-i18n="common.cancel">取消</button>
         </div>
@@ -2124,8 +2141,13 @@
             <button type="button" id="decimer-clear-selection" class="btn btn-secondary btn-sm" data-i18n="decimer.clear_selection">清空选择</button>
           </div>
           <div class="decimer-toolbar-group decimer-toolbar-filters">
+            <select id="decimer-sort" class="input-select input-sm" aria-label="排序方式" data-i18n-aria-label="decimer.sort_label">
+              <option value="order" data-i18n="decimer.sort_order">按文档顺序</option>
+              <option value="confidence-asc" data-i18n="decimer.sort_confidence_asc">最低置信度优先</option>
+            </select>
             <select id="decimer-page-filter" class="input-select input-sm hidden" aria-label="按页筛选" data-i18n-aria-label="decimer.page_filter_label"></select>
             <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
+            <button type="button" id="decimer-next-flagged" class="btn btn-secondary btn-sm" data-i18n="decimer.next_flagged">下一个标记项</button>
           </div>
         </div>
         <p id="decimer-filter-empty" class="muted-text decimer-filter-empty hidden" role="status" aria-live="polite" aria-atomic="true" data-i18n="decimer.flagged_empty">当前没有需要人工复核的标记项。</p>
@@ -2136,7 +2158,8 @@
 
     <div id="decimer-footer" class="decimer-actions hidden">
       <div class="decimer-footer-secondary">
-        <button type="button" id="decimer-reset" class="btn btn-secondary" data-i18n="decimer.reset">换个文件</button>
+        <button type="button" id="decimer-add-files" class="btn btn-secondary" data-i18n="decimer.add_files">添加更多文件</button>
+        <button type="button" id="decimer-reset" class="btn btn-secondary" data-i18n="decimer.reset">重新开始</button>
         <div id="decimer-selection-summary" class="decimer-selection-summary hidden">
           <span id="decimer-selection-count" class="muted-text decimer-selection-count" role="status" aria-live="polite" aria-atomic="true"></span>
           <button type="button" id="decimer-clear-all" class="btn btn-secondary btn-sm decimer-clear-all" disabled data-i18n="decimer.clear_all">清空全部</button>
@@ -2155,12 +2178,14 @@
       <div class="decimer-fields">
         <div class="decimer-row-head">
           <label><input type="checkbox" disabled /><strong></strong></label>
+          <span class="decimer-source-badge hidden"></span>
           <span class="decimer-confidence muted-text"></span>
         </div>
         <div class="decimer-flags"></div>
         <div class="decimer-name-row">
           <input class="input-text decimer-name-input" maxlength="128" autocomplete="off" />
           <button type="button" class="btn btn-secondary btn-sm decimer-edit-2d" data-i18n="decimer.edit_2d">2D 编辑</button>
+          <button type="button" class="btn btn-secondary btn-sm decimer-revert hidden" data-i18n="decimer.revert_ocr">还原 OCR</button>
         </div>
         <input type="text" class="input-text decimer-smiles-input" spellcheck="false" autocapitalize="off" autocomplete="off" />
         <span class="decimer-check" role="status" aria-live="polite"></span>

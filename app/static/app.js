@@ -12707,6 +12707,10 @@
     tx,
     append: appendReviewed,
     openStudio: requestOpenStudio,
+    getPanelSmiles: (panel) => {
+      const textarea = getPanelSmilesTextarea(panel);
+      return textarea ? parseSmilesLines(textarea.value).smiles : [];
+    },
     setFieldError,
     clearFieldError,
   });
