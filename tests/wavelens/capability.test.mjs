@@ -487,3 +487,111 @@ test("loadShortcutPrefs and saveShortcutPrefs default to enabled and survive una
     assert.doesNotThrow(() => saveShortcutPrefs({ enabled: false }, brokenStorage));
     assert.deepEqual(loadShortcutPrefs(brokenStorage), { enabled: true });
 });
+
+test("evaluateCapability accepts method and returns structured presets for large_ao, open_shell, and browser_eligible molecules", () => {
+    // Large molecule (>250 AOs on def2-svp, <=400 AOs): 16 C + 16 H = 32 atoms, 112 e-
+    // def2-svp = 16*14 + 16*5 = 304 AOs (>250), 6-31g* = 16*14 + 16*2 = 256 AOs, sto-3g = 16*5 + 16*1 = 96 AOs
+    const largeAtoms = makeAtoms([...Array(16).fill(6), ...Array(16).fill(1)]);
+    const largeCap = evaluateCapability({
+        atoms: largeAtoms,
+        charge: 0,
+        multiplicity: 1,
+        method: "B3LYP",
+        basis: "def2-svp",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(largeCap.method, "B3LYP");
+    assert.ok(largeCap.warnings.some((w) => w.code === "large_ao"));
+    assert.deepEqual(
+        largeCap.presets.map((p) => [p.id, p.method, p.basis, p.reason]),
+        [
+            ["fast_screening", "HF", "sto-3g", "large_ao"],
+            ["balanced_dft", "PBE0", "6-31g*", "large_ao"],
+        ],
+    );
+
+    // If user already selected PBE0 / 6-31g* (>250 AOs), balanced_dft is omitted and fast_screening remains
+    const largePbe0 = evaluateCapability({
+        atoms: largeAtoms,
+        charge: 0,
+        multiplicity: 1,
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.deepEqual(
+        largePbe0.presets.map((p) => p.id),
+        ["fast_screening"],
+    );
+
+    // Open-shell triplet O2 on HF / sto-3g -> suggests open-shell PBE0 and B3LYP on 6-31g*
+    const openShellHf = evaluateCapability({
+        atoms: makeAtoms([8, 8]),
+        charge: 0,
+        multiplicity: 3,
+        method: "HF",
+        basis: "sto-3g",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.ok(openShellHf.warnings.some((w) => w.code === "open_shell"));
+    assert.deepEqual(
+        openShellHf.presets.map((p) => [p.id, p.method, p.basis, p.reason]),
+        [
+            ["open_shell_pbe0", "PBE0", "6-31g*", "open_shell"],
+            ["open_shell_b3lyp", "B3LYP", "6-31g*", "open_shell"],
+        ],
+    );
+
+    // Small browser-eligible molecule (Water) on local PySCF -> offers browser quick preset
+    const waterLocal = evaluateCapability({
+        atoms: makeAtoms([8, 1, 1]),
+        charge: 0,
+        multiplicity: 1,
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "local",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.deepEqual(
+        waterLocal.presets.map((p) => [p.id, p.engine, p.method, p.basis, p.reason]),
+        [["browser_quick", "browser", "HF", "sto-3g", "browser_eligible"]],
+    );
+
+    // Same small molecule on browser engine with local PySCF ready -> offers balanced DFT local preset
+    const waterBrowser = evaluateCapability({
+        atoms: makeAtoms([8, 1, 1]),
+        charge: 0,
+        multiplicity: 1,
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "browser",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.equal(waterBrowser.method, "HF");
+    assert.equal(waterBrowser.basis, "sto-3g");
+    assert.deepEqual(
+        waterBrowser.presets.map((p) => [p.id, p.engine, p.method, p.basis, p.reason]),
+        [["balanced_dft", "local", "PBE0", "6-31g*", "browser_eligible"]],
+    );
+
+    // Static online mode (no local PySCF) on browser engine -> no local preset offered
+    const waterOnline = evaluateCapability({
+        atoms: makeAtoms([8, 1, 1]),
+        charge: 0,
+        multiplicity: 1,
+        method: "HF",
+        basis: "sto-3g",
+        engine: "browser",
+        localAvailable: false,
+        pyscfState: "unavailable",
+    });
+    assert.deepEqual(waterOnline.presets, []);
+});

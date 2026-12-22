@@ -594,15 +594,37 @@ function selectOrbital(mo, where) {
         choose($("field-b"), fieldOptions(active()), mo.index);
         nextKind = fieldKind(active(), $("field-b").value);
     } else {
-        prevKind = fieldKind(active(), $("field-a").value);
+        const cur = active();
+        prevKind = fieldKind(cur, $("field-a").value);
         $("field-a").value = String(mo.index);
-        nextKind = fieldKind(active(), $("field-a").value);
+        if (cur?.unrestricted && mo.spin) {
+            $("spin").value = mo.spin;
+            refreshLedger(cur);
+        }
+        nextKind = fieldKind(cur, $("field-a").value);
     }
     markSnapshotDirty();
     schedulePreservingIso(prevKind, nextKind);
 }
+function activeSpin(m = active()) {
+    if (!m?.unrestricted) return "α";
+    const key = $("field-a")?.value;
+    const idx = Number(key);
+    if (key !== "" && Number.isInteger(idx) && m.mos?.[idx]?.spin) {
+        return m.mos[idx].spin;
+    }
+    return $("spin")?.value === "β" ? "β" : "α";
+}
+function followupDataset(target, action) {
+    if (!target || !action || !calcRef) return;
+    calcRef.open(null, {
+        dataset: target,
+        preferDataset: true,
+        ...(action.options || {}),
+    });
+}
 function refreshLedger(m = active()) {
-    if (m) ledger(entries(), m, activate, removeDataset, compareDataset);
+    if (m) ledger(entries(), m, activate, removeDataset, compareDataset, activeSpin(m), followupDataset);
 }
 function syncDatasetLists() {
     const cur = active();
@@ -632,7 +654,13 @@ function compareDataset(target, spin = "α") {
     if (!cur || !target || !available(cur) || !available(target)) return;
     const roleA = fieldRole(cur, $("field-a").value);
     const effectiveSpin = target.unrestricted ? spin : "α";
-    const bKey = resolveFieldKey(target, roleA, effectiveSpin, target.id === cur.id ? 1 : 0);
+    const sameUnrestrictedScalar = target.id === cur.id && target.unrestricted && roleA?.type === "scalar";
+    const bKey = resolveFieldKey(
+        target,
+        sameUnrestrictedScalar ? null : roleA,
+        effectiveSpin,
+        sameUnrestrictedScalar ? 0 : target.id === cur.id ? 1 : 0,
+    );
     const availableOpts = entries()
         .filter(available)
         .map((x) => [x.id, title(x)]);
@@ -1332,8 +1360,16 @@ function bind() {
         };
     initTablist(document.querySelector(".tabs"), (tab) => panel(tab.dataset.panel));
     $("field-a").onchange = () => {
+        const cur = active();
+        if (cur?.unrestricted) {
+            const idx = Number($("field-a").value);
+            if ($("field-a").value !== "" && Number.isInteger(idx) && cur.mos?.[idx]?.spin) {
+                $("spin").value = cur.mos[idx].spin;
+            }
+            refreshLedger(cur);
+        }
         markSnapshotDirty();
-        schedulePreservingIso(lastKindA, fieldKind(active(), $("field-a").value));
+        schedulePreservingIso(lastKindA, fieldKind(cur, $("field-a").value));
     };
     $("field-b").onchange = () => {
         markSnapshotDirty();
@@ -1350,6 +1386,7 @@ function bind() {
             $("field-a").value = String(defaultKey(m, 0, spin));
             if (other() === m) $("field-b").value = String(defaultKey(m, 1, spin));
         }
+        refreshLedger(m);
         markSnapshotDirty();
         schedulePreservingIso(prevKind, fieldKind(m, $("field-a").value));
     };
@@ -1529,7 +1566,7 @@ function bind() {
             syncStudioPlot();
         }
     }
-    $("compute").onclick = () => calc.open();
+    $("compute").onclick = () => calc.open(null, { preferDataset: "ifUnset" });
     $("map-compute-esp").onclick = () => calc.open(null, { esp: true, preferDataset: true });
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
@@ -1563,15 +1600,13 @@ function bind() {
                         await restoreFromSnapshot(msg.snapshot);
                     } else if (msg.kind === "wl-geometry") {
                         const outcome = await calc.open(msg);
-                        if (msg.batch) {
-                            emit({
-                                kind: "wl-geometry-ack",
-                                requestId: msg.requestId ?? null,
-                                status: outcome?.status || "opened",
-                                count: Array.isArray(msg.batch) ? msg.batch.length : 0,
-                                replaced: Boolean(outcome?.replaced),
-                            });
-                        }
+                        emit({
+                            kind: "wl-geometry-ack",
+                            requestId: msg.requestId ?? null,
+                            status: outcome?.status || "opened",
+                            count: Array.isArray(msg.batch) ? msg.batch.length : 1,
+                            replaced: Boolean(outcome?.replaced),
+                        });
                     } else if (msg.kind === "wl-replay") {
                         await calc.replay(msg.replay, { autoRun: Boolean(msg.autoRun) });
                     } else if (msg.kind === "wl-result") {
@@ -1634,7 +1669,7 @@ function bind() {
                     }
                 })
                 .catch((err) => {
-                    if (msg?.kind === "wl-geometry" && msg.batch) {
+                    if (msg?.kind === "wl-geometry") {
                         emit({
                             kind: "wl-geometry-ack",
                             requestId: msg.requestId ?? null,

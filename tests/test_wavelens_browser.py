@@ -3353,3 +3353,109 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#batch-pending")).to_be_hidden()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
         wl.locator("#dismiss").click()
+
+    def test_advisor_presets_ledger_spin_followup_and_single_pending_handoff(self):
+        p, st, wl = self.page, self.studio, self.lens
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#canvas-a canvas")).to_be_visible(timeout=60000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+        frame = p.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+
+        # 1. Load all samples and activate unrestricted Triplet Oxygen (O2, M=3)
+        wl.locator("#examples").click()
+        wl.locator("#dialog-body button").filter(has_text="Load all for comparison").click()
+        expect(wl.locator("#total")).to_have_text("· 5", timeout=30000)
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        o2_rows = wl.locator("#ledger tbody tr").filter(has_text="Triplet oxygen")
+        expect(o2_rows).to_have_count(2)
+        o2_rows.first.locator("td:first-child button").click()
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("Triplet oxygen"))
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        # Opposite spin (β) row has Compare enabled; clicking opens α vs β split view
+        alpha_row = wl.locator("#ledger tbody tr").filter(has_text="Triplet oxygen").filter(has_text="α").first
+        beta_row = wl.locator("#ledger tbody tr").filter(has_text="Triplet oxygen").filter(has_text="β").first
+        expect(alpha_row.locator(".row-compare")).to_be_disabled()
+        expect(beta_row.locator(".row-compare")).to_be_enabled()
+        beta_row.locator(".row-compare").click()
+        expect(wl.locator('[data-mode="split"]')).to_have_attribute("aria-pressed", "true")
+        expect(wl.locator("#system-b option:checked")).to_have_text(re.compile("Triplet oxygen"))
+        expect(wl.locator("#field-a option:checked")).to_contain_text("α")
+        expect(wl.locator("#field-b option:checked")).to_contain_text("β")
+        expect(wl.locator("#busy")).to_be_hidden(timeout=30000)
+
+        # 2. Clicking ledger follow-up button opens Calculate pre-filled with that row's geometry, M=3, and follow-up setting
+        followup_btn = alpha_row.locator(".row-followup")
+        expect(followup_btn).to_be_visible()
+        followup_btn.click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("3")
+        expect(wl.locator("#dialog textarea")).to_have_value(re.compile(r"O\s+"))
+        # Open-shell preset chips are shown and clicking one updates Method/Basis immediately
+        open_shell_chip = wl.locator('#calc-advisor button.preset-chip[data-preset="open_shell_b3lyp"]')
+        expect(open_shell_chip).to_be_visible()
+        open_shell_chip.click()
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value("B3LYP")
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value("6-31g*")
+
+        # Large-AO (>250 AOs) geometry shows fast screening preset chip and applies HF / sto-3g on click
+        wl.locator('#dialog select[aria-label="Multiplicity"]').select_option("1")
+        wl.locator('#dialog select[aria-label="Basis"]').select_option("def2-svp")
+        c16h16_lines = ["32", "C16H16"] + [f"C {i * 1.5:.2f} 0 0" for i in range(16)] + [f"H {i * 1.5:.2f} 1.1 0" for i in range(16)]
+        wl.locator("#dialog textarea").fill("\n".join(c16h16_lines) + "\n")
+        fast_chip = wl.locator('#calc-advisor button.preset-chip[data-preset="fast_screening"]')
+        expect(fast_chip).to_be_visible()
+        fast_chip.click()
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value("HF")
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value("sto-3g")
+        wl.locator("#dismiss").click()
+
+        # 3. Busy single-molecule handoff from Studio queues immediately with toast & pending banner
+        # Install a fetch gate on /api/jobs/ so the single-point PySCF job stays active while we test handoff
+        frame.evaluate(
+            """() => {
+                const orig = window.fetch.bind(window);
+                window.__gateNextJobPoll = true;
+                window.__releaseGatedPoll = null;
+                window.fetch = async (url, opts) => {
+                    if (String(url).includes("/api/jobs/") && window.__gateNextJobPoll) {
+                        window.__gateNextJobPoll = false;
+                        await new Promise((resolve) => { window.__releaseGatedPoll = resolve; });
+                    }
+                    return orig(url, opts);
+                };
+            }"""
+        )
+        wl.locator("#compute").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        wl.locator('#dialog input[aria-label="Name"]').fill("BusyJobMol")
+        wl.locator("#dialog textarea").fill("3\nWater\nO 0 0 0\nH 0.757 0.586 0\nH -0.757 0.586 0\n")
+        wl.locator('#dialog select[aria-label="Multiplicity"]').select_option("1")
+        wl.get_by_role("button", name="Run PySCF").click()
+        expect(wl.locator("#job")).to_be_visible(timeout=15000)
+
+        # Trigger a single-molecule handoff from Workbench while job is running
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("QueuedMethane,C")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(1)
+        st.locator("#view").click()
+        st.get_by_role("button", name="Use this conformer in WaveLens").click()
+        expect(p.locator(".toast")).to_contain_text("queued", timeout=15000)
+        expect(wl.locator("#dialog")).to_be_hidden()
+        expect(wl.locator("#batch-pending")).to_be_visible(timeout=15000)
+        expect(wl.locator("#batch-pending")).to_contain_text("QueuedMethane")
+
+        # Release the active job -> pending banner activates one-click Open queued molecule button
+        frame.evaluate("() => window.__releaseGatedPoll && window.__releaseGatedPoll()")
+        expect(wl.locator("#open-pending-handoff")).to_be_visible(timeout=60000)
+        wl.locator("#open-pending-handoff").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator("#batch-pending")).to_be_hidden()
+        expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("QueuedMethane")
+        wl.locator("#dismiss").click()
+

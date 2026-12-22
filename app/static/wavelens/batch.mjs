@@ -187,6 +187,32 @@ export function queuePendingBatch(currentPending, incomingBatch) {
     return { pending: rows, replaced };
 }
 
+export function queuePendingHandoff(currentPending, incoming) {
+    const replaced = Boolean(
+        currentPending &&
+            ((currentPending.kind === "batch" && Array.isArray(currentPending.rows) && currentPending.rows.length > 0) ||
+                (currentPending.kind === "single" && currentPending.payload)),
+    );
+    if (Array.isArray(incoming) || incoming?.kind === "batch" || Array.isArray(incoming?.batch)) {
+        const rawRows = Array.isArray(incoming) ? incoming : incoming.rows || incoming.batch || [];
+        const rows = rawRows.map((r) => ({ ...r }));
+        return {
+            pending: { kind: "batch", rows, count: rows.length },
+            replaced,
+        };
+    }
+    const rawPayload = incoming?.kind === "single" && incoming.payload ? incoming.payload : incoming || {};
+    const payload = { ...rawPayload };
+    if (Array.isArray(rawPayload.conformers)) {
+        payload.conformers = rawPayload.conformers.map((c) => ({ ...c }));
+    }
+    const label = String(payload.name || payload.smiles || "Molecule").trim() || "Molecule";
+    return {
+        pending: { kind: "single", payload, name: label },
+        replaced,
+    };
+}
+
 const ALLOWED_METHODS = ["HF", "PBE0", "B3LYP"];
 const ALLOWED_BASES = ["sto-3g", "6-31g*", "def2-svp"];
 const MAX_BATCH_ROWS = 12;
@@ -315,7 +341,7 @@ export function batches({
         statusView = null,
         statusDismissed = false,
         userSwitchedDuringRun = false,
-        pendingBatch = null,
+        pendingHandoff = null,
         lastBatchAnnouncement = "",
         lastBatchWorking = false;
     const area = $("batch-status");
@@ -368,8 +394,8 @@ export function batches({
         };
     }
 
-    function clearPendingBatch(fallback = [$("system"), $("open")]) {
-        pendingBatch = null;
+    function clearPendingHandoff(fallback = [$("system"), $("open")]) {
+        pendingHandoff = null;
         if (pendingArea) {
             hideWithFallback(pendingArea, true, fallback);
             pendingArea.replaceChildren();
@@ -378,44 +404,84 @@ export function batches({
 
     function renderPendingBanner({ replaced = false, announce = false } = {}) {
         if (!pendingArea) return;
-        if (!pendingBatch || !pendingBatch.length) {
-            clearPendingBatch();
+        if (
+            !pendingHandoff ||
+            (pendingHandoff.kind === "batch" && !pendingHandoff.rows?.length) ||
+            (pendingHandoff.kind === "single" && !pendingHandoff.payload)
+        ) {
+            clearPendingHandoff();
             return;
         }
-        const count = pendingBatch.length;
+        const isBatch = pendingHandoff.kind === "batch";
+        const count = isBatch ? pendingHandoff.rows.length : 1;
+        const label = isBatch ? "" : pendingHandoff.name;
         const isBusy = Boolean(busy());
-        const msg = isBusy
-            ? replaced
-                ? t(
-                      `已替换暂存的批量请求：最新 ${count} 个分子将在当前计算完成后等待预检。`,
-                      `Replaced queued batch: ${count} molecule(s) waiting for the active calculation to finish.`,
-                  )
+        const msg = isBatch
+            ? isBusy
+                ? replaced
+                    ? t(
+                          `已替换暂存的批量请求：最新 ${count} 个分子将在当前计算完成后等待预检。`,
+                          `Replaced queued batch: ${count} molecule(s) waiting for the active calculation to finish.`,
+                      )
+                    : t(
+                          `当前有计算正在运行，已暂存 ${count} 个分子的批量请求，空闲后可一键预检。`,
+                          `Calculation active — queued ${count} molecule(s) for batch review once idle.`,
+                      )
                 : t(
-                      `当前有计算正在运行，已暂存 ${count} 个分子的批量请求，空闲后可一键预检。`,
-                      `Calculation active — queued ${count} molecule(s) for batch review once idle.`,
+                      `当前已空闲：已暂存 ${count} 个分子等待批量预检。`,
+                      `Ready to review queued batch (${count} molecule(s)).`,
                   )
-            : t(
-                  `当前已空闲：已暂存 ${count} 个分子等待批量预检。`,
-                  `Ready to review queued batch (${count} molecule(s)).`,
-              );
+            : isBusy
+              ? replaced
+                  ? t(
+                        `已替换暂存请求：${label} 将在当前计算完成后等待打开。`,
+                        `Replaced queued handoff: ${label} is waiting for the active calculation to finish.`,
+                    )
+                  : t(
+                        `当前有计算正在运行，已暂存 ${label} 的单点请求，空闲后可一键打开。`,
+                        `Calculation active — queued ${label} for single-point setup once idle.`,
+                    )
+              : t(
+                    `当前已空闲：已暂存 ${label} 等待打开单点计算。`,
+                    `Ready to open queued molecule (${label}).`,
+                );
         const text = node("span", msg, "pending-batch-text");
         const actions = node("div", null, "actions");
         if (!isBusy) {
-            const reviewBtn = button(
-                t("预检暂存批次", "Review queued batch"),
-                () => {
-                    const queued = pendingBatch;
-                    clearPendingBatch([$("system"), $("open")]);
-                    if (queued?.length) review(queued).catch((e) => notice(e.message));
-                },
-                "primary",
-            );
-            reviewBtn.id = "review-pending-batch";
-            actions.append(reviewBtn);
+            if (isBatch) {
+                const reviewBtn = button(
+                    t("预检暂存批次", "Review queued batch"),
+                    () => {
+                        const queued = pendingHandoff?.rows;
+                        clearPendingHandoff([$("system"), $("open")]);
+                        if (queued?.length) review(queued).catch((e) => notice(e.message));
+                    },
+                    "primary",
+                );
+                reviewBtn.id = "review-pending-batch";
+                actions.append(reviewBtn);
+            } else {
+                const openBtn = button(
+                    t("打开暂存分子", "Open queued molecule"),
+                    () => {
+                        const queued = pendingHandoff?.payload;
+                        clearPendingHandoff([$("system"), $("open")]);
+                        if (queued && openCalc) Promise.resolve(openCalc(queued)).catch((e) => notice(e.message));
+                    },
+                    "primary",
+                );
+                openBtn.id = "open-pending-handoff";
+                actions.append(openBtn);
+            }
         }
         const clearBtn = button(t("清除暂存", "Clear queued"), () => {
-            clearPendingBatch([$("system"), $("open")]);
-            announceStatus(t("已清除暂存的批量请求。", "Cleared queued batch."));
+            const wasBatch = pendingHandoff?.kind === "batch";
+            clearPendingHandoff([$("system"), $("open")]);
+            announceStatus(
+                wasBatch
+                    ? t("已清除暂存的批量请求。", "Cleared queued batch.")
+                    : t("已清除暂存请求。", "Cleared queued handoff."),
+            );
         });
         clearBtn.id = "clear-pending-batch";
         actions.append(clearBtn);
@@ -425,7 +491,7 @@ export function batches({
     }
 
     function onIdle() {
-        if (pendingBatch?.length) {
+        if (pendingHandoff) {
             renderPendingBanner({ announce: true });
         }
     }
@@ -443,7 +509,7 @@ export function batches({
         } else {
             syncStatusToggle();
         }
-        if (pendingBatch?.length) {
+        if (pendingHandoff) {
             renderPendingBanner({ announce: false });
         }
     }
@@ -999,17 +1065,31 @@ export function batches({
         clearRetryHint($("cancel-job"));
         await executeRun(run, retryTargets, { isRetry: true });
     }
+    function queueSingle(source) {
+        const queued = queuePendingHandoff(pendingHandoff, { kind: "single", payload: source });
+        pendingHandoff = queued.pending;
+        renderPendingBanner({ replaced: queued.replaced, announce: true });
+        if (queued.replaced) {
+            notice(
+                t(
+                    `已替换此前暂存的请求，当前暂存 ${pendingHandoff.name}。`,
+                    `Replaced the previous queued handoff with ${pendingHandoff.name}.`,
+                ),
+            );
+        }
+        return { status: "queued", replaced: queued.replaced };
+    }
     async function review(batch) {
         check(Array.isArray(batch) && batch.length > 0 && batch.length <= 12, "Select 1–12 rows");
         if (busy()) {
-            const queued = queuePendingBatch(pendingBatch, batch);
-            pendingBatch = queued.pending;
+            const queued = queuePendingHandoff(pendingHandoff, { kind: "batch", rows: batch });
+            pendingHandoff = queued.pending;
             renderPendingBanner({ replaced: queued.replaced, announce: true });
             if (queued.replaced) {
                 notice(
                     t(
-                        `已替换此前暂存的批量请求，当前暂存 ${pendingBatch.length} 个分子。`,
-                        `Replaced the previous queued batch with ${pendingBatch.length} molecule(s).`,
+                        `已替换此前暂存的批量请求，当前暂存 ${pendingHandoff.rows.length} 个分子。`,
+                        `Replaced the previous queued batch with ${pendingHandoff.rows.length} molecule(s).`,
                     ),
                 );
             }
@@ -1523,5 +1603,5 @@ export function batches({
         return run;
     }
 
-    return { review, cancel, onIdle, markUserDatasetSwitch, refreshLanguage, exportState, hydrateState };
+    return { review, queueSingle, cancel, onIdle, markUserDatasetSwitch, refreshLanguage, exportState, hydrateState };
 }
