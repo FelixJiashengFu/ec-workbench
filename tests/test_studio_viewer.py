@@ -608,3 +608,44 @@ class ViewerBrowserTests(unittest.TestCase):
 
             self.page.keyboard.press("Escape")
             expect(self.page.locator("#sv-conformers")).to_have_count(0)
+
+    def test_debounced_smiles_auto_loads_without_locking_canvas_and_preserves_valid_smiles_on_invalid_valence(self):
+        self.page.evaluate("StudioViewer.draw({smiles:'CCO', onApply: result => window.result = result})")
+        dialog = self.page.locator("#sv-draw")
+        text = self.page.get_by_role("textbox", name="SMILES")
+        apply_btn = self.page.get_by_role("button", name="Use structure")
+        load_btn = self.page.get_by_role("button", name="Load")
+        status = self.page.locator(".sv-status")
+        expect(text).to_be_enabled(timeout=15000)
+        expect(apply_btn).to_be_enabled()
+
+        # Typing a valid SMILES keeps the canvas interactive (not inert) and auto-loads after debounce
+        text.fill("c1ccccc1")
+        self.assertFalse(self.page.locator(".sv-sketch").evaluate("el => el.inert"))
+        expect(apply_btn).to_be_enabled(timeout=3000)
+        expect(load_btn).to_be_disabled()
+        expect(text).to_have_value("c1ccccc1")
+
+        # Transient invalid valence disables Use structure with inline warning without clearing draft.value
+        self.page.evaluate("""async () => {
+            const ocl = await import("/static/vendor/openchemlib-9.26.0.js");
+            const origValidate = ocl.Molecule.prototype.validate;
+            window.__failValidate = true;
+            ocl.Molecule.prototype.validate = function(...args) {
+                if (window.__failValidate) throw new Error("Invalid valence");
+                return origValidate.apply(this, args);
+            };
+        }""")
+        # Click on the canvas to trigger a real user molecule change event while validate() throws
+        self.page.locator(".sv-sketch canvas").last.click(position={"x": 120, "y": 150})
+        expect(apply_btn).to_be_disabled()
+        expect(status).to_contain_text("Check valence")
+        expect(text).to_have_value("c1ccccc1")
+
+        # Clearing the transient invalid valence restores Apply
+        self.page.evaluate("() => { window.__failValidate = false; }")
+        self.page.locator(".sv-sketch canvas").last.click(position={"x": 140, "y": 160})
+        expect(apply_btn).to_be_enabled()
+        expect(status).to_have_text("")
+        dialog.get_by_role("button", name="Close").click()
+        expect(dialog).to_have_count(0)

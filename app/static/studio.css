@@ -62,6 +62,9 @@ body { background: var(--app-background); background-attachment: fixed; }
 #picture {display:grid;place-items:center; min-height:165px; margin:12px 0; border-radius:var(--radius-md);background:var(--structure-paper);color:#525e6f; position:relative; }
 #picture img { width:100%;height:clamp(165px,23vh,260px); object-fit:contain; }
 .picture-loading { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:18px; color:#4b5563; font-size:var(--text-sm); }
+.picture-error { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:18px; color:#4b5563; font-size:var(--text-sm); text-align:center; }
+#studio .picture-retry-btn { padding:4px 12px; font-size:var(--text-xs); border-radius:var(--radius-pill); background:var(--glass-strong); color:var(--accent); border:1px solid var(--accent-border); }
+#studio .picture-retry-btn:enabled:hover { background:var(--accent-soft); }
 .picture-spinner { width:26px; height:26px; border-radius:50%; border:3px solid var(--accent-soft); border-top-color:var(--accent); animation:studio-spin .75s linear infinite; }
 @keyframes studio-spin { to { transform:rotate(360deg); } }
 .center {justify-content:center;}
@@ -368,6 +371,9 @@ body { background: var(--app-background); background-attachment: fixed; }
 #chem-inspector #inspect-variants .inspect-variant-actions button {
   padding:3px 8px; font-size:var(--text-xs); border-radius:var(--radius-pill);
   background:var(--glass-strong);
+}
+#chem-inspector #inspect-variants li.added button[data-inspect-action="add"] {
+  color:var(--success); border-color:var(--success);
 }
 #inspect-variants code {grid-column:1/-1;}
 @media (prefers-reduced-motion: reduce) {

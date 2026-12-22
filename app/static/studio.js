@@ -211,9 +211,17 @@
         container: $("source-catalog"),
       });
     }
+    for (const btn of document.querySelectorAll("#inspect-variants button:not([data-inspect-action='copy'])")) {
+      if (btn.dataset.inspectAction === "add" && btn.closest("li.added")) continue;
+      setDisabled(btn, busy, {
+        fallbacks: [$("inspect-close")].filter(Boolean),
+        container: inspector,
+      });
+    }
+    if (busy) cancelPrefetch();
     updateLibraryCompareButton();
     updateHistoryButtons();
-    renderDetail();
+    syncDetailControls();
     updateSelection(false);
     renderContext();
   }
@@ -363,6 +371,9 @@
   let libraryPickerController = null;
   let libraryPickerSeq = 0;
   let libraryFilterTimer = null;
+  const SVG_CACHE_LIMIT = 64;
+  const DRAW_RETRY_DELAYS_MS = [150, 350, 700];
+  const DRAW_PREFETCH_DELAY_MS = 250;
   const svgCache = new Map();
   let drawController = null;
   let drawKey = "";
@@ -372,6 +383,23 @@
   let hoverDrawSeq = 0;
   let hoverActiveIndex = null;
   let currentColorScale = null;
+  let prefetchTimer = null;
+  let prefetchController = null;
+  function getCachedSvg(key) {
+    if (!svgCache.has(key)) return null;
+    const value = svgCache.get(key);
+    svgCache.delete(key);
+    svgCache.set(key, value);
+    return value;
+  }
+  function setCachedSvg(key, value) {
+    if (svgCache.has(key)) svgCache.delete(key);
+    svgCache.set(key, value);
+    while (svgCache.size > SVG_CACHE_LIMIT) {
+      const oldest = svgCache.keys().next().value;
+      svgCache.delete(oldest);
+    }
+  }
   let plotFocusIndex = null;
   const plotMarkers = new Map();
   let plotAxes = { x: null, y: null };
@@ -913,7 +941,7 @@
   }
   async function add(items, warningOrOptions = "") {
     const opts = typeof warningOrOptions === "string" ? { warning: warningOrOptions } : (warningOrOptions || {});
-    const { warning = "", keepOpen = false, preserveFilters = true, preservePicked = true } = opts;
+    const { warning = "", keepOpen = false, preserveFilters = true, preservePicked = true, keepActive = false } = opts;
     sourceTask?.signal.throwIfAborted();
     if (!items.length) throw new Error(t("未读到分子。","No molecules found."));
     if (state.library && !confirm(t("添加新结构会退出近邻对照，是否继续？","Leave neighbor comparison and start a new batch?"))) {
@@ -946,7 +974,7 @@
     state.items = state.items.concat(addedItems);
     state.rows = state.rows.concat(addedRows);
     reindexAndDedupe(state.rows);
-    state.active = active;
+    if (!keepActive || state.active < 0 || state.active >= state.rows.length) state.active = active;
     if (!preservePicked) state.picked.clear();
     if (!preserveFilters) resetFilters();
     reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
@@ -1303,6 +1331,48 @@
     updateSelection(false);
     plot();
   }
+  $("rows").addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+    const tr = e.target.closest?.("tr[data-index]");
+    if (!tr) return;
+    const rowEls = Array.from($("rows").children);
+    const pos = rowEls.indexOf(tr);
+    if (pos < 0) return;
+    const index = Number(tr.dataset.index);
+    const isCheckbox = e.target.matches?.('input[type="checkbox"]');
+    if (e.key === " " || e.key === "Spacebar") {
+      if (isCheckbox) return;
+      e.preventDefault();
+      if (state.rows[index]?.valid) {
+        if (state.picked.has(index)) state.picked.delete(index);
+        else state.picked.add(index);
+        updateSelection();
+      }
+      return;
+    }
+    let nextPos = null;
+    if (e.key === "ArrowDown") nextPos = Math.min(rowEls.length - 1, pos + 1);
+    else if (e.key === "ArrowUp") nextPos = Math.max(0, pos - 1);
+    else if (e.key === "Home") nextPos = 0;
+    else if (e.key === "End") nextPos = rowEls.length - 1;
+    if (nextPos === null) return;
+    e.preventDefault();
+    const nextTr = rowEls[nextPos];
+    const nextIndex = Number(nextTr.dataset.index);
+    focus(nextIndex, true);
+    if (e.shiftKey) {
+      const lo = Math.min(pos, nextPos), hi = Math.max(pos, nextPos);
+      for (let k = lo; k <= hi; k++) {
+        const idx = Number(rowEls[k].dataset.index);
+        if (state.rows[idx]?.valid) state.picked.add(idx);
+      }
+      updateSelection();
+    }
+    const targetControl = isCheckbox
+      ? (nextTr.querySelector('input[type="checkbox"]:not(:disabled)') || nextTr.querySelector("button"))
+      : nextTr.querySelector("button");
+    targetControl?.focus({ preventScroll: true });
+  });
   function clearDrawLoading() {
     const pic = $("picture");
     pic.classList.remove("loading");
@@ -1327,12 +1397,155 @@
     image.alt = r.name + " · " + r.canonical;
     $("picture").replaceChildren(image);
   }
+  function showDrawError(message = "") {
+    clearDrawLoading();
+    const box = node("div", null, "picture-error");
+    box.setAttribute("role", "alert");
+    const text = node("span", message || t("无法渲染结构图。", "Could not render structure."));
+    const retryBtn = action(t("重试", "Retry"), () => {
+      const active = state.rows[state.active];
+      if (!active || !active.valid) return;
+      requestRowDraw(active, { force: true });
+    });
+    retryBtn.className = "picture-retry-btn";
+    retryBtn.setAttribute("aria-label", t("重试渲染结构图", "Retry structure rendering"));
+    box.append(text, retryBtn);
+    $("picture").replaceChildren(box);
+  }
+  function sleepWithSignal(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      function onAbort() {
+        clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  async function fetchDrawSvg(smiles, smarts, signal, { allowRetry = true } = {}) {
+    const maxRetries = allowRetry ? DRAW_RETRY_DELAYS_MS.length : 0;
+    for (let attempt = 0; ; attempt++) {
+      const resp = await fetch("/api/studio/draw", {
+        method: "POST",
+        cache: "no-store",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({smiles, smarts: smarts || null}),
+        signal,
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        return data.svg || "";
+      }
+      if ((resp.status === 429 || resp.status === 503) && attempt < maxRetries) {
+        await sleepWithSignal(DRAW_RETRY_DELAYS_MS[attempt], signal);
+        continue;
+      }
+      const error = (await resp.json().catch(() => ({}))).detail;
+      const err = new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
+      err.httpStatus = resp.status;
+      throw err;
+    }
+  }
+  function cancelPrefetch() {
+    if (prefetchTimer != null) {
+      clearTimeout(prefetchTimer);
+      prefetchTimer = null;
+    }
+    prefetchController?.abort();
+    prefetchController = null;
+  }
+  function scheduleAdjacentPrefetch() {
+    cancelPrefetch();
+    if (state.busy || drawController || !state.visible.length) return;
+    const pos = state.visible.findIndex(row => row.index === state.active);
+    if (pos < 0) return;
+    const candidates = [];
+    for (const offset of [1, -1]) {
+      const neighbor = state.visible[pos + offset];
+      if (!neighbor?.valid) continue;
+      const neighborKey = neighbor.canonical + "\0" + state.smarts;
+      if (!svgCache.has(neighborKey) && !candidates.some(c => c.key === neighborKey)) {
+        candidates.push({ smiles: neighbor.canonical, smarts: state.smarts, key: neighborKey });
+      }
+    }
+    if (!candidates.length) return;
+    prefetchTimer = setTimeout(() => {
+      prefetchTimer = null;
+      if (state.busy || drawController || prefetchController) return;
+      const target = candidates.find(c => !svgCache.has(c.key) && c.smarts === state.smarts);
+      if (!target) return;
+      const controller = new AbortController();
+      prefetchController = controller;
+      fetchDrawSvg(target.smiles, target.smarts, controller.signal, { allowRetry: false })
+        .then(svg => {
+          if (prefetchController === controller) prefetchController = null;
+          if (controller.signal.aborted || !svg) return;
+          setCachedSvg(target.key, svg);
+        })
+        .catch(() => {
+          if (prefetchController === controller) prefetchController = null;
+        });
+    }, DRAW_PREFETCH_DELAY_MS);
+  }
   function abortDraw() {
+    cancelPrefetch();
     drawController?.abort();
     drawController = null;
     drawKey = "";
     drawSeq += 1;
     clearDrawLoading();
+  }
+  function requestRowDraw(r, { force = false } = {}) {
+    const key = r.canonical + "\0" + state.smarts;
+    const cached = force ? null : getCachedSvg(key);
+    if (cached) {
+      abortDraw();
+      showSvg(cached, r);
+      scheduleAdjacentPrefetch();
+      return;
+    }
+    const needFetch = force || !drawController || drawKey !== key;
+    if (!needFetch) {
+      showDrawLoading();
+      return;
+    }
+    abortDraw();
+    showDrawLoading();
+    const seq = drawSeq;
+    const controller = new AbortController();
+    drawController = controller;
+    drawKey = key;
+    fetchDrawSvg(r.canonical, state.smarts, controller.signal, { allowRetry: true })
+      .then(svg => {
+        if (seq !== drawSeq) return;
+        drawController = null;
+        drawKey = "";
+        if (svg) {
+          setCachedSvg(key, svg);
+          const active = state.rows[state.active];
+          if (active && active.valid && active.canonical === r.canonical) {
+            showSvg(svg, active);
+            scheduleAdjacentPrefetch();
+          } else {
+            clearDrawLoading();
+          }
+        } else {
+          showDrawError();
+        }
+      })
+      .catch(err => {
+        if (err?.name === "AbortError" || seq !== drawSeq) return;
+        drawController = null;
+        drawKey = "";
+        showDrawError();
+      });
   }
   function closeRenameForm({ restoreFocus = false } = {}) {
     const form = $("rename-form");
@@ -1550,10 +1763,48 @@
         charge: v.charge,
       };
       const actions = node("span", null, "inspect-variant-actions");
-      const addBtn = action(t("添加为新行", "Add row"), () => {
-        if (state.busy) return;
-        inspector.close();
-        task(() => add([{ name: candName, smiles: v.smiles }]));
+      const addBtn = action(t("添加为新行", "Add row"), async () => {
+        if (state.busy || addBtn.disabled) return;
+        const hadFocus = document.activeElement === addBtn;
+        const replacesBatch = Boolean(state.demo || state.library || !state.rows.length);
+        let added = false;
+        let addError = "";
+        await task(async () => {
+          try {
+            added = await add([{ name: candName, smiles: v.smiles }], {
+              keepOpen: !replacesBatch,
+              preserveFilters: true,
+              preservePicked: true,
+              keepActive: !replacesBatch,
+            });
+          } catch (err) {
+            addError = err?.message || String(err);
+            throw err;
+          }
+        }, { restoreFocus: false });
+        if (replacesBatch && added && inspector.open) {
+          inspector.close();
+          return;
+        }
+        if (addError && inspector.open) {
+          setInspectorStatus(addError, true);
+          return;
+        }
+        if (added && inspector.open) {
+          item.classList.add("added");
+          addBtn.textContent = t("已添加", "Added");
+          addBtn.setAttribute("aria-label", t("已添加 · 候选 ", "Added · candidate ") + idx);
+          const variantAddButtons = Array.from($("inspect-variants").querySelectorAll('[data-inspect-action="add"]'));
+          const btnIdx = variantAddButtons.indexOf(addBtn);
+          const nextEnabled = variantAddButtons.slice(btnIdx + 1).find(b => !b.disabled);
+          const prevEnabled = variantAddButtons.slice(0, Math.max(0, btnIdx)).reverse().find(b => !b.disabled);
+          const fallbacks = [nextEnabled, prevEnabled, $("inspect-close")].filter(Boolean);
+          setDisabled(addBtn, true, { fallbacks, container: inspector });
+          if (hadFocus && (!document.activeElement || document.activeElement === document.body || !inspector.contains(document.activeElement))) {
+            fallbacks[0]?.focus?.();
+          }
+          setInspectorStatus(t(`已添加 ${candName} 为新行。`, `Added ${candName} as a new row.`));
+        }
       });
       addBtn.dataset.inspectAction = "add";
       addBtn.setAttribute("aria-label", t("添加为新行 · 候选 ", "Add row · candidate ") + idx);
@@ -1773,19 +2024,8 @@
     if (current?.valid && !state.busy) openInspector(current);
   };
 
-  function renderDetail() {
-    closeRenameForm();
-    const stringsEl = $("strings");
-    const activeStringBtn = document.activeElement?.closest?.("#strings [data-string-action]");
-    const activeStringAction = activeStringBtn ? activeStringBtn.dataset.stringAction : "";
-    const activeStringIndex = activeStringBtn
-      ? Array.from(stringsEl.querySelectorAll("[data-string-action]")).indexOf(activeStringBtn)
-      : -1;
+  function syncDetailControls() {
     const r = state.rows[state.active];
-    $("name").textContent = r?.name || t("没有匹配的分子","No matching molecules");
-    $("counter").textContent = r ? "#" + (r.index + 1) : "";
-    for (const id of ["strings","picture","stats","notice"]) $(id).replaceChildren();
-    clearDrawLoading();
     const detailTools = $("reference")?.closest(".tools");
     const detailBusyFallbacks = [$("btn-theme-toggle"), $("close")].filter(Boolean);
     setDisabled($("edit"), state.busy || !r, {
@@ -1816,6 +2056,35 @@
       fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
       container: detailTools,
     });
+    const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
+    const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
+    setDisabled($("reference"), state.busy || !(canPivotLibrary || canSetLocalRef), {
+      fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
+      container: detailTools,
+    });
+    const stripBtn = $("keep-largest-fragment");
+    if (stripBtn) {
+      setDisabled(stripBtn, state.busy, {
+        fallbacks: [$("quantum"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
+        container: $("notice")?.closest(".detail") || $("studio"),
+      });
+    }
+  }
+
+  function renderDetail() {
+    closeRenameForm();
+    const stringsEl = $("strings");
+    const activeStringBtn = document.activeElement?.closest?.("#strings [data-string-action]");
+    const activeStringAction = activeStringBtn ? activeStringBtn.dataset.stringAction : "";
+    const activeStringIndex = activeStringBtn
+      ? Array.from(stringsEl.querySelectorAll("[data-string-action]")).indexOf(activeStringBtn)
+      : -1;
+    const r = state.rows[state.active];
+    $("name").textContent = r?.name || t("没有匹配的分子","No matching molecules");
+    $("counter").textContent = r ? "#" + (r.index + 1) : "";
+    for (const id of ["strings","picture","stats","notice"]) $(id).replaceChildren();
+    clearDrawLoading();
+    syncDetailControls();
     const qmIssues = r?.valid ? wavelensIssues(r) : [];
     const quantumBtn = $("quantum");
     if (quantumBtn) {
@@ -1829,12 +2098,6 @@
           )
         : t("发送至 WaveLens 进行波函数分析", "Open in WaveLens for wavefunction analysis");
     }
-    const canPivotLibrary = Boolean(state.library && r?.valid && Number.isInteger(r.library_index) && r.index !== state.ref);
-    const canSetLocalRef = Boolean(!state.library && r?.valid && wasm && r.index !== state.ref);
-    setDisabled($("reference"), state.busy || !(canPivotLibrary || canSetLocalRef), {
-      fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
-      container: detailTools,
-    });
     if (!r) {
       abortDraw();
       restoreStringActionFocus(activeStringAction, activeStringIndex);
@@ -1865,56 +2128,7 @@
       restoreStringActionFocus(activeStringAction, activeStringIndex);
       return;
     }
-    const key = r.canonical + "\0" + state.smarts;
-    const cached = svgCache.get(key);
-    if (cached) {
-      abortDraw();
-      showSvg(cached, r);
-    } else {
-      const needFetch = !drawController || drawKey !== key;
-      if (needFetch) {
-        abortDraw();
-        showDrawLoading();
-        const seq = drawSeq;
-        const controller = new AbortController();
-        drawController = controller;
-        drawKey = key;
-        fetch("/api/studio/draw", {
-          method: "POST",
-          cache: "no-store",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({smiles: r.canonical, smarts: state.smarts || null}),
-          signal: controller.signal,
-        }).then(async resp => {
-          if (!resp.ok) {
-            const error = (await resp.json().catch(() => ({}))).detail;
-            throw new Error(typeof error === "string" ? error : error?.[0]?.msg || "HTTP " + resp.status);
-          }
-          return resp.json();
-        }).then(data => {
-          if (seq !== drawSeq) return;
-          drawController = null;
-          drawKey = "";
-          if (data.svg) {
-            svgCache.set(key, data.svg);
-            const active = state.rows[state.active];
-            if (active && active.valid && active.canonical === r.canonical) showSvg(data.svg, active);
-            else clearDrawLoading();
-          } else {
-            clearDrawLoading();
-            $("picture").textContent = t("无法渲染结构图。", "Could not render structure.");
-          }
-        }).catch(err => {
-          if (err?.name === "AbortError" || seq !== drawSeq) return;
-          drawController = null;
-          drawKey = "";
-          clearDrawLoading();
-          $("picture").textContent = t("无法渲染结构图。", "Could not render structure.");
-        });
-      } else {
-        showDrawLoading();
-      }
-    }
+    requestRowDraw(r);
     const noticeParts = [...nonQmTags(r), ...r.alerts];
     if (qmIssues.length) {
       noticeParts.push(t("WaveLens 预检受限：", "WaveLens: ") + formatWavelensIssues(qmIssues));
@@ -3269,46 +3483,85 @@
         throw new Error(t("返回的分子数不一致。", "Molecule count mismatch."));
       }
       sourceTask?.signal.throwIfAborted();
-      const nextItems = state.items.map(item => ({ ...item }));
+      const changedList = [];
       const changedIndices = new Set();
       for (let k = 0; k < targetIndices.length; k++) {
         const idx = targetIndices[k];
         const res = strippedRows[k];
         if (res?.valid && res.changed && typeof res.smiles === "string" && res.smiles) {
-          nextItems[idx] = { ...nextItems[idx], smiles: res.smiles };
+          changedList.push({ idx, name: state.items[idx]?.name || state.rows[idx].name, smiles: res.smiles });
           changedIndices.add(idx);
         }
       }
-      if (!changedIndices.size) {
+      if (!changedList.length) {
         status(t("未发现可移除的游离反离子。", "No disconnected counterions were stripped."), "warning");
         return;
       }
-      const savedQm = new Map();
-      for (const r of state.rows) {
-        if (!changedIndices.has(r.index) && Number.isFinite(r.qm_gap)) {
-          const qm = {};
-          for (const key of quantumFields) qm[key] = r[key];
-          savedQm.set(r.index, qm);
+      if (state.demo || state.library) {
+        const nextItems = state.items.map(item => ({ ...item }));
+        for (const c of changedList) {
+          nextItems[c.idx] = { ...nextItems[c.idx], smiles: c.smiles };
         }
-      }
-      await analyze(nextItems, {
-        active: state.active,
-        ref: state.ref ?? 0,
-        pattern: state.smarts,
-        subset: state.subset,
-        preserveFilters: true,
-        preservePicked: true,
-        recordUndo: true,
-        markDirty: true,
-      });
-      if (savedQm.size) {
-        for (const [idx, qm] of savedQm) {
-          if (state.rows[idx]?.valid) Object.assign(state.rows[idx], qm);
+        const savedQm = new Map();
+        for (const r of state.rows) {
+          if (!changedIndices.has(r.index) && Number.isFinite(r.qm_gap)) {
+            const qm = {};
+            for (const key of quantumFields) qm[key] = r[key];
+            savedQm.set(r.index, qm);
+          }
+        }
+        await analyze(nextItems, {
+          active: state.active,
+          ref: state.ref ?? 0,
+          pattern: state.smarts,
+          subset: state.subset,
+          preserveFilters: true,
+          preservePicked: true,
+          recordUndo: true,
+          markDirty: true,
+        });
+        if (savedQm.size) {
+          for (const [idx, qm] of savedQm) {
+            if (state.rows[idx]?.valid) Object.assign(state.rows[idx], qm);
+          }
+          syncQuantumAxes();
+          render();
+        }
+      } else {
+        const deltaMolecules = normalizeMolecules(changedList.map(c => ({ name: c.name, smiles: c.smiles })));
+        wasm = await fp;
+        const { rows: updatedRows } = await request("studio/analyze", {
+          molecules: deltaMolecules,
+          smarts: state.smarts || null,
+          draw: false,
+          fingerprints: true,
+          query: null,
+        });
+        if (updatedRows.length !== changedList.length) {
+          throw new Error(t("返回的分子数不一致。", "Molecule count mismatch."));
+        }
+        sourceTask?.signal.throwIfAborted();
+        pushUndo();
+        for (let k = 0; k < changedList.length; k++) {
+          const { idx } = changedList[k];
+          const prev = state.rows[idx];
+          state.items[idx] = { ...state.items[idx], name: deltaMolecules[k].name, smiles: deltaMolecules[k].smiles };
+          state.rows[idx] = {
+            ...updatedRows[k],
+            cosine: null,
+            source: prev?.source || "",
+            id: prev?.id || "",
+            library_index: null,
+          };
         }
         syncQuantumAxes();
+        reindexAndDedupe(state.rows);
+        $("matches").disabled = !state.smarts;
+        reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
+        setDirty(true);
         render();
       }
-      const count = changedIndices.size;
+      const count = changedList.length;
       status(t(
         `已为 ${count} 条结构保留最大片段（可撤销）。`,
         `Kept largest fragment for ${count} ${count === 1 ? "row" : "rows"} (undoable).`
@@ -3498,7 +3751,7 @@
         typeof r.qm_source === "string" && r.qm_source.trim().length > 0 &&
         Object.keys(quantumAxes).every(k => Number.isFinite(r[k])));
   }
-  function applyQuantumRows(rows, { allowIndexFallback = false } = {}) {
+  function applyQuantumRows(rows, { allowIndexFallback = false, recordUndo = false, markDirty = false } = {}) {
     if (!validQuantumRows(rows)) return false;
     const byStructure = new Map();
     rows.forEach((r, idx) => {
@@ -3507,7 +3760,7 @@
       byStructure.get(key).push(idx);
     });
     const matchedIncoming = new Set();
-    const hits = [];
+    const pendingUpdates = [];
     for (const r of state.rows) {
       if (!r.valid) continue;
       const matchedIndices = byStructure.get(r.canonical) || byStructure.get(String(r.smiles || "").trim());
@@ -3519,16 +3772,22 @@
         matchedIncoming.add(r.index);
       }
       if (!data) continue;
-      for (const key of quantumFields) r[key] = data[key];
-      hits.push(r);
+      pendingUpdates.push({ row: r, data });
     }
-    if (!hits.length) {
+    if (!pendingUpdates.length) {
       status(t("无匹配结构。", "No matching structures."), true);
       return false;
+    }
+    if (recordUndo) pushUndo();
+    const hits = [];
+    for (const { row, data } of pendingUpdates) {
+      for (const key of quantumFields) row[key] = data[key];
+      hits.push(row);
     }
     syncQuantumAxes();
     $("axis-y").value = "qm_gap";
     state.active = hits[0].index;
+    if (markDirty) setDirty(true);
     const totalQm = state.rows.filter(r => Number.isFinite(r.qm_gap)).length;
     const matchedCount = matchedIncoming.size;
     const unmatchedCount = rows.length - matchedCount;
@@ -3549,7 +3808,7 @@
   }
   if (embedded) window.addEventListener("message",event=>{
     if (event.source!==parent || event.origin!==location.origin || event.data?.kind!=="studio-properties") return;
-    applyQuantumRows(event.data.rows, { allowIndexFallback: false });
+    applyQuantumRows(event.data.rows, { allowIndexFallback: false, recordUndo: true, markDirty: true });
   });
   $("clear-qm")?.addEventListener("click", () => {
     if (state.busy) return;
@@ -3824,8 +4083,18 @@
     }
   };
   function closeStudio() {
-    if (state.dirty && !confirm(t("当前有未保存的分子编辑，确定放弃并返回工作台？",
-        "You have unsaved Studio edits. Discard changes and leave?"))) return;
+    const hasQm = hasQuantumData();
+    if (state.dirty || hasQm) {
+      const promptText = state.dirty && hasQm
+        ? t("当前有未保存的分子编辑和 WaveLens 量化列，确定放弃并返回工作台？",
+            "You have unsaved Studio edits and imported WaveLens QM columns. Discard changes and leave?")
+        : hasQm
+          ? t("当前包含已导入的 WaveLens 量化列，确定放弃并返回工作台？",
+              "You have imported WaveLens QM columns. Discard them and leave?")
+          : t("当前有未保存的分子编辑，确定放弃并返回工作台？",
+              "You have unsaved Studio edits. Discard changes and leave?");
+      if (!confirm(promptText)) return;
+    }
     setDirty(false);
     if (embedded) parent.postMessage({kind:"studio-close"},location.origin);
     else location.assign("/");
@@ -3857,7 +4126,7 @@
     });
   } else {
     window.addEventListener("beforeunload", e => {
-      if (!state.dirty) return;
+      if (!state.dirty && !hasQuantumData()) return;
       e.preventDefault();
       e.returnValue = "";
     });
@@ -3902,7 +4171,7 @@
           if (molecules.length) {
             await analyze(molecules, { subset, resetUndo: true, markDirty: false });
             if (validQuantumRows(pendingQmRows)) {
-              applyQuantumRows(pendingQmRows, { allowIndexFallback: true });
+              applyQuantumRows(pendingQmRows, { allowIndexFallback: true, recordUndo: false, markDirty: false });
             }
           } else {
             await demo();
