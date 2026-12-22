@@ -268,10 +268,37 @@
     <section id="source-input">
       <p data-en="One SMILES per line, optionally followed by a name. You can also use name,SMILES. Up to 200 rows.">每行一个 SMILES，后面可加空格和名称。也可使用「名称,SMILES」。每批最多 200 条。</p>
       <textarea rows="5" id="lines" aria-label="SMILES" placeholder="Aspirin,CC(=O)Oc1ccccc1C(=O)O" spellcheck="false"></textarea>
-      <label class="file"><span data-en="Or select a local structure file">或选择本机结构文件</span>
-        <input id="file" type="file" accept=".csv,.smi,.sdf,.sd,.mol,.inchi,.selfies,.json">
-        <small>CSV · SMI · SDF · MOL · InChI · SELFIES · Studio JSON</small>
-      </label>
+      <div id="file-dropzone" class="file-dropzone">
+        <label class="file"><span data-en="Or select or drop a local structure file">或选择 / 拖入本机结构文件</span>
+          <input id="file" type="file" accept=".csv,.smi,.sdf,.sd,.mol,.inchi,.selfies,.json">
+          <small>CSV · SMI · SDF · MOL · InChI · SELFIES · Studio JSON</small>
+        </label>
+        <div id="file-selected-bar" class="file-selected-bar" hidden>
+          <span id="file-selected-name"></span>
+          <button type="button" id="clear-file" class="quiet" data-en="Clear file">清除文件</button>
+        </div>
+      </div>
+      <div id="input-conflict" class="input-conflict" role="alert" hidden>
+        <span data-en="Both pasted text and a local file are set. Keep only one:">同时存在粘贴文本与本地文件，请仅保留其中一种：</span>
+        <div class="input-conflict-actions">
+          <button type="button" id="conflict-clear-lines" data-en="Clear pasted text">清除粘贴文本</button>
+          <button type="button" id="conflict-clear-file" data-en="Clear file">清除已选文件</button>
+        </div>
+      </div>
+      <div id="csv-mapping" class="csv-mapping" hidden>
+        <p id="csv-mapping-hint" class="csv-mapping-hint"></p>
+        <div class="csv-mapping-fields">
+          <label><span data-en="SMILES column">SMILES 列</span><select id="csv-smiles-col" aria-label="SMILES 列" data-aria-en="SMILES column"></select></label>
+          <label><span data-en="Name column (optional)">名称列（可选）</span><select id="csv-name-col" aria-label="名称列" data-aria-en="Name column"></select></label>
+        </div>
+      </div>
+      <div id="import-preview" class="import-preview" hidden>
+        <p id="import-summary" class="import-summary" role="status"></p>
+        <div class="import-options">
+          <label id="import-dedupe-wrap"><input type="checkbox" id="import-dedupe"><span data-en="Skip duplicates">跳过重复结构</span></label>
+          <label id="import-truncate-wrap"><input type="checkbox" id="import-truncate"><span data-en="Truncate to fit capacity">截断至剩余容量</span></label>
+        </div>
+      </div>
       <button id="load-input" class="btn btn-primary" data-en="Read structures">读取结构</button>
     </section>
     <section id="source-catalog">
@@ -281,6 +308,13 @@
         <input class="field" aria-label="化合物名称或编号" data-aria-en="Compound name or ID" id="keyword" placeholder="aspirin / 2244 / CHEMBL25" maxlength="100" required>
         <button class="btn btn-primary" data-en="Search">查询</button>
       </form>
+      <div id="catalog-toolbar" class="catalog-toolbar" hidden>
+        <label class="catalog-select-all"><input type="checkbox" id="catalog-select-all"><span data-en="Select all">全选</span></label>
+        <div class="catalog-toolbar-actions">
+          <button type="button" id="catalog-preview-all" data-en="Preview 2D">预览 2D</button>
+          <button type="button" id="catalog-add-selected" class="btn btn-primary" disabled data-en="Add selected">加入已选</button>
+        </div>
+      </div>
       <div id="hits"></div>
       <p><span data-en="Review provider terms and attribution">请查阅数据来源、引用与使用条款</span> · <a href="https://pubchem.ncbi.nlm.nih.gov/docs/citation-guidelines" target="_blank" rel="noopener noreferrer">PubChem</a> · <a href="https://chembl.gitbook.io/chembl-interface-documentation/about" target="_blank" rel="noopener noreferrer">ChEMBL</a></p>
     </section>
