@@ -2663,7 +2663,7 @@
     const refRow = state.ref != null && state.ref !== index && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
     const thumb = node("div", null, "hover-thumb");
     const cacheKey = r.canonical + "\0" + state.smarts;
-    const cachedSvg = svgCache.get(cacheKey);
+    const cachedSvg = getCachedSvg(cacheKey);
     if (cachedSvg) {
       const img = node("img");
       img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(cachedSvg);
@@ -2690,7 +2690,7 @@
           if (seq !== hoverDrawSeq || hoverActiveIndex !== index) return;
           hoverDrawController = null;
           if (data.svg) {
-            svgCache.set(cacheKey, data.svg);
+            setCachedSvg(cacheKey, data.svg);
             const img = node("img");
             img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(data.svg);
             img.alt = r.name;
@@ -3440,7 +3440,7 @@
   function enqueueCatalogPreview(smiles, container, name) {
     if (!smiles || !container || container.dataset.loaded === "1") return;
     const key = smiles + "\0";
-    const cached = svgCache.get(key);
+    const cached = getCachedSvg(key);
     if (cached) {
       renderCatalogPreviewSvg(container, cached, name, smiles);
       return;
@@ -3457,7 +3457,7 @@
       while (catalogPreviewQueue.length > 0) {
         const job = catalogPreviewQueue.shift();
         if (!job || job.gen !== catalogPreviewGen || !job.container.isConnected) continue;
-        const cached = svgCache.get(job.key);
+        const cached = getCachedSvg(job.key);
         if (cached) {
           renderCatalogPreviewSvg(job.container, cached, job.name, job.smiles);
           continue;
@@ -3484,7 +3484,7 @@
             const data = await resp.json();
             if (data.svg) {
               svg = data.svg;
-              svgCache.set(job.key, svg);
+              setCachedSvg(job.key, svg);
             }
             break;
           } catch (err) {
@@ -3645,7 +3645,13 @@
         catalogCache.delete(cacheKey);
         catalogCache.set(cacheKey, cachedMolecules);
         renderCatalogHits(source, cachedMolecules);
-        status(cachedMolecules.length ? t("已命中本地缓存。", "Loaded cached results.") : t("没有结构匹配。","No structures found."));
+        const announcement = formatSourceAnnouncement("catalog", { count: cachedMolecules.length });
+        if (cachedMolecules.length) {
+          status(t("已命中本地缓存。", "Loaded cached results."));
+        } else {
+          setSourceStatusVisual(announcement);
+        }
+        announceSourceStatus(announcement);
         return;
       }
       const waitMs = CATALOG_GATE_MS - (performance.now() - lastCatalogLookupAt);
