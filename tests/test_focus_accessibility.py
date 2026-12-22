@@ -246,7 +246,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             self.assertIn('tabindex="0"', tag, f".table-wrap missing tabindex=0: {tag}")
 
         log_boxes = re.findall(r'<pre\b[^>]*class="[^"]*\blog-box\b[^"]*"[^>]*>', self.html)
-        self.assertEqual(len(log_boxes), 7)
+        self.assertEqual(len(log_boxes), 8)
         for tag in log_boxes:
             self.assertIn('tabindex="0"', tag, f".log-box missing tabindex=0: {tag}")
 

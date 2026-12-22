@@ -12,6 +12,26 @@ from pathlib import Path
 from typing import Any
 
 
+HARTREE_TO_EV = 27.211386245988
+
+
+def _frontier_orbital_metrics(mo_energy: Any, mo_occ: Any, spin: int) -> dict[str, float]:
+    """Compute HOMO, LUMO, and HOMO-LUMO gap in eV from PySCF orbital energies and occupations."""
+    eps = mo_energy[0] if spin else mo_energy
+    occ = mo_occ[0] if spin else mo_occ
+    occupied = [float(e) for e, o in zip(eps, occ, strict=True) if float(o) > 1e-7 and math.isfinite(float(e))]
+    virtual = [float(e) for e, o in zip(eps, occ, strict=True) if float(o) <= 1e-7 and math.isfinite(float(e))]
+    if not occupied or not virtual:
+        return {}
+    homo_ha = max(occupied)
+    lumo_ha = min(virtual)
+    return {
+        "homo_ev": float(homo_ha * HARTREE_TO_EV),
+        "lumo_ev": float(lumo_ha * HARTREE_TO_EV),
+        "gap_ev": float((lumo_ha - homo_ha) * HARTREE_TO_EV),
+    }
+
+
 def potential(mol: Any, density: Any) -> dict:
     """Electron + nuclear electrostatic potential in atomic units on a molecular box."""
     import numpy as np
@@ -199,7 +219,7 @@ def calculate(
         molden.orbital_coeff(mol, output, coeff, spin=channel, ene=eps, occ=occ, ignore_h=False)
     if probe is not None:
         probe(mol, mf, total)
-    extra = {}
+    extra = _frontier_orbital_metrics(mf.mo_energy, mf.mo_occ, spin)
     if req.get("esp"):
         progress("esp")
         extra["esp"] = potential(mol, total)

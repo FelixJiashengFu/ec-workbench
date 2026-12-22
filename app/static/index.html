@@ -1725,6 +1725,19 @@
               <h4 data-i18n="history.background_title">后台任务</h4>
               <div class="queue-list" id="queue-background-list"></div>
             </div>
+            <div id="queue-inspect-log-card" class="queue-inspect-log-card hidden" role="region" aria-live="polite">
+              <div class="queue-inspect-log-head">
+                <div>
+                  <strong id="queue-inspect-log-title"></strong>
+                  <div class="muted-text" id="queue-inspect-log-hint" data-i18n="queue.inspect_readonly_hint">当前面板正在跟踪其他任务，此处以只读方式查看日志，不会中断活动任务。</div>
+                </div>
+                <div class="control-row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-inspect-copy" data-i18n="history.copy_logs">复制日志</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-inspect-close" data-i18n="queue.inspect_close">关闭日志</button>
+                </div>
+              </div>
+              <pre id="queue-inspect-log-box" class="qn-log-box" tabindex="0"></pre>
+            </div>
           </div>
 
           <div class="metrics-strip" id="history-stats"></div>
@@ -1754,6 +1767,9 @@
               </div>
               <div class="control-row">
                 <button type="button" class="btn btn-primary btn-sm" id="btn-history-compare" disabled></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-history-export-csv" data-i18n="history.export_csv">导出 CSV</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-history-export-json" data-i18n="history.export_json">导出 JSON</button>
+                <button type="button" class="btn btn-danger-outline btn-sm" id="btn-history-delete-selected" data-i18n="history.delete_selected">删除所选</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-history-clear-selection" data-i18n="history.compare_clear">清空选择</button>
               </div>
             </div>
@@ -1940,6 +1956,8 @@
             <input type="checkbox" id="history-compare-diff-only" />
             <span data-i18n="history.compare_diff_only">仅看差异项</span>
           </label>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-export-csv" data-i18n="history.compare_export_csv">导出 CSV</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-export-md" data-i18n="history.compare_export_md">导出 Markdown</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-history-compare-close" data-i18n="history.compare_close">关闭对比</button>
         </div>
       </div>
