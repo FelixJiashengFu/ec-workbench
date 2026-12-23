@@ -1323,6 +1323,7 @@ def assess_predict_applicability(
     model_meta: dict[str, Any] | None = None,
     *,
     query_scaffolds: Sequence[Any] | None = None,
+    query_mws: Sequence[float | None] | None = None,
 ) -> dict[str, Any]:
     """Assess prediction-set eligibility and chemical-space overlap against a saved model."""
     evaluated = max(0, int(preflight.get("evaluated_rows") or 0))
@@ -1344,16 +1345,30 @@ def assess_predict_applicability(
         else list(preflight.get("gen_groups") or [])
     )
     novel_scaffold_molecules = 0
+    scaffold_checked_molecules = 0
     novel_unique_scaffolds: set[str] = set()
     if train_scaffold_set and scaffolds_to_check:
         for scaf in scaffolds_to_check:
             key = str(scaf) if scaf is not None else ""
-            if key and key not in train_scaffold_set:
-                novel_scaffold_molecules += 1
-                novel_unique_scaffolds.add(key)
+            if key:
+                scaffold_checked_molecules += 1
+                if key not in train_scaffold_set:
+                    novel_scaffold_molecules += 1
+                    novel_unique_scaffolds.add(key)
 
-    mw_min = meta.get("mw_min")
-    mw_max = meta.get("mw_max")
+    mw_min = _parse_finite_float(meta.get("mw_min"))
+    mw_max = _parse_finite_float(meta.get("mw_max"))
+    mw_checked_molecules = 0
+    mw_out_of_range_molecules = 0
+    if (mw_min is not None or mw_max is not None) and query_mws is not None:
+        for raw_mw in query_mws:
+            mw = _parse_finite_float(raw_mw)
+            if mw is None:
+                continue
+            mw_checked_molecules += 1
+            if (mw_min is not None and mw < mw_min) or (mw_max is not None and mw > mw_max):
+                mw_out_of_range_molecules += 1
+
     has_domain_meta = bool(
         train_scaffold_set
         or mw_min is not None
@@ -1366,6 +1381,8 @@ def assess_predict_applicability(
         warnings.append("ineligible_molecules")
     if novel_scaffold_molecules > 0:
         warnings.append("novel_scaffolds")
+    if mw_out_of_range_molecules > 0:
+        warnings.append("mw_out_of_range")
 
     return {
         "evaluated_rows": evaluated,
@@ -1377,9 +1394,231 @@ def assess_predict_applicability(
         "has_domain_meta": has_domain_meta,
         "novel_scaffold_molecules": int(novel_scaffold_molecules),
         "novel_scaffold_unique": len(novel_unique_scaffolds),
-        "mw_min": mw_min,
-        "mw_max": mw_max,
+        "scaffold_checked_molecules": int(scaffold_checked_molecules),
+        "mw_out_of_range_molecules": int(mw_out_of_range_molecules),
+        "mw_checked_molecules": int(mw_checked_molecules),
+        "mw_min": meta.get("mw_min"),
+        "mw_max": meta.get("mw_max"),
         "warnings": warnings,
+    }
+
+
+def _extract_primary_model_score(
+    model_info: dict[str, Any],
+    model_meta: dict[str, Any] | None = None,
+) -> tuple[float | None, str | None]:
+    """Extract a comparable primary CV/holdout score for tiebreaking."""
+    meta = model_meta if isinstance(model_meta, dict) else {}
+    cv_scores = meta.get("cv_scores") or model_info.get("cv_scores") or {}
+    metrics = meta.get("metrics") or model_info.get("metrics") or {}
+    preferred_metric = meta.get("scoring") or model_info.get("scoring")
+
+    if isinstance(cv_scores, dict) and cv_scores:
+        if preferred_metric and preferred_metric in cv_scores:
+            val = _parse_finite_float(cv_scores[preferred_metric])
+            if val is not None:
+                return val, f"CV {preferred_metric}"
+        for k, raw in cv_scores.items():
+            val = _parse_finite_float(raw)
+            if val is not None:
+                return val, f"CV {k}"
+
+    if isinstance(metrics, dict) and metrics:
+        for k in ("r2", "roc_auc", "average_precision", "f1_macro", "f1_weighted", "accuracy"):
+            if k in metrics:
+                val = _parse_finite_float(metrics[k])
+                if val is not None:
+                    return val, k.upper()
+        for k, raw in metrics.items():
+            val = _parse_finite_float(raw)
+            if val is not None:
+                return val, str(k).upper()
+
+    return None, None
+
+
+def rank_models_for_query(
+    preflight: dict[str, Any],
+    models_with_meta: Sequence[tuple[dict[str, Any], dict[str, Any] | None]],
+    *,
+    query_scaffolds: Sequence[Any] | None = None,
+    query_mws: Sequence[float | None] | None = None,
+    current_model: str | None = None,
+) -> dict[str, Any]:
+    """Score and rank all saved QSAR models against query SMILES using cached ``.meta.json`` only.
+
+    Models with applicability-domain metadata (``training_scaffolds`` or ``mw_min``/``mw_max``)
+    are ranked by chemical applicability score (in-domain scaffold overlap and MW coverage first,
+    with primary CV score and training sample count as tiebreakers). Models missing domain
+    metadata remain in the output with ``compatibility="unranked"`` rather than being hidden.
+    """
+    scaffolds_list = (
+        list(query_scaffolds)
+        if query_scaffolds is not None
+        else list(preflight.get("gen_groups") or [])
+    )
+    mws_list = list(query_mws) if query_mws is not None else None
+    evaluated_rows = max(0, int(preflight.get("evaluated_rows") or len(scaffolds_list) or (len(mws_list) if mws_list else 0)))
+
+    scored_entries: list[dict[str, Any]] = []
+    for model_info, model_meta in models_with_meta:
+        meta = model_meta if isinstance(model_meta, dict) else {}
+        app_info = assess_predict_applicability(
+            preflight,
+            model_meta=meta,
+            query_scaffolds=scaffolds_list,
+            query_mws=mws_list,
+        )
+
+        raw_train_scaffolds = meta.get("training_scaffolds")
+        train_scaffold_set = (
+            {str(s) for s in raw_train_scaffolds if s is not None and str(s) != ""}
+            if isinstance(raw_train_scaffolds, (list, tuple, set))
+            else set()
+        )
+        mw_min = _parse_finite_float(meta.get("mw_min"))
+        mw_max = _parse_finite_float(meta.get("mw_max"))
+        can_check_scaffold = bool(train_scaffold_set and scaffolds_list)
+        can_check_mw = bool((mw_min is not None or mw_max is not None) and mws_list is not None)
+        has_rankable_domain = has_applicability_domain_meta(meta)
+
+        scaffold_checked = int(app_info.get("scaffold_checked_molecules") or 0)
+        novel_scaf_mols = int(app_info.get("novel_scaffold_molecules") or 0)
+        mw_checked = int(app_info.get("mw_checked_molecules") or 0)
+        mw_out_mols = int(app_info.get("mw_out_of_range_molecules") or 0)
+
+        scaffold_coverage: float | None = None
+        if can_check_scaffold and scaffold_checked > 0:
+            scaffold_coverage = max(0.0, min(1.0, (scaffold_checked - novel_scaf_mols) / scaffold_checked))
+
+        mw_coverage: float | None = None
+        if can_check_mw and mw_checked > 0:
+            mw_coverage = max(0.0, min(1.0, (mw_checked - mw_out_mols) / mw_checked))
+
+        # Per-molecule in-domain check across available criteria
+        in_domain_count = 0
+        checked_count = 0
+        n_q = max(len(scaffolds_list), len(mws_list) if mws_list is not None else 0)
+        if has_rankable_domain and n_q > 0:
+            for idx in range(n_q):
+                scaf_ok = True
+                mw_ok = True
+                checked_any = False
+                if can_check_scaffold and idx < len(scaffolds_list):
+                    key = str(scaffolds_list[idx]) if scaffolds_list[idx] is not None else ""
+                    if key:
+                        checked_any = True
+                        if key not in train_scaffold_set:
+                            scaf_ok = False
+                if can_check_mw and mws_list is not None and idx < len(mws_list):
+                    mw_val = _parse_finite_float(mws_list[idx])
+                    if mw_val is not None:
+                        checked_any = True
+                        if (mw_min is not None and mw_val < mw_min) or (mw_max is not None and mw_val > mw_max):
+                            mw_ok = False
+                if checked_any:
+                    checked_count += 1
+                    if scaf_ok and mw_ok:
+                        in_domain_count += 1
+
+        applicability_score: float | None = None
+        if has_rankable_domain and checked_count > 0:
+            applicability_score = round(in_domain_count / checked_count, 4)
+
+        if applicability_score is None:
+            compatibility = "unranked"
+        elif applicability_score >= 0.85:
+            compatibility = "high"
+        elif applicability_score >= 0.5:
+            compatibility = "medium"
+        else:
+            compatibility = "low"
+
+        primary_score, primary_score_label = _extract_primary_model_score(model_info, meta)
+        raw_samples = model_info.get("n_samples")
+        if raw_samples is None:
+            raw_samples = meta.get("n_samples")
+        n_samples = int(raw_samples) if isinstance(raw_samples, (int, float)) and not isinstance(raw_samples, bool) else None
+
+        scored_entries.append(
+            {
+                "name": str(model_info.get("name") or ""),
+                "task_type": model_info.get("task_type") or meta.get("task_type") or "regression",
+                "engine": model_info.get("engine") or meta.get("engine") or "windows",
+                "n_samples": n_samples,
+                "primary_score": round(primary_score, 4) if primary_score is not None else None,
+                "primary_score_label": primary_score_label,
+                "has_domain_meta": has_rankable_domain,
+                "compatibility": compatibility,
+                "applicability_score": applicability_score,
+                "scaffold_coverage": round(scaffold_coverage, 4) if scaffold_coverage is not None else None,
+                "mw_coverage": round(mw_coverage, 4) if mw_coverage is not None else None,
+                "in_domain_count": in_domain_count,
+                "checked_count": checked_count,
+                "novel_scaffold_molecules": novel_scaf_mols,
+                "novel_scaffold_unique": int(app_info.get("novel_scaffold_unique") or 0),
+                "mw_out_of_range_molecules": mw_out_mols,
+                "mw_min": meta.get("mw_min"),
+                "mw_max": meta.get("mw_max"),
+                "warnings": list(app_info.get("warnings") or []),
+            }
+        )
+
+    def _sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
+        is_ranked = item["applicability_score"] is not None
+        app_score = item["applicability_score"] if is_ranked else -1.0
+        scaf_cov = item["scaffold_coverage"] if item["scaffold_coverage"] is not None else -1.0
+        mw_cov = item["mw_coverage"] if item["mw_coverage"] is not None else -1.0
+        prim = item["primary_score"] if item["primary_score"] is not None else -1e9
+        n_samp = item["n_samples"] if item["n_samples"] is not None else -1
+        return (1 if is_ranked else 0, app_score, scaf_cov, mw_cov, prim, n_samp, item["name"])
+
+    scored_entries.sort(key=_sort_key, reverse=True)
+
+    ranked_count = 0
+    unranked_count = 0
+    for item in scored_entries:
+        if item["applicability_score"] is not None:
+            ranked_count += 1
+            item["rank"] = ranked_count
+        else:
+            unranked_count += 1
+            item["rank"] = None
+
+    best = scored_entries[0] if scored_entries and scored_entries[0]["applicability_score"] is not None else None
+    current_entry = (
+        next((m for m in scored_entries if m["name"] == current_model), None)
+        if current_model
+        else None
+    )
+
+    recommended_models: list[dict[str, Any]] = []
+    for item in scored_entries:
+        if item["compatibility"] in ("high", "medium"):
+            recommended_models.append(item)
+        if len(recommended_models) >= 5:
+            break
+
+    has_better_recommendation = False
+    if best is not None and best["compatibility"] in ("high", "medium"):
+        if not current_model or current_entry is None:
+            has_better_recommendation = True
+        elif current_entry["name"] != best["name"]:
+            cur_score = current_entry["applicability_score"]
+            if cur_score is None or (best["applicability_score"] or 0.0) > cur_score + 0.01:
+                has_better_recommendation = True
+
+    return {
+        "best": best,
+        "models": scored_entries,
+        "recommended_models": recommended_models,
+        "has_better_recommendation": has_better_recommendation,
+        "current_model": current_model,
+        "total_models": len(scored_entries),
+        "ranked_count": ranked_count,
+        "unranked_count": unranked_count,
+        "evaluated_rows": evaluated_rows,
+        "truncated": False,
     }
 
 
