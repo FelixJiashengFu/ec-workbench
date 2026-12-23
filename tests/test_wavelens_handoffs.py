@@ -91,6 +91,25 @@ class WaveLensHandoffStaticTests(unittest.TestCase):
 
         self.assertIn("restoreFromSnapshot", self.wl_start)
         self.assertIn('msg.kind === "wl-snapshot"', self.wl_start)
+        self.assertIn("deferRender", self.wl_start)
+        self.assertIn("schedule(!isoLocked)", self.wl_start)
+        self.assertIn('calc.open(null, { preferDataset: "ifUnset" })', self.wl_start)
+        for field in (
+            "iso",
+            "isoLocked",
+            "resolution",
+            "operation",
+            "align",
+            "interpolate",
+            "mapLimit",
+            "opacity",
+            "wire",
+            "style",
+            "slicePlane",
+            "sliceLayer",
+        ):
+            self.assertIn(field, self.wl_start)
+            self.assertIn(field, self.app)
         self.assertIn("trainHasData", self.wl_start)
         self.assertIn("restoreByJobId", self.wl_calc)
         self.assertIn("exportBatchState", self.wl_calc)
@@ -1392,6 +1411,213 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("1")
         wl.locator("#dismiss").click()
         self.issues = [issue for issue in self.issues if not issue.endswith("/api/jobs/qm-3")]
+
+    def test_wavelens_viewing_state_single_render_restore_slice_and_command_palette_calculate(self):
+        p, wl = self.page, self.lens
+
+        # 1. Open WaveLens and wait for default Butadiene sample to finish initial render
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("Butadiene", re.I), timeout=30000)
+        expect(wl.locator("#reads div").first).to_be_visible(timeout=30000)
+
+        # 2. Switch to Difference mode and tune viewing controls (including locked isovalue & map limit)
+        wl.locator('[data-mode="map"]').click()
+        expect(wl.locator("#map-limit")).to_be_visible(timeout=15000)
+        wl.locator("#map-limit").fill("0.12")
+        wl.locator("#map-limit").dispatch_event("input")
+
+        wl.locator('[data-mode="diff"]').click()
+        expect(wl.locator("#diff-options")).to_be_visible(timeout=15000)
+        wl.locator("#operation").select_option("raw")
+        wl.locator("#align").check()
+        wl.locator("#interpolate").check()
+        wl.locator("#resolution").select_option("40")
+        wl.locator("#style").select_option("stick")
+        wl.locator("#wire").check()
+        wl.locator("#opacity").evaluate(
+            """el => {
+                el.value = '55';
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+            }"""
+        )
+        wl.locator("#iso-value").fill("0.032")
+        wl.locator("#iso-value").dispatch_event("change")
+        expect(wl.locator("#iso-lock")).to_be_visible(timeout=15000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+
+        # Wait for debounced wl-snapshot persistence in localStorage
+        p.wait_for_function(
+            """() => {
+                const raw = localStorage.getItem('zao-workbench-state');
+                if (!raw) return false;
+                const wlState = JSON.parse(raw)?.wavelens;
+                return Boolean(
+                    wlState &&
+                    wlState.mode === 'diff' &&
+                    wlState.operation === 'raw' &&
+                    wlState.align === true &&
+                    wlState.interpolate === true &&
+                    wlState.resolution === 40 &&
+                    wlState.style === 'stick' &&
+                    wlState.wire === true &&
+                    wlState.opacity === 55 &&
+                    wlState.mapLimit === 0.12 &&
+                    wlState.isoLocked === true &&
+                    Math.abs(wlState.iso - 0.032) < 1e-9
+                );
+            }""",
+            timeout=15000,
+        )
+
+        # 3. Instrument Worker.prototype.postMessage before reload to count render RPCs
+        p.add_init_script(
+            """(() => {
+                const origPostMessage = Worker.prototype.postMessage;
+                window.__wlRenderRpcCount = 0;
+                Worker.prototype.postMessage = function(msg, ...rest) {
+                    if (msg && msg.op === 'render') {
+                        window.__wlRenderRpcCount += 1;
+                    }
+                    return origPostMessage.call(this, msg, ...rest);
+                };
+            })();"""
+        )
+
+        # Reload and verify all viewing controls survive with EXACTLY ONE worker render RPC
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator('[data-mode="diff"]')).to_have_attribute("aria-pressed", "true", timeout=30000)
+        expect(wl.locator("#reads div").first).to_be_visible(timeout=30000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+
+        render_count = wl.locator("body").evaluate("() => window.__wlRenderRpcCount")
+        self.assertEqual(render_count, 1)
+        expect(wl.locator("#operation")).to_have_value("raw")
+        expect(wl.locator("#align")).to_be_checked()
+        expect(wl.locator("#interpolate")).to_be_checked()
+        expect(wl.locator("#resolution")).to_have_value("40")
+        expect(wl.locator("#style")).to_have_value("stick")
+        expect(wl.locator("#wire")).to_be_checked()
+        expect(wl.locator("#opacity")).to_have_value("55")
+        expect(wl.locator("#opacity-value")).to_have_text("55%")
+        expect(wl.locator("#map-limit")).to_have_value("0.12")
+        expect(wl.locator("#iso-value")).to_have_value("0.032")
+        expect(wl.locator("#iso-lock")).to_be_visible()
+
+        # Resetting iso auto-fit clears lock and marks snapshot dirty
+        wl.locator("#iso-auto").click()
+        expect(wl.locator("#iso-lock")).to_be_hidden(timeout=15000)
+        p.wait_for_function(
+            """() => {
+                const wlState = JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')?.wavelens;
+                return wlState && wlState.isoLocked === false;
+            }""",
+            timeout=15000,
+        )
+
+        # 4. Switch to Slice mode, choose XZ plane and layer 7, reload, and verify preservation
+        wl.locator('[data-mode="slice"]').click()
+        expect(wl.locator("#slice-options")).to_be_visible(timeout=15000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+        wl.locator("#plane").select_option("XZ")
+        wl.locator("#layer").evaluate(
+            """el => {
+                el.value = '7';
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+            }"""
+        )
+        expect(wl.locator("#layer-value")).to_have_text(re.compile(r"^8/\d+$"))
+        p.wait_for_function(
+            """() => {
+                const wlState = JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')?.wavelens;
+                return Boolean(
+                    wlState &&
+                    wlState.mode === 'slice' &&
+                    wlState.slicePlane === 'XZ' &&
+                    wlState.sliceLayer === 7
+                );
+            }""",
+            timeout=15000,
+        )
+
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true", timeout=30000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+        slice_render_count = wl.locator("body").evaluate("() => window.__wlRenderRpcCount")
+        self.assertEqual(slice_render_count, 1)
+        expect(wl.locator("#plane")).to_have_value("XZ")
+        expect(wl.locator("#layer")).to_have_value("7")
+        expect(wl.locator("#layer-value")).to_have_text(re.compile(r"^8/\d+$"))
+
+        # Clamping out-of-range sliceLayer in saved state to loaded grid max
+        p.evaluate(
+            """() => {
+                const state = JSON.parse(localStorage.getItem('zao-workbench-state'));
+                state.wavelens.sliceLayer = 9999;
+                localStorage.setItem('zao-workbench-state', JSON.stringify(state));
+            }"""
+        )
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true", timeout=30000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+        layer_max = wl.locator("#layer").get_attribute("max")
+        expect(wl.locator("#layer")).to_have_value(layer_max)
+
+        # 5. Command Palette Calculate pre-fills active dataset method and basis when prefs are unset
+        wl.locator("body").evaluate("() => localStorage.removeItem('wavelens.calc.prefs')")
+        wl.locator("#compute").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=15000)
+        toolbar_method = wl.locator('#dialog select[aria-label="Method"]').input_value()
+        toolbar_basis = wl.locator('#dialog select[aria-label="Basis"]').input_value()
+        self.assertEqual(toolbar_method, "PBE0")
+        self.assertEqual(toolbar_basis, "6-31g*")
+        wl.locator("#dismiss").click()
+        expect(wl.locator("#dialog")).to_be_hidden()
+
+        p.keyboard.press("Control+k")
+        palette = p.get_by_role("dialog", name="Command Palette")
+        expect(palette).to_be_visible(timeout=10000)
+        palette.get_by_role("option", name="WaveLens · New Calculation WaveLens").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=15000)
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value(toolbar_method)
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value(toolbar_basis)
+        wl.locator("#dismiss").click()
+
+        # 6. Legacy snapshot without viewing fields falls back cleanly to HTML defaults
+        p.evaluate(
+            """() => {
+                const state = JSON.parse(localStorage.getItem('zao-workbench-state'));
+                state.wavelens = {
+                    datasets: [{ kind: 'sample', sample: 'butadiene' }],
+                    activeRef: { kind: 'sample', sample: 'butadiene' },
+                    otherRef: null,
+                    mode: 'single',
+                    fieldA: '',
+                    fieldB: '',
+                    spin: 'α',
+                    lastBatchResults: [],
+                    batchRun: null,
+                };
+                localStorage.setItem('zao-workbench-state', JSON.stringify(state));
+            }"""
+        )
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true", timeout=30000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#resolution")).to_have_value("64")
+        expect(wl.locator("#operation")).to_have_value("squared")
+        expect(wl.locator("#align")).not_to_be_checked()
+        expect(wl.locator("#interpolate")).not_to_be_checked()
+        expect(wl.locator("#map-limit")).to_have_value("0.04")
+        expect(wl.locator("#opacity")).to_have_value("78")
+        expect(wl.locator("#opacity-value")).to_have_text("78%")
+        expect(wl.locator("#wire")).not_to_be_checked()
+        expect(wl.locator("#style")).to_have_value("ball")
+        expect(wl.locator("#plane")).to_have_value("XY")
+        expect(wl.locator("#iso-lock")).to_be_hidden()
 
 
 
