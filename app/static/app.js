@@ -11713,6 +11713,18 @@
     }
   }
 
+  const validationPanel = window.createHoldoutValidation?.({
+    $, t, apiJson, escapeHtml, buildCsvContent, exportRowsToCsv, triggerBlobDownload,
+    createPaginationController, handoffToPanel,
+  });
+
+  function displayPrediction(value, regression) {
+    if (regression && typeof value === "number") {
+      return escapeHtml(Number(value.toPrecision(6)));
+    }
+    return escapeHtml(value);
+  }
+
   function drawPredictTable({ slice, items: visibleRows }, { announce = true, announceSort = false } = {}) {
     const sortMode = $("pred-sort-select")?.value || "raw";
     const isResidSort = sortMode === "resid_abs_desc" || sortMode === "resid_abs_asc";
@@ -11756,16 +11768,16 @@
       tbody.innerHTML = slice
         .map((r) => {
           const checked = state.predictSelected.has(r.index) ? " checked" : "";
-          const predTxt = (r._isNaN !== undefined ? r._isNaN : isPredictNaN(r.prediction)) ? "NaN" : escapeHtml(r.prediction);
+          const predTxt = (r._isNaN !== undefined ? r._isNaN : isPredictNaN(r.prediction)) ? "NaN" : displayPrediction(r.prediction, hasHoldout && !isClf);
           let holdoutCells = "";
           if (hasHoldout) {
-            const actualTxt = r.actual === null || r.actual === undefined || r.actual === "" ? "-" : escapeHtml(r.actual);
+            const actualTxt = r.actual === null || r.actual === undefined || r.actual === "" ? "-" : displayPrediction(r.actual, !isClf);
             let residTxt = "-";
             if (r.residual !== null && r.residual !== undefined && r.residual !== "") {
               if (isClf) {
                 residTxt = Number(r.residual) === 0 ? "✓" : "✗";
               } else {
-                residTxt = escapeHtml(r.residual);
+                residTxt = displayPrediction(r.residual, true);
               }
             }
             holdoutCells = `<td class="mono-cell">${actualTxt}</td><td class="mono-cell">${residTxt}</td>`;
@@ -11858,6 +11870,7 @@
       }
     }
 
+    validationPanel?.setPrediction(hasHoldout ? res : null);
     const metricsStrip = $("pred-holdout-metrics");
     if (metricsStrip) {
       if (res.metrics && Object.keys(res.metrics).length) {
@@ -25344,6 +25357,10 @@
     restoreWorkbenchState();
     updatePredictFilterResetUi();
     wirePersistenceListeners();
+    if (location.hash === "#holdout-validation") {
+      activateTab("tab-btn-train", { persist: false });
+      $("holdout-validation").open = true;
+    }
     if (location.hash === "#wavelens") showLens();
     if (location.hash === "#wavelens-import") {
       try {

@@ -646,6 +646,8 @@ class TrainModelNamingBrowserTests(unittest.TestCase):
         # Force a colliding name manually so backend auto-versions to esol_solubility_model_v2
         self.page.fill("#tr-model-name", "esol_solubility_model")
         self.page.click("#btn-train-chain-predict")
+        expect(self.page.locator("#recipe-review-field-tr-model-name")).to_have_value("esol_solubility_model")
+        self.page.click("#recipe-review-confirm")
 
         # Chained recipe must not be blocked by overwrite guard and must pass resolved v2 to Predict
         self.page.wait_for_function("() => document.querySelector('#tr-model-name').value === 'esol_solubility_model_v2'")

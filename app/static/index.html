@@ -466,6 +466,111 @@
             </div>
           </div>
 
+          <details class="card validation" id="holdout-validation">
+            <summary><strong data-i18n="val.title">留出集验证与模型比较</strong><span class="muted-text" data-i18n="val.sub">核对训练集重叠，按骨架估计 95% 置信区间</span></summary>
+            <div class="va-body">
+              <div class="va-bar">
+                <p class="muted-text" data-i18n="val.guide">预测表需含 smiles、actual、prediction 三列。两张表必须使用同一批分子、同一终点和单位。训练表只需 smiles 列。</p>
+                <button type="button" id="va-latest" class="btn btn-secondary btn-sm hidden" data-i18n="val.latest">载入最近预测为 A</button>
+                <button type="button" id="va-esol" class="btn btn-secondary btn-sm" data-i18n="val.demoReg">试用 ESOL 回归</button>
+                <button type="button" id="va-bbb" class="btn btn-secondary btn-sm" data-i18n="val.demoClf">试用 BBB 分类</button>
+              </div>
+              <div class="va-sources">
+                <div class="va-source">
+                  <label for="va-current" data-i18n="val.current">A · 预测结果</label>
+                  <div class="va-file">
+                    <label class="btn btn-secondary btn-sm file-label" for="va-current">
+                      <span data-i18n="val.choose">选择 CSV</span>
+                      <input id="va-current" type="file" accept=".csv,text/csv" class="sr-only" aria-describedby="va-current-name" />
+                    </label>
+                    <span id="va-current-name" class="muted-text"></span>
+                    <button type="button" id="va-current-clear" class="btn btn-sm btn-secondary hidden">×</button>
+                  </div>
+                </div>
+                <div class="va-source">
+                  <label for="va-reference" data-i18n="val.reference">B · 对照模型（可选）</label>
+                  <div class="va-file">
+                    <label class="btn btn-secondary btn-sm file-label" for="va-reference">
+                      <span data-i18n="val.choose">选择 CSV</span>
+                      <input id="va-reference" type="file" accept=".csv,text/csv" class="sr-only" aria-describedby="va-reference-name" />
+                    </label>
+                    <span id="va-reference-name" class="muted-text"></span>
+                    <button type="button" id="va-reference-clear" class="btn btn-sm btn-secondary hidden">×</button>
+                  </div>
+                </div>
+                <div class="va-source">
+                  <label for="va-training" data-i18n="val.training">训练集（可选）</label>
+                  <div class="va-file">
+                    <label class="btn btn-secondary btn-sm file-label" for="va-training">
+                      <span data-i18n="val.choose">选择 CSV</span>
+                      <input id="va-training" type="file" accept=".csv,text/csv" class="sr-only" aria-describedby="va-training-name" />
+                    </label>
+                    <span id="va-training-name" class="muted-text"></span>
+                    <button type="button" id="va-training-clear" class="btn btn-sm btn-secondary hidden">×</button>
+                  </div>
+                </div>
+              </div>
+              <p id="va-demo" class="muted-text hidden" data-i18n="val.demoHint">教学示例 · A 使用 8 个 RDKit 描述符，B 使用 Morgan 指纹。两者均为随机森林。小样本结果仅用于演示流程。</p>
+              <form id="va-settings">
+                <div class="param-field">
+                  <label for="va-task" data-i18n="train.task_type">任务类型</label>
+                  <select id="va-task" class="input-select">
+                    <option value="regression" data-i18n="val.reg">回归</option>
+                    <option value="classification" data-i18n="val.clf">分类（类别标签）</option>
+                  </select>
+                </div>
+                <div class="param-field">
+                  <label for="va-target" data-i18n="val.target">终点与单位</label>
+                  <input id="va-target" class="input-text" maxlength="128" data-i18n-placeholder="val.targetPh" />
+                </div>
+                <div class="param-field">
+                  <label for="va-group" data-i18n="val.unit">重采样单位</label>
+                  <select id="va-group" class="input-select">
+                    <option value="murcko" data-i18n="val.murcko">Murcko 骨架</option>
+                    <option value="provided" data-i18n="val.provided">CSV 的 group 列</option>
+                    <option value="row" data-i18n="val.row">独立行</option>
+                  </select>
+                </div>
+                <div class="param-field">
+                  <label for="va-draws" data-i18n="val.draws">重采样次数</label>
+                  <select id="va-draws" class="input-select">
+                    <option>1000</option><option>2000</option><option>5000</option><option value="0" data-i18n="val.points">仅点估计</option>
+                  </select>
+                </div>
+                <div class="param-field">
+                  <label for="va-seed" data-i18n="val.seed">随机种子</label>
+                  <input type="number" class="input-text" id="va-seed" min="0" max="2147483647" step="1" value="42" required />
+                </div>
+                <button type="submit" id="va-run" class="btn btn-primary" data-i18n="val.run" disabled></button>
+              </form>
+              <div class="va-bar">
+                <span role="status" id="va-status" class="muted-text" aria-live="polite"></span>
+                <button type="button" id="va-reset" class="bridge-link-btn" data-i18n="val.reset">清空验证数据</button>
+              </div>
+              <div id="va-results" class="hidden">
+                <div id="va-summary"></div>
+                <div class="va-bar">
+                  <h3 data-i18n="val.peek">逐分子核查</h3>
+                  <button type="button" id="va-studio" class="btn btn-secondary btn-sm" data-i18n="val.studio">在分子工作室查看本页</button>
+                  <button type="button" id="va-csv" class="btn btn-secondary btn-sm" data-i18n="val.csv">下载逐分子 CSV</button>
+                  <button type="button" id="va-json" class="btn btn-secondary btn-sm" data-i18n="val.json">下载验证记录 JSON</button>
+                </div>
+                <div class="va-bar">
+                  <p class="muted-text" data-i18n="val.peekHint">按 A 的绝对误差或误分类标记降序，每页 20 行。CSV 包含全部记录及排除标记。</p>
+                  <label for="va-filter" class="sr-only" data-i18n="val.filter">查看记录</label>
+                  <select id="va-filter" class="input-select input-sm"></select>
+                </div>
+                <div id="va-pager" class="pagination-bar hidden">
+                  <button type="button" class="btn btn-secondary btn-sm" id="va-prev" data-i18n="common.prev_page">上一页</button>
+                  <span class="muted-text pagination-info" id="va-page" aria-live="polite"></span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="va-next" data-i18n="common.next_page">下一页</button>
+                </div>
+                <div id="va-preview"></div>
+                <details class="va-method"><summary data-i18n="val.method">方法与输入摘要</summary><pre id="va-method"></pre></details>
+              </div>
+            </div>
+          </details>
+
           <div class="two-col-grid">
             <!-- Left: Train -->
             <div class="card">
@@ -753,6 +858,7 @@
               </div>
 
               <div id="pred-results" class="hidden" style="margin-top: 12px;">
+                <button type="button" id="va-use" class="btn btn-secondary btn-sm hidden" data-i18n="val.fromPredict">用完整留出集验证</button>
                 <div id="pred-holdout-metrics" class="metrics-strip hidden" style="margin-bottom: 12px;"></div>
                 <div id="pred-holdout-clf-summary" class="hidden" style="margin-bottom: 12px;"></div>
                 <div class="result-filter-bar" id="pred-filter-bar">
@@ -2276,6 +2382,7 @@
 
   <script src="/static/studio-viewer.js"></script>
   <script src="/static/decimer.js"></script>
+  <script src="/static/validation.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/theory_en.js"></script>
   <script src="/static/theory.js"></script>

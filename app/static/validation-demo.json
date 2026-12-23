@@ -1,0 +1,377 @@
+{
+  "esol": {
+    "current_csv": "name,smiles,prediction,actual,residual\r\nCarbamazepine,NC(=O)N1c2ccccc2C=Cc2ccccc21,-3.9808593750000014,-3.14,-0.8408593750000013\r\nNaproxen,COc1ccc2cc(C(C)C(=O)O)ccc2c1,-3.370937499999998,-4.16,0.7890625000000022\r\nIndomethacin,COc1ccc2c(c1)c(CC(=O)O)c(C)n2C(=O)c1ccc(Cl)cc1,-4.519765625,-5.06,0.5402343749999998\r\nDiclofenac,O=C(O)Cc1ccccc1Nc1c(Cl)cccc1Cl,-3.9867187500000005,-5.09,1.1032812499999993\r\nPropranolol,CC(C)NCC(O)COc1cccc2ccccc12,-3.3892187499999977,-3.63,0.24078125000000217\r\nLorazepam,O=C1NC(O)N=C(c2ccccc2Cl)c2cc(Cl)ccc21,-3.959921875000005,-3.6,-0.35992187500000483\r\nKetoconazole,CC(=O)N1CCN(c2ccc(OCC3COC(Cn4ccnc4)(c4ccc(Cl)cc4Cl)O3)cc2)CC1,-4.47,-4.8,0.33000000000000007\r\n",
+    "reference_csv": "name,smiles,prediction,actual,residual\r\nCarbamazepine,NC(=O)N1c2ccccc2C=Cc2ccccc21,-2.4250000000000025,-3.14,0.7149999999999976\r\nNaproxen,COc1ccc2cc(C(C)C(=O)O)ccc2c1,-3.2442968750000007,-4.16,0.9157031249999994\r\nIndomethacin,COc1ccc2c(c1)c(CC(=O)O)c(C)n2C(=O)c1ccc(Cl)cc1,-3.226484375000003,-5.06,1.8335156249999964\r\nDiclofenac,O=C(O)Cc1ccccc1Nc1c(Cl)cccc1Cl,-2.886171875000003,-5.09,2.2038281249999967\r\nPropranolol,CC(C)NCC(O)COc1cccc2ccccc12,-1.6118750000000017,-3.63,2.018124999999998\r\nLorazepam,O=C1NC(O)N=C(c2ccccc2Cl)c2cc(Cl)ccc21,-3.043828125000003,-3.6,0.5561718749999969\r\nKetoconazole,CC(=O)N1CCN(c2ccc(OCC3COC(Cn4ccnc4)(c4ccc(Cl)cc4Cl)O3)cc2)CC1,-2.410937500000001,-4.8,2.3890624999999988\r\n",
+    "training_csv": "name,smiles\r\nParacetamol,CC(=O)Nc1ccc(O)cc1\r\nCaffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C\r\nTheophylline,Cn1c(=O)c2[nH]cnc2n(C)c1=O\r\nAspirin,CC(=O)Oc1ccccc1C(=O)O\r\nSalicylic acid,O=C(O)c1ccccc1O\r\nPhenobarbital,CCC1(c2ccccc2)C(=O)NC(=O)NC1=O\r\nPhenytoin,O=C1NC(=O)C(c2ccccc2)(c2ccccc2)N1\r\nIbuprofen,CC(C)Cc1ccc(C(C)C(=O)O)cc1\r\nCelecoxib,Cc1ccc(-c2cc(C(F)(F)F)nn2-c2ccc(S(N)(=O)=O)cc2)cc1\r\nFurosemide,NS(=O)(=O)c1cc(C(=O)O)c(NCc2ccco2)cc1Cl\r\nSulfamethoxazole,Cc1cc(NS(=O)(=O)c2ccc(N)cc2)no1\r\nTrimethoprim,COc1cc(Cc2cnc(N)nc2N)cc(OC)c1OC\r\nCiprofloxacin,O=C(O)c1cn(C2CC2)c2cc(N3CCNCC3)c(F)cc2c1=O\r\nMetoprolol,COCCc1ccc(OCC(O)CNC(C)C)cc1\r\nAtenolol,CC(C)NCC(O)COc1ccc(CC(N)=O)cc1\r\nDiazepam,CN1C(=O)CN=C(c2ccccc2)c2cc(Cl)ccc21\r\nWarfarin,CC(=O)CC(c1ccccc1)c1c(O)c2ccccc2oc1=O\r\n",
+    "target": "logS",
+    "task_type": "regression",
+    "manifest": {
+      "note": "Illustrative labels and small samples. Do not infer model superiority or experimental validity.",
+      "source": "esol_demo_24.csv",
+      "sha256": "d25a6ff1d3ade3f547f799a3234e824a547cc70ec5bb08b4dd7270e3dcd1a938",
+      "target": "logS",
+      "task_type": "regression",
+      "versions": {
+        "python": "3.12.16",
+        "numpy": "2.5.5",
+        "rdkit": "2026.09.1",
+        "sklearn": "1.9.1"
+      },
+      "split": {
+        "method": "GroupShuffleSplit, non-stereo Murcko, all acyclic structures pooled",
+        "test_group_fraction": 0.35,
+        "seed": 42,
+        "train_groups": 11,
+        "test_groups": 6,
+        "train": [
+          {
+            "name": "Paracetamol",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Caffeine",
+            "scaffold": "O=c1[nH]c(=O)c2[nH]cnc2[nH]1"
+          },
+          {
+            "name": "Theophylline",
+            "scaffold": "O=c1[nH]c(=O)c2[nH]cnc2[nH]1"
+          },
+          {
+            "name": "Aspirin",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Salicylic acid",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Phenobarbital",
+            "scaffold": "O=C1NC(=O)C(c2ccccc2)C(=O)N1"
+          },
+          {
+            "name": "Phenytoin",
+            "scaffold": "O=C1NC(=O)C(c2ccccc2)(c2ccccc2)N1"
+          },
+          {
+            "name": "Ibuprofen",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Celecoxib",
+            "scaffold": "c1ccc(-c2ccnn2-c2ccccc2)cc1"
+          },
+          {
+            "name": "Furosemide",
+            "scaffold": "c1ccc(NCc2ccco2)cc1"
+          },
+          {
+            "name": "Sulfamethoxazole",
+            "scaffold": "O=S(=O)(Nc1ccon1)c1ccccc1"
+          },
+          {
+            "name": "Trimethoprim",
+            "scaffold": "c1ccc(Cc2cncnc2)cc1"
+          },
+          {
+            "name": "Ciprofloxacin",
+            "scaffold": "O=c1ccn(C2CC2)c2cc(N3CCNCC3)ccc12"
+          },
+          {
+            "name": "Metoprolol",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Atenolol",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Diazepam",
+            "scaffold": "O=C1CN=C(c2ccccc2)c2ccccc2N1"
+          },
+          {
+            "name": "Warfarin",
+            "scaffold": "O=c1oc2ccccc2cc1Cc1ccccc1"
+          }
+        ],
+        "test": [
+          {
+            "name": "Carbamazepine",
+            "scaffold": "C1=Cc2ccccc2Nc2ccccc21"
+          },
+          {
+            "name": "Naproxen",
+            "scaffold": "c1ccc2ccccc2c1"
+          },
+          {
+            "name": "Indomethacin",
+            "scaffold": "O=C(c1ccccc1)n1ccc2ccccc21"
+          },
+          {
+            "name": "Diclofenac",
+            "scaffold": "c1ccc(Nc2ccccc2)cc1"
+          },
+          {
+            "name": "Propranolol",
+            "scaffold": "c1ccc2ccccc2c1"
+          },
+          {
+            "name": "Lorazepam",
+            "scaffold": "O=C1NCN=C(c2ccccc2)c2ccccc21"
+          },
+          {
+            "name": "Ketoconazole",
+            "scaffold": "c1ccc(C2(Cn3ccnc3)OCC(COc3ccc(N4CCNCC4)cc3)O2)cc1"
+          }
+        ]
+      },
+      "estimator": "RandomForestRegressor",
+      "parameters": {
+        "bootstrap": true,
+        "ccp_alpha": 0.0,
+        "criterion": "squared_error",
+        "max_depth": null,
+        "max_features": 1.0,
+        "max_leaf_nodes": null,
+        "max_samples": null,
+        "min_impurity_decrease": 0.0,
+        "min_samples_leaf": 1,
+        "min_samples_split": 2,
+        "min_weight_fraction_leaf": 0.0,
+        "monotonic_cst": null,
+        "n_estimators": 128,
+        "n_jobs": 1,
+        "oob_score": false,
+        "random_state": 42,
+        "verbose": 0,
+        "warm_start": false
+      },
+      "features": {
+        "morgan": "Common arguments : countSimulation=0 fpSize=2048 bitsPerFeature=1 includeChirality=0 --- MorganArguments onlyNonzeroInvariants=0 radius=2 --- MorganEnvironmentGenerator --- MorganInvariantGenerator includeRingMembership=1 --- MorganInvariantGenerator useBondTypes=1 useChirality=0",
+        "descriptors": [
+          "MolWt",
+          "MolLogP",
+          "TPSA",
+          "NumHDonors",
+          "NumHAcceptors",
+          "NumRotatableBonds",
+          "RingCount",
+          "FractionCSP3"
+        ]
+      },
+      "training_csv": {
+        "file": "esol_train.csv",
+        "sha256": "807716dd90a4682a2503c26c93ad9de2ff6c57104159e94447b209bfa4cc328b"
+      },
+      "outputs": {
+        "morgan": {
+          "file": "esol_morgan.csv",
+          "sha256": "3d07165be46290ac157ccda4f87212fc5e057505ea76ade391ca5d30135c8fb1"
+        },
+        "descriptors": {
+          "file": "esol_descriptors.csv",
+          "sha256": "020b84b7c11dc5a8df466004618a363f75faecf31a768dc043f689023924864f"
+        }
+      }
+    }
+  },
+  "bbb": {
+    "current_csv": "name,smiles,prediction,actual,residual\r\nCaffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C,1,1,0\r\nNadolol,CC(C)(C)NCC(O)COc1cccc2c1CC(O)C(O)C2,0,0,0\r\nLorazepam,O=C1NC(O)N=C(c2ccccc2Cl)c2cc(Cl)ccc21,1,1,0\r\nCiprofloxacin,O=C(O)c1cn(C2CC2)c2cc(N3CCNCC3)c(F)cc2c1=O,0,0,0\r\nSulfamethoxazole,Cc1cc(NS(=O)(=O)c2ccc(N)cc2)no1,0,0,0\r\nDomperidone,O=c1[nH]c2ccccc2n1CCCN1CCC(n2c(=O)[nH]c3cc(Cl)ccc32)CC1,1,0,1\r\nPropranolol,CC(C)NCC(O)COc1cccc2ccccc12,1,1,0\r\nFexofenadine,CC(C)(C(=O)O)c1ccc(C(O)CCCN2CCC(C(O)(c3ccccc3)c3ccccc3)CC2)cc1,0,0,0\r\nTramadol,COc1cccc(C2(O)CCCCC2CN(C)C)c1,1,1,0\r\nPravastatin,CC[C@H](C)C(=O)O[C@H]1C[C@H](O)C=C2C=C[C@H](C)[C@H](CC[C@@H](O)C[C@@H](O)CC(=O)O)[C@@H]12,0,0,0\r\n",
+    "reference_csv": "name,smiles,prediction,actual,residual\r\nCaffeine,Cn1cnc2c1c(=O)n(C)c(=O)n2C,1,1,0\r\nNadolol,CC(C)(C)NCC(O)COc1cccc2c1CC(O)C(O)C2,1,0,1\r\nLorazepam,O=C1NC(O)N=C(c2ccccc2Cl)c2cc(Cl)ccc21,1,1,0\r\nCiprofloxacin,O=C(O)c1cn(C2CC2)c2cc(N3CCNCC3)c(F)cc2c1=O,1,0,1\r\nSulfamethoxazole,Cc1cc(NS(=O)(=O)c2ccc(N)cc2)no1,1,0,1\r\nDomperidone,O=c1[nH]c2ccccc2n1CCCN1CCC(n2c(=O)[nH]c3cc(Cl)ccc32)CC1,1,0,1\r\nPropranolol,CC(C)NCC(O)COc1cccc2ccccc12,0,1,1\r\nFexofenadine,CC(C)(C(=O)O)c1ccc(C(O)CCCN2CCC(C(O)(c3ccccc3)c3ccccc3)CC2)cc1,1,0,1\r\nTramadol,COc1cccc(C2(O)CCCCC2CN(C)C)c1,1,1,0\r\nPravastatin,CC[C@H](C)C(=O)O[C@H]1C[C@H](O)C=C2C=C[C@H](C)[C@H](CC[C@@H](O)C[C@@H](O)CC(=O)O)[C@@H]12,1,0,1\r\n",
+    "training_csv": "name,smiles\r\nAtenolol,CC(C)NCC(O)COc1ccc(CC(N)=O)cc1\r\nDiazepam,CN1C(=O)CN=C(c2ccccc2)c2cc(Cl)ccc21\r\nSotalol,CC(C)NCC(O)c1ccc(NS(C)(=O)=O)cc1\r\nCarbamazepine,NC(=O)N1c2ccccc2C=Cc2ccccc21\r\nFurosemide,NS(=O)(=O)c1cc(C(=O)O)c(NCc2ccco2)cc1Cl\r\nPhenytoin,O=C1NC(=O)C(c2ccccc2)(c2ccccc2)N1\r\nHydrochlorothiazide,NS(=O)(=O)c1cc2c(cc1Cl)NCNS2(=O)=O\r\nPhenobarbital,CCC1(c2ccccc2)C(=O)NC(=O)NC1=O\r\nHaloperidol,O=C(CCCN1CCC(O)(c2ccc(Cl)cc2)CC1)c1ccc(F)cc1\r\nClozapine,CN1CCN(C2=Nc3cc(Cl)ccc3Nc3ccccc32)CC1\r\nRanitidine,CNC(=C[N+](=O)[O-])NCCSCc1ccc(CN(C)C)o1\r\nImipramine,CN(C)CCCN1c2ccccc2CCc2ccccc21\r\nAmitriptyline,CN(C)CCC=C1c2ccccc2CCc2ccccc21\r\nLisinopril,NCCCC[C@H](N[C@@H](CCc1ccccc1)C(=O)O)C(=O)N1CCC[C@H]1C(=O)O\r\nFluoxetine,CNCCC(Oc1ccc(C(F)(F)F)cc1)c1ccccc1\r\nMethotrexate,CN(Cc1cnc2nc(N)nc(N)c2n1)c1ccc(C(=O)N[C@@H](CCC(=O)O)C(=O)O)cc1\r\nCetirizine,O=C(O)COCCN1CCN(C(c2ccccc2)c2ccc(Cl)cc2)CC1\r\nLidocaine,CCN(CC)CC(=O)Nc1c(C)cccc1C\r\nEnalaprilat,C[C@H](N[C@@H](CCc1ccccc1)C(=O)O)C(=O)N1CCC[C@H]1C(=O)O\r\nZolpidem,Cc1ccc(-c2nc3ccc(C)cn3c2CC(=O)N(C)C)cc1\r\n",
+    "target": "bbb_class",
+    "task_type": "classification",
+    "manifest": {
+      "note": "Illustrative labels and small samples. Do not infer model superiority or experimental validity.",
+      "source": "cns_bbb_demo_30.csv",
+      "sha256": "e01d9d39b8d1fcffab58f04fba975ca441468f476f6d8f2be1f1c135e5f60689",
+      "target": "bbb_class",
+      "task_type": "classification",
+      "versions": {
+        "python": "3.12.16",
+        "numpy": "2.5.5",
+        "rdkit": "2026.09.1",
+        "sklearn": "1.9.1"
+      },
+      "split": {
+        "method": "GroupShuffleSplit, non-stereo Murcko, all acyclic structures pooled",
+        "test_group_fraction": 0.35,
+        "seed": 42,
+        "train_groups": 17,
+        "test_groups": 10,
+        "train": [
+          {
+            "name": "Atenolol",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Diazepam",
+            "scaffold": "O=C1CN=C(c2ccccc2)c2ccccc2N1"
+          },
+          {
+            "name": "Sotalol",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Carbamazepine",
+            "scaffold": "C1=Cc2ccccc2Nc2ccccc21"
+          },
+          {
+            "name": "Furosemide",
+            "scaffold": "c1ccc(NCc2ccco2)cc1"
+          },
+          {
+            "name": "Phenytoin",
+            "scaffold": "O=C1NC(=O)C(c2ccccc2)(c2ccccc2)N1"
+          },
+          {
+            "name": "Hydrochlorothiazide",
+            "scaffold": "O=S1(=O)NCNc2ccccc21"
+          },
+          {
+            "name": "Phenobarbital",
+            "scaffold": "O=C1NC(=O)C(c2ccccc2)C(=O)N1"
+          },
+          {
+            "name": "Haloperidol",
+            "scaffold": "O=C(CCCN1CCC(c2ccccc2)CC1)c1ccccc1"
+          },
+          {
+            "name": "Clozapine",
+            "scaffold": "c1ccc2c(c1)N=C(N1CCNCC1)c1ccccc1N2"
+          },
+          {
+            "name": "Ranitidine",
+            "scaffold": "c1ccoc1"
+          },
+          {
+            "name": "Imipramine",
+            "scaffold": "c1ccc2c(c1)CCc1ccccc1N2"
+          },
+          {
+            "name": "Amitriptyline",
+            "scaffold": "C=C1c2ccccc2CCc2ccccc21"
+          },
+          {
+            "name": "Lisinopril",
+            "scaffold": "O=C(CNCCCc1ccccc1)N1CCCC1"
+          },
+          {
+            "name": "Fluoxetine",
+            "scaffold": "c1ccc(COc2ccccc2)cc1"
+          },
+          {
+            "name": "Methotrexate",
+            "scaffold": "c1ccc(NCc2cnc3ncncc3n2)cc1"
+          },
+          {
+            "name": "Cetirizine",
+            "scaffold": "c1ccc(C(c2ccccc2)N2CCNCC2)cc1"
+          },
+          {
+            "name": "Lidocaine",
+            "scaffold": "c1ccccc1"
+          },
+          {
+            "name": "Enalaprilat",
+            "scaffold": "O=C(CNCCCc1ccccc1)N1CCCC1"
+          },
+          {
+            "name": "Zolpidem",
+            "scaffold": "c1ccc(-c2cn3ccccc3n2)cc1"
+          }
+        ],
+        "test": [
+          {
+            "name": "Caffeine",
+            "scaffold": "O=c1[nH]c(=O)c2[nH]cnc2[nH]1"
+          },
+          {
+            "name": "Nadolol",
+            "scaffold": "c1ccc2c(c1)CCCC2"
+          },
+          {
+            "name": "Lorazepam",
+            "scaffold": "O=C1NCN=C(c2ccccc2)c2ccccc21"
+          },
+          {
+            "name": "Ciprofloxacin",
+            "scaffold": "O=c1ccn(C2CC2)c2cc(N3CCNCC3)ccc12"
+          },
+          {
+            "name": "Sulfamethoxazole",
+            "scaffold": "O=S(=O)(Nc1ccon1)c1ccccc1"
+          },
+          {
+            "name": "Domperidone",
+            "scaffold": "O=c1[nH]c2ccccc2n1CCCN1CCC(n2c(=O)[nH]c3ccccc32)CC1"
+          },
+          {
+            "name": "Propranolol",
+            "scaffold": "c1ccc2ccccc2c1"
+          },
+          {
+            "name": "Fexofenadine",
+            "scaffold": "c1ccc(CCCCN2CCC(C(c3ccccc3)c3ccccc3)CC2)cc1"
+          },
+          {
+            "name": "Tramadol",
+            "scaffold": "c1ccc(C2CCCCC2)cc1"
+          },
+          {
+            "name": "Pravastatin",
+            "scaffold": "C1=CC2=CCCCC2CC1"
+          }
+        ]
+      },
+      "estimator": "RandomForestClassifier",
+      "parameters": {
+        "bootstrap": true,
+        "ccp_alpha": 0.0,
+        "class_weight": null,
+        "criterion": "gini",
+        "max_depth": null,
+        "max_features": "sqrt",
+        "max_leaf_nodes": null,
+        "max_samples": null,
+        "min_impurity_decrease": 0.0,
+        "min_samples_leaf": 1,
+        "min_samples_split": 2,
+        "min_weight_fraction_leaf": 0.0,
+        "monotonic_cst": null,
+        "n_estimators": 128,
+        "n_jobs": 1,
+        "oob_score": false,
+        "random_state": 42,
+        "verbose": 0,
+        "warm_start": false
+      },
+      "features": {
+        "morgan": "Common arguments : countSimulation=0 fpSize=2048 bitsPerFeature=1 includeChirality=0 --- MorganArguments onlyNonzeroInvariants=0 radius=2 --- MorganEnvironmentGenerator --- MorganInvariantGenerator includeRingMembership=1 --- MorganInvariantGenerator useBondTypes=1 useChirality=0",
+        "descriptors": [
+          "MolWt",
+          "MolLogP",
+          "TPSA",
+          "NumHDonors",
+          "NumHAcceptors",
+          "NumRotatableBonds",
+          "RingCount",
+          "FractionCSP3"
+        ]
+      },
+      "training_csv": {
+        "file": "bbb_train.csv",
+        "sha256": "b4419e310e32c59da43c8db8e5e9ba544abca8342517eb15e5ef31187420c344"
+      },
+      "outputs": {
+        "morgan": {
+          "file": "bbb_morgan.csv",
+          "sha256": "5ac9d3ba2e3d90233aa32020af5985e4e0bea9f522b7984cd57be0cb007163f4"
+        },
+        "descriptors": {
+          "file": "bbb_descriptors.csv",
+          "sha256": "d0fd57f9fc538d8fcc2a4f2e33c9fd7fb78866bce0ee1a98a5311abfbcf39816"
+        }
+      }
+    }
+  }
+}

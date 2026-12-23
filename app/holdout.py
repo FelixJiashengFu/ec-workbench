@@ -53,7 +53,7 @@ def _normalize_class_label(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        return str(int(value)) if value.is_integer() else f"{value:.6g}"
+        return str(int(value)) if value.is_integer() else repr(value)
     if hasattr(value, "item") and not isinstance(value, (str, bytes)):
         try:
             return _normalize_class_label(value.item())
@@ -97,7 +97,7 @@ def _compute_regression_metrics(y_true: list[float], y_pred: list[float]) -> dic
         rmse = float(_sm.root_mean_squared_error(y_true, y_pred))
         mae = float(_sm.mean_absolute_error(y_true, y_pred))
         r2: float | None = None
-        if len(y_true) >= 2:
+        if len(y_true) >= 2 and min(y_true) != max(y_true):
             raw_r2 = float(_sm.r2_score(y_true, y_pred))
             if math.isfinite(raw_r2):
                 r2 = round(raw_r2, 4)
@@ -112,16 +112,12 @@ def _compute_regression_metrics(y_true: list[float], y_pred: list[float]) -> dic
         mse = sum(d * d for d in diffs) / n
         mae = sum(abs(d) for d in diffs) / n
         r2_val: float | None = None
-        if n >= 2:
+        if n >= 2 and min(y_true) != max(y_true):
             mean_y = sum(y_true) / n
             ss_tot = sum((a - mean_y) ** 2 for a in y_true)
             ss_res = sum(d * d for d in diffs)
             if ss_tot > 0.0:
                 r2_val = round(1.0 - ss_res / ss_tot, 4)
-            elif ss_res == 0.0:
-                r2_val = 1.0
-            else:
-                r2_val = 0.0
         return {
             "r2": r2_val,
             "rmse": round(math.sqrt(mse), 4),
@@ -222,6 +218,11 @@ def _compute_classification_metrics(y_true: list[str], y_pred: list[str]) -> dic
         }
 
 
+def _csv_float(value: float) -> str:
+    """Keep holdout measurements round-trippable, including sub-micromolar values."""
+    return repr(value).removesuffix(".0")
+
+
 def _format_prediction(p: Any) -> tuple[Any, str]:
     if _is_missing(p):
         return None, ""
@@ -314,21 +315,27 @@ def build_predict_outputs(
             if resolved_task == "regression":
                 t_num = _to_finite_float(raw_t)
                 p_num = _to_finite_float(p)
+                if p_num is not None:
+                    val = p_num
+                    str_val = _csv_float(p_num)
                 if t_num is not None:
-                    actual_val = round(t_num, 5)
-                    actual_str = f"{t_num:.6g}"
+                    actual_val = t_num
+                    actual_str = _csv_float(t_num)
                 elif not _is_missing(raw_t):
                     actual_val = str(raw_t).strip()
                     actual_str = actual_val
                 if t_num is not None and p_num is not None:
                     resid = p_num - t_num
-                    resid_val = round(resid, 5)
-                    resid_str = f"{resid:.6g}"
+                    resid_val = resid
+                    resid_str = _csv_float(resid)
                     y_true_reg.append(t_num)
                     y_pred_reg.append(p_num)
             else:
                 t_lbl = _normalize_class_label(raw_t)
                 p_lbl = _normalize_class_label(p)
+                str_val = p_lbl
+                if p_lbl and isinstance(val, float):
+                    val = float(p)
                 if t_lbl:
                     actual_val = t_lbl
                     actual_str = t_lbl

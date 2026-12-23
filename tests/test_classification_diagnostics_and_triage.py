@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import shutil
@@ -574,6 +575,84 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
         }
         self.page.locator("#btn-run-train").click()
         expect(self.page.locator("#parity-svg-wrap")).to_contain_text("Classification model ready")
+
+    @unittest.skipUnless(importlib.util.find_spec("rdkit"), "requires RDKit")
+    def test_holdout_validation_for_both_tasks_download_filter_and_reset(self):
+        from app.validation import validate_holdout
+
+        def audit(route):
+            try:
+                route.fulfill(json=validate_holdout(**route.request.post_data_json))
+            except ValueError as exc:
+                route.fulfill(status=400, json={"detail": str(exc)})
+
+        self.page.route("**/api/holdout/validate", audit)
+        self.page.locator("#holdout-validation > summary").click()
+        self.page.locator("#va-esol").click()
+        expect(self.page.locator("#va-summary")).to_contain_text("Spearman")
+        expect(self.page.locator("#va-preview tbody tr")).to_have_count(7)
+        self.page.locator("button[data-loss=worse]").click()
+        expect(self.page.locator("#va-filter")).to_have_value("worse")
+        with self.page.expect_download() as download:
+            self.page.locator("#va-json").click()
+        report = json.loads(download.value.path().read_bytes())
+        self.assertEqual(report["statistics"]["n_groups"], 6)
+        self.assertEqual(report["statistics"]["metrics"]["mae"]["valid_delta_resamples"], 1000)
+        self.assertEqual(len(report["rows"]), 7)
+        self.page.locator("#va-bbb").click()
+        expect(self.page.locator("#va-summary")).to_contain_text("MCC")
+        expect(self.page.locator("#va-preview tbody tr")).to_have_count(10)
+        self.page.locator("#btn-lang-toggle").click()
+        expect(self.page.locator("#va-summary")).to_contain_text("平衡准确率")
+        self.page.locator("#va-seed").fill("123")
+        expect(self.page.locator("#va-results")).to_be_hidden()
+        self.page.locator("#va-reset").click()
+        expect(self.page.locator("#va-run")).to_be_disabled()
+
+        data = "name,smiles,actual,prediction\n" + "".join(
+            f"=name{i},C,0,{i}\n" for i in range(23)
+        )
+        self.page.locator("#va-current").set_input_files(
+            {"name": "test.csv", "mimeType": "text/csv", "buffer": data.encode()}
+        )
+        self.page.locator("#va-run").click()
+        expect(self.page.locator("#va-preview tbody tr")).to_have_count(20)
+        self.page.locator("#va-next").click()
+        expect(self.page.locator("#va-preview tbody tr")).to_have_count(3)
+        with self.page.expect_download() as download:
+            self.page.locator("#va-csv").click()
+        exported = download.value.path().read_text(encoding="utf-8")
+        self.assertEqual(len(exported.splitlines()), 24)
+        self.assertIn("'=name0", exported)
+        self.page.locator("#va-reference").set_input_files(
+            {"name": "ref.csv", "mimeType": "text/csv", "buffer": data.encode()}
+        )
+        self.page.locator("#va-run").click()
+        expect(self.page.locator("#va-status")).to_contain_text("duplicate structure")
+        expect(self.page.locator("#va-results")).to_be_hidden()
+
+    def test_full_holdout_handoff_ignores_triage_filter(self):
+        self.page.locator("#pred-model-select").select_option("demo_model")
+        self.page.locator("#pred-smiles-input").fill("CCO\nCCC")
+        self.predict_job_result = {
+            "ok": True, "engine": "windows", "task_type": "regression", "elapsed_sec": 0.1,
+            "output_csv_name": "snapshot.csv", "target_col": "logS", "n_evaluated": 2,
+            "rows": [
+                {"index": 0, "smiles": "CCO", "name": "A", "actual": 0, "prediction": 1e-8, "residual": 1e-8},
+                {"index": 1, "smiles": "CCC", "name": "B", "actual": 0, "prediction": 2, "residual": 2},
+            ],
+        }
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#va-use")).to_be_visible()
+        self.page.locator("#pred-filter-resid-min").fill("1")
+        expect(self.page.locator("#pred-result-tbody tr")).to_have_count(1)
+        self.page.locator("#va-use").click()
+        expect(self.page.locator("#va-target")).to_have_value("logS")
+        with self.page.expect_request("**/api/holdout/validate") as request:
+            self.page.locator("#va-run").click()
+        payload = request.value.post_data_json
+        self.assertIn("A,CCO,1e-8,0", payload["current_csv"])
+        self.assertIn("B,CCC,2,0", payload["current_csv"])
 
     def test_predict_holdout_controls_sorting_and_error_triage(self):
         self.page.locator("#pred-model-select").select_option("demo_model")

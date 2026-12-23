@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 from . import quantum
+from .validation import MAX_CSV_BYTES
 from .egmof_bridge import DEFAULT_MAX_SVG_RENDER, DEFAULT_SUBPROCESS_TIMEOUT_SEC
 from .system_probes import env_positive_int
 
@@ -141,6 +142,17 @@ class TrainRequest(BaseModel):
 
     def validated_scoring(self) -> str | None:
         return validate_train_scoring(self.task_type, self.scoring)
+
+
+class HoldoutValidationRequest(BaseModel):
+    current_csv: str = Field(max_length=MAX_CSV_BYTES)
+    reference_csv: str | None = Field(default=None, max_length=MAX_CSV_BYTES)
+    training_csv: str | None = Field(default=None, max_length=MAX_CSV_BYTES)
+    task_type: Literal["regression", "classification"]
+    target: str = Field(default="", max_length=128)
+    grouping: Literal["murcko", "row", "provided"] = "murcko"
+    seed: int = Field(default=42, ge=0, le=2**31 - 1, strict=True)
+    resamples: int = Field(default=1000, ge=0, le=5000, strict=True)
 
 
 class PredictRequest(BaseModel):

@@ -87,6 +87,7 @@ from .egmof_bridge import (
 )
 from .hf_cache import check_weights, resolve_hf_hub_dir
 from .holdout import build_predict_outputs, compute_classification_summary
+from .validation import validate_holdout
 from .jobqueue import FifoJobLock, QueueFullError
 from .local_guard import (
     ALLOW_REMOTE_EGMOF_CONFIG_ENV,
@@ -128,6 +129,7 @@ from .schemas import (
     EgmofExtractRequest,
     EgmofGenerateRequest,
     EncodeRequest,
+    HoldoutValidationRequest,
     InspectRequest,
     LibraryMatchRequest,
     MAX_BATCH_SEARCH_QUERIES,
@@ -2686,6 +2688,15 @@ def start_train(req: TrainRequest):
         "requested_model_name": requested_stem,
         "conflict_resolved": conflict_resolved,
     }
+
+
+@app.post("/api/holdout/validate")
+def audit_holdout(req: HoldoutValidationRequest):
+    """Audit user-provided tables locally, without reading models or writing data."""
+    try:
+        return validate_holdout(**req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/predict")
