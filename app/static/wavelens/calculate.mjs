@@ -1077,6 +1077,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                 }
                 setBusy(run, true);
                 const reqPayload = {
+                    ...(window.__zaoGetJobProvenance?.() || {}),
                     ...p,
                     esp: esp.checked,
                     convergence: ALLOWED_CONVERGENCE.has(convergence.value) ? convergence.value : "standard",
@@ -1175,6 +1176,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             return [sym.trim(), ...coords];
         });
         const reqPayload = {
+            ...(window.__zaoGetJobProvenance?.() || {}),
             name: String(payload.name || "Molecule").trim().slice(0, 128) || "Molecule",
             smiles: typeof payload.smiles === "string" ? payload.smiles.slice(0, 2048) : "",
             geometry: typeof payload.geometry === "string" && payload.geometry ? payload.geometry.slice(0, 200) : "Cartesian · Å",
