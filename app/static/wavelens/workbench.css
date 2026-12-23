@@ -1109,7 +1109,7 @@ dd {
   border-radius: 9px;
   background: var(--bg-subtle);
 }
-.reactivity-card h3 {
+.reactivity-card .reactivity-title {
   margin: 0 0 6px;
   font-size: 12px;
   font-weight: 650;

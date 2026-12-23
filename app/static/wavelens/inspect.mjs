@@ -634,9 +634,10 @@ export function inspect(m, selectOrbital, changed = false, onRecover = null) {
         const card = node("div", null, "reactivity-card");
         card.append(
             node(
-                "h3",
+                "p",
                 t("反应位点摘要", "Reactivity summary") +
                     (reactivity.hasCharges ? ` · ${reactivity.scheme}` : ""),
+                "reactivity-title",
             ),
         );
         const summaryRows = [];
