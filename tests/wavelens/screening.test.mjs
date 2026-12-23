@@ -1,7 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { finish, describe, fieldKind, fieldRole, defaultFieldKey, resolveFieldKey } from "../../app/static/wavelens/model.mjs";
-import { sortLedgerRows, ledgerFollowupAction } from "../../app/static/wavelens/inspect.mjs";
+import {
+    sortLedgerRows,
+    ledgerFollowupAction,
+    formatDelta,
+    findGapExtremes,
+    summarizeReactivity,
+    buildDiagnosticGuidance,
+} from "../../app/static/wavelens/inspect.mjs";
 
 function makeRestrictedMol({ name = "Mol", occEnergies = [-0.5, -0.3], virtEnergies = [0.1, 0.4], hasEsp = false, complete = true } = {}) {
     const mos = [
@@ -158,4 +165,156 @@ test("ledgerFollowupAction recommends ESP, higher basis, or re-run based on data
     const topBasisEsp = ledgerFollowupAction({ atoms: [{ z: 8, r: [0, 0, 0] }], hasEsp: true, meta: { basis: "def2-SVP" } });
     assert.equal(topBasisEsp.kind, "rerun");
     assert.deepEqual(topBasisEsp.options, { esp: true });
+});
+
+test("ledgerFollowupAction prioritizes SCF and spin diagnostics before ESP or basis escalation", () => {
+    const atom = [{ z: 8, r: [0, 0, 0] }];
+
+    // Slow SCF on standard convergence -> damped SCF retry even when ESP is missing
+    const slowStd = ledgerFollowupAction({
+        atoms: atom,
+        hasEsp: false,
+        meta: { method: "PBE0", basis: "6-31g*", cycles: 48, convergence: "standard" },
+    });
+    assert.equal(slowStd.kind, "scf_damped");
+    assert.equal(slowStd.options.convergence, "damped");
+    assert.equal(slowStd.options.esp, false);
+
+    // Slow SCF already on damped -> escalates to second_order (SOSCF)
+    const slowDamped = ledgerFollowupAction({
+        atoms: atom,
+        hasEsp: true,
+        meta: { method: "PBE0", basis: "6-31g*", cycles: 52, convergence: "damped" },
+    });
+    assert.equal(slowDamped.kind, "scf_soscf");
+    assert.equal(slowDamped.options.convergence, "second_order");
+    assert.equal(slowDamped.options.esp, true);
+
+    // Spin-contaminated HF -> recommends stabilized DFT (PBE0 + damped, upgrades sto-3g -> 6-31g*)
+    const spinHf = ledgerFollowupAction({
+        atoms: atom,
+        unrestricted: true,
+        hasEsp: false,
+        meta: { method: "UHF", basis: "sto-3g", multiplicity: 2, s2: 1.05, cycles: 12 },
+    });
+    assert.equal(spinHf.kind, "spin_dft");
+    assert.equal(spinHf.options.method, "PBE0");
+    assert.equal(spinHf.options.basis, "6-31g*");
+    assert.equal(spinHf.options.convergence, "damped");
+
+    // Spin-contaminated DFT at 6-31g* -> basis remediation with damped SCF
+    const spinDft = ledgerFollowupAction({
+        atoms: atom,
+        unrestricted: true,
+        hasEsp: true,
+        meta: { method: "PBE0", basis: "6-31g*", multiplicity: 3, s2: 2.32, cycles: 14 },
+    });
+    assert.equal(spinDft.kind, "spin_basis");
+    assert.equal(spinDft.options.basis, "def2-svp");
+    assert.equal(spinDft.options.convergence, "damped");
+
+    // Spin-contaminated DFT already at def2-svp -> SOSCF spin fix
+    const spinTopBasis = ledgerFollowupAction({
+        atoms: atom,
+        unrestricted: true,
+        hasEsp: true,
+        meta: { method: "PBE0", basis: "def2-svp", multiplicity: 3, s2: 2.32, cycles: 14 },
+    });
+    assert.equal(spinTopBasis.kind, "spin_soscf");
+    assert.equal(spinTopBasis.options.convergence, "second_order");
+});
+
+test("formatDelta formats signed deltas cleanly and handles zero and missing values", () => {
+    assert.equal(formatDelta(6.5, 5.0, 4), "+1.5000");
+    assert.equal(formatDelta(4.25, 5.0, 4), "-0.7500");
+    assert.equal(formatDelta(5.0, 5.0, 4), "0.0000");
+    assert.equal(formatDelta(5.00001, 5.0, 4), "0.0000");
+    assert.equal(formatDelta(-76.1234567, -76.0, 7), "-0.1234567");
+    assert.equal(formatDelta(null, 5.0, 4), "—");
+    assert.equal(formatDelta(5.0, NaN, 4), "—");
+});
+
+test("findGapExtremes selects lowest-gap and highest-gap eligible rows", () => {
+    const rows = [
+        { key: "a:α", canCompare: true, gap: 6.1 },
+        { key: "b:α", canCompare: false, gap: 2.0 }, // ineligible
+        { key: "c:α", canCompare: true, gap: 4.5 },
+        { key: "d:α", canCompare: true, gap: 10.3 },
+        { key: "e:α", canCompare: true, gap: null },
+    ];
+    const ext = findGapExtremes(rows);
+    assert.equal(ext.lowest.key, "c:α");
+    assert.equal(ext.highest.key, "d:α");
+
+    // Fewer than 2 eligible rows -> null
+    assert.equal(findGapExtremes([{ key: "a:α", canCompare: true, gap: 5.0 }]), null);
+    assert.equal(
+        findGapExtremes([
+            { key: "a:α", canCompare: true, gap: 5.0 },
+            { key: "b:α", canCompare: false, gap: 8.0 },
+        ]),
+        null,
+    );
+});
+
+test("summarizeReactivity ranks nucleophilic/electrophilic sites and weakened Mayer bonds (0.10-0.60)", () => {
+    const mol = {
+        atoms: [
+            { z: 6, r: [0, 0, 0] },
+            { z: 8, r: [2.3, 0, 0] },
+            { z: 1, r: [-1.1, 1.8, 0] },
+            { z: 7, r: [-2.4, 0, 0] },
+        ],
+        meta: {
+            charges: [
+                [0.41, 0.35],
+                [-0.52, -0.48],
+                [0.21, 0.19],
+                [-0.1, -0.06],
+            ],
+            bonds: [
+                [0, 1, 1.92],
+                [0, 2, 0.94],
+                [0, 3, 0.42],
+                [1, 2, 0.08], // below 0.10
+                [2, 3, 0.15], // weakened
+            ],
+        },
+    };
+    const summary = summarizeReactivity(mol);
+    assert.equal(summary.hasCharges, true);
+    assert.equal(summary.hasBonds, true);
+    assert.equal(summary.scheme, "Löwdin");
+    assert.deepEqual(
+        summary.nucleophilic.map((s) => s.label),
+        ["O2", "N4"],
+    );
+    assert.deepEqual(
+        summary.electrophilic.map((s) => s.label),
+        ["C1", "H3"],
+    );
+    assert.deepEqual(
+        summary.weakBonds.map((b) => [b.pair, b.order]),
+        [
+            ["H3–N4", 0.15],
+            ["C1–N4", 0.42],
+        ],
+    );
+});
+
+test("buildDiagnosticGuidance returns plain-language explanations and recovery actions", () => {
+    const contaminatedSlow = {
+        unrestricted: true,
+        hasEsp: false,
+        atoms: [{ z: 8, r: [0, 0, 0] }],
+        meta: { method: "HF", basis: "sto-3g", multiplicity: 2, s2: 1.02, cycles: 55, convergence: "standard" },
+    };
+    const guidance = buildDiagnosticGuidance(contaminatedSlow);
+    assert.equal(guidance.notes.length, 2);
+    assert.ok(guidance.actions.some((a) => a.options.method === "PBE0" && a.options.convergence === "damped"));
+    assert.ok(guidance.actions.some((a) => a.options.convergence === "second_order"));
+
+    const clean = { unrestricted: false, atoms: [{ z: 8, r: [0, 0, 0] }], meta: { cycles: 10 } };
+    const cleanGuidance = buildDiagnosticGuidance(clean);
+    assert.deepEqual(cleanGuidance, { notes: [], actions: [] });
 });
