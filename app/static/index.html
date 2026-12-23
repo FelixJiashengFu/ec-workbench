@@ -2235,6 +2235,7 @@
           <span id="decimer-progress-queue" class="decimer-progress-queue"></span>
           <span id="decimer-progress-count" class="decimer-progress-count muted-text"></span>
           <span id="decimer-progress-elapsed" class="decimer-progress-elapsed muted-text">0:00</span>
+          <button type="button" id="decimer-stop-remaining" class="btn btn-secondary btn-sm decimer-stop-remaining hidden" data-i18n="decimer.stop_remaining">停止剩余文件</button>
         </div>
         <ol id="decimer-stages" class="decimer-stages">
           <li data-stage="upload" data-i18n="decimer.stage_upload">上传</li>
@@ -2288,6 +2289,7 @@
               <option value="order" data-i18n="decimer.sort_order">按文档顺序</option>
               <option value="confidence-asc" data-i18n="decimer.sort_confidence_asc">最低置信度优先</option>
             </select>
+            <select id="decimer-source-filter" class="input-select input-sm hidden" aria-label="按文件筛选" data-i18n-aria-label="decimer.source_filter_label"></select>
             <select id="decimer-page-filter" class="input-select input-sm hidden" aria-label="按页筛选" data-i18n-aria-label="decimer.page_filter_label"></select>
             <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
             <button type="button" id="decimer-next-flagged" class="btn btn-secondary btn-sm" data-i18n="decimer.next_flagged">下一个标记项</button>
