@@ -4417,3 +4417,294 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(1)).to_have_text("-5.65")
         expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(2)).to_have_text("-1.55")
         expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(0)).to_have_text("6.25")
+
+    def test_qed_inputs_and_druglike_preset_stay_synchronized(self):
+        self._load_triage_batch()
+        st = self.studio
+        st.locator("#toggle-ranges").click()
+        expect(st.locator("#range-filters")).to_be_visible()
+
+        # 1. Editing #qed updates #range-qed-min and #preset-druglike
+        # Triage batch: RefBenz (QED 0.80, clean, 0 Ro5) and AcyclicLow (QED 0.70, clean, 0 Ro5)
+        st.locator("#unique").check()
+        st.locator("#passes").check()
+        st.locator("#clean").check()
+        st.locator("#qed").fill("0.75")
+        expect(st.locator("#range-qed-min")).to_have_value("0.75")
+        expect(st.locator("#preset-druglike")).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("RefBenz")
+
+        # 2. Editing #range-qed-min updates #qed and #preset-druglike
+        st.locator("#range-qed-min").fill("0.2")
+        expect(st.locator("#qed")).to_have_value("0.2")
+        expect(st.locator("#preset-druglike")).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(2)
+
+        st.locator("#range-qed-min").fill("0.5")
+        expect(st.locator("#qed")).to_have_value("0.5")
+        expect(st.locator("#preset-druglike")).to_have_attribute("aria-pressed", "true")
+
+        # 3. Toggling #preset-druglike off and back on syncs both inputs
+        st.locator("#preset-druglike").click()
+        expect(st.locator("#preset-druglike")).to_have_attribute("aria-pressed", "false")
+        expect(st.locator("#qed")).to_have_value("0")
+        expect(st.locator("#range-qed-min")).to_have_value("")
+        expect(self.rows).to_have_count(4)
+
+        st.locator("#preset-druglike").click()
+        expect(st.locator("#preset-druglike")).to_have_attribute("aria-pressed", "true")
+        expect(st.locator("#qed")).to_have_value("0.5")
+        expect(st.locator("#range-qed-min")).to_have_value("0.5")
+        expect(self.rows).to_have_count(2)
+
+        # 4. Reset clears both
+        st.locator("#clear").click()
+        expect(st.locator("#qed")).to_have_value("0")
+        expect(st.locator("#range-qed-min")).to_have_value("")
+        expect(st.locator("#preset-druglike")).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(4)
+
+    def test_inverted_range_bounds_flag_aria_invalid_and_warn_without_mutating(self):
+        self._load_triage_batch()
+        st = self.studio
+        st.locator("#toggle-ranges").click()
+        expect(st.locator("#range-filters")).to_be_visible()
+
+        # Enter min > max for MW without mutating values or silently emptying table
+        st.locator("#range-mw-min").fill("450")
+        st.locator("#range-mw-max").fill("200")
+        expect(st.locator("#range-mw-min")).to_have_value("450")
+        expect(st.locator("#range-mw-max")).to_have_value("200")
+        expect(st.locator("#range-mw-min")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-mw-max")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator('.range-group[data-range-field="mw"]')).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-warning")).to_be_visible()
+        expect(st.locator("#range-warning")).to_contain_text("Invalid range: MW")
+        expect(st.locator("#caption")).to_contain_text("Invalid range (MW: min > max)")
+        # Inverted MW range is not silently hiding all rows
+        expect(self.rows).to_have_count(4)
+
+        # Also validate QED when #qed > #range-qed-max
+        st.locator("#qed").fill("0.8")
+        st.locator("#range-qed-max").fill("0.4")
+        expect(st.locator("#qed")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-qed-min")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-qed-max")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-warning")).to_contain_text("QED")
+
+        # Fixing MW upper bound clears MW invalid state while QED remains flagged
+        st.locator("#range-mw-max").fill("500")
+        expect(st.locator("#range-mw-min")).not_to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-mw-max")).not_to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-warning")).to_be_visible()
+        expect(st.locator("#range-warning")).not_to_contain_text("MW")
+
+        # Reset removes all range validation warnings and aria-invalid attributes
+        st.locator("#clear").click()
+        expect(st.locator("#range-warning")).to_be_hidden()
+        expect(st.locator("#qed")).not_to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-qed-min")).not_to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-qed-max")).not_to_have_attribute("aria-invalid", "true")
+        expect(self.rows).to_have_count(4)
+
+    def test_categorical_legend_toggles_reversible_filters_and_preserves_picked(self):
+        self._load_triage_batch()
+        st = self.studio
+        legend = st.locator("#plot-color-legend")
+
+        # Curate a selection (RefBenz) and verify categorical legend clicks never wipe it
+        self.rows.filter(has_text="RefBenz").get_by_role("checkbox").check()
+        expect(st.locator("#selected")).to_contain_text("1")
+
+        # 1. Scaffold mode: "Other / Acyclic" toggles reversible filter
+        st.locator("#color-by").select_option("scaffold")
+        other_btn = legend.locator('button.legend-cat-btn[data-legend-key="__other__"]')
+        expect(other_btn).to_have_attribute("aria-pressed", "false")
+        other_btn.click()
+        expect(other_btn).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("AcyclicLow")
+        expect(st.locator("#caption")).to_contain_text("Scaffold Other / Acyclic")
+        expect(st.locator("#selected")).to_contain_text("1")
+        # Clicking again clears filter
+        other_btn.click()
+        expect(other_btn).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(4)
+        expect(st.locator("#selected")).to_contain_text("1")
+
+        # 2. Lipinski mode: "1 Ro5" and "2+ Ro5" toggle reversible filters without touching picked
+        st.locator("#color-by").select_option("lipinski")
+        ro5_1 = legend.locator('button.legend-cat-btn[data-legend-key="ro5-1"]')
+        ro5_2 = legend.locator('button.legend-cat-btn[data-legend-key="ro5-2"]')
+        ro5_1.click()
+        expect(ro5_1).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("BenzPains")
+        expect(st.locator("#selected")).to_contain_text("1")
+
+        ro5_2.click()
+        expect(ro5_1).to_have_attribute("aria-pressed", "false")
+        expect(ro5_2).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("PyrHeavy")
+        expect(st.locator("#selected")).to_contain_text("1")
+
+        ro5_2.click()
+        expect(ro5_2).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(4)
+
+        # 3. Alerts mode: "PAINS" toggles reversible filter without touching picked
+        st.locator("#color-by").select_option("alerts")
+        pains_btn = legend.locator('button.legend-cat-btn[data-legend-key="pains-flagged"]')
+        pains_btn.click()
+        expect(pains_btn).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(1)
+        expect(self.rows.nth(0)).to_contain_text("BenzPains")
+        expect(st.locator("#selected")).to_contain_text("1")
+
+        # Reset clears categorical legend filter while leaving picked intact
+        st.locator("#clear").click()
+        expect(pains_btn).to_have_attribute("aria-pressed", "false")
+        expect(self.rows).to_have_count(4)
+        expect(st.locator("#selected")).to_contain_text("1")
+
+    def test_hover_card_retries_429_via_fetch_draw_svg_and_respects_busy(self):
+        st = self.studio
+        card = st.locator("#plot-hover-card")
+
+        # 1. Transient HTTP 429 on hover retries via fetchDrawSvg() and renders once slot frees up
+        attempts = {"count": 0}
+
+        def flaky_hover_draw(route, payload):
+            if payload["smiles"] == "CCN":
+                attempts["count"] += 1
+                if attempts["count"] <= 2:
+                    return route.fulfill(status=429, json={"detail": "Busy"})
+            return route.fulfill(json=draw_fixture(payload))
+
+        self.draw_hook = flaky_hover_draw
+        near_marker = st.locator('#plot .plot-point[data-index="2"]')
+        near_marker.focus()
+        expect(card).to_be_visible()
+        expect(card.locator(".hover-thumb img")).to_have_count(1)
+        self.assertEqual(attempts["count"], 3)
+
+        # 2. While Studio is busy (active SMARTS match), hovering an uncached point shows Busy label and fires no draw call
+        self.draw_hook = None
+        held_match = []
+        self.match_hook = lambda route, payload: held_match.append((route, payload))
+        st.locator("#smarts").fill("c1ccccc1")
+        st.locator('#search button[type="submit"]').click()
+        expect(st.locator("#studio")).to_have_attribute("aria-busy", "true")
+
+        draws_before = len(self.draws)
+        ring_marker = st.locator('#plot .plot-point[data-index="3"]')
+        ring_marker.focus()
+        expect(card).to_be_visible()
+        expect(card.locator(".hover-thumb")).to_contain_text("Busy")
+        self.page.wait_for_timeout(280)
+        self.assertEqual(len(self.draws), draws_before)
+
+        route, payload = held_match.pop()
+        self.match_hook = None
+        route.fulfill(json=match_fixture(payload))
+        expect(st.locator("#studio")).to_have_attribute("aria-busy", "false")
+
+    def test_scaffold_strip_expands_beyond_12_keeps_active_visible_and_filters_acyclic(self):
+        st = self.studio
+        molecules = [{"name": f"Ring_{i:02d}", "smiles": f"C{'C' * i}c1ccccc1"} for i in range(15)]
+        molecules.extend([
+            {"name": "Acyclic_1", "smiles": "CCO"},
+            {"name": "Acyclic_2", "smiles": "CCCO"},
+        ])
+
+        def many_scaffolds_fixture(req):
+            rows = []
+            for i, item in enumerate(req["molecules"]):
+                is_acyclic = item["name"].startswith("Acyclic_")
+                rows.append({
+                    "index": i,
+                    "name": item["name"],
+                    "smiles": item["smiles"],
+                    "valid": True,
+                    "canonical": item["smiles"],
+                    "formula": "C8H10",
+                    "inchi": "",
+                    "inchikey": f"KEY{i:02d}",
+                    "charge": 0,
+                    "mw": 100 + i * 10,
+                    "exact_mass": 100 + i * 10,
+                    "logp": 1.0 + i * 0.1,
+                    "tpsa": 20.0,
+                    "hbd": 0,
+                    "hba": 1,
+                    "rotors": 1,
+                    "fsp3": 0.4,
+                    "heavy_atoms": 8,
+                    "scaffold": "" if is_acyclic else f"c1cccc(C{i:02d})c1",
+                    "unspecified_stereo": 0,
+                    "alerts": [],
+                    "lipinski_violations": 0,
+                    "qed": 0.7,
+                    "similarity": None,
+                    "bits": [i, 100 + i],
+                    "duplicate_of": None,
+                    "match": None,
+                    "matched_atoms": [],
+                    "svg": "",
+                })
+            return {"rows": rows}
+
+        self.analyze_hook = many_scaffolds_fixture
+        self.page.evaluate(
+            """(molecules) => {
+                const frame = document.getElementById("studio-frame");
+                frame.contentWindow.postMessage({ kind: "studio-batch", molecules }, location.origin);
+            }""",
+            molecules,
+        )
+        expect(self.rows).to_have_count(17)
+
+        strip = st.locator("#scaffold-strip")
+        expect(st.locator("#scaffold-strip-count")).to_contain_text("15 scaffolds")
+        expect(st.locator("#scaffold-strip-count")).to_contain_text("2 acyclic")
+        strip.locator("summary").click()
+
+        ring_chips = st.locator("#scaffold-chips .scaffold-chip")
+        acyclic_chip = st.locator("#scaffold-chips .scaffold-chip-acyclic")
+        toggle_btn = st.locator("#scaffold-toggle-all")
+
+        expect(ring_chips).to_have_count(12)
+        expect(acyclic_chip).to_have_count(1)
+        expect(toggle_btn).to_have_text("Show all (15)")
+        expect(toggle_btn).to_have_attribute("aria-expanded", "false")
+
+        # Expand past 12 scaffolds
+        toggle_btn.click()
+        expect(ring_chips).to_have_count(15)
+        expect(toggle_btn).to_have_text("Show top 12")
+        expect(toggle_btn).to_have_attribute("aria-expanded", "true")
+
+        # Activate the 15th scaffold, then collapse -> active scaffold stays visible
+        last_chip = ring_chips.nth(14)
+        last_scaffold = last_chip.get_attribute("data-scaffold")
+        last_chip.click()
+        expect(self.rows).to_have_count(1)
+        toggle_btn.click()
+        expect(toggle_btn).to_have_attribute("aria-expanded", "false")
+        active_chip = st.locator(f'#scaffold-chips .scaffold-chip[data-scaffold="{last_scaffold}"]')
+        expect(active_chip).to_have_count(1)
+        expect(active_chip).to_have_attribute("aria-pressed", "true")
+
+        # Filter to acyclic molecules directly
+        acyclic_chip.click()
+        expect(acyclic_chip).to_have_attribute("aria-pressed", "true")
+        expect(self.rows).to_have_count(2)
+        expect(st.locator("#caption")).to_contain_text("Scaffold Acyclic")
+
+        # Reset clears scaffold filter
+        st.locator("#clear").click()
+        expect(self.rows).to_have_count(17)
+        expect(acyclic_chip).to_have_attribute("aria-pressed", "false")
+

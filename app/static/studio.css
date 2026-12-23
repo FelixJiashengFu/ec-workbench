@@ -165,8 +165,17 @@ body { background: var(--app-background); background-attachment: fixed; }
   font-size:var(--text-xs); color:var(--text-secondary);
 }
 #studio .range-group { display:flex; align-items:center; gap:5px; min-width:0; }
+#studio .range-group.is-invalid .range-label { color:var(--danger); }
 #studio .range-label { min-width:56px; font-weight:600; color:var(--text-primary); }
 #studio .range-group input[type=number] { width:62px; padding:3px 6px; font-size:var(--text-xs); }
+#studio input[aria-invalid="true"] { border-color:var(--danger); background:var(--danger-soft); box-shadow:inset 0 0 0 1px var(--danger); }
+#studio input[aria-invalid="true"]:focus-visible { outline:2px solid var(--danger); outline-offset:2px; }
+#studio .range-warning {
+  grid-column:1 / -1; padding:6px 10px; border-radius:8px;
+  background:var(--danger-soft); border:1px solid var(--danger);
+  color:var(--danger); font-size:var(--text-xs); font-weight:600; line-height:1.4;
+}
+#studio #toggle-ranges.is-invalid { border-color:var(--danger); color:var(--danger); background:var(--danger-soft); }
 #studio .range-sep { color:var(--text-muted); }
 #studio .scaffold-strip {
   margin:10px 0 4px; padding:7px 11px;
@@ -185,14 +194,23 @@ body { background: var(--app-background); background-attachment: fixed; }
   display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; max-height:132px; overflow:auto;
 }
 #studio .scaffold-empty { color:var(--text-muted); padding:2px 0; }
-#studio button.scaffold-chip {
+#studio button.scaffold-chip,
+#studio button.scaffold-chip-acyclic {
   display:inline-flex; align-items:center; gap:6px; padding:4px 9px;
   border-radius:var(--radius-pill); font-size:var(--text-xs);
   background:var(--glass-strong); color:var(--text-primary); border:1px solid var(--control-border);
   max-width:100%; text-align:left;
 }
-#studio button.scaffold-chip[aria-pressed="true"] {
+#studio button.scaffold-chip[aria-pressed="true"],
+#studio button.scaffold-chip-acyclic[aria-pressed="true"] {
   background:var(--accent-soft); color:var(--accent); border-color:var(--accent-border);
+}
+#studio button.scaffold-chip-toggle {
+  padding:4px 10px; font-size:var(--text-xs); border-radius:var(--radius-pill);
+  background:var(--glass-inset); color:var(--accent); border:1px dashed var(--accent-border); font-weight:600;
+}
+#studio button.scaffold-chip-toggle:enabled:hover {
+  background:var(--accent-soft); border-style:solid;
 }
 #studio .scaffold-chip-dot { width:8px; height:8px; border-radius:50%; flex:none; }
 #studio .scaffold-chip-smiles {

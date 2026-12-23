@@ -7,12 +7,21 @@
   const embedded = parent !== window;
   const state = {
     items: [], rows: [], visible: [], picked: new Set(), active: 0, ref: null, smarts: "", scaffold: "",
+    lipinskiFilter: null, painsFilter: null, scaffoldExpanded: false,
     wavelensReady: false, hasQmOnly: false,
     colorBy: "state", showGuides: false, brushFilter: null,
     library: "", libraryLimit: 30, demo: false, subset: null, sort: "index", direction: 1, busy: false,
     dirty: false, originTarget: null,
   };
   const RANGE_FIELDS = ["mw", "logp", "tpsa", "similarity", "qed", "qm_gap"];
+  const RANGE_LABELS = {
+    mw: "MW",
+    logp: "cLogP",
+    tpsa: "TPSA",
+    similarity: "Tanimoto",
+    qed: "QED",
+    qm_gap: "Δε (eV)",
+  };
   function readRanges() {
     const out = {};
     for (const field of RANGE_FIELDS) {
@@ -39,10 +48,83 @@
     const val = Number(raw);
     return Number.isFinite(val) ? val : null;
   }
+  function effectiveQedMin() {
+    const rangeVal = parseBound($("range-qed-min"));
+    if (rangeVal != null) return rangeVal;
+    const qedVal = parseBound($("qed"));
+    return qedVal != null && qedVal > 0 ? qedVal : null;
+  }
+  function syncQedInputs(source) {
+    const qedEl = $("qed");
+    const rangeMinEl = $("range-qed-min");
+    if (!qedEl || !rangeMinEl) return;
+    if (source === "qed") {
+      const raw = String(qedEl.value ?? "").trim();
+      const val = parseBound(qedEl);
+      rangeMinEl.value = (val != null && val > 0) ? raw : "";
+    } else if (source === "range") {
+      const raw = String(rangeMinEl.value ?? "").trim();
+      const val = parseBound(rangeMinEl);
+      qedEl.value = (raw && val != null && val > 0) ? raw : "0";
+    }
+  }
+  function setQedMin(value) {
+    const qedEl = $("qed");
+    const rangeMinEl = $("range-qed-min");
+    const raw = value == null ? "" : String(value).trim();
+    const numVal = raw ? Number(raw) : 0;
+    const active = Number.isFinite(numVal) && numVal > 0;
+    if (qedEl) qedEl.value = active ? raw : "0";
+    if (rangeMinEl) rangeMinEl.value = active ? raw : "";
+  }
+  function validateRanges() {
+    const invalidFields = [];
+    for (const field of RANGE_FIELDS) {
+      const minEl = $("range-" + field + "-min");
+      const maxEl = $("range-" + field + "-max");
+      const group = minEl?.closest(".range-group");
+      const lo = field === "qed" ? effectiveQedMin() : parseBound(minEl);
+      const hi = parseBound(maxEl);
+      const invalid = lo != null && hi != null && lo > hi;
+      if (invalid) {
+        invalidFields.push({ field, label: RANGE_LABELS[field] || field, lo, hi });
+        minEl?.setAttribute("aria-invalid", "true");
+        maxEl?.setAttribute("aria-invalid", "true");
+        if (field === "qed") $("qed")?.setAttribute("aria-invalid", "true");
+        group?.setAttribute("aria-invalid", "true");
+        group?.classList.add("is-invalid");
+      } else {
+        minEl?.removeAttribute("aria-invalid");
+        maxEl?.removeAttribute("aria-invalid");
+        if (field === "qed") $("qed")?.removeAttribute("aria-invalid");
+        group?.removeAttribute("aria-invalid");
+        group?.classList.remove("is-invalid");
+      }
+    }
+    const warningEl = $("range-warning");
+    if (warningEl) {
+      if (invalidFields.length) {
+        const labels = invalidFields.map(item => item.label).join("、");
+        const labelsEn = invalidFields.map(item => item.label).join(", ");
+        warningEl.textContent = t(
+          `范围边界无效：${labels} 的最小值大于最大值，已暂缓应用该项范围筛选，请调整下限或上限。`,
+          `Invalid range: ${labelsEn} min exceeds max — adjust bounds to apply.`
+        );
+        warningEl.hidden = false;
+      } else {
+        warningEl.textContent = "";
+        warningEl.hidden = true;
+      }
+    }
+    $("toggle-ranges")?.classList.toggle("is-invalid", invalidFields.length > 0);
+    return invalidFields;
+  }
   function countActiveRanges() {
     let count = 0;
     for (const field of RANGE_FIELDS) {
-      if (parseBound($("range-" + field + "-min")) != null || parseBound($("range-" + field + "-max")) != null) {
+      const lo = field === "qed" ? effectiveQedMin() : parseBound($("range-" + field + "-min"));
+      const hi = parseBound($("range-" + field + "-max"));
+      if (lo != null || hi != null) {
         count += 1;
       }
     }
@@ -82,6 +164,9 @@
       ref: state.ref,
       smarts: state.smarts,
       scaffold: state.scaffold,
+      lipinskiFilter: state.lipinskiFilter,
+      painsFilter: state.painsFilter,
+      scaffoldExpanded: state.scaffoldExpanded,
       wavelensReady: state.wavelensReady,
       hasQmOnly: state.hasQmOnly,
       colorBy: state.colorBy,
@@ -240,7 +325,10 @@
         });
       }
     }
-    if (busy) cancelPrefetch();
+    if (busy) {
+      cancelPrefetch();
+      abortHoverDraw();
+    }
     updateLibraryCompareButton();
     updateHistoryButtons();
     syncDetailControls();
@@ -890,7 +978,10 @@
     }, 120);
   }
   function isDrugLikeActive() {
-    return $("unique").checked && $("passes").checked && $("clean").checked && Number($("qed").value) >= 0.5;
+    const qedMin = effectiveQedMin();
+    const passesRo5 = Boolean($("passes")?.checked) || state.lipinskiFilter === 0;
+    const cleanPains = Boolean($("clean")?.checked) || state.painsFilter === "clean";
+    return Boolean($("unique")?.checked) && passesRo5 && cleanPains && qedMin != null && qedMin >= 0.5;
   }
   function syncPresetChips() {
     $("preset-druglike")?.setAttribute("aria-pressed", String(isDrugLikeActive()));
@@ -901,14 +992,18 @@
     cancelFilterRender();
     ["unique","passes","clean","matches"].forEach(id => $(id).checked = false);
     $("find").value = "";
-    $("qed").value = 0;
     applyRanges({});
+    setQedMin("");
     state.scaffold = "";
+    state.lipinskiFilter = null;
+    state.painsFilter = null;
+    state.scaffoldExpanded = false;
     state.brushFilter = null;
     state.wavelensReady = false;
     state.hasQmOnly = false;
     state.sort = "index";
     state.direction = 1;
+    validateRanges();
     syncRangeToggle();
     syncPresetChips();
   }
@@ -1094,26 +1189,40 @@
     if (!r.valid) return [t("无效","Invalid")];
     return [...nonQmTags(r), wavelensIssues(r).length ? t("量化受限","QM?") : ""].filter(Boolean);
   }
+  function topScaffoldSet() {
+    return new Set(aggregateScaffolds(state.rows).slice(0, CAT_TOKENS.length).map(entry => entry.scaffold));
+  }
   function visibleRows() {
     const text = $("find").value.trim().toLowerCase();
-    const min = Math.max(0,Math.min(1,Number($("qed").value)));
+    const topScaffolds = state.scaffold === "__other__" ? topScaffoldSet() : null;
     const activeRanges = [];
     for (const field of RANGE_FIELDS) {
-      const lo = parseBound($("range-" + field + "-min"));
+      const lo = field === "qed" ? effectiveQedMin() : parseBound($("range-" + field + "-min"));
       const hi = parseBound($("range-" + field + "-max"));
+      if (lo != null && hi != null && lo > hi) continue;
       if (lo != null || hi != null) activeRanges.push([field, lo, hi]);
     }
+    const lipinski = state.lipinskiFilter != null ? state.lipinskiFilter : ($("passes").checked ? 0 : null);
+    const pains = state.painsFilter != null ? state.painsFilter : ($("clean").checked ? "clean" : null);
     const rows = state.rows.filter(r => {
       if (state.brushFilter && !state.brushFilter.has(r.index)) return false;
       if (text && ![r.name,r.smiles,r.canonical,r.inchikey,r.formula,r.id,r.scaffold].some(s => s?.toLowerCase().includes(text))) return false;
-      if (state.scaffold && (!r.valid || r.scaffold !== state.scaffold)) return false;
+      if (state.scaffold === "__acyclic__") {
+        if (!r.valid || r.scaffold) return false;
+      } else if (state.scaffold === "__other__") {
+        if (!r.valid || (r.scaffold && topScaffolds.has(r.scaffold))) return false;
+      } else if (state.scaffold && (!r.valid || r.scaffold !== state.scaffold)) {
+        return false;
+      }
       if (state.wavelensReady && (!r.valid || wavelensIssues(r).length > 0)) return false;
       if (state.hasQmOnly && !Number.isFinite(r.qm_gap)) return false;
       if ($("matches").checked && !r.match) return false;
       if ($("unique").checked && r.duplicate_of != null) return false;
-      if ($("passes").checked && (!r.valid || r.lipinski_violations)) return false;
-      if ($("clean").checked && (!r.valid || r.alerts.length)) return false;
-      if (min > 0 && (!r.valid || !Number.isFinite(r.qed) || r.qed < min)) return false;
+      if (lipinski === 0 && (!r.valid || r.lipinski_violations !== 0)) return false;
+      if (lipinski === 1 && (!r.valid || r.lipinski_violations !== 1)) return false;
+      if (lipinski === 2 && (!r.valid || !(r.lipinski_violations >= 2))) return false;
+      if (pains === "clean" && (!r.valid || r.alerts.length)) return false;
+      if (pains === "flagged" && (!r.valid || !r.alerts.length)) return false;
       for (const [field, lo, hi] of activeRanges) {
         if (!r.valid || !Number.isFinite(r[field])) return false;
         if (lo != null && r[field] < lo) return false;
@@ -1353,19 +1462,35 @@
   }
   function render() {
     cancelFilterRender();
+    const invalidRanges = validateRanges();
     syncRangeToggle();
     syncPresetChips();
     state.visible = visibleRows();
     const showing = new Set(state.visible.map(r => r.index));
     for (const i of state.picked) if (!state.rows[i]?.valid) state.picked.delete(i);
     if (!showing.has(state.active)) state.active = state.visible[0]?.index ?? -1;
+    const scaffoldCaption = state.scaffold === "__acyclic__"
+      ? t("无环", "Acyclic")
+      : state.scaffold === "__other__"
+        ? t("其他 / 无环", "Other / Acyclic")
+        : state.scaffold;
+    const rangeWarningCaption = invalidRanges.length
+      ? "  ·  " + t(
+        `范围无效（${invalidRanges.map(item => item.label).join("、")}：下限 > 上限）`,
+        `Invalid range (${invalidRanges.map(item => item.label).join(", ")}: min > max)`
+      )
+      : "";
     $("caption").textContent = t("可见 ","Showing ") + state.visible.length + " / " + state.rows.length
       + "  ·  " + t("无效 ","Invalid ") + state.rows.filter(r => !r.valid).length
       + "  ·  " + t("重复 ","Duplicates ") + state.rows.filter(r => r.duplicate_of != null).length
       + (state.ref != null ? "  ·  " + t("参照 ","Reference ") + state.rows[state.ref].name : "")
-      + (state.scaffold ? "  ·  " + t("骨架 ","Scaffold ") + state.scaffold : "")
+      + (scaffoldCaption ? "  ·  " + t("骨架 ","Scaffold ") + scaffoldCaption : "")
+      + (state.lipinskiFilter === 1 ? "  ·  " + t("五规则 1 违背", "Ro5 1 violation") : "")
+      + (state.lipinskiFilter === 2 ? "  ·  " + t("五规则 2+ 违背", "Ro5 2+ violations") : "")
+      + (state.painsFilter === "flagged" ? "  ·  " + t("含 PAINS 提醒", "PAINS flagged") : "")
       + (state.brushFilter ? "  ·  " + t("框选筛选 ", "Brush filter ") + state.brushFilter.size : "")
-      + (state.smarts ? "  ·  SMARTS " + state.smarts : "");
+      + (state.smarts ? "  ·  SMARTS " + state.smarts : "")
+      + rangeWarningCaption;
     for (const btn of document.querySelectorAll("[data-sort]")) {
       const active = state.sort === btn.dataset.sort;
       btn.setAttribute("aria-pressed",String(active));
@@ -1522,7 +1647,7 @@
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
-  async function fetchDrawSvg(smiles, smarts, signal, { allowRetry = true } = {}) {
+  async function fetchDrawSvg(smiles, smarts, signal, { allowRetry = true, onRetry = null } = {}) {
     const maxRetries = allowRetry ? DRAW_RETRY_DELAYS_MS.length : 0;
     for (let attempt = 0; ; attempt++) {
       const resp = await fetch("/api/studio/draw", {
@@ -1537,6 +1662,7 @@
         return data.svg || "";
       }
       if ((resp.status === 429 || resp.status === 503) && attempt < maxRetries) {
+        onRetry?.(attempt + 1, maxRetries, resp.status);
         await sleepWithSignal(DRAW_RETRY_DELAYS_MS[attempt], signal);
         continue;
       }
@@ -2344,23 +2470,77 @@
     const host = $("scaffold-chips");
     const countEl = $("scaffold-strip-count");
     if (!host || !countEl) return;
+    const focusedInside = host.contains(document.activeElement);
+    const focusedKey = focusedInside
+      ? (document.activeElement?.id === "scaffold-toggle-all"
+        ? "__toggle__"
+        : document.activeElement?.dataset?.scaffold || null)
+      : null;
     const series = aggregateScaffolds(state.rows);
     const validCount = state.rows.filter(r => r.valid).length;
-    const acyclicCount = state.rows.filter(r => r.valid && !r.scaffold).length;
+    const acyclicRows = state.rows.filter(r => r.valid && !r.scaffold);
+    const acyclicCount = acyclicRows.length;
+    const buildAcyclicChip = () => {
+      const active = state.scaffold === "__acyclic__";
+      const qedVals = acyclicRows.map(r => r.qed).filter(Number.isFinite);
+      const simVals = acyclicRows.map(r => r.similarity).filter(Number.isFinite);
+      const meanQed = qedVals.length ? qedVals.reduce((a, b) => a + b, 0) / qedVals.length : null;
+      const meanSim = simVals.length ? simVals.reduce((a, b) => a + b, 0) / simVals.length : null;
+      const cleanCount = acyclicRows.filter(r => !r.alerts?.length).length;
+      const chip = action("", () => {
+        state.scaffold = state.scaffold === "__acyclic__" ? "" : "__acyclic__";
+        render();
+      });
+      chip.className = "scaffold-chip-acyclic";
+      chip.dataset.scaffold = "__acyclic__";
+      chip.setAttribute("aria-pressed", String(active));
+      const label = t("无环", "Acyclic");
+      chip.title = `${label} · n=${acyclicCount} · QED ${num(meanQed, 2)}${meanSim != null ? " · Sim " + num(meanSim, 2) : ""} · ${t("无警报", "Clean")} ${cleanCount}/${acyclicCount}`;
+      if (state.colorBy === "scaffold") {
+        const dot = node("span", null, "scaffold-chip-dot");
+        dot.style.background = "var(--cat-other)";
+        dot.setAttribute("aria-hidden", "true");
+        chip.append(dot);
+      }
+      const metaParts = [`n=${acyclicCount}`, `QED ${num(meanQed, 2)}`];
+      if (meanSim != null) metaParts.push(`Sim ${num(meanSim, 2)}`);
+      metaParts.push(t(`清洁 ${cleanCount}/${acyclicCount}`, `Clean ${cleanCount}/${acyclicCount}`));
+      chip.append(
+        node("span", label, "scaffold-chip-smiles"),
+        node("span", metaParts.join(" · "), "scaffold-chip-meta")
+      );
+      return chip;
+    };
     if (!series.length) {
       countEl.textContent = validCount
         ? t(`0 种环状骨架（${acyclicCount} 条无环）`, `0 ring scaffolds (${acyclicCount} acyclic)`)
         : "";
-      host.replaceChildren(node("span", t("当前批次没有可聚合的 Murcko 环状骨架。", "No Murcko ring scaffolds in this batch."), "scaffold-empty"));
+      const frag = document.createDocumentFragment();
+      frag.append(node("span", t("当前批次没有可聚合的 Murcko 环状骨架。", "No Murcko ring scaffolds in this batch."), "scaffold-empty"));
+      if (acyclicCount > 0) frag.append(buildAcyclicChip());
+      host.replaceChildren(frag);
+      if (focusedKey === "__acyclic__") host.querySelector('[data-scaffold="__acyclic__"]')?.focus();
       return;
     }
     countEl.textContent = t(
       `${series.length} 种骨架${acyclicCount ? ` · ${acyclicCount} 条无环` : ""}`,
       `${series.length} ${series.length === 1 ? "scaffold" : "scaffolds"}${acyclicCount ? ` · ${acyclicCount} acyclic` : ""}`
     );
+    const SCAFFOLD_LIMIT = 12;
     const frag = document.createDocumentFragment();
-    const topSeries = series.slice(0, 12);
-    topSeries.forEach((entry, idx) => {
+    let visibleEntries;
+    if (state.scaffoldExpanded || series.length <= SCAFFOLD_LIMIT) {
+      visibleEntries = series.map((entry, idx) => ({ entry, idx }));
+    } else {
+      visibleEntries = series.slice(0, SCAFFOLD_LIMIT).map((entry, idx) => ({ entry, idx }));
+      if (state.scaffold && state.scaffold !== "__acyclic__" && state.scaffold !== "__other__") {
+        const activeIdx = series.findIndex(entry => entry.scaffold === state.scaffold);
+        if (activeIdx >= SCAFFOLD_LIMIT) {
+          visibleEntries.push({ entry: series[activeIdx], idx: activeIdx });
+        }
+      }
+    }
+    visibleEntries.forEach(({ entry, idx }) => {
       const active = state.scaffold === entry.scaffold;
       const chip = action("", () => {
         state.scaffold = state.scaffold === entry.scaffold ? "" : entry.scaffold;
@@ -2388,7 +2568,32 @@
       );
       frag.append(chip);
     });
+    if (acyclicCount > 0) {
+      frag.append(buildAcyclicChip());
+    }
+    if (series.length > SCAFFOLD_LIMIT) {
+      const toggleLabel = state.scaffoldExpanded
+        ? t("仅看前 12", "Show top 12")
+        : t(`显示全部 (${series.length})`, `Show all (${series.length})`);
+      const toggleBtn = action(toggleLabel, () => {
+        state.scaffoldExpanded = !state.scaffoldExpanded;
+        renderScaffoldStrip();
+      });
+      toggleBtn.id = "scaffold-toggle-all";
+      toggleBtn.className = "filter-chip scaffold-chip-toggle";
+      toggleBtn.setAttribute("aria-expanded", String(state.scaffoldExpanded));
+      frag.append(toggleBtn);
+    }
     host.replaceChildren(frag);
+    if (focusedKey) {
+      if (focusedKey === "__toggle__") {
+        $("scaffold-toggle-all")?.focus();
+      } else {
+        const match = Array.from(host.querySelectorAll("button[data-scaffold]"))
+          .find(btn => btn.dataset.scaffold === focusedKey);
+        (match || $("scaffold-toggle-all"))?.focus();
+      }
+    }
   }
   function colorByOptions() {
     const hasQm = state.rows.some(r => Number.isFinite(r.qm_gap));
@@ -2466,18 +2671,17 @@
         },
       }));
       const otherCount = rows.filter(r => !r.scaffold || !map.has(r.scaffold)).length;
-      if (otherCount > 0) {
+      if (otherCount > 0 || state.scaffold === "__other__") {
         items.push({
           key: "__other__",
           label: t("其他 / 无环", "Other / Acyclic"),
           fullLabel: t("其他或无环分子", "Other or acyclic molecules"),
           color: "var(--cat-other)",
           count: otherCount,
-          pressed: false,
+          pressed: state.scaffold === "__other__",
           onClick() {
-            const ids = rows.filter(r => !r.scaffold || !map.has(r.scaffold)).map(r => r.index);
-            state.picked = new Set(ids);
-            updateSelection();
+            state.scaffold = state.scaffold === "__other__" ? "" : "__other__";
+            render();
           },
         });
       }
@@ -2507,15 +2711,20 @@
         fullLabel: d.label,
         color: d.color,
         count: rows.filter(r => bucket(r) === d.code).length,
-        pressed: d.code === 0 ? Boolean($("passes")?.checked) : false,
+        pressed: d.code === 0
+          ? (state.lipinskiFilter === 0 || Boolean($("passes")?.checked))
+          : state.lipinskiFilter === d.code,
         onClick() {
           if (d.code === 0) {
-            $("passes").checked = !$("passes").checked;
-            render();
+            const next = !(state.lipinskiFilter === 0 || Boolean($("passes")?.checked));
+            $("passes").checked = next;
+            state.lipinskiFilter = next ? 0 : null;
           } else {
-            state.picked = new Set(rows.filter(r => bucket(r) === d.code).map(r => r.index));
-            updateSelection();
+            const next = state.lipinskiFilter === d.code ? null : d.code;
+            state.lipinskiFilter = next;
+            if (next != null) $("passes").checked = false;
           }
+          render();
         },
       }));
       return {
@@ -2541,9 +2750,11 @@
           fullLabel: t("无 PAINS 提醒", "No PAINS alerts"),
           color: "var(--cat-2)",
           count: rows.filter(r => !hasAlerts(r)).length,
-          pressed: Boolean($("clean")?.checked),
+          pressed: state.painsFilter === "clean" || Boolean($("clean")?.checked),
           onClick() {
-            $("clean").checked = !$("clean").checked;
+            const next = !(state.painsFilter === "clean" || Boolean($("clean")?.checked));
+            $("clean").checked = next;
+            state.painsFilter = next ? "clean" : null;
             render();
           },
         },
@@ -2553,10 +2764,12 @@
           fullLabel: t("含 PAINS 提醒", "Has PAINS alerts"),
           color: "var(--cat-7)",
           count: rows.filter(hasAlerts).length,
-          pressed: false,
+          pressed: state.painsFilter === "flagged",
           onClick() {
-            state.picked = new Set(rows.filter(hasAlerts).map(r => r.index));
-            updateSelection();
+            const next = state.painsFilter === "flagged" ? null : "flagged";
+            state.painsFilter = next;
+            if (next != null) $("clean").checked = false;
+            render();
           },
         },
       ];
@@ -2578,6 +2791,9 @@
   function renderColorLegend(scale) {
     const host = $("plot-color-legend");
     if (!host) return;
+    const activeLegendKey = host.contains(document.activeElement)
+      ? document.activeElement?.dataset?.legendKey || null
+      : null;
     if (!scale || scale.kind === "state") {
       host.hidden = true;
       host.replaceChildren();
@@ -2619,6 +2835,11 @@
       }
     }
     host.replaceChildren(frag);
+    if (activeLegendKey) {
+      const match = Array.from(host.querySelectorAll("button.legend-cat-btn"))
+        .find(btn => btn.dataset.legendKey === activeLegendKey);
+      match?.focus();
+    }
   }
   function abortHoverDraw() {
     if (hoverDrawTimer != null) {
@@ -2669,30 +2890,33 @@
       img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(cachedSvg);
       img.alt = r.name;
       thumb.append(img);
+    } else if (state.busy) {
+      thumb.textContent = t("任务进行中…", "Busy…");
     } else {
       thumb.textContent = t("加载结构…", "Loading…");
       const seq = hoverDrawSeq;
       hoverDrawTimer = setTimeout(() => {
         hoverDrawTimer = null;
         if (seq !== hoverDrawSeq || hoverActiveIndex !== index) return;
+        if (state.busy) {
+          thumb.textContent = t("任务进行中…", "Busy…");
+          return;
+        }
         const controller = new AbortController();
         hoverDrawController = controller;
-        fetch("/api/studio/draw", {
-          method: "POST",
-          cache: "no-store",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ smiles: r.canonical, smarts: state.smarts || null }),
-          signal: controller.signal,
-        }).then(async resp => {
-          if (!resp.ok) throw new Error("HTTP " + resp.status);
-          return resp.json();
-        }).then(data => {
+        fetchDrawSvg(r.canonical, state.smarts, controller.signal, {
+          allowRetry: true,
+          onRetry() {
+            if (seq !== hoverDrawSeq || hoverActiveIndex !== index) return;
+            thumb.textContent = t("繁忙重试中…", "Busy, retrying…");
+          },
+        }).then(svg => {
           if (seq !== hoverDrawSeq || hoverActiveIndex !== index) return;
           hoverDrawController = null;
-          if (data.svg) {
-            setCachedSvg(cacheKey, data.svg);
+          if (svg) {
+            setCachedSvg(cacheKey, svg);
             const img = node("img");
-            img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(data.svg);
+            img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
             img.alt = r.name;
             thumb.replaceChildren(img);
           } else {
@@ -2701,7 +2925,9 @@
         }).catch(err => {
           if (err?.name === "AbortError" || seq !== hoverDrawSeq) return;
           hoverDrawController = null;
-          thumb.textContent = t("无结构图", "No preview");
+          thumb.textContent = (err?.httpStatus === 429 || err?.httpStatus === 503)
+            ? t("服务繁忙，稍后重试", "Server busy")
+            : t("无结构图", "No preview");
         });
       }, 180);
     }
@@ -4345,6 +4571,9 @@
     state.ref = snap.ref;
     state.smarts = snap.smarts;
     state.scaffold = snap.scaffold || "";
+    state.lipinskiFilter = snap.lipinskiFilter ?? null;
+    state.painsFilter = snap.painsFilter ?? null;
+    state.scaffoldExpanded = Boolean(snap.scaffoldExpanded);
     state.wavelensReady = Boolean(snap.wavelensReady);
     state.hasQmOnly = Boolean(snap.hasQmOnly);
     state.colorBy = snap.colorBy || "state";
@@ -4358,11 +4587,16 @@
     state.subset = snap.subset;
     const f = snap.filters || {};
     if ($("find")) $("find").value = f.find ?? "";
-    if ($("qed")) $("qed").value = f.qed ?? 0;
     if ($("unique")) $("unique").checked = Boolean(f.unique);
     if ($("passes")) $("passes").checked = Boolean(f.passes);
     if ($("clean")) $("clean").checked = Boolean(f.clean);
     applyRanges(f.ranges || {});
+    if (f.ranges?.qed?.min) {
+      syncQedInputs("range");
+    } else {
+      setQedMin(f.qed ?? 0);
+    }
+    validateRanges();
     syncRangeToggle();
     $("toggle-guides")?.setAttribute("aria-pressed", String(state.showGuides));
     $("smarts").value = state.smarts;
@@ -4541,14 +4775,32 @@
     status(t("选出 ","Picked ") + n + t(" 个不同指纹 · Rust / WebAssembly"," distinct fingerprints · Rust / WebAssembly"));
     updateSelection();
   };
-  for (const id of ["unique","clean","passes","matches"]) $(id).oninput = render;
-  for (const id of ["find","qed"]) $(id).oninput = scheduleFilterRender;
+  for (const id of ["unique","matches"]) $(id).oninput = render;
+  $("passes").oninput = () => {
+    state.lipinskiFilter = $("passes").checked ? 0 : (state.lipinskiFilter === 0 ? null : state.lipinskiFilter);
+    render();
+  };
+  $("clean").oninput = () => {
+    state.painsFilter = $("clean").checked ? "clean" : (state.painsFilter === "clean" ? null : state.painsFilter);
+    render();
+  };
+  $("find").oninput = scheduleFilterRender;
+  $("qed").oninput = () => {
+    syncQedInputs("qed");
+    validateRanges();
+    syncRangeToggle();
+    syncPresetChips();
+    scheduleFilterRender();
+  };
   for (const field of RANGE_FIELDS) {
     for (const bound of ["min", "max"]) {
       const el = $("range-" + field + "-" + bound);
       if (el) {
         el.oninput = () => {
+          if (field === "qed" && bound === "min") syncQedInputs("range");
+          validateRanges();
           syncRangeToggle();
+          syncPresetChips();
           scheduleFilterRender();
         };
       }
@@ -4593,10 +4845,13 @@
   });
   $("preset-druglike")?.addEventListener("click", () => {
     const active = isDrugLikeActive();
-    $("unique").checked = !active;
-    $("passes").checked = !active;
-    $("clean").checked = !active;
-    $("qed").value = active ? 0 : 0.5;
+    const next = !active;
+    $("unique").checked = next;
+    $("passes").checked = next;
+    $("clean").checked = next;
+    state.lipinskiFilter = next ? 0 : (state.lipinskiFilter === 0 ? null : state.lipinskiFilter);
+    state.painsFilter = next ? "clean" : (state.painsFilter === "clean" ? null : state.painsFilter);
+    setQedMin(next ? "0.5" : "");
     render();
   });
   $("preset-wavelens")?.addEventListener("click", () => {

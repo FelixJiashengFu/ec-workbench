@@ -103,42 +103,43 @@
           <button id="clear" class="quiet" data-en="Reset">重置</button>
         </div>
         <div id="range-filters" class="range-filters" role="group" aria-label="属性范围筛选" data-aria-en="Property range filters" hidden>
-          <div class="range-group">
+          <div class="range-group" data-range-field="mw">
             <span class="range-label">MW</span>
             <input type="number" id="range-mw-min" step="any" placeholder="Min" aria-label="MW 最小值" data-aria-en="MW min">
             <span class="range-sep">–</span>
             <input type="number" id="range-mw-max" step="any" placeholder="Max" aria-label="MW 最大值" data-aria-en="MW max">
           </div>
-          <div class="range-group">
+          <div class="range-group" data-range-field="logp">
             <span class="range-label">cLogP</span>
             <input type="number" id="range-logp-min" step="any" placeholder="Min" aria-label="cLogP 最小值" data-aria-en="cLogP min">
             <span class="range-sep">–</span>
             <input type="number" id="range-logp-max" step="any" placeholder="Max" aria-label="cLogP 最大值" data-aria-en="cLogP max">
           </div>
-          <div class="range-group">
+          <div class="range-group" data-range-field="tpsa">
             <span class="range-label">TPSA</span>
             <input type="number" id="range-tpsa-min" step="any" placeholder="Min" aria-label="TPSA 最小值" data-aria-en="TPSA min">
             <span class="range-sep">–</span>
             <input type="number" id="range-tpsa-max" step="any" placeholder="Max" aria-label="TPSA 最大值" data-aria-en="TPSA max">
           </div>
-          <div class="range-group">
+          <div class="range-group" data-range-field="similarity">
             <span class="range-label">Tanimoto</span>
             <input type="number" id="range-similarity-min" step="0.05" min="0" max="1" placeholder="Min" aria-label="Tanimoto 最小值" data-aria-en="Tanimoto min">
             <span class="range-sep">–</span>
             <input type="number" id="range-similarity-max" step="0.05" min="0" max="1" placeholder="Max" aria-label="Tanimoto 最大值" data-aria-en="Tanimoto max">
           </div>
-          <div class="range-group">
+          <div class="range-group" data-range-field="qed">
             <span class="range-label">QED</span>
             <input type="number" id="range-qed-min" step="0.05" min="0" max="1" placeholder="Min" aria-label="QED 最小值" data-aria-en="QED min">
             <span class="range-sep">–</span>
             <input type="number" id="range-qed-max" step="0.05" min="0" max="1" placeholder="Max" aria-label="QED 最大值" data-aria-en="QED max">
           </div>
-          <div class="range-group qcol">
+          <div class="range-group qcol" data-range-field="qm_gap">
             <span class="range-label">Δε (eV)</span>
             <input type="number" id="range-qm_gap-min" step="any" placeholder="Min" aria-label="Δε 最小值" data-aria-en="QM gap min">
             <span class="range-sep">–</span>
             <input type="number" id="range-qm_gap-max" step="any" placeholder="Max" aria-label="Δε 最大值" data-aria-en="QM gap max">
           </div>
+          <div id="range-warning" class="range-warning" role="alert" hidden></div>
         </div>
         <details id="scaffold-strip" class="scaffold-strip">
           <summary>
