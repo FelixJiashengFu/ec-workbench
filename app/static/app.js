@@ -922,14 +922,24 @@
 
   const COPY_ICON_SVG =
     '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+  const STUDIO_ICON_SVG =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 20.5 7 20.5 17 12 22 3.5 17 3.5 7 12 2"></polygon><circle cx="12" cy="12" r="3"></circle></svg>';
+  const WAVELENS_ICON_SVG =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><g transform="rotate(-35 12 12)"><path d="M2 12C2 6 8 5 11 12 8 19 2 18 2 12Zm20 0c0-6-6-7-9 0 3 7 9 6 9 0Z"/><ellipse cx="12" cy="12" rx="3" ry="10"/></g></svg>';
 
-  function renderSmilesCell(smiles) {
-    const smi = String(smiles ?? "");
+  function renderSmilesCell(smiles, meta = {}) {
+    const smi = String(smiles ?? "").trim();
     if (!smi) {
       return '<td class="mono-cell">-</td>';
     }
     const esc = escapeHtml(smi);
-    return `<td class="mono-cell smiles-cell" title="${esc}"><div class="smiles-cell-inner"><span class="smiles-text">${esc}</span><button type="button" class="smiles-copy-btn" data-copy-smiles="${esc}" aria-label="${escapeHtml(t("export.copy_single_aria", { smiles: smi }))}" title="${escapeHtml(t("export.copy_single_title"))}">${COPY_ICON_SVG}</button></div></td>`;
+    const name = String(meta?.name ?? "").trim();
+    const escName = escapeHtml(name);
+    const label = name || smi;
+    const returnTargetAttr = meta?.returnTarget
+      ? ` data-return-target="${escapeHtml(meta.returnTarget)}"`
+      : "";
+    return `<td class="mono-cell smiles-cell" title="${esc}"><div class="smiles-cell-inner"><span class="smiles-text">${esc}</span><button type="button" class="smiles-copy-btn" data-copy-smiles="${esc}" aria-label="${escapeHtml(t("export.copy_single_aria", { smiles: smi }))}" title="${escapeHtml(t("export.copy_single_title"))}">${COPY_ICON_SVG}</button><button type="button" class="smiles-action-btn" data-card-action="studio" data-smiles="${esc}" data-name="${escName}"${returnTargetAttr} aria-label="${escapeHtml(t("handoff.cell_studio_aria", { name: label }))}" title="${escapeHtml(t("handoff.card_studio_title"))}">${STUDIO_ICON_SVG}</button><button type="button" class="smiles-action-btn" data-card-action="wavelens" data-smiles="${esc}" data-name="${escName}"${returnTargetAttr} aria-label="${escapeHtml(t("handoff.cell_wavelens_aria", { name: label }))}" title="${escapeHtml(t("handoff.card_wavelens_title"))}">${WAVELENS_ICON_SVG}</button></div></td>`;
   }
 
   document.addEventListener("click", (e) => {
@@ -9334,7 +9344,7 @@
             <td class="col-check"><input type="checkbox" class="encode-row-check" data-idx="${r.index}" aria-label="${escapeHtml(t("encode.select_row_aria", { name: r.name }))}"${checked} /></td>
             <td>${r.index + 1}</td>
             <td>${escapeHtml(r.name)}</td>
-            ${renderSmilesCell(r.smiles)}
+            ${renderSmilesCell(r.smiles, { name: r.name, returnTarget: "encode" })}
             <td>${st}</td>
             <td class="mono-cell">${r.norm ?? "-"}</td>
             <td class="mono-cell">${escapeHtml(prev)}</td>
@@ -10959,6 +10969,7 @@
       <span class="parity-point-smiles" title="${escapeHtml(smi)}">${escapeHtml(truncateSmilesLabel(smi, 40))}</span>
       <button type="button" class="btn btn-secondary btn-xs" data-parity-action="copy">${escapeHtml(t("train.parity_action_copy"))}</button>
       <button type="button" class="btn btn-secondary btn-xs" data-parity-action="studio">${escapeHtml(t("train.parity_action_studio"))}</button>
+      <button type="button" class="btn btn-secondary btn-xs" data-parity-action="wavelens">${escapeHtml(t("train.parity_action_wavelens"))}</button>
       <button type="button" class="btn btn-secondary btn-xs" data-parity-action="search">${escapeHtml(t("train.parity_action_search"))}</button>
     `;
     bar.classList.remove("hidden");
@@ -10968,6 +10979,11 @@
     });
     bar.querySelector('[data-parity-action="studio"]')?.addEventListener("click", () => {
       handoffToPanel("studio", {
+        molecules: [{ name: truncateSmilesLabel(smi, 24), smiles: smi }],
+      });
+    });
+    bar.querySelector('[data-parity-action="wavelens"]')?.addEventListener("click", () => {
+      handoffToPanel("wavelens", {
         molecules: [{ name: truncateSmilesLabel(smi, 24), smiles: smi }],
       });
     });
@@ -11786,7 +11802,7 @@
             <td class="col-check"><input type="checkbox" class="pred-row-check" data-idx="${r.index}" aria-label="${escapeHtml(t("predict.select_row_aria", { name: r.name }))}"${checked} /></td>
             <td>${r.index + 1}</td>
             <td>${escapeHtml(r.name)}</td>
-            ${renderSmilesCell(r.smiles)}
+            ${renderSmilesCell(r.smiles, { name: r.name, returnTarget: "pred" })}
             <td class="mono-cell"><strong>${predTxt}</strong></td>
             <td>${renderPredictApplicabilityBadge(r)}</td>
             ${holdoutCells}
@@ -13773,7 +13789,7 @@
           <td class="col-check"><input type="checkbox" class="scaffold-row-check" data-idx="${r.index}" aria-label="${escapeHtml(t("scaffold.select_row_aria", { name: r.name }))}"${checked} /></td>
           <td>${r.index + 1}</td>
           <td>${escapeHtml(r.name)}</td>
-          ${renderSmilesCell(r.smiles)}
+          ${renderSmilesCell(r.smiles, { name: r.name, returnTarget: "scaffold" })}
           <td class="mono-cell">${escapeHtml(tx(r.scaffold))}</td>
           <td><span class="badge badge-ok">${escapeHtml(r.split)}</span></td>
           ${targetCell}
@@ -14479,6 +14495,13 @@
           if (insp.mw !== null && insp.mw !== undefined) metaParts.push(`MW ${insp.mw}`);
           const wmseTxt = item.best_wmse !== null && item.best_wmse !== undefined ? `WMSE ${item.best_wmse.toFixed(3)}` : "";
           const checked = state.egmofLinkerSelected.has(item.index) ? " checked" : "";
+          const linkerActions = renderMoleculeCardActions(
+            { name: item.linker_id, smiles: item.capped_smiles },
+            { returnTarget: "egmof", actions: ["studio", "wavelens"] }
+          );
+          const linkerActionsHtml = linkerActions
+            ? `<div class="hit-card-actions">${linkerActions}</div>`
+            : "";
           return `
             <div class="mol-card has-select">
               <label class="card-select-wrap"><input type="checkbox" class="egmof-linker-card-check" data-linker-idx="${item.index}" aria-label="${escapeHtml(t("egmof.select_linker_aria", { name: item.linker_id }))}"${checked} /></label>
@@ -14487,6 +14510,7 @@
               <div class="mol-meta">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</div>
               <div class="mol-meta">${escapeHtml(wmseTxt || item.capped_smiles)}</div>
               <div style="display:flex;gap:4px;flex-wrap:wrap;">${srcBadge}${zaoBadge}${egmofCapConfidenceBadge(item)}</div>
+              ${linkerActionsHtml}
             </div>`;
         })
         .join("");
@@ -14581,7 +14605,7 @@
           <td>${srcLabel}</td>
           <td>${item.cn}</td>
           <td class="mono-cell">${escapeHtml(item.caps_applied || "-")} ${egmofCapConfidenceBadge(item)}</td>
-          ${renderSmilesCell(item.capped_smiles)}
+          ${renderSmilesCell(item.capped_smiles, { name: item.linker_id, returnTarget: "egmof" })}
           <td class="mono-cell" title="${escapeHtml(provTxt)}">${escapeHtml(provTxt)}</td>
           <td>${zaoLabel}</td>
         </tr>`;
@@ -18237,6 +18261,34 @@
   $("search-query-smiles")?.addEventListener("input", updateSearchQueryCount);
   $("search-min-score").addEventListener("input", updateSearchMinScoreVal);
 
+  function renderMoleculeCardActions(mol, opts = {}) {
+    const smi = String(mol?.smiles || "").trim();
+    if (!smi) return "";
+    const escSmi = escapeHtml(smi);
+    const escName = escapeHtml(mol?.name || "");
+    const libAttr = opts.library ? ` data-library="${escapeHtml(opts.library)}"` : "";
+    const idxAttr = mol?.index !== undefined && mol?.index !== null ? ` data-index="${escapeHtml(mol.index)}"` : "";
+    const returnTargetAttr = opts.returnTarget ? ` data-return-target="${escapeHtml(opts.returnTarget)}"` : "";
+    const actions = opts.actions || ["search", "predict", "studio", "wavelens"];
+    return actions
+      .map((action) => {
+        if (action === "search") {
+          return `<button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escSmi}" data-name="${escName}"${libAttr}${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>`;
+        }
+        if (action === "predict") {
+          return `<button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escSmi}" data-name="${escName}"${libAttr} title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`;
+        }
+        if (action === "studio") {
+          return `<button type="button" class="hit-card-action" data-card-action="studio" data-smiles="${escSmi}" data-name="${escName}"${returnTargetAttr} title="${escapeHtml(t("handoff.card_studio_title"))}">${escapeHtml(t("handoff.card_studio"))}</button>`;
+        }
+        if (action === "wavelens") {
+          return `<button type="button" class="hit-card-action" data-card-action="wavelens" data-smiles="${escSmi}" data-name="${escName}"${returnTargetAttr} title="${escapeHtml(t("handoff.card_wavelens_title"))}">${escapeHtml(t("handoff.card_wavelens"))}</button>`;
+        }
+        return "";
+      })
+      .join("");
+  }
+
   function hitCard(h, opts = {}) {
     const pct = Math.max(0, Math.min(1, Number(h.score))) * 100;
     const plate = renderMoleculeSvg(
@@ -18247,14 +18299,11 @@
     const bar = opts.hideScore
       ? `<div class="muted-text" style="font-size:12px;">${opts.extra || ""}</div>`
       : `<div class="sim-bar"><div class="track"><div class="fill" style="width:${pct.toFixed(1)}%"></div></div><span class="val">${fmtScore(h.score)}</span></div>`;
-    const libAttr = opts.library ? ` data-library="${escapeHtml(opts.library)}"` : "";
-    const idxAttr = h.index !== undefined && h.index !== null ? ` data-index="${escapeHtml(h.index)}"` : "";
-    const actions = h.smiles
-      ? `<div class="hit-card-actions">
-          <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}"${libAttr}${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-          <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(h.smiles)}" data-name="${escapeHtml(h.name || "")}"${libAttr} title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
-        </div>`
-      : "";
+    const actionBtns = renderMoleculeCardActions(h, {
+      library: opts.library,
+      returnTarget: opts.returnTarget,
+    });
+    const actions = actionBtns ? `<div class="hit-card-actions">${actionBtns}</div>` : "";
     const selIndicesAttr = opts.selIndices ? ` data-sel-indices="${escapeHtml(opts.selIndices)}"` : "";
     const selectHtml = opts.selectable
       ? `<label class="card-select-wrap"><input type="checkbox" class="${escapeHtml(opts.checkClass || "hit-card-check")}" data-sel-idx="${escapeHtml(opts.selIdx)}"${selIndicesAttr} aria-label="${escapeHtml(opts.checkAria || h.name)}"${opts.checked ? " checked" : ""} /></label>`
@@ -18279,8 +18328,9 @@
     const btn = e.target.closest("[data-card-action]");
     if (!btn) return;
     const action = btn.dataset.cardAction;
-    const smiles = btn.dataset.smiles || "";
+    const smiles = String(btn.dataset.smiles || "").trim();
     const name = btn.dataset.name || "";
+    const returnTarget = btn.dataset.returnTarget || undefined;
     if (!smiles) return;
     if (action === "search") {
       handoffToPanel("search", {
@@ -18295,12 +18345,26 @@
         library: btn.dataset.library || undefined,
         focusInput: false,
       });
+    } else if (action === "studio") {
+      const validStudioTarget = returnTarget && studioPanels.includes(returnTarget) ? returnTarget : undefined;
+      handoffToPanel("studio", {
+        molecules: [{ name: name || "Mol_1", smiles }],
+        returnTarget: validStudioTarget,
+      });
+    } else if (action === "wavelens") {
+      handoffToPanel("wavelens", {
+        molecules: [{ name: name || "Mol_1", smiles }],
+        returnTarget,
+      });
     }
   }
 
-  $("search-hit-grid").addEventListener("click", handleMoleculeCardAction);
-  $("cluster-pick-grid").addEventListener("click", handleMoleculeCardAction);
-  $("cluster-list").addEventListener("click", handleMoleculeCardAction);
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-card-action]");
+    if (!btn) return;
+    if (btn.closest("#cluster-member-drawer-body")) return;
+    handleMoleculeCardAction(e);
+  });
 
   function getAllSearchHits(res = state.lastSearchResult) {
     if (!res) return [];
@@ -18769,6 +18833,7 @@
               const i = start + offset;
               return hitCard(h, {
                 library: res.library,
+                returnTarget: "search",
                 selectable: Boolean(h.smiles),
                 checkClass: "search-hit-check",
                 selIdx: i,
@@ -18831,6 +18896,7 @@
               const checked = memberIndices.some((idx) => state.searchSelected.has(idx));
               return hitCard(h, {
                 library: res.library,
+                returnTarget: "search",
                 selectable: Boolean(h.smiles),
                 checkClass: "search-hit-check",
                 selIdx: h.flatIdx,
@@ -18986,6 +19052,7 @@
                 .map((h) =>
                   hitCard(h, {
                     library: res.library,
+                    returnTarget: "search",
                     selectable: Boolean(h.smiles),
                     checkClass: "search-hit-check",
                     selIdx: h.flatIdx,
@@ -19852,12 +19919,14 @@
     if (!detail || !p) return;
     const cLabel = clusterName(p.c);
     const hasCsv = Boolean(res?.output_csv_name);
-    const hasSmiles = Boolean(p.smiles);
-    const idxAttr = p.index !== undefined && p.index !== null ? ` data-index="${escapeHtml(p.index)}"` : "";
+    const hasSmiles = Boolean(String(p.smiles || "").trim());
     const smilesHtml = hasSmiles
       ? `<div class="cluster-point-detail-smiles" title="${escapeHtml(p.smiles)}">${escapeHtml(p.smiles)}</div>`
       : `<div class="muted-text" style="font-size:11.5px;">${escapeHtml(t("cluster.point_no_smiles"))}</div>`;
     const openClusterDisabled = hasCsv ? "" : ` disabled aria-disabled="true" title="${escapeHtml(t("cluster.inspect_no_csv_hint"))}"`;
+    const pointActionsHtml = hasSmiles
+      ? renderMoleculeCardActions(p, { library: res?.library, returnTarget: "cluster" })
+      : "";
     detail.innerHTML = `
       <div class="cluster-point-detail-head">
         <div class="cluster-point-detail-title">
@@ -19870,12 +19939,7 @@
       </div>
       ${smilesHtml}
       <div class="cluster-point-detail-actions">
-        ${
-          hasSmiles
-            ? `<button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" data-library="${escapeHtml(res?.library || "")}"${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-               <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(p.smiles)}" data-name="${escapeHtml(p.name || "")}" data-library="${escapeHtml(res?.library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`
-            : ""
-        }
+        ${pointActionsHtml}
         <button type="button" class="hit-card-action cluster-inspect-btn" data-inspect-cluster="${p.c}"${openClusterDisabled}>${escapeHtml(t("cluster.point_open_cluster"))}</button>
       </div>`;
     detail.classList.remove("hidden");
@@ -20387,6 +20451,7 @@
           return hitCard(p, {
             hideScore: true,
             library: res.library,
+            returnTarget: "cluster",
             extra: `${catSwatchHtml(p.cluster)} ${escapeHtml(clusterName(p.cluster))}`,
             selectable: Boolean(p?.smiles),
             checkClass: "cluster-pick-check",
@@ -20449,17 +20514,16 @@
     $("cluster-list").innerHTML = res.clusters
       .map((c, idx) => {
         const rep = c.representative;
-        const repIdxAttr = rep && rep.index !== undefined && rep.index !== null ? ` data-index="${escapeHtml(rep.index)}"` : "";
         const repChecked = state.clusterRepsSelected.has(idx) ? " checked" : "";
         const repCheckHtml = rep?.smiles
           ? `<div class="cluster-row-select"><input type="checkbox" class="cluster-rep-check" data-sel-idx="${idx}" aria-label="${escapeHtml(t("cluster.select_rep_aria", { name: rep.name || clusterName(c.id) }))}"${repChecked} /></div>`
           : `<div class="cluster-row-select"></div>`;
         const inspectDisabled = hasCsv ? "" : ` disabled aria-disabled="true" title="${escapeHtml(t("cluster.inspect_no_csv_hint"))}"`;
         const inspectBtnHtml = `<button type="button" class="hit-card-action cluster-inspect-btn" data-inspect-cluster="${c.id}" aria-label="${escapeHtml(t("cluster.inspect_members_aria", { cluster: clusterName(c.id), n: c.size }))}"${inspectDisabled}>${escapeHtml(t("cluster.inspect_members_btn", { n: c.size }))}</button>`;
-        const repBtnsHtml = rep?.smiles
-          ? `<button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}"${repIdxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-             <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(rep.smiles)}" data-name="${escapeHtml(rep.name || "")}" data-library="${escapeHtml(res.library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>`
-          : "";
+        const repBtnsHtml = renderMoleculeCardActions(rep, {
+          library: res.library,
+          returnTarget: "cluster",
+        });
         const repActions = `<div class="cluster-row-actions">${inspectBtnHtml}${repBtnsHtml}</div>`;
         return `
           <div class="cluster-row has-select" data-c="${c.id}">
@@ -20578,11 +20642,14 @@
           const svgCol = renderSvg
             ? `<div class="paper-plate">${renderMoleculeSvg(item.svg, t("a11y.mol_structure", { name: item.name }), "")}</div>`
             : "";
-          const idxAttr = item.index !== undefined && item.index !== null ? ` data-index="${escapeHtml(item.index)}"` : "";
           const idxTag =
             item.index !== undefined && item.index !== null
               ? `<span class="muted-text" style="font-weight:400;font-size:11px;">${escapeHtml(t("cluster.drawer_mol_index", { idx: item.index + 1 }))}</span>`
               : "";
+          const memberActionsHtml = renderMoleculeCardActions(item, {
+            library,
+            returnTarget: "cluster",
+          });
           return `
             <div class="cluster-member-row${renderSvg ? " has-svg" : ""}">
               <input type="checkbox" class="cluster-member-check" data-member-key="${escapeHtml(key)}" aria-label="${escapeHtml(t("cluster.drawer_select_member_aria", { name: item.name }))}"${checked} />
@@ -20596,8 +20663,7 @@
                 <div class="cluster-member-smiles" title="${escapeHtml(item.smiles || "")}">${escapeHtml(item.smiles || "")}</div>
               </div>
               <div class="cluster-member-actions">
-                <button type="button" class="hit-card-action" data-card-action="search" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" data-library="${escapeHtml(library || "")}"${idxAttr} title="${escapeHtml(t("handoff.card_search_title"))}">${escapeHtml(t("handoff.card_search"))}</button>
-                <button type="button" class="hit-card-action" data-card-action="predict" data-smiles="${escapeHtml(item.smiles || "")}" data-name="${escapeHtml(item.name || "")}" data-library="${escapeHtml(library || "")}" title="${escapeHtml(t("handoff.card_predict_title"))}">${escapeHtml(t("handoff.card_predict"))}</button>
+                ${memberActionsHtml}
               </div>
             </div>`;
         })
@@ -21005,7 +21071,6 @@
       return;
     }
     handleInspectClusterClick(e);
-    handleMoleculeCardAction(e);
   });
 
   $("cluster-member-drawer-body")?.addEventListener("click", (e) => {
