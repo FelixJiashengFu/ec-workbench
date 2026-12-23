@@ -96,6 +96,13 @@
     predictPreflightError: null,
     predictPreflightSig: null,
     predictPreflightTimer: null,
+    predictModelMatch: null,
+    predictModelMatchSig: null,
+    predictModelMatchTimer: null,
+    dismissedModelSuggestionSig: null,
+    predictSelectedModels: new Set(),
+    predictMultiPanelOpen: false,
+    maxScreeningModels: 10,
     scaffoldPreflight: null,
     scaffoldPreflightLoading: false,
     scaffoldPreflightError: null,
@@ -1964,6 +1971,7 @@
   const queueInspectLogRunner = createLatestRunner("queue-inspect-log");
   const trainPreflightRunner = createLatestRunner("train-preflight");
   const predictPreflightRunner = createLatestRunner("predict-preflight");
+  const predictModelMatchRunner = createLatestRunner("predict-model-match");
   const scaffoldPreflightRunner = createLatestRunner("scaffold-preflight");
   const searchPreflightRunner = createLatestRunner("search-preflight");
   const trainAutoMatchRunner = createLatestRunner("train-auto-match");
@@ -4901,9 +4909,10 @@
       state.predictLibrarySuggestion.matched > 0
         ? state.predictLibrarySuggestion
         : null;
+    const modelRec = getPredictModelRecommendation();
     if (
       state.dismissedRecs.predict ||
-      (!pf && !libRec && !state.predictPreflightLoading && !state.predictPreflightError && !hasCleanUndo("predict"))
+      (!pf && !libRec && !modelRec && !state.predictPreflightLoading && !state.predictPreflightError && !hasCleanUndo("predict"))
     ) {
       ZaoFocus.setElementHidden(card, true, {
         fallbacks: [card.closest(".tab-panel"), $("panel-train"), $("main-content")],
@@ -4964,7 +4973,7 @@
       }
     }
 
-    if (!bullets.length && !libRec && !hasCleanUndo("predict")) {
+    if (!bullets.length && !libRec && !modelRec && !hasCleanUndo("predict")) {
       ZaoFocus.setElementHidden(card, true, {
         fallbacks: [card.closest(".tab-panel"), $("panel-train"), $("main-content")],
       });
@@ -4996,6 +5005,43 @@
       }
     } else {
       renderCleanUndoBar("predict");
+    }
+    const modelBar = $("predict-model-rec-bar");
+    const modelSummary = $("predict-model-rec-summary");
+    const addMultiBtn = $("btn-add-predict-models-rec");
+    if (modelBar && modelSummary) {
+      if (modelRec) {
+        const best = modelRec.best;
+        const pct = Math.round((best.applicability_score || 0) * 100);
+        const compatibleList = modelRec.recommended_models || [];
+        if (compatibleList.length >= 2) {
+          modelSummary.textContent = t("rec.model_match_multi", {
+            count: compatibleList.length,
+            model: best.name,
+            pct,
+          });
+          if (addMultiBtn) {
+            const topCount = Math.min(compatibleList.length, state.maxScreeningModels || 10);
+            addMultiBtn.textContent = t("rec.model_screen_top_btn", { n: topCount });
+            addMultiBtn.classList.remove("hidden");
+          }
+        } else {
+          modelSummary.textContent = t("rec.model_match_better", {
+            model: best.name,
+            pct,
+            in_domain: best.in_domain_count ?? 0,
+            checked: best.checked_count ?? 0,
+          });
+          if (addMultiBtn) {
+            addMultiBtn.classList.add("hidden");
+          }
+        }
+        ZaoFocus.setElementHidden(modelBar, false);
+      } else {
+        modelSummary.textContent = "";
+        if (addMultiBtn) addMultiBtn.classList.add("hidden");
+        ZaoFocus.setElementHidden(modelBar, true, { container: card });
+      }
     }
     const libBar = $("predict-lib-rec-bar");
     const libSummary = $("predict-lib-rec-summary");
@@ -5094,6 +5140,256 @@
     state.predictPreflightTimer = setTimeout(() => {
       runPredictPreflight();
     }, delay);
+    schedulePredictModelMatch(delay);
+  }
+
+  function getPredictModelMatchMap() {
+    const match = state.predictModelMatch;
+    if (!match || !Array.isArray(match.models)) return null;
+    const map = {};
+    for (const item of match.models) {
+      if (item && item.name) map[item.name] = item;
+    }
+    return map;
+  }
+
+  function formatModelCompatLabel(matchInfo) {
+    if (!matchInfo || matchInfo.compatibility === "unranked" || matchInfo.applicability_score === null || matchInfo.applicability_score === undefined) {
+      return t("predict.compat_unranked");
+    }
+    const pct = Math.round(Number(matchInfo.applicability_score) * 100);
+    if (matchInfo.compatibility === "high") return t("predict.compat_high", { pct });
+    if (matchInfo.compatibility === "medium") return t("predict.compat_medium", { pct });
+    return t("predict.compat_low", { pct });
+  }
+
+  function getPredictModelRecommendation() {
+    const match = state.predictModelMatch;
+    if (!match || !match.best || !match.has_better_recommendation) return null;
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    if (!smiles.length) return null;
+    const inputSig = computeSmilesInputSig(smiles);
+    if (state.dismissedModelSuggestionSig === inputSig) return null;
+    const currentModel = $("pred-model-select")?.value || "";
+    const best = match.best;
+    if (best.compatibility !== "high" && best.compatibility !== "medium") return null;
+    const currentEntry = (match.models || []).find((m) => m.name === currentModel);
+    if (
+      currentModel &&
+      currentEntry &&
+      currentEntry.name === best.name &&
+      (match.recommended_models || []).length < 2
+    ) {
+      return null;
+    }
+    if (
+      currentModel &&
+      currentEntry &&
+      currentEntry.applicability_score !== null &&
+      currentEntry.applicability_score !== undefined &&
+      best.applicability_score <= currentEntry.applicability_score + 0.01 &&
+      (match.recommended_models || []).length < 2
+    ) {
+      return null;
+    }
+    return match;
+  }
+
+  function schedulePredictModelMatch(delay = 450) {
+    clearTimeout(state.predictModelMatchTimer);
+    state.predictModelMatchTimer = setTimeout(() => {
+      maybeMatchPredictModels();
+    }, delay);
+  }
+
+  async function maybeMatchPredictModels() {
+    clearTimeout(state.predictModelMatchTimer);
+    state.predictModelMatchTimer = null;
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    if (!smiles.length || !state.savedModels.length) {
+      predictModelMatchRunner.abort();
+      if (state.predictModelMatch) {
+        state.predictModelMatch = null;
+        state.predictModelMatchSig = null;
+        renderModelsDropdown(state.savedModels, null, true);
+        renderPredictRecommendations();
+      }
+      return null;
+    }
+    const currentModel = $("pred-model-select")?.value || null;
+    const sig = JSON.stringify({
+      smilesSig: computeSmilesInputSig(smiles),
+      currentModel,
+      modelNames: state.savedModels.map((m) => m.name),
+    });
+    if (state.predictModelMatch && state.predictModelMatchSig === sig) {
+      renderPredictRecommendations();
+      return state.predictModelMatch;
+    }
+    try {
+      const outcome = await predictModelMatchRunner.run(({ signal }) =>
+        apiJson("/api/models/best-match", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            smiles,
+            current_model: currentModel,
+          }),
+          signal,
+        })
+      );
+      if (outcome.stale || outcome.aborted) return null;
+      const res = outcome.result;
+      state.predictModelMatch = res;
+      state.predictModelMatchSig = sig;
+      if (res && res.has_better_recommendation) {
+        state.dismissedRecs.predict = false;
+      }
+      renderModelsDropdown(state.savedModels, null, true);
+      renderPredictRecommendations();
+      return res;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function getActivePredictModels() {
+    const available = new Set(state.savedModels.map((m) => m.name));
+    const selected = [];
+    for (const name of state.predictSelectedModels) {
+      if (available.has(name)) selected.push(name);
+    }
+    if (selected.length >= 2) return selected;
+    const primary = $("pred-model-select")?.value || "";
+    return primary && available.has(primary) ? [primary] : [];
+  }
+
+  function updatePredictRunButtonLabel() {
+    const btn = $("btn-run-predict");
+    if (!btn || btn.dataset.busy === "true") return;
+    const span = btn.querySelector("span");
+    const activeModels = getActivePredictModels();
+    if (span) {
+      span.textContent =
+        activeModels.length >= 2
+          ? t("predict.run_multi_btn", { n: activeModels.length })
+          : t("predict.run_btn");
+    }
+    const badge = $("pred-multi-count-badge");
+    if (badge) {
+      if (state.predictSelectedModels.size >= 2) {
+        badge.textContent = t("predict.multi_count_badge", {
+          n: state.predictSelectedModels.size,
+          max: state.maxScreeningModels || 10,
+        });
+        badge.classList.remove("hidden");
+      } else {
+        badge.textContent = "";
+        badge.classList.add("hidden");
+      }
+    }
+  }
+
+  function getOrderedSavedModels() {
+    const models = state.savedModels || [];
+    const matchMap = getPredictModelMatchMap();
+    if (!matchMap) return models;
+    const rankIndex = new Map();
+    (state.predictModelMatch?.models || []).forEach((item, idx) => {
+      if (item && item.name) rankIndex.set(item.name, idx);
+    });
+    return models.slice().sort((a, b) => {
+      const ia = rankIndex.has(a.name) ? rankIndex.get(a.name) : Number.MAX_SAFE_INTEGER;
+      const ib = rankIndex.has(b.name) ? rankIndex.get(b.name) : Number.MAX_SAFE_INTEGER;
+      return ia - ib;
+    });
+  }
+
+  function renderMultiModelPicker() {
+    const listEl = $("pred-multi-model-list");
+    const hintEl = $("pred-multi-model-hint");
+    if (hintEl) {
+      hintEl.textContent = t("predict.multi_hint", { max: state.maxScreeningModels || 10 });
+    }
+    if (!listEl) {
+      updatePredictRunButtonLabel();
+      return;
+    }
+    const available = new Set(state.savedModels.map((m) => m.name));
+    for (const name of Array.from(state.predictSelectedModels)) {
+      if (!available.has(name)) state.predictSelectedModels.delete(name);
+    }
+    const ordered = getOrderedSavedModels();
+    const matchMap = getPredictModelMatchMap();
+    if (!ordered.length) {
+      listEl.innerHTML = `<div class="muted-text">${escapeHtml(t("predict.no_models"))}</div>`;
+      updatePredictRunButtonLabel();
+      return;
+    }
+    listEl.innerHTML = ordered
+      .map((m) => {
+        const checked = state.predictSelectedModels.has(m.name);
+        const matchInfo = matchMap ? matchMap[m.name] : null;
+        const compat = matchInfo ? matchInfo.compatibility : "unranked";
+        const compatLabel = matchInfo ? formatModelCompatLabel(matchInfo) : null;
+        const metaParts = [m.task_type, engineLabel(m.engine)];
+        const score = formatModelPrimaryScore(m);
+        if (score) metaParts.push(score);
+        if (matchInfo && matchInfo.novel_scaffold_molecules > 0) {
+          metaParts.push(t("predict.compat_novel_meta", { n: matchInfo.novel_scaffold_molecules }));
+        }
+        if (matchInfo && matchInfo.mw_out_of_range_molecules > 0) {
+          metaParts.push(t("predict.compat_mw_meta", { n: matchInfo.mw_out_of_range_molecules }));
+        }
+        const badgeHtml = compatLabel
+          ? `<span class="compat-badge compat-${escapeHtml(compat)}">${escapeHtml(compatLabel)}</span>`
+          : "";
+        return `<label class="multi-model-item${checked ? " is-selected" : ""}">
+          <span class="multi-model-item-main">
+            <input type="checkbox" class="pred-multi-model-check" value="${escapeHtml(m.name)}"${checked ? " checked" : ""} />
+            <span class="multi-model-item-name">${escapeHtml(m.name)}</span>
+          </span>
+          <span class="multi-model-item-badges">
+            <span class="multi-model-item-meta">${escapeHtml(metaParts.join(" · "))}</span>
+            ${badgeHtml}
+          </span>
+        </label>`;
+      })
+      .join("");
+    updatePredictRunButtonLabel();
+  }
+
+  function applyPredictModelRecommendation() {
+    const rec = getPredictModelRecommendation();
+    if (!rec || !rec.best) return;
+    const sel = $("pred-model-select");
+    if (!sel) return;
+    if (Array.from(sel.options).some((o) => o.value === rec.best.name)) {
+      sel.value = rec.best.name;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+
+  function selectTopCompatibleModels() {
+    const match = state.predictModelMatch;
+    const maxN = state.maxScreeningModels || 10;
+    const candidates =
+      match && Array.isArray(match.recommended_models) && match.recommended_models.length
+        ? match.recommended_models.map((m) => m.name)
+        : getOrderedSavedModels().map((m) => m.name);
+    const chosen = candidates.slice(0, maxN);
+    state.predictSelectedModels = new Set(chosen);
+    state.predictMultiPanelOpen = true;
+    const panel = $("pred-multi-model-panel");
+    const toggleBtn = $("btn-toggle-multi-model");
+    if (panel) panel.classList.remove("hidden");
+    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", "true");
+    if (chosen.length && $("pred-model-select")) {
+      $("pred-model-select").value = chosen[0];
+    }
+    renderMultiModelPicker();
+    renderPredictModelSummary();
+    renderPredictRecommendations();
   }
 
   // Imported labels are positional. Filter and undo them with the same row
@@ -6097,6 +6393,9 @@
     const res = outcome.result;
     if (!res) return false;
     state.systemOrphanedModels = Array.isArray(res.orphaned_files) ? res.orphaned_files : [];
+    if (Number.isFinite(Number(res.max_screening_models)) && Number(res.max_screening_models) > 0) {
+      state.maxScreeningModels = Number(res.max_screening_models);
+    }
     if (state.lastSystem && Array.isArray(res.models)) {
       state.lastSystem = { ...state.lastSystem, models: res.models };
       renderModelsDropdown(res.models);
@@ -6816,9 +7115,12 @@
     state.modelsByName = Object.fromEntries((models || []).map((m) => [m.name, m]));
     renderTrainModelNameCollisionHint();
     renderTrainRecommendations();
+    const matchMap = getPredictModelMatchMap();
+    const orderedModels = getOrderedSavedModels();
     const sig = JSON.stringify({
       lang: currentLang(),
-      models: state.savedModels.map((m) => [
+      matchSig: state.predictModelMatchSig || null,
+      models: orderedModels.map((m) => [
         m.name,
         m.task_type,
         m.engine,
@@ -6835,6 +7137,7 @@
       if (preferredName && state.savedModels.some((m) => m.name === preferredName)) {
         sel.value = preferredName;
       }
+      renderMultiModelPicker();
       renderPredictModelSummary();
       reconcilePredictPreflightForModelChange(prev, sel.value);
       return;
@@ -6843,17 +7146,20 @@
     if (!state.savedModels.length) {
       sel.innerHTML = `<option value="">${escapeHtml(t("predict.no_models"))}</option>`;
       state.domSigs.modelsDropdown = sig;
+      renderMultiModelPicker();
       renderPredictModelSummary();
       reconcilePredictPreflightForModelChange(prev, sel.value);
       return;
     }
-    sel.innerHTML = state.savedModels
+    sel.innerHTML = orderedModels
       .map((m) => {
         const metaParts = [m.task_type, engineLabel(m.engine)];
         if (m.n_samples !== null && m.n_samples !== undefined) metaParts.push(`N=${m.n_samples}`);
         const score = formatModelPrimaryScore(m);
         if (score) metaParts.push(score);
-        return `<option value="${escapeHtml(m.name)}">${escapeHtml(m.name)} (${escapeHtml(metaParts.join(" · "))})</option>`;
+        const matchInfo = matchMap ? matchMap[m.name] : null;
+        const compatPrefix = matchInfo ? `[${formatModelCompatLabel(matchInfo)}] ` : "";
+        return `<option value="${escapeHtml(m.name)}">${escapeHtml(compatPrefix)}${escapeHtml(m.name)} (${escapeHtml(metaParts.join(" · "))})</option>`;
       })
       .join("");
     const targetModel =
@@ -6866,6 +7172,7 @@
     if (sel.value) clearFieldError(sel);
     state.domSigs.modelsDropdown = sig;
     state.savedPredModel = null;
+    renderMultiModelPicker();
     renderPredictModelSummary();
     reconcilePredictPreflightForModelChange(prev, sel.value);
   }
@@ -10315,6 +10622,61 @@
   $("btn-apply-predict-lib-rec")?.addEventListener("click", () => applyLibrarySuggestion("predict"));
   $("btn-dismiss-predict-lib-rec")?.addEventListener("click", () => dismissLibrarySuggestion("predict"));
 
+  $("btn-apply-predict-model-rec")?.addEventListener("click", () => applyPredictModelRecommendation());
+  $("btn-add-predict-models-rec")?.addEventListener("click", () => selectTopCompatibleModels());
+  $("btn-dismiss-predict-model-rec")?.addEventListener("click", () => {
+    const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+    state.dismissedModelSuggestionSig = computeSmilesInputSig(smiles);
+    renderPredictRecommendations();
+  });
+
+  $("btn-toggle-multi-model")?.addEventListener("click", () => {
+    const panel = $("pred-multi-model-panel");
+    const btn = $("btn-toggle-multi-model");
+    if (!panel || !btn) return;
+    const willOpen = panel.classList.contains("hidden");
+    state.predictMultiPanelOpen = willOpen;
+    panel.classList.toggle("hidden", !willOpen);
+    btn.setAttribute("aria-expanded", String(willOpen));
+    if (willOpen) {
+      const primary = $("pred-model-select")?.value;
+      if (primary && state.predictSelectedModels.size === 0) {
+        state.predictSelectedModels.add(primary);
+      }
+      renderMultiModelPicker();
+    }
+  });
+
+  $("pred-multi-model-list")?.addEventListener("change", (e) => {
+    const cb = e.target.closest(".pred-multi-model-check");
+    if (!cb) return;
+    const name = cb.value;
+    const maxN = state.maxScreeningModels || 10;
+    if (cb.checked) {
+      if (state.predictSelectedModels.size >= maxN) {
+        cb.checked = false;
+        showToast(t("predict.multi_limit_toast", { max: maxN }), "error");
+        return;
+      }
+      state.predictSelectedModels.add(name);
+    } else {
+      state.predictSelectedModels.delete(name);
+    }
+    cb.closest(".multi-model-item")?.classList.toggle("is-selected", cb.checked);
+    updatePredictRunButtonLabel();
+  });
+
+  $("btn-pred-multi-select-top")?.addEventListener("click", () => selectTopCompatibleModels());
+  $("btn-pred-multi-clear")?.addEventListener("click", () => {
+    state.predictSelectedModels.clear();
+    const panel = $("pred-multi-model-panel");
+    const btn = $("btn-toggle-multi-model");
+    state.predictMultiPanelOpen = false;
+    if (panel) panel.classList.add("hidden");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+    renderMultiModelPicker();
+  });
+
   const CLIENT_IMBALANCE_RATIO_THRESHOLD = 0.35;
 
   function inferClientTargetProfile(values, column = "") {
@@ -11446,14 +11808,15 @@
 
     if (res) ensurePredictRowMeta(res);
 
-    const hasHoldout = Boolean(res?._hasHoldout);
-    const isClf = res?.task_type === "classification";
+    const isMulti = res?.mode === "multi";
+    const hasHoldout = !isMulti && Boolean(res?._hasHoldout);
+    const isClf = !isMulti && res?.task_type === "classification";
     const residMinVal =
       hasHoldout && !isClf && rawResidMin !== "" && Number.isFinite(Number(rawResidMin))
         ? Math.max(0, Number(rawResidMin))
         : null;
-    const minVal = rawMin !== "" && Number.isFinite(Number(rawMin)) ? Number(rawMin) : null;
-    const maxVal = rawMax !== "" && Number.isFinite(Number(rawMax)) ? Number(rawMax) : null;
+    const minVal = !isMulti && rawMin !== "" && Number.isFinite(Number(rawMin)) ? Number(rawMin) : null;
+    const maxVal = !isMulti && rawMax !== "" && Number.isFinite(Number(rawMax)) ? Number(rawMax) : null;
     const topNVal = rawTopN !== "" && Number.isFinite(Number(rawTopN)) && Math.floor(Number(rawTopN)) > 0
       ? Math.floor(Number(rawTopN))
       : null;
@@ -11461,10 +11824,19 @@
     const activeErrorFilter = hasHoldout && (errorFilter === "errors_only" || residMinVal !== null);
 
     let filtered;
-    if (!excludeNaN && applicabilityFilter === "all" && !activeErrorFilter && minVal === null && maxVal === null) {
+    if ((!excludeNaN || isMulti) && applicabilityFilter === "all" && !activeErrorFilter && minVal === null && maxVal === null) {
       filtered = rows;
     } else {
       filtered = rows.filter((r) => {
+        if (isMulti) {
+          const worstApp = r.worst_applicability || "unknown";
+          if (applicabilityFilter === "in_domain") {
+            if (worstApp !== "in_domain") return false;
+          } else if (applicabilityFilter === "novel_only") {
+            if (!r.any_warning && worstApp !== "novel_scaffold") return false;
+          }
+          return true;
+        }
         const nan = r._isNaN !== undefined ? r._isNaN : isPredictNaN(r.prediction);
         if (excludeNaN && nan) return false;
         if (applicabilityFilter === "in_domain") {
@@ -11725,7 +12097,122 @@
     return escapeHtml(value);
   }
 
+  const DEFAULT_PREDICT_THEAD_HTML = `<tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-applicability-th" data-i18n="predict.col_applicability">适用域</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr>`;
+
+  function bindPredictSelectAllCheckbox() {
+    const headerCb = $("pred-select-all");
+    if (!headerCb || headerCb.dataset.bound === "true") return;
+    headerCb.dataset.bound = "true";
+    headerCb.addEventListener("change", (e) => {
+      const checked = e.target.checked;
+      const visibleRows = getVisiblePredictRows();
+      for (let i = 0; i < visibleRows.length; i++) {
+        if (checked) state.predictSelected.add(visibleRows[i].index);
+        else state.predictSelected.delete(visibleRows[i].index);
+      }
+      $("pred-result-tbody").querySelectorAll(".pred-row-check").forEach((cb) => {
+        cb.checked = checked;
+      });
+      updatePredictSelectionUi(visibleRows);
+    });
+  }
+
+  function renderPredictMultiSummary(res) {
+    const wrap = $("pred-multi-summary");
+    if (!wrap) return;
+    if (res?.mode !== "multi") {
+      wrap.innerHTML = "";
+      wrap.classList.add("hidden");
+      return;
+    }
+    const allModels = Array.isArray(res.models) ? res.models : [];
+    const completed = Array.isArray(res.completed_models) ? res.completed_models : [];
+    const failed = Array.isArray(res.failed_models) ? res.failed_models : [];
+    const pills = allModels
+      .map((m) => {
+        if (m.status === "error") {
+          return `<span class="badge badge-err" title="${escapeHtml(m.error || "")}">${escapeHtml(m.name)} · ${escapeHtml(t("predict.multi_failed_badge"))}${m.error ? `: ${escapeHtml(m.error)}` : ""}</span>`;
+        }
+        const sec = m.elapsed_sec !== null && m.elapsed_sec !== undefined ? ` (${m.elapsed_sec}s)` : "";
+        return `<span class="badge badge-ok">${escapeHtml(m.name)}${escapeHtml(sec)}</span>`;
+      })
+      .join("");
+    wrap.innerHTML = `
+      <div class="pred-multi-summary-head">
+        <strong>${escapeHtml(t("predict.multi_summary_title"))}</strong>
+        <span class="muted-text">${escapeHtml(t("predict.multi_summary_counts", { ok: completed.length, total: completed.length + failed.length }))}</span>
+      </div>
+      <div class="pred-multi-summary-pills">${pills}</div>
+    `;
+    wrap.classList.remove("hidden");
+  }
+
   function drawPredictTable({ slice, items: visibleRows }, { announce = true, announceSort = false } = {}) {
+    const res = state.lastPredictResult;
+    const isMulti = res?.mode === "multi";
+    const thead = $("pred-result-thead");
+    const tbody = $("pred-result-tbody");
+
+    if (isMulti) {
+      const completedModels = (res.models || []).filter((m) => m.status !== "error");
+      if (thead && thead.dataset.mode !== `multi:${completedModels.map((m) => m.name).join(",")}`) {
+        const modelCols = completedModels
+          .map(
+            (m) =>
+              `<th scope="col">${escapeHtml(m.name)}</th><th scope="col">${escapeHtml(m.name)} · ${escapeHtml(t("predict.multi_col_app"))}</th>`
+          )
+          .join("");
+        thead.innerHTML = `<tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="${escapeHtml(t("egmof.select_all_title"))}" aria-label="${escapeHtml(t("egmof.select_all_title"))}" /></th><th scope="col">${escapeHtml(t("common.col_idx"))}</th><th scope="col">${escapeHtml(t("common.col_name"))}</th><th scope="col">${escapeHtml(t("common.col_smiles"))}</th>${modelCols}</tr>`;
+        thead.dataset.mode = `multi:${completedModels.map((m) => m.name).join(",")}`;
+        bindPredictSelectAllCheckbox();
+      }
+      const totalCols = 4 + completedModels.length * 2;
+      if (!visibleRows.length) {
+        const hasActiveFilters = countActivePredictFilters() > 0;
+        const resetBtnHtml = hasActiveFilters
+          ? ` <button type="button" class="btn btn-secondary btn-sm pred-empty-reset-btn" data-action="reset-predict-filters">${escapeHtml(t("predict.reset_filters"))}</button>`
+          : "";
+        tbody.innerHTML = `<tr><td colspan="${totalCols}" class="muted-text pred-empty-filtered-cell"><div class="pred-empty-filtered-wrap"><span>${escapeHtml(t("predict.empty_filtered"))}</span>${resetBtnHtml}</div></td></tr>`;
+      } else {
+        tbody.innerHTML = slice
+          .map((r) => {
+            const checked = state.predictSelected.has(r.index) ? " checked" : "";
+            const predsMap = r.predictions || {};
+            const modelCells = completedModels
+              .map((m) => {
+                const cell = predsMap[m.name] || {};
+                const predTxt = isPredictNaN(cell.prediction)
+                  ? "NaN"
+                  : displayPrediction(cell.prediction, m.task_type !== "classification");
+                const probHtml =
+                  cell.probability !== null && cell.probability !== undefined
+                    ? `<span class="pred-multi-cell-prob">${escapeHtml(t("predict.multi_prob_label", { p: Number(cell.probability).toFixed(2) }))}</span>`
+                    : "";
+                return `<td class="mono-cell"><strong>${predTxt}</strong>${probHtml}</td><td>${renderPredictApplicabilityBadge(cell)}</td>`;
+              })
+              .join("");
+            return `<tr>
+              <td class="col-check"><input type="checkbox" class="pred-row-check" data-idx="${r.index}" aria-label="${escapeHtml(t("predict.select_row_aria", { name: r.name }))}"${checked} /></td>
+              <td>${r.index + 1}</td>
+              <td>${escapeHtml(r.name)}</td>
+              ${renderSmilesCell(r.smiles)}
+              ${modelCells}
+            </tr>`;
+          })
+          .join("");
+      }
+      updatePredictFilterResetUi();
+      updatePredictSelectionUi(visibleRows, { announce, announceSort });
+      return;
+    }
+
+    if (thead && thead.dataset.mode && thead.dataset.mode !== "single") {
+      thead.innerHTML = DEFAULT_PREDICT_THEAD_HTML;
+      thead.dataset.mode = "single";
+      if (window.ZAO_I18N?.applyDom) window.ZAO_I18N.applyDom(thead);
+      bindPredictSelectAllCheckbox();
+    }
+
     const sortMode = $("pred-sort-select")?.value || "raw";
     const isResidSort = sortMode === "resid_abs_desc" || sortMode === "resid_abs_asc";
     const sortDir =
@@ -11740,7 +12227,6 @@
       : ($("pred-col-prediction") || predTable?.querySelector("thead th:last-child"));
     syncTableAriaSort(predTable, predTh, sortDir);
 
-    const res = state.lastPredictResult;
     const hasHoldout = Boolean(res?.target_col || (res?.rows || []).some((r) => r.actual !== undefined));
     const isClf = res?.task_type === "classification";
     const actualTh = $("pred-actual-th");
@@ -11757,7 +12243,6 @@
         residTh.textContent = isClf ? t("predict.col_match") : t("predict.col_residual");
       }
     }
-    const tbody = $("pred-result-tbody");
     if (!visibleRows.length) {
       const hasActiveFilters = countActivePredictFilters() > 0;
       const resetBtnHtml = hasActiveFilters
@@ -11830,6 +12315,7 @@
       predPager.reset();
     }
     $("pred-results").classList.remove("hidden");
+    renderPredictMultiSummary(res);
     $("dl-pred-csv").href = `/api/download/outputs/${encodeURIComponent(res.output_csv_name)}`;
     $("dl-pred-csv").classList.remove("hidden");
     renderSmartNextStepBar("predict", res);
@@ -12005,18 +12491,7 @@
     updatePredictSelectionUi(getVisiblePredictRows());
   });
 
-  $("pred-select-all").addEventListener("change", (e) => {
-    const checked = e.target.checked;
-    const visibleRows = getVisiblePredictRows();
-    for (let i = 0; i < visibleRows.length; i++) {
-      if (checked) state.predictSelected.add(visibleRows[i].index);
-      else state.predictSelected.delete(visibleRows[i].index);
-    }
-    $("pred-result-tbody").querySelectorAll(".pred-row-check").forEach((cb) => {
-      cb.checked = checked;
-    });
-    updatePredictSelectionUi(visibleRows);
-  });
+  bindPredictSelectAllCheckbox();
 
   $("btn-pred-select-all").addEventListener("click", () => {
     const visibleRows = getVisiblePredictRows();
@@ -12042,6 +12517,35 @@
     const selected = getVisiblePredictRows().filter((r) => state.predictSelected.has(r.index));
     const res = state.lastPredictResult;
     const baseName = (res?.output_csv_name || "predict.csv").replace(/\.csv$/i, "");
+    if (res?.mode === "multi") {
+      const completedModels = (res.models || []).filter((m) => m.status !== "error");
+      const headers = ["index", "name", "smiles"];
+      completedModels.forEach((m) => {
+        headers.push(`${m.name}_prediction`);
+        if (m.has_probabilities) headers.push(`${m.name}_probability`);
+        if (m.has_applicability) headers.push(`${m.name}_applicability`);
+      });
+      exportRowsToCsv({
+        filename: `${baseName}_selected.csv`,
+        headers,
+        rows: selected.map((r) => {
+          const base = [r.index + 1, r.name ?? "", r.smiles ?? ""];
+          const predsMap = r.predictions || {};
+          completedModels.forEach((m) => {
+            const cell = predsMap[m.name] || {};
+            base.push(isPredictNaN(cell.prediction) ? "NaN" : cell.prediction);
+            if (m.has_probabilities) {
+              base.push(cell.probability ?? "");
+            }
+            if (m.has_applicability) {
+              base.push(cell.applicability ?? "unknown");
+            }
+          });
+          return base;
+        }),
+      });
+      return;
+    }
     const hasHoldout = Boolean(res?.target_col || (res?.rows || []).some((r) => r.actual !== undefined));
     const hasApplicability = Boolean((res?.rows || []).some((r) => r.applicability !== undefined));
     const headers = hasHoldout
@@ -12114,7 +12618,14 @@
           });
         }
         renderPredictResults(res);
-        showToast(t("predict.toast_done", { sec: res.elapsed_sec }));
+        updatePredictRunButtonLabel();
+        if (res?.mode === "multi") {
+          const okCount = (res.completed_models || []).length;
+          const totalCount = okCount + (res.failed_models || []).length;
+          showToast(t("predict.toast_multi_done", { ok: okCount, total: totalCount, sec: res.elapsed_sec }));
+        } else {
+          showToast(t("predict.toast_done", { sec: res.elapsed_sec }));
+        }
       },
       onError: (errMsg, info) => {
         setControlBusy(btn, false);
@@ -12164,7 +12675,9 @@
       return null;
     }
     const btn = $("btn-run-predict");
-    const modelName = $("pred-model-select").value;
+    const activeModels = fromChain ? [$("pred-model-select").value].filter(Boolean) : getActivePredictModels();
+    const isMultiRun = !fromChain && activeModels.length >= 2;
+    const modelName = activeModels[0] || $("pred-model-select").value;
     if (!modelName) {
       setFieldError($("pred-model-select"), t("predict.toast_need_model"), {
         i18nKey: "predict.toast_need_model",
@@ -12270,11 +12783,15 @@
     $("pred-log-box").textContent = t("predict.log_loading");
 
     const predLibrary = $("pred-library-select")?.value || null;
+    const endpoint = isMultiRun ? "/api/predict/batch" : "/api/predict";
+    const postPayload = isMultiRun
+      ? { model_names: activeModels, smiles, names, library: predLibrary }
+      : { ...reqBody, library: predLibrary };
     try {
-      const { job_id } = await apiJson("/api/predict", {
+      const { job_id } = await apiJson(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...reqBody, library: predLibrary }),
+        body: JSON.stringify(postPayload),
       });
       refreshQueue();
       if (fromChain) {

@@ -384,3 +384,160 @@ def build_predict_outputs(
     if classification_summary is not None:
         result["classification_summary"] = classification_summary
     return result
+
+
+_APPLICABILITY_SEVERITY = {
+    "mw_out_of_range": 3,
+    "novel_scaffold": 2,
+    "unknown": 1,
+    "in_domain": 0,
+}
+
+
+def build_multi_predict_outputs(
+    names: list[str],
+    smiles: list[str],
+    model_results: list[dict[str, Any]],
+    output_csv: Path,
+) -> dict[str, Any]:
+    """Merge multi-model screening predictions, optional probabilities, and applicability into one CSV and payload.
+
+    Each item in ``model_results`` is a dict with:
+    - ``name``: str
+    - ``preds``: list[Any]
+    - ``probabilities``: list[float | None] | None (optional, for classification)
+    - ``task_type``: str | None
+    - ``engine``: str
+    - ``model_meta``: dict[str, Any] | None
+    - ``applicability``: list[dict[str, Any]] | None (optional precomputed)
+    - ``elapsed_sec``: float | None
+    """
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    n = len(smiles)
+
+    prepared: list[dict[str, Any]] = []
+    header = ["name", "smiles"]
+    model_summaries: list[dict[str, Any]] = []
+
+    for item in model_results:
+        m_name = str(item["name"])
+        preds = list(item.get("preds") or [])
+        probs = item.get("probabilities")
+        has_probs = bool(probs is not None and any(_to_finite_float(p) is not None for p in probs))
+
+        app_rows: list[dict[str, Any]] | None = None
+        if item.get("applicability") is not None:
+            app_rows = list(item["applicability"])
+        elif has_applicability_domain_meta(item.get("model_meta")):
+            app_rows = evaluate_predict_applicability(smiles, item.get("model_meta"))
+        has_app = app_rows is not None
+
+        header.append(f"{m_name}_prediction")
+        if has_probs:
+            header.append(f"{m_name}_probability")
+        if has_app:
+            header.append(f"{m_name}_applicability")
+
+        app_counts = {"in_domain": 0, "novel_scaffold": 0, "mw_out_of_range": 0, "unknown": 0}
+        if app_rows is not None:
+            for ar in app_rows:
+                st = str(ar.get("applicability") or "unknown")
+                if st in app_counts:
+                    app_counts[st] += 1
+                else:
+                    app_counts["unknown"] += 1
+        else:
+            app_counts["unknown"] = n
+
+        prepared.append(
+            {
+                "name": m_name,
+                "preds": preds,
+                "probs": list(probs) if has_probs and probs is not None else None,
+                "has_probs": has_probs,
+                "app_rows": app_rows,
+                "has_app": has_app,
+            }
+        )
+        model_summaries.append(
+            {
+                "name": m_name,
+                "status": "done",
+                "task_type": item.get("task_type") or "regression",
+                "engine": item.get("engine") or "windows",
+                "has_probabilities": has_probs,
+                "has_applicability": has_app,
+                "elapsed_sec": round(float(item["elapsed_sec"]), 2) if item.get("elapsed_sec") is not None else None,
+                "applicability_summary": app_counts,
+            }
+        )
+
+    rows: list[dict[str, Any]] = []
+    with output_csv.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        for i in range(n):
+            nm = names[i] if i < len(names) else f"Mol_{i + 1}"
+            smi = smiles[i]
+            csv_row: list[Any] = [nm, smi]
+            preds_by_model: dict[str, dict[str, Any]] = {}
+            worst_app = "unknown"
+            worst_sev = -1
+            any_warning = False
+
+            for entry in prepared:
+                m_name = entry["name"]
+                raw_p = entry["preds"][i] if i < len(entry["preds"]) else None
+                val, str_val = _format_prediction(raw_p)
+                csv_row.append(str_val)
+
+                prob_val: float | None = None
+                if entry["has_probs"] and entry["probs"] is not None:
+                    raw_prob = entry["probs"][i] if i < len(entry["probs"]) else None
+                    pf = _to_finite_float(raw_prob)
+                    if pf is not None:
+                        prob_val = round(pf, 4)
+                        csv_row.append(f"{prob_val:.4f}")
+                    else:
+                        csv_row.append("")
+
+                app_status = "unknown"
+                app_novel = False
+                if entry["has_app"] and entry["app_rows"] is not None:
+                    app_item = entry["app_rows"][i] if i < len(entry["app_rows"]) else {}
+                    app_status = str(app_item.get("applicability") or "unknown")
+                    app_novel = bool(app_item.get("novel_scaffold", app_status == "novel_scaffold"))
+                    csv_row.append(app_status)
+                    sev = _APPLICABILITY_SEVERITY.get(app_status, 1)
+                    if sev > worst_sev:
+                        worst_sev = sev
+                        worst_app = app_status
+                    if app_status in ("novel_scaffold", "mw_out_of_range"):
+                        any_warning = True
+
+                cell: dict[str, Any] = {
+                    "prediction": val,
+                    "applicability": app_status,
+                    "novel_scaffold": app_novel,
+                }
+                if entry["has_probs"]:
+                    cell["probability"] = prob_val
+                preds_by_model[m_name] = cell
+
+            writer.writerow(sanitize_csv_row(csv_row))
+            rows.append(
+                {
+                    "index": i,
+                    "name": nm,
+                    "smiles": smi,
+                    "predictions": preds_by_model,
+                    "any_warning": any_warning,
+                    "worst_applicability": worst_app if worst_sev >= 0 else "unknown",
+                }
+            )
+
+    return {
+        "rows": rows,
+        "models": model_summaries,
+        "headers": header,
+    }

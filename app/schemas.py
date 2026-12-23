@@ -19,6 +19,7 @@ from .system_probes import env_positive_int
 
 MAX_SMILES_PER_REQUEST = env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
 MAX_BATCH_SEARCH_QUERIES = env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
+MAX_SCREENING_MODELS = env_positive_int("ZAO_MAX_SCREENING_MODELS", 10)
 
 class InspectRequest(BaseModel):
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
@@ -162,6 +163,19 @@ class PredictRequest(BaseModel):
     targets: list[str | float | int | None] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     target_col: str | None = Field(default=None, max_length=128)
     library: str | None = None
+
+
+class MultiPredictRequest(BaseModel):
+    model_names: list[str] = Field(min_length=1, max_length=MAX_SCREENING_MODELS)
+    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
+    names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
+    library: str | None = None
+
+
+class ModelMatchRequest(BaseModel):
+    smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
+    current_model: str | None = None
+    max_rows: int = Field(default=500, ge=20, le=2000)
 
 
 class LibraryMatchRequest(BaseModel):
