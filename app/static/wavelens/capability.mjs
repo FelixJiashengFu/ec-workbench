@@ -81,6 +81,10 @@ export function evaluateCapability({
     method = "PBE0",
     basis = "6-31g*",
     engine = "local",
+    convergence = "standard",
+    esp = false,
+    viewerMode = "single",
+    hasEsp = null,
     localAvailable = false,
     pyscfState = "unavailable",
 } = {}) {
@@ -260,6 +264,21 @@ export function evaluateCapability({
                 en: `Open-shell state (M=${multiplicity}) uses unrestricted SCF; verify ⟨S²⟩ after completion.`,
             });
         }
+        if (chargeInt && charge !== 0) {
+            const chargeLabel = charge > 0 ? `+${charge}` : `${charge}`;
+            localWarnings.push({
+                code: "charged_system",
+                zh: `带电体系（电荷 ${chargeLabel}）可能收敛较慢，建议使用阻尼或二阶 SCF。`,
+                en: `Charged system (charge ${chargeLabel}) may converge slowly; consider damped or second-order SCF.`,
+            });
+        }
+        if (viewerMode === "map" && !esp && hasEsp !== true) {
+            localWarnings.push({
+                code: "map_needs_esp",
+                zh: "当前处于表面映射模式，建议勾选静电势（ESP）以在计算后直接渲染表面映射。",
+                en: "Surface Map mode is active; enable ESP to render electrostatic potential mapping immediately after calculation.",
+            });
+        }
     }
 
     const browser = { ok: browserBlockers.length === 0, blockers: browserBlockers, warnings: browserWarnings };
@@ -367,23 +386,63 @@ export function evaluateCapability({
         return cAO != null && cAO <= LIMITS.local.maxAO && (!spinValid || cAO > nAlpha);
     };
 
+    const effectiveConvergence =
+        engine === "local" && ["standard", "damped", "second_order"].includes(convergence) ? convergence : "standard";
+    const effectiveEsp = engine === "local" ? Boolean(esp) : false;
+    const wantEsp = Boolean(viewerMode === "map" || effectiveEsp);
+
     const presets = [];
     const seenPresets = new Set();
     const pushPreset = (preset) => {
+        const normalized = {
+            ...preset,
+            convergence:
+                preset.engine === "local" && ["standard", "damped", "second_order"].includes(preset.convergence)
+                    ? preset.convergence
+                    : "standard",
+            esp: preset.engine === "local" ? Boolean(preset.esp) : false,
+        };
         if (
-            preset.engine === engine &&
-            preset.method === effectiveMethod &&
-            preset.basis === effectiveBasis
+            normalized.engine === engine &&
+            normalized.method === effectiveMethod &&
+            normalized.basis === effectiveBasis &&
+            normalized.convergence === effectiveConvergence &&
+            normalized.esp === effectiveEsp
         ) {
             return;
         }
-        const key = `${preset.engine}:${preset.method}:${preset.basis}`;
+        const key = `${normalized.engine}:${normalized.method}:${normalized.basis}:${normalized.convergence}:${normalized.esp ? 1 : 0}`;
         if (seenPresets.has(key)) return;
         seenPresets.add(key);
-        presets.push(preset);
+        presets.push(normalized);
     };
 
     if (engine === "local" && local.ok) {
+        if (viewerMode === "map" && !effectiveEsp && hasEsp !== true) {
+            const mapConv =
+                multiplicity > 1 || (chargeInt && charge !== 0)
+                    ? effectiveConvergence === "standard"
+                        ? "damped"
+                        : effectiveConvergence
+                    : effectiveConvergence;
+            pushPreset({
+                id: "map_with_esp",
+                engine: "local",
+                method: effectiveMethod,
+                basis: effectiveBasis,
+                convergence: mapConv,
+                esp: true,
+                reason: "map_mode",
+                zh:
+                    mapConv === "standard"
+                        ? `表面映射 · ${effectiveMethod} / ${effectiveBasis} + ESP`
+                        : `表面映射 · ${effectiveMethod} / ${effectiveBasis} + ESP · 阻尼`,
+                en:
+                    mapConv === "standard"
+                        ? `Map ready · ${effectiveMethod} / ${effectiveBasis} + ESP`
+                        : `Map ready · ${effectiveMethod} / ${effectiveBasis} + ESP · damped`,
+            });
+        }
         if (localAO != null && localAO > 250) {
             if (basisValidForLocal("sto-3g")) {
                 pushPreset({
@@ -391,6 +450,8 @@ export function evaluateCapability({
                     engine: "local",
                     method: "HF",
                     basis: "sto-3g",
+                    convergence: "standard",
+                    esp: wantEsp,
                     reason: "large_ao",
                     zh: "快速筛查 · HF / sto-3g",
                     en: "Fast screening · HF / sto-3g",
@@ -402,6 +463,8 @@ export function evaluateCapability({
                     engine: "local",
                     method: "PBE0",
                     basis: "6-31g*",
+                    convergence: "standard",
+                    esp: wantEsp,
                     reason: "large_ao",
                     zh: "均衡 DFT · PBE0 / 6-31g*",
                     en: "Balanced DFT · PBE0 / 6-31g*",
@@ -415,18 +478,22 @@ export function evaluateCapability({
                     engine: "local",
                     method: "PBE0",
                     basis: "6-31g*",
+                    convergence: "damped",
+                    esp: wantEsp,
                     reason: "open_shell",
-                    zh: "开壳层 DFT · PBE0 / 6-31g*",
-                    en: "Open-shell DFT · PBE0 / 6-31g*",
+                    zh: "开壳层 DFT · PBE0 / 6-31g* · 阻尼",
+                    en: "Open-shell DFT · PBE0 / 6-31g* · damped",
                 });
                 pushPreset({
                     id: "open_shell_b3lyp",
                     engine: "local",
                     method: "B3LYP",
                     basis: "6-31g*",
+                    convergence: "damped",
+                    esp: wantEsp,
                     reason: "open_shell",
-                    zh: "开壳层 B3LYP · B3LYP / 6-31g*",
-                    en: "Open-shell B3LYP · B3LYP / 6-31g*",
+                    zh: "开壳层 B3LYP · B3LYP / 6-31g* · 阻尼",
+                    en: "Open-shell B3LYP · B3LYP / 6-31g* · damped",
                 });
             }
             if (
@@ -440,11 +507,52 @@ export function evaluateCapability({
                     engine: "local",
                     method: effectiveMethod,
                     basis: "def2-svp",
+                    convergence: "second_order",
+                    esp: wantEsp,
                     reason: "open_shell",
-                    zh: `更高基组 · ${effectiveMethod} / def2-svp`,
-                    en: `Higher basis · ${effectiveMethod} / def2-svp`,
+                    zh: `更高基组 · ${effectiveMethod} / def2-svp · SOSCF`,
+                    en: `Higher basis · ${effectiveMethod} / def2-svp · SOSCF`,
+                });
+            } else if (effectiveMethod !== "HF" && effectiveConvergence === "standard") {
+                pushPreset({
+                    id: "open_shell_soscf",
+                    engine: "local",
+                    method: effectiveMethod,
+                    basis: effectiveBasis,
+                    convergence: "second_order",
+                    esp: wantEsp,
+                    reason: "open_shell",
+                    zh: `开壳层稳收敛 · ${effectiveMethod} / ${effectiveBasis} · SOSCF`,
+                    en: `Open-shell SOSCF · ${effectiveMethod} / ${effectiveBasis}`,
                 });
             }
+        }
+        if (chargeInt && charge !== 0 && effectiveConvergence === "standard") {
+            const chargedMethod = effectiveMethod === "HF" ? "PBE0" : effectiveMethod;
+            const chargedBasis =
+                effectiveBasis === "sto-3g" && basisValidForLocal("6-31g*") ? "6-31g*" : effectiveBasis;
+            pushPreset({
+                id: "charged_damped",
+                engine: "local",
+                method: chargedMethod,
+                basis: chargedBasis,
+                convergence: "damped",
+                esp: wantEsp,
+                reason: "charged",
+                zh: `带电阻尼 · ${chargedMethod} / ${chargedBasis} · 阻尼`,
+                en: `Charged damped · ${chargedMethod} / ${chargedBasis}`,
+            });
+            pushPreset({
+                id: "charged_soscf",
+                engine: "local",
+                method: chargedMethod,
+                basis: chargedBasis,
+                convergence: "second_order",
+                esp: wantEsp,
+                reason: "charged",
+                zh: `带电二阶 · ${chargedMethod} / ${chargedBasis} · SOSCF`,
+                en: `Charged SOSCF · ${chargedMethod} / ${chargedBasis}`,
+            });
         }
     }
 
@@ -455,19 +563,25 @@ export function evaluateCapability({
                 engine: "browser",
                 method: "HF",
                 basis: "sto-3g",
+                convergence: "standard",
+                esp: false,
                 reason: "browser_eligible",
                 zh: "浏览器快算 · RHF / sto-3g",
                 en: "Browser quick · RHF / sto-3g",
             });
         } else if (engine === "browser" && pyscfReady && local.ok && basisValidForLocal("6-31g*")) {
+            const localConv = chargeInt && charge !== 0 ? "damped" : "standard";
+            const localEsp = viewerMode === "map";
             pushPreset({
                 id: "balanced_dft",
                 engine: "local",
                 method: "PBE0",
                 basis: "6-31g*",
+                convergence: localConv,
+                esp: localEsp,
                 reason: "browser_eligible",
-                zh: "均衡 DFT · PBE0 / 6-31g*",
-                en: "Balanced DFT · PBE0 / 6-31g*",
+                zh: localEsp ? "均衡 DFT · PBE0 / 6-31g* + ESP" : "均衡 DFT · PBE0 / 6-31g*",
+                en: localEsp ? "Balanced DFT · PBE0 / 6-31g* + ESP" : "Balanced DFT · PBE0 / 6-31g*",
             });
         }
     }

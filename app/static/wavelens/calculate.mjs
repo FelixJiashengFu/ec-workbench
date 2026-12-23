@@ -506,17 +506,27 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         if (fromHandoff && jobID) {
             return batch.queueSingle(source);
         }
-        const forceEsp = Boolean(source?.esp || options?.esp);
+        const m = options?.dataset || active();
+        const viewerMode = typeof options?.viewerMode === "string" ? options.viewerMode : "single";
+        const mapNeedsEsp = viewerMode === "map" && !replaySource && !fromHandoff && Boolean(m && !m.hasEsp);
+        const forceEsp = Boolean(source?.esp || options?.esp || mapNeedsEsp);
         const prefs = loadCalcPrefs({ local });
-        const initialEsp = typeof source?.esp === "boolean" ? source.esp : typeof options?.esp === "boolean" ? options.esp : forceEsp ? true : prefs.esp;
+        const initialEsp =
+            typeof source?.esp === "boolean"
+                ? source.esp
+                : typeof options?.esp === "boolean"
+                  ? options.esp
+                  : forceEsp
+                    ? true
+                    : prefs.esp;
         const preferLocal = Boolean(
             forceEsp ||
+                ALLOWED_CONVERGENCE.has(options?.convergence) ||
                 ["HF", "PBE0", "B3LYP"].includes(source?.method) ||
                 ["sto-3g", "6-31g*", "def2-svp"].includes(source?.basis) ||
                 ["HF", "PBE0", "B3LYP"].includes(options?.method) ||
                 ["sto-3g", "6-31g*", "def2-svp"].includes(options?.basis),
         );
-        const m = options?.dataset || active();
         const body = modal(t("分子单点计算", "Molecular single point"));
         const name = control("input", null, replaySource?.name || source?.name || title(m) || "Molecule");
         name.type = "text";
@@ -650,7 +660,24 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         const esp = node("input");
         esp.type = "checkbox";
         esp.checked = replaySource ? Boolean(replaySource.esp) : initialEsp;
-        esp.onchange = () => saveCalcPrefs({ esp: esp.checked });
+        const mapEspNote = node(
+            "p",
+            t(
+                "因当前处于表面映射模式且该体系缺少静电势，已自动勾选 ESP。",
+                "ESP is pre-selected because Surface Map mode is active and this dataset lacks ESP data.",
+            ),
+            "fine map-esp-note",
+        );
+        mapEspNote.id = "map-esp-preselect-note";
+        const updateMapEspNote = () => {
+            mapEspNote.hidden = !(mapNeedsEsp && engine.value === "local" && esp.checked);
+        };
+        convergence.onchange = () => preview();
+        esp.onchange = () => {
+            saveCalcPrefs({ esp: esp.checked });
+            updateMapEspNote();
+            preview();
+        };
         const espChoice = add(
             node("label"),
             esp,
@@ -807,18 +834,35 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                             if (targetEngine !== "browser") {
                                 method.value = lastLocalMethod = preset.method;
                                 basis.value = lastLocalBasis = preset.basis;
-                                saveCalcPrefs({ method: preset.method, basis: preset.basis });
+                                const prefPatch = { method: preset.method, basis: preset.basis };
+                                if (ALLOWED_CONVERGENCE.has(preset.convergence)) {
+                                    convergence.value = preset.convergence;
+                                }
+                                if (typeof preset.esp === "boolean") {
+                                    esp.checked = preset.esp;
+                                    prefPatch.esp = preset.esp;
+                                }
+                                saveCalcPrefs(prefPatch);
                             } else {
                                 method.value = "HF";
                                 basis.value = "sto-3g";
                             }
+                            updateMapEspNote();
                             focusControl(engineChanged ? engine : method) || focusControl(basis) || focusControl(engine);
                             if (engineChanged) configure();
                             else preview();
+                            const extras = [];
+                            if (targetEngine === "local" && ALLOWED_CONVERGENCE.has(preset.convergence) && preset.convergence !== "standard") {
+                                extras.push(preset.convergence);
+                            }
+                            if (targetEngine === "local" && preset.esp) {
+                                extras.push("ESP");
+                            }
+                            const extraText = extras.length ? ` (${extras.join(", ")})` : "";
                             announceStatus(
                                 t(
-                                    `已应用预设：${preset.method} / ${preset.basis}。`,
-                                    `Applied preset: ${preset.method} / ${preset.basis}.`,
+                                    `已应用预设：${preset.method} / ${preset.basis}${extraText}。`,
+                                    `Applied preset: ${preset.method} / ${preset.basis}${extraText}.`,
                                 ),
                             );
                         },
@@ -855,6 +899,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             run.hidden = !native && !browser;
             convergenceField.hidden = !native;
             espChoice.hidden = !native;
+            updateMapEspNote();
             run.textContent = native ? t("提交 PySCF", "Run PySCF") : t("在浏览器计算", "Run in browser");
             status.textContent = browser
                 ? t(
@@ -911,6 +956,10 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                 method: method.value,
                 basis: basis.value,
                 engine: engine.value,
+                convergence: convergence.value,
+                esp: esp.checked,
+                viewerMode,
+                hasEsp: m ? Boolean(m.hasEsp) : null,
                 localAvailable: local,
                 pyscfState,
             });
@@ -1113,6 +1162,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             opts,
             convergenceField,
             espChoice,
+            mapEspNote,
             node(
                 "p",
                 t(

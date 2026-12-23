@@ -1,5 +1,5 @@
 import { BOHR, EV, formula, frontier, symbols, difference, norm, evaluateDiagnostics } from "./model.mjs";
-import { $, all, node, button, add, scrollBox, t, fmt, csv, local, embedded, preserveFocus } from "./ui.mjs";
+import { $, all, node, button, add, scrollBox, t, fmt, csv, local, embedded, preserveFocus, announceStatus } from "./ui.mjs";
 
 export const samples = {
     butadiene: ["1,3-丁二烯", "1,3-Butadiene", "C₄H₆"],
@@ -269,6 +269,174 @@ function plotDOS(mos, reference, sigma, activeIndex = null, onSelect = null) {
 
 let showAll = false;
 let ledgerSort = { key: null, dir: null };
+let ledgerDeltaMode = false;
+let ledgerBaselineKey = "";
+
+export function formatDelta(value, baseValue, digits = 4) {
+    if (!Number.isFinite(value) || !Number.isFinite(baseValue)) return "—";
+    const diff = value - baseValue;
+    const threshold = 0.5 * 10 ** -digits;
+    if (Math.abs(diff) < threshold) return fmt(0, digits);
+    return (diff > 0 ? "+" : "-") + fmt(Math.abs(diff), digits);
+}
+
+export function findGapExtremes(rows) {
+    if (!Array.isArray(rows) || rows.length < 2) return null;
+    const eligible = rows.filter((r) => r && r.canCompare && Number.isFinite(r.gap));
+    if (eligible.length < 2) return null;
+    let lowest = eligible[0];
+    let highest = eligible[0];
+    for (let i = 1; i < eligible.length; i++) {
+        const cur = eligible[i];
+        if (cur.gap < lowest.gap) lowest = cur;
+        if (cur.gap > highest.gap) highest = cur;
+    }
+    if (lowest.key === highest.key) {
+        const distinct = eligible.find((r) => r.key !== lowest.key);
+        if (!distinct) return null;
+        highest = distinct;
+    }
+    return { lowest, highest };
+}
+
+export function summarizeReactivity(m, { topN = 3, weakMin = 0.1, weakMax = 0.6 } = {}) {
+    const atoms = Array.isArray(m?.atoms) ? m.atoms : [];
+    const charges = Array.isArray(m?.meta?.charges) ? m.meta.charges : [];
+    const bonds = Array.isArray(m?.meta?.bonds) ? m.meta.bonds : [];
+    const atomLabel = (i) => (atoms[i] ? (symbols[atoms[i].z] || `Z${atoms[i].z}`) + (i + 1) : `#${i + 1}`);
+    const sites = [];
+    let scheme = "Löwdin";
+    for (let i = 0; i < charges.length && i < atoms.length; i++) {
+        const pair = charges[i];
+        if (!Array.isArray(pair)) continue;
+        const mulliken = Number.isFinite(pair[0]) ? pair[0] : null;
+        const lowdin = Number.isFinite(pair[1]) ? pair[1] : null;
+        const score = lowdin != null ? lowdin : mulliken;
+        if (score == null) continue;
+        if (lowdin == null) scheme = "Mulliken";
+        sites.push({ index: i, label: atomLabel(i), score, mulliken, lowdin });
+    }
+    const nucleophilic = sites
+        .filter((s) => s.score < -1e-4)
+        .sort((a, b) => a.score - b.score || a.index - b.index)
+        .slice(0, topN);
+    const electrophilic = sites
+        .filter((s) => s.score > 1e-4)
+        .sort((a, b) => b.score - a.score || a.index - b.index)
+        .slice(0, topN);
+    const weakBonds = bonds
+        .filter((entry) => Array.isArray(entry) && entry.length >= 3 && Number.isFinite(entry[2]) && entry[2] >= weakMin && entry[2] <= weakMax)
+        .map(([i, j, order]) => ({
+            i,
+            j,
+            pair: `${atomLabel(i)}–${atomLabel(j)}`,
+            order,
+            length:
+                atoms[i]?.r && atoms[j]?.r
+                    ? norm(difference(atoms[i].r, atoms[j].r)) * BOHR
+                    : null,
+        }))
+        .sort((a, b) => a.order - b.order || a.i - b.i || a.j - b.j)
+        .slice(0, topN);
+    return {
+        hasCharges: sites.length > 0,
+        hasBonds: bonds.length > 0,
+        scheme,
+        nucleophilic,
+        electrophilic,
+        weakBonds,
+    };
+}
+
+function isHartreeFockMethod(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return true;
+    const lower = raw.trim().toLowerCase();
+    return lower === "hf" || lower === "rhf" || lower === "uhf" || lower === "rohf";
+}
+
+export function buildDiagnosticGuidance(m, diag = evaluateDiagnostics(m)) {
+    if (!diag || (!diag.spinContaminated && !diag.slowConvergence)) {
+        return { notes: [], actions: [] };
+    }
+    const notes = [];
+    const actions = [];
+    const seen = new Set();
+    const pushAction = (action) => {
+        const key = `${action.options?.convergence || ""}:${action.options?.basis || ""}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        actions.push(action);
+    };
+    const hasEsp = Boolean(m?.hasEsp);
+    const curBasis = normalizeFollowupBasis(m?.meta?.basis);
+    const curBasisIdx = curBasis ? FOLLOWUP_BASES.indexOf(curBasis) : -1;
+    const nextBasis = curBasisIdx >= 0 && curBasisIdx < FOLLOWUP_BASES.length - 1 ? FOLLOWUP_BASES[curBasisIdx + 1] : null;
+    const isHf = isHartreeFockMethod(m?.meta?.method);
+
+    if (diag.spinContaminated) {
+        notes.push({
+            kind: "spin",
+            zh: `自旋污染警告：实测 ⟨S²⟩ = ${fmt(diag.actualS2, 4)}，理想值 ${fmt(diag.expectedS2, 4)}（Δ = ${fmt(diag.s2Deviation, 4)}）。高自旋态混入会扭曲相对能量、自旋密度与前线轨道能隙；建议改用混合泛函（如 PBE0）配合阻尼或二阶 SCF，或升级基组复核。`,
+            en: `Spin contamination warning: actual ⟨S²⟩ = ${fmt(diag.actualS2, 4)} vs ideal ${fmt(diag.expectedS2, 4)} (Δ = ${fmt(diag.s2Deviation, 4)}). Mixing of higher spin states can distort relative energies, spin densities, and frontier gaps; retry with hybrid DFT (PBE0) plus damped/second-order SCF or a larger basis.`,
+        });
+        if (isHf) {
+            pushAction({
+                kind: "spin_dft",
+                zh: "用 PBE0 + 阻尼重试",
+                en: "Retry PBE0 + damped SCF",
+                options: {
+                    method: "PBE0",
+                    ...(curBasis === "sto-3g" ? { basis: "6-31g*" } : {}),
+                    convergence: "damped",
+                    esp: hasEsp,
+                },
+            });
+        } else if (nextBasis) {
+            pushAction({
+                kind: "spin_basis",
+                zh: `升级 ${nextBasis} + 阻尼重试`,
+                en: `Retry ${nextBasis} + damped SCF`,
+                options: { basis: nextBasis, convergence: "damped", esp: hasEsp },
+            });
+        }
+        pushAction({
+            kind: "spin_soscf",
+            zh: isHf ? "用 PBE0 + SOSCF 重试" : "用二阶 SOSCF 重试",
+            en: isHf ? "Retry PBE0 + SOSCF" : "Retry with Second-Order SCF",
+            options: {
+                ...(isHf ? { method: "PBE0" } : {}),
+                convergence: "second_order",
+                esp: hasEsp,
+            },
+        });
+    }
+
+    if (diag.slowConvergence) {
+        notes.push({
+            kind: "scf",
+            zh: `SCF 收敛较慢：共耗时 ${diag.cycles} 步。这通常意味着前线能隙较小、存在电荷转移特征或近简并轨道导致标准 DIIS 振荡；建议使用阻尼 + 能级移动或二阶牛顿（SOSCF）重新求解。`,
+            en: `Slow SCF convergence: completed in ${diag.cycles} cycles. This often signals a small HOMO–LUMO gap, charge-transfer character, or near-degenerate orbitals causing DIIS oscillation; retry with Damped + level shift or Second-Order (SOSCF) convergence.`,
+        });
+        if (diag.convergence !== "damped") {
+            pushAction({
+                kind: "scf_damped",
+                zh: "阻尼 + 能级移动重试",
+                en: "Retry Damped + level shift",
+                options: { convergence: "damped", esp: hasEsp },
+            });
+        }
+        if (diag.convergence !== "second_order") {
+            pushAction({
+                kind: "scf_soscf",
+                zh: "二阶 SOSCF 重试",
+                en: "Retry Second-Order (SOSCF)",
+                options: { convergence: "second_order", esp: hasEsp },
+            });
+        }
+    }
+
+    return { notes, actions };
+}
 export function activePanel() {
     return all("[data-panel]").find((el) => el.getAttribute("aria-selected") === "true")?.dataset.panel || "levels";
 }
@@ -280,7 +448,7 @@ export function panel(name) {
         $(el.dataset.panel).hidden = !active;
     }
 }
-export function inspect(m, selectOrbital, changed = false) {
+export function inspect(m, selectOrbital, changed = false, onRecover = null) {
     if (changed) {
         $("spin").value = "α";
         showAll = false;
@@ -348,7 +516,7 @@ export function inspect(m, selectOrbital, changed = false) {
                     : t("全部 ", "All ") + levels.length + " MO";
                 $("all-levels").onclick = () => {
                     showAll = !showAll;
-                    inspect(m, selectOrbital);
+                    inspect(m, selectOrbital, false, onRecover);
                     if (showAll)
                         energyList.scrollTop = Math.max(
                             0,
@@ -415,24 +583,21 @@ export function inspect(m, selectOrbital, changed = false) {
         [t("网格", "Grid"), m.grid?.dims.join(" × ")],
     ]);
     if (diag.spinContaminated || diag.slowConvergence) {
-        const summaryWarnings = [];
-        if (diag.spinContaminated) {
-            summaryWarnings.push(
-                t(
-                    `自旋污染警告：实测 ⟨S²⟩ = ${fmt(diag.actualS2, 4)}，理想值 ${fmt(diag.expectedS2, 4)}（Δ = ${fmt(diag.s2Deviation, 4)}）。`,
-                    `Spin contamination warning: actual ⟨S²⟩ = ${fmt(diag.actualS2, 4)} vs ideal ${fmt(diag.expectedS2, 4)} (Δ = ${fmt(diag.s2Deviation, 4)}).`,
-                ),
-            );
+        const guidance = buildDiagnosticGuidance(m, diag);
+        const noteBox = node("div", null, "diag-note");
+        for (const item of guidance.notes) {
+            noteBox.append(node("p", t(item.zh, item.en)));
         }
-        if (diag.slowConvergence) {
-            summaryWarnings.push(
-                t(
-                    `SCF 收敛较慢：共耗时 ${diag.cycles} 步。`,
-                    `Slow SCF convergence: completed in ${diag.cycles} cycles.`,
-                ),
-            );
+        if (onRecover && m.atoms?.length && guidance.actions.length) {
+            const actionRow = node("div", null, "actions diag-actions");
+            for (const act of guidance.actions) {
+                const btn = button(t(act.zh, act.en), () => onRecover(m, act), "diag-recover");
+                btn.dataset.recoverKind = act.kind;
+                actionRow.append(btn);
+            }
+            noteBox.append(actionRow);
         }
-        s.append(node("p", summaryWarnings.join(" "), "diag-note"));
+        s.append(noteBox);
     }
     if (meta.charge && meta.dipole)
         s.append(
@@ -453,7 +618,8 @@ export function inspect(m, selectOrbital, changed = false) {
         );
     if (m.digest) s.append(node("p", "SHA-256 · " + m.digest, "fine"));
     q.append(node("h2", t("布居电荷", "Population charges")));
-    if (!meta.charges)
+    const reactivity = summarizeReactivity(m);
+    if (!reactivity.hasCharges && !reactivity.hasBonds)
         q.append(
             node(
                 "p",
@@ -465,17 +631,52 @@ export function inspect(m, selectOrbital, changed = false) {
             ),
         );
     else {
-        const charges = meta.charges.map(([a, b], i) => [label(i), fmt(a, 4), fmt(b, 4)]);
-        q.append(
-            scrollBox(
-                table([t("电荷 / e", "Charge / e"), "Mulliken", "Löwdin"], charges, {
-                    caption: t("Mulliken 与 Löwdin 原子电荷", "Mulliken and Löwdin atomic charges"),
-                }),
-                t("原子电荷表", "Atomic charges table"),
+        const card = node("div", null, "reactivity-card");
+        card.append(
+            node(
+                "h3",
+                t("反应位点摘要", "Reactivity summary") +
+                    (reactivity.hasCharges ? ` · ${reactivity.scheme}` : ""),
             ),
         );
-        const sum = meta.charges.reduce((sum, [a]) => sum + a, 0);
-        q.append(node("p", "Σ q (Mulliken) = " + fmt(sum, 5) + " e", "fine"));
+        const summaryRows = [];
+        if (reactivity.hasCharges) {
+            const nucText = reactivity.nucleophilic.length
+                ? reactivity.nucleophilic.map((s) => `${s.label} (${fmt(s.score, 3)}\u00a0e)`).join(", ")
+                : t("无显著负电荷位点", "None");
+            const elecText = reactivity.electrophilic.length
+                ? reactivity.electrophilic.map((s) => `${s.label} (+${fmt(s.score, 3)}\u00a0e)`).join(", ")
+                : t("无显著正电荷位点", "None");
+            summaryRows.push([t("亲核位点 (δ⁻)", "Nucleophilic (δ⁻)"), nucText]);
+            summaryRows.push([t("亲电位点 (δ⁺)", "Electrophilic (δ⁺)"), elecText]);
+        }
+        if (reactivity.hasBonds) {
+            const weakText = reactivity.weakBonds.length
+                ? reactivity.weakBonds
+                      .map(
+                          (b) =>
+                              `${b.pair} (${fmt(b.order, 2)}${b.length != null ? `, ${fmt(b.length, 2)}\u00a0Å` : ""})`,
+                      )
+                      .join(", ")
+                : t("未检出弱键 (0.10–0.60)", "No weakened bonds (0.10–0.60)");
+            summaryRows.push([t("弱共价键 (0.10–0.60)", "Weakened bonds (0.10–0.60)"), weakText]);
+        }
+        list(card, summaryRows);
+        q.append(card);
+
+        if (meta.charges) {
+            const charges = meta.charges.map(([a, b], i) => [label(i), fmt(a, 4), fmt(b, 4)]);
+            q.append(
+                scrollBox(
+                    table([t("电荷 / e", "Charge / e"), "Mulliken", "Löwdin"], charges, {
+                        caption: t("Mulliken 与 Löwdin 原子电荷", "Mulliken and Löwdin atomic charges"),
+                    }),
+                    t("原子电荷表", "Atomic charges table"),
+                ),
+            );
+            const sum = meta.charges.reduce((sum, [a]) => sum + a, 0);
+            q.append(node("p", "Σ q (Mulliken) = " + fmt(sum, 5) + " e", "fine"));
+        }
         if (meta.bonds) {
             const rows = meta.bonds
                 .filter(([, , v]) => v >= 0.1)
@@ -501,11 +702,11 @@ const LEDGER_COLUMNS = [
     { key: "system", type: "text", label: () => t("体系", "System") },
     { key: "method", type: "text", label: () => t("方法 / 基组", "Method / basis") },
     { key: "spin", type: null, label: () => t("自旋", "Spin") },
-    { key: "homo", type: "number", label: () => "HOMO / eV" },
-    { key: "lumo", type: "number", label: () => "LUMO / eV" },
-    { key: "gap", type: "number", label: () => "Δε / eV" },
-    { key: "energy", type: "number", label: () => "E / Eh" },
-    { key: "dipole", type: "number", label: () => "|μ| / D" },
+    { key: "homo", type: "number", label: (delta) => (delta ? "ΔHOMO / eV" : "HOMO / eV") },
+    { key: "lumo", type: "number", label: (delta) => (delta ? "ΔLUMO / eV" : "LUMO / eV") },
+    { key: "gap", type: "number", label: (delta) => (delta ? "Δ(Δε) / eV" : "Δε / eV") },
+    { key: "energy", type: "number", label: (delta) => (delta ? "ΔE / Eh" : "E / Eh") },
+    { key: "dipole", type: "number", label: (delta) => (delta ? "Δ|μ| / D" : "|μ| / D") },
     { key: "diagnostics", type: "text", label: () => t("诊断", "Diagnostics") },
 ];
 export function sortLedgerRows(rows, sortState) {
@@ -541,6 +742,81 @@ function normalizeFollowupBasis(raw) {
 
 export function ledgerFollowupAction(x) {
     if (!x || !Array.isArray(x.atoms) || !x.atoms.length) return null;
+    const diag = evaluateDiagnostics(x);
+    const curBasis = normalizeFollowupBasis(x.meta?.basis);
+    const idx = curBasis ? FOLLOWUP_BASES.indexOf(curBasis) : -1;
+    const nextBasis = idx >= 0 && idx < FOLLOWUP_BASES.length - 1 ? FOLLOWUP_BASES[idx + 1] : null;
+    const hasEsp = Boolean(x.hasEsp);
+    const isHf = isHartreeFockMethod(x.meta?.method);
+
+    if (diag.slowConvergence) {
+        if (diag.convergence === "damped") {
+            return {
+                kind: "scf_soscf",
+                zh: "二阶 SOSCF 重试",
+                en: "Retry SOSCF",
+                options: {
+                    ...(diag.spinContaminated && isHf ? { method: "PBE0" } : {}),
+                    convergence: "second_order",
+                    esp: hasEsp,
+                },
+            };
+        }
+        if (diag.convergence === "second_order") {
+            return {
+                kind: "scf_damped",
+                zh: "阻尼 SCF 重试",
+                en: "Retry damped SCF",
+                options: {
+                    ...(diag.spinContaminated && isHf ? { method: "PBE0" } : {}),
+                    convergence: "damped",
+                    esp: hasEsp,
+                },
+            };
+        }
+        return {
+            kind: "scf_damped",
+            zh: "阻尼 SCF 重试",
+            en: "Retry damped SCF",
+            options: {
+                ...(diag.spinContaminated && isHf ? { method: "PBE0" } : {}),
+                convergence: "damped",
+                esp: hasEsp,
+            },
+        };
+    }
+
+    if (diag.spinContaminated) {
+        if (isHf) {
+            return {
+                kind: "spin_dft",
+                zh: "稳定 DFT 重算",
+                en: "Stabilized DFT",
+                options: {
+                    method: "PBE0",
+                    ...(curBasis === "sto-3g" ? { basis: "6-31g*" } : {}),
+                    convergence: "damped",
+                    esp: hasEsp,
+                },
+            };
+        }
+        if (nextBasis) {
+            return {
+                kind: "spin_basis",
+                basis: nextBasis,
+                zh: `稳自旋 ${nextBasis}`,
+                en: `Spin fix ${nextBasis}`,
+                options: { basis: nextBasis, convergence: "damped", esp: hasEsp },
+            };
+        }
+        return {
+            kind: "spin_soscf",
+            zh: "SOSCF 稳自旋",
+            en: "SOSCF spin fix",
+            options: { convergence: "second_order", esp: hasEsp },
+        };
+    }
+
     if (!x.hasEsp) {
         return {
             kind: "esp",
@@ -549,10 +825,7 @@ export function ledgerFollowupAction(x) {
             options: { esp: true },
         };
     }
-    const curBasis = normalizeFollowupBasis(x.meta?.basis);
-    const idx = curBasis ? FOLLOWUP_BASES.indexOf(curBasis) : -1;
-    if (idx >= 0 && idx < FOLLOWUP_BASES.length - 1) {
-        const nextBasis = FOLLOWUP_BASES[idx + 1];
+    if (nextBasis) {
         return {
             kind: "basis",
             basis: nextBasis,
@@ -565,15 +838,16 @@ export function ledgerFollowupAction(x) {
         kind: "rerun",
         zh: "重算",
         en: "Re-run",
-        options: { esp: Boolean(x.hasEsp) },
+        options: { esp: hasEsp },
     };
 }
 
 export function ledger(molecules, m, activate, remove = null, compare = null, activeSpin = "α", followup = null) {
-    const csvHeaders = LEDGER_COLUMNS.map((c) => c.label());
+    const rawCsvHeaders = LEDGER_COLUMNS.map((c) => c.label(false));
     const hasActions = Boolean(remove || compare || followup);
     const currentSpin = activeSpin === "β" ? "β" : "α";
-    const items = [];
+    const activeKey = `${m.id}:${m.unrestricted ? currentSpin : "α"}`;
+    const rawItems = [];
     let order = 0;
     for (const x of molecules) {
         const spins = x.unrestricted ? ["α", "β"] : ["α"];
@@ -581,6 +855,7 @@ export function ledger(molecules, m, activate, remove = null, compare = null, ac
         const nextAction = followup ? ledgerFollowupAction(x) : null;
         for (let si = 0; si < spins.length; si++) {
             const spin = spins[si];
+            const key = `${x.id}:${spin}`;
             const isSameActiveSpin = x.id === m.id && (!x.unrestricted || spin === currentSpin);
             const { h, l, gap } = frontier(x.mos, spin);
             const nameText = title(x);
@@ -610,79 +885,243 @@ export function ledger(molecules, m, activate, remove = null, compare = null, ac
             } else if (diag.cycles != null) {
                 diagText = `${diag.cycles} ${t("步", "cyc")}`;
             }
-            const values = [
+            rawItems.push({
+                order: order++,
+                key,
+                si,
+                molecule: x,
+                spin,
+                canCompare,
+                isActive: x.id === m.id,
+                isSameActiveSpin,
                 nameText,
+                optionLabel: nameText + (x.unrestricted ? ` (${spin})` : ""),
                 methodText,
-                x.unrestricted ? spin : "—",
                 homoVal,
                 lumoVal,
                 gap,
                 energyVal,
                 dipoleVal,
                 diagText,
-            ];
-            const rowBtn = button(nameText, () => activate(x, spin));
-            rowBtn.dataset.focusKey = "row:" + x.id + ":" + spin;
-            if (isSameActiveSpin) rowBtn.setAttribute("aria-current", "true");
-            const diagCell = diagWarn ? node("span", diagText, "diag-badge diag-warn") : diagText;
-            const cells = [
-                rowBtn,
-                ...values.slice(1, 3),
-                ...values.slice(3, 8).map((v, i) => fmt(v, i === 3 ? 7 : 4)),
-                diagCell,
-            ];
-            if (hasActions) {
-                const actionWrap = node("div", null, "row-actions");
-                if (compare) {
-                    const cmp = button(t("对照", "Compare"), () => compare(x, spin), "row-compare");
-                    cmp.dataset.focusKey = "cmp:" + x.id + ":" + spin;
-                    cmp.disabled = isSameActiveSpin || !canCompare;
-                    cmp.setAttribute(
-                        "aria-label",
-                        t("对照 ", "Compare with ") + nameText + (x.unrestricted ? " (" + spin + ")" : ""),
-                    );
-                    actionWrap.append(cmp);
-                }
-                if (followup && nextAction && si === 0) {
-                    const label = t(nextAction.zh, nextAction.en);
-                    const nextBtn = button(label, () => followup(x, nextAction), "row-followup");
-                    nextBtn.dataset.focusKey = "followup:" + x.id;
-                    nextBtn.dataset.followupKind = nextAction.kind;
-                    nextBtn.setAttribute("aria-label", label + " · " + nameText);
-                    actionWrap.append(nextBtn);
-                }
-                if (remove && si === 0) {
-                    const rm = button(t("移除", "Remove"), () => remove(x.id), "row-remove");
-                    rm.dataset.focusKey = "rm:" + x.id;
-                    rm.disabled = molecules.length < 2;
-                    rm.setAttribute("aria-label", t("移除 ", "Remove ") + nameText);
-                    actionWrap.append(rm);
-                }
-                cells.push(actionWrap);
-            }
-            items.push({
-                order: order++,
-                cells,
-                isActive: x.id === m.id,
-                sortValues: {
-                    system: nameText,
-                    method: methodText,
-                    homo: homoVal,
-                    lumo: lumoVal,
-                    gap,
-                    energy: energyVal,
-                    dipole: dipoleVal,
-                    diagnostics: diagText === "—" ? "" : diagText,
-                },
-                source: [...values, x.meta.smiles, x.meta.charge, x.meta.multiplicity, x.digest],
+                diagWarn,
+                nextAction,
             });
         }
     }
+
+    if (ledgerBaselineKey && !rawItems.some((item) => item.key === ledgerBaselineKey)) {
+        ledgerBaselineKey = "";
+    }
+    const baselineItem =
+        (ledgerBaselineKey ? rawItems.find((item) => item.key === ledgerBaselineKey) : null) ||
+        rawItems.find((item) => item.key === activeKey) ||
+        rawItems[0] ||
+        null;
+
+    const deltaToggle = $("ledger-delta");
+    const baselineSelect = $("ledger-baseline");
+    const compareExtremesBtn = $("ledger-compare-extremes");
+    const compareBaselineBtn = $("ledger-compare-baseline");
+    const rerender = () => ledger(molecules, m, activate, remove, compare, currentSpin, followup);
+
+    if (deltaToggle) {
+        deltaToggle.setAttribute("aria-pressed", String(ledgerDeltaMode));
+        deltaToggle.onclick = () => {
+            ledgerDeltaMode = !ledgerDeltaMode;
+            rerender();
+            announceStatus(
+                ledgerDeltaMode
+                    ? t(
+                          `已开启相对基线差值模式（基线：${baselineItem?.optionLabel || ""}）。`,
+                          `Baseline delta mode enabled (baseline: ${baselineItem?.optionLabel || ""}).`,
+                      )
+                    : t("已恢复绝对数值显示。", "Showing absolute property values."),
+            );
+        };
+    }
+
+    if (baselineSelect) {
+        const opts = [
+            ["", t("当前体系", "Active system")],
+            ...rawItems.map((item) => [item.key, item.optionLabel]),
+        ];
+        const prevVal = ledgerBaselineKey;
+        baselineSelect.replaceChildren(
+            ...opts.map(([val, labelText]) => {
+                const o = node("option", labelText);
+                o.value = val;
+                return o;
+            }),
+        );
+        baselineSelect.value = prevVal;
+        baselineSelect.onchange = () => {
+            ledgerBaselineKey = baselineSelect.value;
+            rerender();
+            const picked =
+                (ledgerBaselineKey ? rawItems.find((item) => item.key === ledgerBaselineKey) : null) ||
+                rawItems.find((item) => item.key === activeKey);
+            if (picked) {
+                announceStatus(t(`基线已切换为 ${picked.optionLabel}。`, `Baseline set to ${picked.optionLabel}.`));
+            }
+        };
+    }
+
+    const extremes = findGapExtremes(rawItems);
+    if (compareExtremesBtn) {
+        compareExtremesBtn.disabled = !compare || !extremes;
+        compareExtremesBtn.onclick = () => {
+            if (!compare || !extremes) return;
+            const { lowest, highest } = extremes;
+            if (!lowest.isSameActiveSpin) {
+                activate(lowest.molecule, lowest.spin, true);
+            }
+            compare(highest.molecule, highest.spin);
+            announceStatus(
+                t(
+                    `已对照能隙极值：${lowest.optionLabel}（${fmt(lowest.gap, 3)} eV）与 ${highest.optionLabel}（${fmt(highest.gap, 3)} eV）。`,
+                    `Comparing gap extremes: ${lowest.optionLabel} (${fmt(lowest.gap, 3)} eV) vs ${highest.optionLabel} (${fmt(highest.gap, 3)} eV).`,
+                ),
+            );
+        };
+    }
+
+    if (compareBaselineBtn) {
+        const activeRow = rawItems.find((item) => item.key === activeKey);
+        const canCompareBaseline = Boolean(
+            compare &&
+                activeRow?.canCompare &&
+                baselineItem?.canCompare &&
+                baselineItem.key !== activeKey,
+        );
+        compareBaselineBtn.disabled = !canCompareBaseline;
+        compareBaselineBtn.onclick = () => {
+            if (!canCompareBaseline || !baselineItem) return;
+            compare(baselineItem.molecule, baselineItem.spin);
+            announceStatus(
+                t(
+                    `已与基线 ${baselineItem.optionLabel} 对照。`,
+                    `Comparing active system with baseline ${baselineItem.optionLabel}.`,
+                ),
+            );
+        };
+    }
+
+    const items = rawItems.map((entry) => {
+        const {
+            molecule: x,
+            spin,
+            si,
+            canCompare,
+            isSameActiveSpin,
+            nameText,
+            methodText,
+            homoVal,
+            lumoVal,
+            gap,
+            energyVal,
+            dipoleVal,
+            diagText,
+            diagWarn,
+            nextAction,
+        } = entry;
+        const isBaseline = Boolean(baselineItem && entry.key === baselineItem.key);
+        const rawNumerics = [homoVal, lumoVal, gap, energyVal, dipoleVal];
+        const baseNumerics = baselineItem
+            ? [baselineItem.homoVal, baselineItem.lumoVal, baselineItem.gap, baselineItem.energyVal, baselineItem.dipoleVal]
+            : [null, null, null, null, null];
+        const deltaNumerics = rawNumerics.map((v, i) =>
+            Number.isFinite(v) && Number.isFinite(baseNumerics[i]) ? v - baseNumerics[i] : null,
+        );
+        const values = [
+            nameText,
+            methodText,
+            x.unrestricted ? spin : "—",
+            homoVal,
+            lumoVal,
+            gap,
+            energyVal,
+            dipoleVal,
+            diagText,
+        ];
+        const rowBtn = button(nameText, () => activate(x, spin));
+        rowBtn.dataset.focusKey = "row:" + x.id + ":" + spin;
+        if (isSameActiveSpin) rowBtn.setAttribute("aria-current", "true");
+        const diagCell = diagWarn ? node("span", diagText, "diag-badge diag-warn") : diagText;
+        const numericCells = rawNumerics.map((v, i) => {
+            const digits = i === 3 ? 7 : 4;
+            if (!ledgerDeltaMode || !baselineItem) return fmt(v, digits);
+            const text = formatDelta(v, baseNumerics[i], digits);
+            const d = deltaNumerics[i];
+            if (d == null) return text;
+            const threshold = 0.5 * 10 ** -digits;
+            const cls =
+                Math.abs(d) < threshold ? "delta-zero" : d > 0 ? "delta-pos" : "delta-neg";
+            return node("span", text, cls);
+        });
+        const cells = [rowBtn, ...values.slice(1, 3), ...numericCells, diagCell];
+        if (hasActions) {
+            const actionWrap = node("div", null, "row-actions");
+            if (compare) {
+                const cmp = button(t("对照", "Compare"), () => compare(x, spin), "row-compare");
+                cmp.dataset.focusKey = "cmp:" + x.id + ":" + spin;
+                cmp.disabled = isSameActiveSpin || !canCompare;
+                cmp.setAttribute(
+                    "aria-label",
+                    t("对照 ", "Compare with ") + nameText + (x.unrestricted ? " (" + spin + ")" : ""),
+                );
+                actionWrap.append(cmp);
+            }
+            if (followup && nextAction && si === 0) {
+                const label = t(nextAction.zh, nextAction.en);
+                const nextBtn = button(label, () => followup(x, nextAction), "row-followup");
+                nextBtn.dataset.focusKey = "followup:" + x.id;
+                nextBtn.dataset.followupKind = nextAction.kind;
+                nextBtn.setAttribute("aria-label", label + " · " + nameText);
+                actionWrap.append(nextBtn);
+            }
+            if (remove && si === 0) {
+                const rm = button(t("移除", "Remove"), () => remove(x.id), "row-remove");
+                rm.dataset.focusKey = "rm:" + x.id;
+                rm.disabled = molecules.length < 2;
+                rm.setAttribute("aria-label", t("移除 ", "Remove ") + nameText);
+                actionWrap.append(rm);
+            }
+            cells.push(actionWrap);
+        }
+        const sortNums = ledgerDeltaMode && baselineItem ? deltaNumerics : rawNumerics;
+        return {
+            order: entry.order,
+            cells,
+            isActive: entry.isActive,
+            isBaseline: ledgerDeltaMode && isBaseline,
+            sortValues: {
+                system: nameText,
+                method: methodText,
+                homo: sortNums[0],
+                lumo: sortNums[1],
+                gap: sortNums[2],
+                energy: sortNums[3],
+                dipole: sortNums[4],
+                diagnostics: diagText === "—" ? "" : diagText,
+            },
+            source: [...values, x.meta.smiles, x.meta.charge, x.meta.multiplicity, x.digest],
+            deltaSource: [
+                ...values,
+                baselineItem?.optionLabel || "",
+                ...deltaNumerics,
+                x.meta.smiles,
+                x.meta.charge,
+                x.meta.multiplicity,
+                x.digest,
+            ],
+        };
+    });
+
     const sorted = sortLedgerRows(items, ledgerSort);
     $("total").textContent = "· " + molecules.length;
     const headRow = node("tr");
     for (const col of LEDGER_COLUMNS) {
-        const text = col.label();
+        const text = col.label(ledgerDeltaMode);
         if (!col.type) {
             const plainTh = node("th", text);
             plainTh.setAttribute("scope", "col");
@@ -699,7 +1138,7 @@ export function ledger(molecules, m, activate, remove = null, compare = null, ac
                 if (ledgerSort.key !== col.key) ledgerSort = { key: col.key, dir: "asc" };
                 else if (ledgerSort.dir === "asc") ledgerSort = { key: col.key, dir: "desc" };
                 else ledgerSort = { key: null, dir: null };
-                ledger(molecules, m, activate, remove, compare, currentSpin, followup);
+                rerender();
             },
             "sort-btn" + (activeDir ? " sorted" : ""),
         );
@@ -728,6 +1167,7 @@ export function ledger(molecules, m, activate, remove = null, compare = null, ac
     for (const item of sorted) {
         const tr = node("tr");
         if (item.isActive) tr.classList.add("active");
+        if (item.isBaseline) tr.classList.add("baseline");
         for (const value of item.cells) tr.append(value instanceof Element ? add(node("td"), value) : node("td", value));
         body.append(tr);
     }
@@ -737,11 +1177,31 @@ export function ledger(molecules, m, activate, remove = null, compare = null, ac
         () => ledgerEl.replaceChildren(caption, add(node("thead"), headRow), body),
         () => ledgerEl.querySelector("button:not([disabled])") || $("system"),
     );
-    $("csv").onclick = () =>
-        csv("WaveLens-systems.csv", [
-            [...csvHeaders, "SMILES", "charge", "multiplicity", "sha256"],
-            ...sorted.map((item) => item.source),
-        ]);
+    $("csv").onclick = () => {
+        if (ledgerDeltaMode && baselineItem) {
+            csv("WaveLens-systems.csv", [
+                [
+                    ...rawCsvHeaders,
+                    "baseline",
+                    "dHOMO / eV",
+                    "dLUMO / eV",
+                    "dGap / eV",
+                    "dE / Eh",
+                    "d|μ| / D",
+                    "SMILES",
+                    "charge",
+                    "multiplicity",
+                    "sha256",
+                ],
+                ...sorted.map((item) => item.deltaSource),
+            ]);
+        } else {
+            csv("WaveLens-systems.csv", [
+                [...rawCsvHeaders, "SMILES", "charge", "multiplicity", "sha256"],
+                ...sorted.map((item) => item.source),
+            ]);
+        }
+    };
     $("send").hidden = !(local && embedded && m.meta.smiles);
     $("batch-send").hidden = !(local && embedded && molecules.some((x) => x.meta.smiles && x.mos.length));
 }

@@ -353,7 +353,20 @@
       <section class="pane ledger">
         <div class="titlebar">
           <h2><span data-en="Comparison table">体系对照表</span> <span id="total"></span></h2>
-          <div class="actions">
+          <div class="actions ledger-tools">
+            <button id="ledger-delta" type="button" class="quiet" aria-pressed="false" data-en="Baseline Δ">
+              相对基线 Δ
+            </button>
+            <label id="ledger-baseline-wrap" class="ledger-baseline-field">
+              <span data-en="Baseline">基线</span>
+              <select id="ledger-baseline" aria-label="基线体系" data-i18n-aria-label="Baseline system"></select>
+            </label>
+            <button id="ledger-compare-extremes" type="button" class="quiet" disabled data-en="Compare gap extremes">
+              对照能隙极值
+            </button>
+            <button id="ledger-compare-baseline" type="button" class="quiet" disabled data-en="Compare with baseline">
+              与基线对照
+            </button>
             <button id="batch-send" hidden data-en="Send targets to ZAO">传给 ZAO 建模</button
             ><button id="csv"><i data-icon="download"></i><span data-en="Export CSV">导出 CSV</span></button>
           </div>
