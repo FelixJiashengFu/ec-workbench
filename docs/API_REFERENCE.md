@@ -36,6 +36,7 @@
 | `POST` | `/api/encode` | 启动 4D 编码任务 | `{job_id}` |
 | `POST` | `/api/train` | 启动建模 / 调参任务 | `{job_id}` |
 | `POST` | `/api/predict` | 启动新分子预测任务 | `{job_id}` |
+| `POST` | `/api/holdout/validate` | 配对验证预测表并核查训练集重叠（同步） | 逐行记录、指标、重采样区间与方法 |
 | `GET` | `/api/jobs/{job_id}` | 查询异步任务状态与结果 | 任务对象 |
 | `POST` | `/api/jobs/{job_id}/cancel` | 请求取消排队中或运行中的任务 | `{ok, status}` |
 | `POST` | `/api/scaffold` | 骨架划分与防泄漏检查（同步） | 骨架统计 + 划分 CSV |
@@ -123,6 +124,39 @@
 | `target_col` | 字符串或 `null` | `null` | 真实值列名，最长 128 字符。传入标签时默认使用 `target` |
 
 传入 `targets` 后，预测 CSV 会增加 `actual` 和 `residual`。回归任务的残差为预测值减真实值。分类任务中，预测正确记 0，错误记 1。缺少可比较的值时残差留空。
+
+带标签的回归预测会在返回行与 CSV 中保留可复算的浮点精度。真实值恒定时，留出集 R² 为 `null`。
+
+### `HoldoutValidationRequest` — `/api/holdout/validate`
+
+以 `application/json` 发送 CSV 文本。服务在本机同步计算，无需模型文件或 ZAO 权重。每份 CSV 限 4 MiB、5,000 条数据、256 列，采用 UTF-8 和逗号分隔。列名忽略大小写和首尾空格，不能重复或留空。每条 SMILES 最多 2,048 个字符。
+
+| 字段 | 默认 | 约束 |
+| --- | --- | --- |
+| `current_csv` | 必填 | A 表含 `smiles,actual,prediction`，`name` 可选。`predicted` 是 `prediction` 的兼容别名 |
+| `reference_csv` | `null` | B 表格式相同，分子集合与真实标签须一致，每个分子仅一行 |
+| `training_csv` | `null` | 用于重叠核查的训练结构表，至少含 `smiles` 列 |
+| `task_type` | 必填 | `regression` 或 `classification`，分类预测填写类别标签 |
+| `target` | 空字符串 | 终点和单位的说明，最多 128 字符。程序不会转换单位 |
+| `grouping` | `murcko` | `murcko` 按非立体 Murcko 骨架，`row` 按行，`provided` 按预测表非空 `group` 列，同一分子的组标识须一致 |
+| `seed` | `42` | 整数 0–2,147,483,647 |
+| `resamples` | `1000` | 仅点估计填 0，或填整数 100–5,000。纳入的单位数乘以重采样次数最多 5,000,000 |
+
+```json
+{
+  "task_type": "regression",
+  "target": "logS",
+  "current_csv": "smiles,actual,prediction,group\nCCO,-1,-1.2,g1\nC1CC1,-2,-1.7,g2\n",
+  "reference_csv": "smiles,actual,prediction,group\nC1CC1,-2,-1.4,g2\nOCC,-1,-0.6,g1\n",
+  "training_csv": "smiles\nc1ccccc1\n",
+  "grouping": "provided",
+  "resamples": 0
+}
+```
+
+上例中两份表的行序不同，`CCO` 与 `OCC` 会配对。应得到 `statistics.metrics.mae` 的 A 值约 0.25、B 值约 0.50、差值约 −0.25。响应的 `schema` 为 `ec-workbench.holdout.v1`。`audit` 记录纳入和排除计数，`training` 记录重叠与分层损失，`rows` 保留 A 表的所有行及其对应的 B 表行号。`method`、`sha256` 和版本号用于复核。区间缺失或指标无定义时相应字段为 `null`。
+
+字段校验失败返回 HTTP 422。格式错误、无法配对、没有可评估记录或重采样超出预算返回 HTTP 400。详见[配对规则、区间与复算](HOLDOUT_VALIDATION.md)。
 
 ### `ScaffoldRequest` — `/api/scaffold`
 

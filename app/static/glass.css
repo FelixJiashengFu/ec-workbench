@@ -3600,3 +3600,65 @@ input[type="range"].slider::-moz-range-thumb {
 .toolbar-row.is-drag-over {
   border-radius: var(--radius-md);
 }
+
+/* Holdout validation */
+.card.validation { padding: 0; container-type: inline-size; }
+.validation summary { cursor: pointer; }
+.validation > summary { padding: 14px 20px; }
+.validation > summary::marker { color: var(--accent); }
+.validation > summary strong { font-size: var(--text-lg); margin: 0 14px 0 4px; }
+.validation[open] > summary { border-bottom: 1px solid var(--border-default); }
+.va-body { padding: 16px 20px 20px; }
+.va-bar, .va-file, #va-settings { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.va-bar > :first-child { flex: 1 1 240px; margin: 0; }
+.va-bar p { overflow-wrap: anywhere; }
+.va-sources, .va-tables, .va-counts { display: grid; gap: 12px; margin: 14px 0; }
+.va-sources { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.va-source { background: var(--bg-subtle); border-radius: var(--radius-md); padding: 12px; }
+.va-source > label { font-size: var(--text-md); font-weight: 600; }
+.va-file { margin-top: 8px; flex-wrap: nowrap; }
+.va-file span.muted-text { flex: 1; overflow-wrap: anywhere; }
+.va-file label { flex-shrink: 0; }
+.va-file button { padding: 3px 8px; }
+#va-settings { align-items: end; margin-bottom: 12px; }
+#va-settings .param-field { min-width: 0; flex: 1 1 130px; }
+#va-settings .param-field:nth-child(2) { flex: 1.4 1 125px; }
+#va-settings .param-field:nth-child(3) { flex-basis: 162px; }
+#va-settings .param-field:nth-child(4) { flex: .85 1 106px; }
+#va-settings .param-field:nth-child(5) { flex: .6 1 86px; }
+#va-settings .input-text, #va-settings .input-select, #va-run { min-height: 38px; }
+#va-settings .input-text, #va-settings .input-select { width: 100%; min-width: 0; }
+#va-use { margin-bottom: 10px; }
+#va-status.va-error { color: var(--danger); overflow-wrap: anywhere; }
+.va-counts { grid-template-columns: repeat(4, minmax(0, 1fr)); background: var(--info-soft); padding: 12px 16px; border-radius: var(--radius-md); }
+.va-counts div { font-size: var(--text-sm); color: var(--text-secondary); }
+.va-counts strong { display: block; font-size: var(--text-xl); color: var(--info); font-variant-numeric: tabular-nums; }
+.va-warning { padding: 10px 14px; background: var(--warn-soft); color: var(--warn); font-size: var(--text-md); border-radius: var(--radius-control); }
+.va-tables { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); }
+.va-breakdown { margin: 0 0 18px; }
+.va-track [data-loss] { cursor: pointer; }
+.va-track { display: flex; height: 9px; margin: 10px 0 6px; border-radius: 6px; overflow: hidden; }
+.va-better { background: var(--info); }
+.va-tie { background: var(--control-track); }
+.va-worse { background: var(--accent); }
+.va-breakdown .bridge-link-btn { display: inline-flex; align-items: center; gap: 5px; color: var(--text-primary); }
+.va-breakdown i { width: 9px; height: 9px; border-radius: 50%; }
+.va-tables .data-table small { display: block; color: var(--text-muted); font-size: var(--text-xs); }
+.va-tables .data-table :is(td, th) { white-space: nowrap; }
+.validation .data-table { font-variant-numeric: tabular-nums; font-size: var(--text-sm); }
+.validation .data-table tbody th { background: transparent; color: var(--text-primary); text-transform: none; position: static; letter-spacing: normal; }
+.validation .table-wrap { margin: 0; }
+.validation .muted-text { overflow-wrap: anywhere; }
+#va-results > .va-bar { margin-bottom: 10px; }
+#va-preview td { max-width: 265px; overflow-wrap: anywhere; white-space: normal; }
+.va-method { margin-top: 14px; font-size: var(--text-sm); color: var(--text-secondary); }
+.va-method pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+@container (max-width: 940px) {
+  .va-tables { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 690px) {
+  .va-sources { grid-template-columns: minmax(0, 1fr); }
+  .va-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .validation > summary span { display: block; margin-top: 4px; }
+  .va-body { padding: 10px 12px; }
+}

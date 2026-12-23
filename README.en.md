@@ -88,6 +88,8 @@ Batch search reuses duplicate queries and filters Top-K results by cosine score.
 
 Try [24 ESOL rows](examples/data/esol_demo_24.csv) for regression or the [BBB example](examples/data/cns_bbb_demo_30.csv) for classification. Inspect invalid structures, duplicates and conflicting labels. Compare `generic` and `murcko` groups, save the split, then chain training and holdout prediction. The step indicators show progress. Read training fit, cross-validation and holdout scores separately. These small datasets illustrate the workflow.
 
+With the local server running, open [Holdout validation & model comparison](http://127.0.0.1:8765/?lang=en#holdout-validation) and click **Try ESOL regression** or **Try BBB classification**. Choose **Validate full holdout** on your own predictions to compare with a second CSV. Add training structures to check for overlap. Inspect paired differences (A − B) and 95% intervals for primary metrics, filter by per-molecule loss, then open a page in Studio or export all records. [Data and replay guide](docs/HOLDOUT_VALIDATION.md#english-quick-start)
+
 Use **Ctrl+K** to find panels, models, libraries and history. Inspect the source of an artifact, reload parameters or rerun a job. Archive original data and the actual split, since large jobs may omit input rows from history. [Workflow guide](docs/guides/WORKFLOW_GUIDE.en.md) · [Experiment design](docs/guides/EXPERIMENT_GUIDE.en.md)
 
 ## Weights and optional engines

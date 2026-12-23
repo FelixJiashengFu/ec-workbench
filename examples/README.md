@@ -12,6 +12,7 @@
 | --- | --- | --- | --- |
 | [`preflight_check.py`](preflight_check.py) | 实验前数据体检：化学域通过率、盐型/中和重复、标签冲突、骨架簇集中度 | `--input` 的 `.csv` / `.smi` / `.txt` | 终端报告 + 可选清洗后 CSV |
 | [`stream_encode_library.py`](stream_encode_library.py) | 恒定内存流式编码 10k–1M+ SMILES（`ZAOTransformer.stream()` + `numpy.memmap`） | `.smi` / `.txt` / `.csv` + `--output-prefix` | `<prefix>.npy` + `<prefix>_index.csv` |
+| [`paired_holdout_demo.py`](paired_holdout_demo.py) | 离线生成同一留出集的两份预测，练习配对比较 | 仓库内 ESOL 与 BBB 示例，无需 ZAO 权重 | 预测表、训练结构表和划分清单 |
 | [`rigorous_benchmark_ablation.py`](rigorous_benchmark_ablation.py) | 未见骨架 Holdout、Optuna 调参、ZAO vs 经典特征消融 | `--csv` + `--target-col` | 指标表、可选 `.joblib` 模型与预测 CSV |
 | [`scaffold_hopping_screen.py`](scaffold_hopping_screen.py) | 在已编码大库中找「ZAO 4D 相似、ECFP4 2D 不相似」的骨架跃迁候选 | `--query` + `--library-npy` + `--library-index` | 排序命中列表 + 可选 CSV |
 
@@ -26,6 +27,20 @@
 | [`esol_demo_24.csv`](data/esol_demo_24.csv) | 24 个分子的 ESOL 水溶性 `logS` | 性质预测建模面板的教学示例。评估泛化需单独留出测试集 |
 | [`cns_bbb_demo_30.csv`](data/cns_bbb_demo_30.csv) | 30 个分子的 CNS / BBB 分类标签 | 分类建模与骨架划分演示 |
 | [`demo_library.smi`](data/demo_library.smi) | SMILES 库 | 流式编码与虚拟筛选的迷你样例 |
+
+---
+
+## 配对验证与消融实验
+
+运行 `python examples/paired_holdout_demo.py` 后，在[本机验证面板](http://127.0.0.1:8765/#holdout-validation)依次载入 `outputs/paired_holdout/` 下的 `esol_descriptors.csv`、`esol_morgan.csv`、`esol_train.csv`。保持默认的 Murcko 骨架重采样。换成 `bbb_` 文件时选择分类任务。各自的 `*_manifest.json` 记录了训练与留出成员、模型参数、版本及输入输出摘要。
+
+要比较启用与禁用 ZAO 候选特征的两次训练，先配置权重，再指定一个新的结果目录。
+
+```bash
+python examples/rigorous_benchmark_ablation.py --csv examples/data/esol_demo_24.csv --target-col logS --test-size 0.35 --cv 2 --n-trials 5 --n-jobs 1 --random-state 42 --ablation --audit-dir outputs/esol_audit
+```
+
+`--audit-dir` 需与 `--ablation` 一起使用。输出包括 `A.csv`、`B.csv`、`training.csv` 和 `report.json`。用界面复算时，选择 CSV 的 `group` 列作为重采样单位，并沿用报告中的种子和 1,000 次重采样。核对 `benchmark.models.A.used_zao`，因为特征搜索可能排除 ZAO。小样本和 5 次调参仅供检查流程。[配对规则与统计限制](../docs/HOLDOUT_VALIDATION.md)
 
 ---
 

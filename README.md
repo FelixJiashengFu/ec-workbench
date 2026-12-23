@@ -88,6 +88,8 @@ Apple Silicon 可使用 MPS。macOS 另有[桌面启动器](launch_zao_ui_mac.py
 
 用 [ESOL 24 行示例](examples/data/esol_demo_24.csv) 练习回归，或用 [BBB 示例](examples/data/cns_bbb_demo_30.csv) 练习分类。先查无效结构、重复项和冲突标签，再对照 `generic` 与 `murcko` 的分组。保存划分后，串联训练和留出集预测，在步骤栏追踪进度。区分训练拟合、交叉验证与留出集指标，避免用小样例推断泛化能力。
 
+启动本机服务后，打开[留出集验证与模型比较](http://127.0.0.1:8765/#holdout-validation)，点击 **试用 ESOL 回归** 或 **试用 BBB 分类**。也可从预测结果选择 **用完整留出集验证**，再导入对照模型 CSV 和训练集。工作台按分子结构配对，核查训练集重叠，给出 A − B 的配对差值和主要指标的 95% 区间。点击误差分段查看具体分子，可将本页送进工作室或导出全部记录。[输入格式与复算方法](docs/HOLDOUT_VALIDATION.md)
+
 **Ctrl+K** 可查找面板、模型、表征库与历史记录。查看任务时可以核对来源、载入参数或复跑。大批次请另存原始输入与实际划分，历史摘要可能省略输入行。[工作流指南](docs/guides/WORKFLOW_GUIDE.md) · [实验设计与评估](docs/guides/EXPERIMENT_GUIDE.md)
 
 ## 权重与可选引擎

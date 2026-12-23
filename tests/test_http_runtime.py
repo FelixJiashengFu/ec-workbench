@@ -33,3 +33,28 @@ class InstalledRuntimeTests(unittest.TestCase):
             molecule, = preview.json()["items"]
             self.assertEqual(molecule["formula"], "C2H6O")
             self.assertIn("<svg", molecule["svg"])
+
+    def test_holdout_validation_replays_bundled_data_and_rejects_misalignment(self):
+        from fastapi.testclient import TestClient
+
+        from app.server import app
+
+        with TestClient(app) as client:
+            demos = client.get("/static/validation-demo.json").json()
+            for name, demo in demos.items():
+                with self.subTest(name=name):
+                    manifest = demo.pop("manifest")
+                    response = client.post("/api/holdout/validate", json=demo)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    self.assertEqual(result["statistics"]["n_groups"], manifest["split"]["test_groups"])
+                    self.assertEqual(result["sha256"]["current"], manifest["outputs"]["descriptors"]["sha256"])
+                    self.assertEqual(result["sha256"]["reference"], manifest["outputs"]["morgan"]["sha256"])
+                    self.assertEqual(result["sha256"]["training"], manifest["training_csv"]["sha256"])
+                    self.assertEqual(result["training"]["overlap"], {"new_scaffold": len(result["rows"])})
+                    self.assertEqual(sum(result["audit"]["paired_loss"].values()), len(result["rows"]))
+            bad = dict(demos["esol"], reference_csv=demos["bbb"]["reference_csv"])
+            self.assertEqual(client.post("/api/holdout/validate", json=bad).status_code, 400)
+            for extra in ({"seed": True}, {"task_type": "auto"}, {"grouping": "random"}):
+                request = dict(demos["esol"], **extra)
+                self.assertEqual(client.post("/api/holdout/validate", json=request).status_code, 422)
