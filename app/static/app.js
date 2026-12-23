@@ -15578,6 +15578,12 @@
             targetCol: partitions.targetCol,
             sourceLabel: `${t("nav.scaffold")} · Train`,
             sourceDatasetName: state.scaffoldCsvFileName || "",
+            ...(options.modelName
+              ? {
+                  modelName: options.modelName,
+                  modelNameFromReview: Boolean(options.modelNameFromReview),
+                }
+              : {}),
             autoRun: true,
             recipeId: "scaffold_train_holdout",
             chain: [
@@ -15713,6 +15719,7 @@
           showToast(t("chain.recipe_need_train_data"), "error");
           return null;
         }
+        const usingLoadedTrainDataset = !options.dataset && ds === state.trainDataset;
         const molecules = ds.smiles.map((smi, i) => ({
           name: ds.names?.[i] || `Mol_${i + 1}`,
           smiles: smi,
@@ -15726,6 +15733,13 @@
             molecules,
             targetCol,
             sourceLabel,
+            preserveExistingDataset: usingLoadedTrainDataset,
+            ...(options.modelName
+              ? {
+                  modelName: options.modelName,
+                  modelNameFromReview: Boolean(options.modelNameFromReview),
+                }
+              : {}),
             autoRun: true,
             recipeId: "train_to_predict",
             chain: [{ target: "predict", autoRun: true, payload: {} }],
@@ -16001,12 +16015,21 @@
   }
 
   function buildTrainReviewParams(inferredTask = null) {
-    const taskRaw = inferredTask || $("tr-task-type")?.value || "regression";
+    const taskRaw =
+      (inferredTask === "classification" || inferredTask === "regression"
+        ? inferredTask
+        : null) ||
+      $("tr-task-type")?.value ||
+      "regression";
+    const taskType = taskRaw === "classification" ? "classification" : "regression";
     const taskLabel =
-      taskRaw === "classification"
+      taskType === "classification"
         ? t("chain.review_val_classification")
         : t("chain.review_val_regression");
-    const scoringRaw = $("tr-scoring")?.value || "auto";
+    const allowedScoring =
+      TRAIN_SCORING_OPTIONS_BY_TASK[taskType] || TRAIN_SCORING_OPTIONS_BY_TASK.regression;
+    const rawScoring = $("tr-scoring")?.value || "auto";
+    const scoringRaw = allowedScoring.has(rawScoring) ? rawScoring : "auto";
     const scoringLabel = scoringRaw === "auto" ? t("chain.review_val_auto") : scoringRaw;
     const useZao = Boolean($("tr-use-zao")?.checked);
     const useMordred = Boolean($("tr-use-mordred")?.checked);
@@ -16097,11 +16120,11 @@
       const testCount = partitions?.testRows?.length || 0;
       const targetCol = partitions?.targetCol || "target";
       const sourceLabel = `${t("nav.scaffold")} · Train`;
-      const inferredTask = partitions?.trainRows?.length
-        ? inferClientTargetProfile(
-            partitions.trainRows.map((r) => r.target),
-            targetCol
-          )?.inferred_task
+      const labeledTargets = (partitions?.trainRows || [])
+        .map((r) => r.target)
+        .filter((v) => v !== undefined && v !== null && String(v).trim() !== "");
+      const inferredTask = labeledTargets.length
+        ? inferClientTargetProfile(labeledTargets, targetCol)?.inferred_task
         : null;
       if (readiness?.warning && readiness?.reason) {
         warnings.push({ level: "warn", text: readiness.reason });
@@ -16418,12 +16441,46 @@
     });
   }
 
-  function applyRecipeReviewOverrides(model) {
+  function clampReviewNumberValue(rawVal, field) {
+    const trimmed = String(rawVal ?? "").trim();
+    if (trimmed === "") return null;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) return null;
+    let clamped = parsed;
+    if (field?.min !== undefined && clamped < field.min) clamped = field.min;
+    if (field?.max !== undefined && clamped > field.max) clamped = field.max;
+    if (field?.step === 1) {
+      clamped = Math.round(clamped);
+    }
+    return clamped;
+  }
+
+  function markReviewFieldDirty(panel, domId) {
+    const dirtySet = panel ? state.dirtyFields[panel] : null;
+    if (dirtySet && domId) {
+      dirtySet.add(domId);
+    }
+  }
+
+  function syncReviewFieldSideEffects(domId) {
+    if (domId === "search-min-score") {
+      updateSearchMinScoreVal();
+    } else if (domId === "tr-model-name") {
+      hideTrainOverwriteGuard();
+      renderTrainModelNameCollisionHint();
+      renderTrainRecommendations();
+    } else if (domId === "pred-model-select") {
+      renderPredictModelSummary();
+    }
+  }
+
+  function applyRecipeReviewOverrides(model, { persist = true } = {}) {
     const overrides = { confirmMissingClasses: true };
     if (!model) return overrides;
     let shouldSaveState = false;
 
     model.steps.forEach((step) => {
+      const panel = step.target;
       (step.fields || []).forEach((field) => {
         const el = $(`recipe-review-field-${field.id}`);
         if (!el) return;
@@ -16443,8 +16500,13 @@
         if (field.kind === "checkbox") {
           const checked = Boolean(el.checked);
           if (field.domId && $(field.domId)) {
-            $(field.domId).checked = checked;
-            shouldSaveState = true;
+            const targetEl = $(field.domId);
+            if (targetEl.checked !== checked) {
+              targetEl.checked = checked;
+              markReviewFieldDirty(panel, field.domId);
+              syncReviewFieldSideEffects(field.domId);
+              shouldSaveState = true;
+            }
           }
           return;
         }
@@ -16454,15 +16516,24 @@
           if (trimmed) {
             overrides.prefix = trimmed;
             if (field.domId && $(field.domId)) {
-              $(field.domId).value = trimmed;
-              shouldSaveState = true;
+              const targetEl = $(field.domId);
+              if (targetEl.value !== trimmed) {
+                targetEl.value = trimmed;
+                markReviewFieldDirty(panel, field.domId);
+                syncReviewFieldSideEffects(field.domId);
+                shouldSaveState = true;
+              }
             }
           }
           return;
         }
         if (field.optionKey === "queryIndex") {
-          const parsed = Number.parseInt(rawVal, 10);
-          overrides.queryIndex = Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+          const clamped = clampReviewNumberValue(rawVal, {
+            ...field,
+            min: field.min !== undefined ? field.min : 0,
+            step: 1,
+          });
+          overrides.queryIndex = clamped !== null ? clamped : 0;
           return;
         }
         if (field.optionKey === "modelName") {
@@ -16470,8 +16541,13 @@
           if (field.domId && $(field.domId)) {
             const domSel = $(field.domId);
             if (!rawVal || Array.from(domSel.options).some((o) => o.value === rawVal)) {
-              domSel.value = rawVal || "";
-              shouldSaveState = true;
+              const nextSelVal = rawVal || "";
+              if (domSel.value !== nextSelVal) {
+                domSel.value = nextSelVal;
+                markReviewFieldDirty(panel, field.domId);
+                syncReviewFieldSideEffects(field.domId);
+                shouldSaveState = true;
+              }
             }
           }
           return;
@@ -16479,11 +16555,21 @@
         if (field.domId && $(field.domId)) {
           const targetEl = $(field.domId);
           const prevVal = targetEl.value;
-          const nextVal = field.kind === "number" ? rawVal.trim() : rawVal.trim();
+          let nextVal = "";
+          if (field.kind === "number") {
+            const clamped = clampReviewNumberValue(rawVal, field);
+            if (clamped === null) return;
+            nextVal = String(clamped);
+          } else {
+            nextVal = rawVal.trim();
+          }
           if (nextVal !== "" && nextVal !== prevVal) {
             targetEl.value = nextVal;
-            if (field.domId === "tr-cv") {
-              state.dirtyFields.train.add("tr-cv");
+            markReviewFieldDirty(panel, field.domId);
+            syncReviewFieldSideEffects(field.domId);
+            if (field.domId === "tr-model-name") {
+              overrides.modelName = nextVal;
+              overrides.modelNameFromReview = true;
             }
             shouldSaveState = true;
           }
@@ -16491,7 +16577,7 @@
       });
     });
 
-    if (shouldSaveState) {
+    if (persist && shouldSaveState) {
       saveWorkbenchState();
     }
     return overrides;
@@ -16518,6 +16604,10 @@
     const triggerEl = options.triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const containerEl = triggerEl?.closest?.(".card, .tab-panel") || document.querySelector(".tab-panel.active");
     const focusIntent = ZaoFocus.captureFocusIntent(triggerEl, containerEl);
+
+    if (form) {
+      form.noValidate = true;
+    }
 
     const model = buildRecipeReviewModel(recipeId, options, readiness);
     if (!model) return Promise.resolve(null);
@@ -16554,7 +16644,7 @@
           if (bannerToggle) {
             bannerToggle.checked = pauseBetweenSteps;
           }
-          const overrides = applyRecipeReviewOverrides(currentModel);
+          const overrides = applyRecipeReviewOverrides(currentModel, { persist: false });
           saveWorkbenchState();
           result = { overrides, pauseBetweenSteps };
         }
@@ -17310,10 +17400,16 @@
     }
 
     if (target === "train") {
+      const preserveExisting = Boolean(
+        payload.preserveExistingDataset &&
+        state.trainDataset &&
+        Array.isArray(state.trainDataset.smiles) &&
+        state.trainDataset.smiles.length > 0
+      );
       const labeled = molecules.filter(
         (m) => m.target !== undefined && m.target !== null && String(m.target).trim() !== ""
       );
-      if (!labeled.length) {
+      if (!preserveExisting && !labeled.length) {
         showToast(t("handoff.toast_train_no_targets"), "error");
         return false;
       }
@@ -17327,35 +17423,49 @@
         return false;
       }
       const tCol = payload.targetCol || "target";
-      const profile = inferClientTargetProfile(
-        labeled.map((m) => m.target),
-        tCol
-      );
-      state.dirtyFields.train.delete("tr-task-type");
-      const autodetectEl = $("tr-task-autodetect");
-      $("tr-task-type").value = profile.inferred_task;
-      if (autodetectEl) {
-        autodetectEl.classList.toggle("hidden", profile.inferred_task !== "classification");
-      }
-      syncTrainScoringOptions({ notify: !payload.autoRun, persist: false });
-      const isReg = $("tr-task-type").value === "regression";
-      const smiles = labeled.map((m) => m.smiles);
-      const names = labeled.map((m, i) => m.name || `Mol_${i + 1}`);
-      const y = labeled.map((m) => (isReg ? Number(String(m.target).trim()) : String(m.target).trim()));
       const source = payload.sourceLabel || t("nav.scaffold");
+      let smiles;
+      let names;
+      let y;
 
-      state.trainCsvData = null;
-      state.trainDatasetCleaned = false;
-      state.trainCsvFileName = source;
-      state.trainTargetProfile = profile;
-      state.trainPreflight = null;
-      clearCleanUndo("train");
-      state.trainDataset = { smiles, y, names };
-      $("train-csv-mapper")?.classList.add("hidden");
-      state.lastTrainDatasetInfo = { mode: "handoff", count: smiles.length, tCol, source };
-      if (payload.modelName && !state.dirtyFields.train.has("tr-model-name")) {
-        $("tr-model-name").value = resolveUniqueModelStem(String(payload.modelName));
+      if (preserveExisting) {
+        smiles = state.trainDataset.smiles;
+        names = state.trainDataset.names || smiles.map((_, i) => `Mol_${i + 1}`);
+        y = state.trainDataset.y;
       } else {
+        const profile = inferClientTargetProfile(
+          labeled.map((m) => m.target),
+          tCol
+        );
+        state.dirtyFields.train.delete("tr-task-type");
+        const autodetectEl = $("tr-task-autodetect");
+        $("tr-task-type").value = profile.inferred_task;
+        if (autodetectEl) {
+          autodetectEl.classList.toggle("hidden", profile.inferred_task !== "classification");
+        }
+        syncTrainScoringOptions({ notify: !payload.autoRun, persist: false });
+        const isReg = $("tr-task-type").value === "regression";
+        smiles = labeled.map((m) => m.smiles);
+        names = labeled.map((m, i) => m.name || `Mol_${i + 1}`);
+        y = labeled.map((m) => (isReg ? Number(String(m.target).trim()) : String(m.target).trim()));
+
+        state.trainCsvData = null;
+        state.trainDatasetCleaned = false;
+        state.trainCsvFileName = source;
+        state.trainTargetProfile = profile;
+        state.trainPreflight = null;
+        clearCleanUndo("train");
+        state.trainDataset = { smiles, y, names };
+        $("train-csv-mapper")?.classList.add("hidden");
+        state.lastTrainDatasetInfo = { mode: "handoff", count: smiles.length, tCol, source };
+      }
+
+      if (payload.modelName && payload.modelNameFromReview) {
+        $("tr-model-name").value = String(payload.modelName);
+        state.dirtyFields.train.add("tr-model-name");
+      } else if (payload.modelName && !state.dirtyFields.train.has("tr-model-name")) {
+        $("tr-model-name").value = resolveUniqueModelStem(String(payload.modelName));
+      } else if (!preserveExisting) {
         maybeApplyContextualModelName({
           fileName: payload.sourceDatasetName || "",
           sourceLabel: source,
@@ -17367,7 +17477,9 @@
       renderTrainModelNameCollisionHint();
       renderTrainDatasetStatus();
       saveWorkbenchState();
-      saveTrainDatasetSnapshot();
+      if (!preserveExisting) {
+        saveTrainDatasetSnapshot();
+      }
       activateTab("tab-btn-train", { focusTarget: "panel" });
       let chainId = payload.chainId || null;
       if (startingChain) {
@@ -17377,7 +17489,12 @@
               target: "train",
               autoRun: Boolean(payload.autoRun),
               handoffApplied: true,
-              payload: { molecules: labeled, targetCol: tCol, sourceLabel: source },
+              payload: {
+                molecules: labeled,
+                targetCol: tCol,
+                sourceLabel: source,
+                preserveExistingDataset: preserveExisting,
+              },
             },
             ...payload.chain,
           ],
