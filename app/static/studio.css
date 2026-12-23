@@ -14,7 +14,7 @@ body { background: var(--app-background); background-attachment: fixed; }
   font:inherit; border:1px solid var(--control-border); background:var(--glass-inset);
   border-radius:var(--radius-control); color:var(--text-primary); min-width:0; padding:7px 11px; max-width:100%;
 }
-#studio :is(header,.tools,footer) button:not(.btn), #source .tools button {
+#studio :is(header,.tools,footer) button:not(.btn), #source .tools button:not(.btn) {
   background:var(--glass-strong); border-radius:var(--radius-pill); box-shadow:var(--control-shadow);
 }
 #studio header button.theme-toggle {padding:0;border-color:var(--control-border);}
@@ -301,6 +301,18 @@ body { background: var(--app-background); background-attachment: fixed; }
 #source .hit-check {
   width:16px; height:16px; margin:0; padding:0; cursor:pointer; accent-color:var(--accent); flex:none;
 }
+#source #lookup-form { align-items:flex-start; }
+#source #lookup-form textarea.field {
+  width:auto; flex:1 1 220px; min-height:42px; font-family:inherit; line-height:1.35; padding:7px 10px;
+}
+#source .catalog-batch-bar {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  margin-top:8px; padding:6px 10px; border-radius:var(--radius-control);
+  border:1px solid var(--border-default); background:var(--glass-inset); font-size:var(--text-xs);
+  color:var(--text-secondary);
+}
+#source .catalog-batch-progress { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#source #catalog-batch-cancel { padding:3px 9px; font-size:var(--text-xs); flex:none; }
 #source .catalog-toolbar {
   display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;
   margin-top:12px; padding:8px 10px; border-radius:var(--radius-control);
@@ -314,8 +326,8 @@ body { background: var(--app-background); background-attachment: fixed; }
 #source #catalog-add-selected { min-height:32px; padding:5px 12px; font-size:var(--text-sm); }
 #source .hit {margin-top:12px; padding-top:12px;border-top:1px solid var(--border-strong);overflow-wrap:anywhere;}
 #source .hit code {display:block;flex-basis:100%;overflow-wrap:anywhere;}
-#source .hit button {margin-left:auto;}
-#source .hit.added button {color:var(--success); border-color:var(--success);}
+#source .hit > button {margin-left:auto;}
+#source .hit.added > button {color:var(--success); border-color:var(--success);}
 #source .hit-badge {
   font-size:var(--text-xs); font-weight:600; padding:2px 7px; border-radius:999px;
 }
@@ -328,6 +340,10 @@ body { background: var(--app-background); background-attachment: fixed; }
   margin-top:6px; padding:8px; border-radius:var(--radius-control); background:var(--structure-paper);
   min-height:92px; display:grid; place-items:center; color:#525e6f; font-size:var(--text-xs);
 }
+#source .hit-preview-error {
+  display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:8px; text-align:center;
+}
+#source .hit-preview-retry { padding:3px 10px; font-size:var(--text-xs); }
 #source .hit-preview-box img { max-width:220px; max-height:130px; width:100%; height:auto; object-fit:contain; }
 #source a {color:var(--accent);}
 #source-status:empty {display:none;}

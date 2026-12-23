@@ -305,9 +305,13 @@
       <p data-en="Only the typed query goes to the selected database when you click Search. No automatic submission of your molecule list.">点击查询时，仅向所选数据库发送下方关键词。工作室不会自动发送分子列表。</p>
       <form class="tools" id="lookup-form">
         <select id="provider" aria-label="数据库" data-aria-en="Database"><option value="pubchem">PubChem</option><option value="chembl">ChEMBL</option></select>
-        <input class="field" aria-label="化合物名称或编号" data-aria-en="Compound name or ID" id="keyword" placeholder="aspirin / 2244 / CHEMBL25" maxlength="100" required>
+        <textarea rows="2" class="field" aria-label="化合物名称或编号" data-aria-en="Compound name or ID" id="keyword" placeholder="aspirin / 2244 / CHEMBL25（可换行或逗号分隔，最多 10 条）" data-ph="aspirin / 2244 / CHEMBL25 (comma or newline separated, up to 10)" maxlength="1000" required></textarea>
         <button class="btn btn-primary" data-en="Search">查询</button>
       </form>
+      <div id="catalog-batch-bar" class="catalog-batch-bar" hidden>
+        <span id="catalog-batch-progress" class="catalog-batch-progress"></span>
+        <button type="button" id="catalog-batch-cancel" class="quiet" data-en="Cancel">取消</button>
+      </div>
       <div id="catalog-toolbar" class="catalog-toolbar" hidden>
         <label class="catalog-select-all"><input type="checkbox" id="catalog-select-all"><span data-en="Select all">全选</span></label>
         <div class="catalog-toolbar-actions">

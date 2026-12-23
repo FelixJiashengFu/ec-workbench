@@ -184,12 +184,16 @@
         container: clearQm.closest(".axes"),
       });
     }
-    const loadInput = $("load-input");
-    if (loadInput) {
-      setDisabled(loadInput, busy, {
-        fallbacks: [$("lines"), $("file"), $("dismiss")].filter(Boolean),
-        container: $("source-input"),
-      });
+    if (typeof syncLoadInputDisabled === "function") {
+      syncLoadInputDisabled();
+    } else {
+      const loadInput = $("load-input");
+      if (loadInput) {
+        setDisabled(loadInput, busy, {
+          fallbacks: [$("lines"), $("file"), $("dismiss")].filter(Boolean),
+          container: $("source-input"),
+        });
+      }
     }
     const searchSubmit = $("search")?.querySelector('button[type="submit"]');
     if (searchSubmit) {
@@ -205,7 +209,7 @@
         container: $("lookup-form"),
       });
     }
-    for (const btn of document.querySelectorAll("#hits .hit:not(.added) button")) {
+    for (const btn of document.querySelectorAll("#hits .hit:not(.added) > button")) {
       setDisabled(btn, busy, {
         fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
         container: $("source-catalog"),
@@ -388,22 +392,29 @@
   let catalogAddedCount = 0;
   const CATALOG_CACHE_LIMIT = 50;
   const CATALOG_GATE_MS = 650;
+  const CATALOG_BATCH_LIMIT = 10;
+  const CATALOG_PREVIEW_CONCURRENCY = 2;
+  const CHEM_IMPORT_EXTS = new Set(["sdf", "sd", "mol", "inchi", "selfies"]);
   const catalogCache = new Map();
   let lastCatalogLookupAt = 0;
   let catalogHits = [];
+  let catalogBatchController = null;
   const catalogPreviewQueue = [];
-  let catalogPreviewActive = false;
-  let catalogPreviewController = null;
+  let catalogPreviewInFlight = 0;
+  const catalogPreviewControllers = new Set();
   let catalogPreviewGen = 0;
   const importDraft = {
     file: null,
     ext: "",
     parsedCsv: null,
     parsedJson: null,
+    parsedChem: null,
     parseController: null,
+    parsePromise: null,
     parseSeq: 0,
     parsing: false,
     parseError: "",
+    submitBlocked: true,
   };
   const LIBRARY_PAGE_SIZE = 50;
   const libraryPicker = {
@@ -3284,6 +3295,11 @@
     abortLibraryPicker();
     cancelSourceAnnouncement();
     abortCatalogPreviews();
+    if (catalogBatchController) {
+      catalogBatchController.abort();
+      catalogBatchController = null;
+    }
+    if ($("catalog-batch-bar")) $("catalog-batch-bar").hidden = true;
     abortImportParse();
     sourceTask?.abort();
     pendingSourceClose = false;
@@ -3409,6 +3425,9 @@
     }
     return null;
   }
+  function isCatalogHitDuplicate(entry) {
+    return Boolean(entry && findDuplicateRowForHit(entry.item));
+  }
   function refreshCatalogHitBadges() {
     for (const entry of catalogHits) {
       const dup = findDuplicateRowForHit(entry.item);
@@ -3424,82 +3443,80 @@
   function abortCatalogPreviews() {
     catalogPreviewGen += 1;
     catalogPreviewQueue.length = 0;
-    if (catalogPreviewController) {
-      catalogPreviewController.abort();
-      catalogPreviewController = null;
+    for (const controller of catalogPreviewControllers) {
+      controller.abort();
     }
-    catalogPreviewActive = false;
+    catalogPreviewControllers.clear();
+    catalogPreviewInFlight = 0;
   }
   function renderCatalogPreviewSvg(container, svg, name, smiles) {
+    delete container.dataset.loading;
     const img = node("img");
     img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     img.alt = name ? `${name} · ${smiles}` : smiles;
     container.replaceChildren(img);
     container.dataset.loaded = "1";
   }
+  function renderCatalogPreviewError(container, smiles, name) {
+    delete container.dataset.loading;
+    delete container.dataset.loaded;
+    const wrap = node("div", null, "hit-preview-error");
+    const msg = node("span", t("无法渲染结构图。", "Could not render structure."));
+    const retryBtn = action(t("重试", "Retry"), () => {
+      enqueueCatalogPreview(smiles, container, name);
+    });
+    retryBtn.className = "hit-preview-retry";
+    wrap.append(msg, retryBtn);
+    container.replaceChildren(wrap);
+  }
   function enqueueCatalogPreview(smiles, container, name) {
-    if (!smiles || !container || container.dataset.loaded === "1") return;
+    if (!smiles || !container || container.dataset.loaded === "1" || container.dataset.loading === "1") return;
     const key = smiles + "\0";
     const cached = getCachedSvg(key);
     if (cached) {
       renderCatalogPreviewSvg(container, cached, name, smiles);
       return;
     }
+    container.dataset.loading = "1";
     container.textContent = t("正在渲染 2D 结构…", "Rendering 2D…");
     if (catalogPreviewQueue.some(job => job.container === container)) return;
     catalogPreviewQueue.push({ smiles, key, container, name, gen: catalogPreviewGen });
     drainCatalogPreviewQueue();
   }
-  async function drainCatalogPreviewQueue() {
-    if (catalogPreviewActive) return;
-    catalogPreviewActive = true;
-    try {
-      while (catalogPreviewQueue.length > 0) {
-        const job = catalogPreviewQueue.shift();
-        if (!job || job.gen !== catalogPreviewGen || !job.container.isConnected) continue;
-        const cached = getCachedSvg(job.key);
-        if (cached) {
-          renderCatalogPreviewSvg(job.container, cached, job.name, job.smiles);
-          continue;
-        }
-        let svg = null;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          if (job.gen !== catalogPreviewGen || !job.container.isConnected) break;
-          const controller = new AbortController();
-          catalogPreviewController = controller;
-          try {
-            const resp = await fetch("/api/studio/draw", {
-              method: "POST",
-              cache: "no-store",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ smiles: job.smiles, smarts: null }),
-              signal: controller.signal,
-            });
-            catalogPreviewController = null;
-            if (resp.status === 429 && attempt === 0) {
-              await delayAbortable(180, controller.signal);
-              continue;
-            }
-            if (!resp.ok) throw new Error("HTTP " + resp.status);
-            const data = await resp.json();
-            if (data.svg) {
-              svg = data.svg;
-              setCachedSvg(job.key, svg);
-            }
-            break;
-          } catch (err) {
-            catalogPreviewController = null;
-            if (err?.name === "AbortError" || job.gen !== catalogPreviewGen) return;
-            break;
-          }
-        }
-        if (job.gen !== catalogPreviewGen || !job.container.isConnected) continue;
-        if (svg) renderCatalogPreviewSvg(job.container, svg, job.name, job.smiles);
-        else job.container.textContent = t("无法渲染结构图。", "Could not render structure.");
+  function drainCatalogPreviewQueue() {
+    while (catalogPreviewInFlight < CATALOG_PREVIEW_CONCURRENCY && catalogPreviewQueue.length > 0) {
+      const job = catalogPreviewQueue.shift();
+      if (!job || job.gen !== catalogPreviewGen || !job.container.isConnected) continue;
+      const cached = getCachedSvg(job.key);
+      if (cached) {
+        renderCatalogPreviewSvg(job.container, cached, job.name, job.smiles);
+        continue;
       }
+      catalogPreviewInFlight += 1;
+      runCatalogPreviewJob(job);
+    }
+  }
+  async function runCatalogPreviewJob(job) {
+    const controller = new AbortController();
+    catalogPreviewControllers.add(controller);
+    try {
+      const svg = await fetchDrawSvg(job.smiles, null, controller.signal, { allowRetry: true });
+      if (job.gen !== catalogPreviewGen || !job.container.isConnected) return;
+      if (svg) {
+        setCachedSvg(job.key, svg);
+        renderCatalogPreviewSvg(job.container, svg, job.name, job.smiles);
+      } else {
+        renderCatalogPreviewError(job.container, job.smiles, job.name);
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || job.gen !== catalogPreviewGen || !job.container.isConnected) return;
+      renderCatalogPreviewError(job.container, job.smiles, job.name);
     } finally {
-      catalogPreviewController = null;
-      catalogPreviewActive = false;
+      catalogPreviewControllers.delete(controller);
+      if (job.gen === catalogPreviewGen) {
+        catalogPreviewInFlight = Math.max(0, catalogPreviewInFlight - 1);
+        drainCatalogPreviewQueue();
+      }
     }
   }
   function updateCatalogToolbar() {
@@ -3511,11 +3528,12 @@
     const hasHits = catalogHits.length > 0;
     toolbar.hidden = !hasHits;
     if (!hasHits) return;
-    const eligible = catalogHits.filter(entry => !entry.added);
-    const chosen = eligible.filter(entry => entry.checkbox.checked);
-    selectAll.disabled = state.busy || eligible.length === 0;
-    selectAll.checked = eligible.length > 0 && chosen.length === eligible.length;
-    selectAll.indeterminate = chosen.length > 0 && chosen.length < eligible.length;
+    const bulkEligible = catalogHits.filter(entry => !entry.added && !isCatalogHitDuplicate(entry));
+    const chosenBulk = bulkEligible.filter(entry => entry.checkbox.checked);
+    const chosenAll = catalogHits.filter(entry => !entry.added && entry.checkbox.checked);
+    selectAll.disabled = state.busy || bulkEligible.length === 0;
+    selectAll.checked = bulkEligible.length > 0 && chosenBulk.length === bulkEligible.length;
+    selectAll.indeterminate = chosenBulk.length > 0 && chosenBulk.length < bulkEligible.length;
     for (const entry of catalogHits) {
       entry.checkbox.disabled = state.busy || entry.added;
     }
@@ -3525,10 +3543,10 @@
         container: $("source-catalog"),
       });
     }
-    addSelected.textContent = chosen.length > 0
-      ? t(`加入已选 (${chosen.length})`, `Add selected (${chosen.length})`)
+    addSelected.textContent = chosenAll.length > 0
+      ? t(`加入已选 (${chosenAll.length})`, `Add selected (${chosenAll.length})`)
       : t("加入已选", "Add selected");
-    setDisabled(addSelected, state.busy || chosen.length === 0, {
+    setDisabled(addSelected, state.busy || chosenAll.length === 0, {
       fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
       container: $("source-catalog"),
     });
@@ -3545,11 +3563,12 @@
     catalogHits = [];
     $("hits").replaceChildren();
     for (const item of molecules) {
+      const hitSource = item.source || source;
       const hit = node("div", null, "hit");
       const checkbox = node("input", null, "hit-check");
       checkbox.type = "checkbox";
       checkbox.setAttribute("aria-label", t(`选择 ${item.name}`, `Select ${item.name}`));
-      const link = node("a", (source === "pubchem" ? "CID " : "") + item.id);
+      const link = node("a", (hitSource === "pubchem" ? "CID " : "") + item.id);
       link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer";
       const dupBadge = node("span", "", "hit-badge hit-badge-dup");
       dupBadge.hidden = true;
@@ -3571,7 +3590,7 @@
           ));
         }, { restoreFocus: false });
         if (added) {
-          const hitButtons = Array.from($("hits").querySelectorAll(".hit button"));
+          const hitButtons = Array.from($("hits").querySelectorAll(".hit > button"));
           const idx = hitButtons.indexOf(addBtn);
           const nextEnabled = hitButtons.slice(idx + 1).find((btn) => !btn.disabled);
           const prevEnabled = hitButtons.slice(0, Math.max(0, idx)).reverse().find((btn) => !btn.disabled);
@@ -3602,7 +3621,7 @@
   $("catalog-select-all")?.addEventListener("change", e => {
     const checked = Boolean(e.target.checked);
     for (const entry of catalogHits) {
-      if (!entry.added) entry.checkbox.checked = checked;
+      if (!entry.added && !isCatalogHitDuplicate(entry)) entry.checkbox.checked = checked;
     }
     updateCatalogToolbar();
   });
@@ -3631,48 +3650,227 @@
       ));
     }, { restoreFocus: false });
   });
+  function parseCatalogQueries(raw) {
+    return String(raw || "")
+      .split(/[\r\n,，]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+  function catalogHitDedupKey(item, fallbackSource) {
+    const src = item?.source || fallbackSource || "";
+    const id = String(item?.id || "").trim();
+    if (src && id) return src + "\0id\0" + id;
+    const ik = String(item?.inchikey || "").trim().toUpperCase();
+    if (ik) return "ik\0" + ik;
+    return "smi\0" + String(item?.smiles || "").trim();
+  }
+  function setCatalogBatchBar(visible, text = "") {
+    const bar = $("catalog-batch-bar");
+    const prog = $("catalog-batch-progress");
+    if (prog) prog.textContent = text;
+    if (bar) bar.hidden = !visible;
+  }
+  $("catalog-batch-cancel")?.addEventListener("click", () => {
+    catalogBatchController?.abort("user-cancel");
+  });
   $("lookup-form").onsubmit = e => {
     e.preventDefault();
     task(async () => {
-      const query = $("keyword").value.trim();
-      if (!query) return;
-      const detected = inferCatalogProvider(query);
-      if (detected && $("provider").value !== detected) $("provider").value = detected;
-      const source = $("provider").value;
-      const cacheKey = catalogCacheKey(source, query);
-      if (catalogCache.has(cacheKey)) {
-        const cachedMolecules = catalogCache.get(cacheKey);
-        catalogCache.delete(cacheKey);
-        catalogCache.set(cacheKey, cachedMolecules);
-        renderCatalogHits(source, cachedMolecules);
-        const announcement = formatSourceAnnouncement("catalog", { count: cachedMolecules.length });
-        if (cachedMolecules.length) {
-          status(t("已命中本地缓存。", "Loaded cached results."));
+      const rawInput = $("keyword").value.trim();
+      const rawQueries = parseCatalogQueries(rawInput);
+      if (!rawQueries.length) return;
+      if (rawQueries.length > CATALOG_BATCH_LIMIT) {
+        throw new Error(t(
+          `每次最多查询 ${CATALOG_BATCH_LIMIT} 个化合物，请精简列表。`,
+          `Enter up to ${CATALOG_BATCH_LIMIT} queries per search.`
+        ));
+      }
+      if (rawQueries.length === 1) {
+        const query = rawQueries[0];
+        const detected = inferCatalogProvider(query);
+        if (detected && $("provider").value !== detected) $("provider").value = detected;
+        const source = $("provider").value;
+        const cacheKey = catalogCacheKey(source, query);
+        if (catalogCache.has(cacheKey)) {
+          const cachedMolecules = catalogCache.get(cacheKey);
+          catalogCache.delete(cacheKey);
+          catalogCache.set(cacheKey, cachedMolecules);
+          renderCatalogHits(source, cachedMolecules);
+          const announcement = formatSourceAnnouncement("catalog", { count: cachedMolecules.length });
+          if (cachedMolecules.length) {
+            status(t("已命中本地缓存。", "Loaded cached results."));
+          } else {
+            setSourceStatusVisual(announcement);
+          }
+          announceSourceStatus(announcement);
+          return;
+        }
+        const waitMs = CATALOG_GATE_MS - (performance.now() - lastCatalogLookupAt);
+        if (lastCatalogLookupAt > 0 && waitMs > 0) {
+          status(t("正在等待限流间隔…", "Waiting for lookup rate limit…"));
+          await delayAbortable(waitMs, sourceTask?.signal);
+        }
+        lastCatalogLookupAt = performance.now();
+        const {molecules} = await request("studio/lookup",{source,query},{"X-ZAO-Lookup":source});
+        if (!$("source").open || source !== $("provider").value || rawInput !== $("keyword").value.trim()) {
+          status(); return;
+        }
+        if (catalogCache.size >= CATALOG_CACHE_LIMIT) {
+          const oldestKey = catalogCache.keys().next().value;
+          if (oldestKey !== undefined) catalogCache.delete(oldestKey);
+        }
+        catalogCache.set(cacheKey, molecules);
+        renderCatalogHits(source, molecules);
+        const announcement = formatSourceAnnouncement("catalog", { count: molecules.length });
+        if (molecules.length) {
+          status("");
         } else {
           setSourceStatusVisual(announcement);
         }
         announceSourceStatus(announcement);
         return;
       }
-      const waitMs = CATALOG_GATE_MS - (performance.now() - lastCatalogLookupAt);
-      if (lastCatalogLookupAt > 0 && waitMs > 0) {
-        status(t("正在等待限流间隔…", "Waiting for lookup rate limit…"));
-        await delayAbortable(waitMs, sourceTask?.signal);
+
+      const selectedSource = $("provider").value;
+      const plan = [];
+      const seenQueries = new Set();
+      for (const query of rawQueries) {
+        if (query.length > 100) {
+          throw new Error(t("单条查询不超过 100 个字符。", "Each query must be at most 100 characters."));
+        }
+        const source = inferCatalogProvider(query) || selectedSource;
+        const cacheKey = catalogCacheKey(source, query);
+        if (seenQueries.has(cacheKey)) continue;
+        seenQueries.add(cacheKey);
+        plan.push({ query, source, cacheKey });
       }
-      lastCatalogLookupAt = performance.now();
-      const {molecules} = await request("studio/lookup",{source,query},{"X-ZAO-Lookup":source});
-      if (!$("source").open || source !== $("provider").value || query !== $("keyword").value.trim()) {
-        status(); return;
+      const batchController = new AbortController();
+      catalogBatchController = batchController;
+      const onSourceAbort = () => batchController.abort("source-close");
+      sourceTask?.signal?.addEventListener("abort", onSourceAbort, { once: true });
+      const merged = [];
+      const seenHits = new Set();
+      const failed = [];
+      let completed = 0;
+      let cachedCount = 0;
+      let userCancelled = false;
+      const mergeMolecules = (mols, fallbackSource) => {
+        for (const item of mols || []) {
+          const normalized = item?.source ? item : { ...item, source: fallbackSource };
+          const dedupKey = catalogHitDedupKey(normalized, fallbackSource);
+          if (seenHits.has(dedupKey)) continue;
+          seenHits.add(dedupKey);
+          merged.push(normalized);
+        }
+      };
+      try {
+        setCatalogBatchBar(true, t(
+          `准备查询 ${plan.length} 条…`,
+          `Starting ${plan.length} queries…`
+        ));
+        for (const step of plan) {
+          if (batchController.signal.aborted) {
+            userCancelled = batchController.signal.reason === "user-cancel";
+            break;
+          }
+          if (catalogCache.has(step.cacheKey)) {
+            const cachedMolecules = catalogCache.get(step.cacheKey);
+            catalogCache.delete(step.cacheKey);
+            catalogCache.set(step.cacheKey, cachedMolecules);
+            mergeMolecules(cachedMolecules, step.source);
+            cachedCount += 1;
+            completed += 1;
+            setCatalogBatchBar(true, t(
+              `已完成 ${completed} / ${plan.length}：${step.query}（缓存）`,
+              `Completed ${completed} / ${plan.length}: ${step.query} (cached)`
+            ));
+            continue;
+          }
+          const waitMs = CATALOG_GATE_MS - (performance.now() - lastCatalogLookupAt);
+          if (lastCatalogLookupAt > 0 && waitMs > 0) {
+            const paceMsg = t(
+              `查询 ${completed + 1} / ${plan.length}：${step.query}（限流等待…）`,
+              `Searching ${completed + 1} / ${plan.length}: ${step.query} (pacing…)`
+            );
+            setCatalogBatchBar(true, paceMsg);
+            status(paceMsg);
+            try {
+              await delayAbortable(waitMs, batchController.signal);
+            } catch (err) {
+              if (batchController.signal.aborted) {
+                userCancelled = batchController.signal.reason === "user-cancel";
+                break;
+              }
+              throw err;
+            }
+          }
+          if (batchController.signal.aborted) {
+            userCancelled = batchController.signal.reason === "user-cancel";
+            break;
+          }
+          const fetchMsg = t(
+            `正在查询 ${completed + 1} / ${plan.length}：${step.query}…`,
+            `Searching ${completed + 1} / ${plan.length}: ${step.query}…`
+          );
+          setCatalogBatchBar(true, fetchMsg);
+          status(fetchMsg);
+          lastCatalogLookupAt = performance.now();
+          try {
+            const { molecules } = await request(
+              "studio/lookup",
+              { source: step.source, query: step.query },
+              { "X-ZAO-Lookup": step.source },
+              false,
+              batchController.signal
+            );
+            if (!$("source").open) return;
+            if (catalogCache.size >= CATALOG_CACHE_LIMIT) {
+              const oldestKey = catalogCache.keys().next().value;
+              if (oldestKey !== undefined) catalogCache.delete(oldestKey);
+            }
+            catalogCache.set(step.cacheKey, molecules);
+            mergeMolecules(molecules, step.source);
+            completed += 1;
+            renderCatalogHits(selectedSource, merged);
+          } catch (err) {
+            if (err?.name === "AbortError" || batchController.signal.aborted) {
+              userCancelled = batchController.signal.reason === "user-cancel";
+              break;
+            }
+            failed.push(step.query);
+            completed += 1;
+          }
+        }
+      } finally {
+        sourceTask?.signal?.removeEventListener("abort", onSourceAbort);
+        if (catalogBatchController === batchController) catalogBatchController = null;
+        setCatalogBatchBar(false, "");
       }
-      if (catalogCache.size >= CATALOG_CACHE_LIMIT) {
-        const oldestKey = catalogCache.keys().next().value;
-        if (oldestKey !== undefined) catalogCache.delete(oldestKey);
+      if (!$("source").open) return;
+      renderCatalogHits(selectedSource, merged);
+      const announcement = formatSourceAnnouncement("catalog", { count: merged.length });
+      if (userCancelled) {
+        status(t(
+          `已取消查询（已完成 ${completed} / ${plan.length} 条，保留 ${merged.length} 个结果）。`,
+          `Lookup cancelled (${completed} / ${plan.length} completed, ${merged.length} hits kept).`
+        ));
+        announceSourceStatus(announcement);
+        return;
       }
-      catalogCache.set(cacheKey, molecules);
-      renderCatalogHits(source, molecules);
-      const announcement = formatSourceAnnouncement("catalog", { count: molecules.length });
-      if (molecules.length) {
-        status("");
+      if (failed.length === plan.length) {
+        throw new Error(t("所有查询均失败，请检查网络或输入后重试。", "All catalog lookups failed. Check your input and try again."));
+      }
+      const cacheNote = cachedCount > 0
+        ? t(`，缓存命中 ${cachedCount} 条`, `, ${cachedCount} cached`)
+        : "";
+      const failNote = failed.length > 0
+        ? t(`，${failed.length} 条失败`, `, ${failed.length} failed`)
+        : "";
+      if (merged.length) {
+        status(t(
+          `已完成 ${plan.length} 条查询，共 ${merged.length} 个唯一结果${cacheNote}${failNote}。`,
+          `Completed ${plan.length} queries · ${merged.length} unique hits${cacheNote}${failNote}.`
+        ), failed.length > 0);
       } else {
         setSourceStatusVisual(announcement);
       }
@@ -3680,10 +3878,19 @@
     });
   };
   $("keyword").oninput = () => {
-    const detected = inferCatalogProvider($("keyword").value);
-    if (detected && $("provider").value !== detected) $("provider").value = detected;
+    const queries = parseCatalogQueries($("keyword").value);
+    if (queries.length === 1) {
+      const detected = inferCatalogProvider(queries[0]);
+      if (detected && $("provider").value !== detected) $("provider").value = detected;
+    }
     cancelSourceAnnouncement();
   };
+  $("keyword").addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      $("lookup-form")?.requestSubmit();
+    }
+  });
 
   function parseLines(text) {
     return text.split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith("#")).map(s => {
@@ -3729,12 +3936,21 @@
     if (state.demo || state.library || !state.rows.length) return 200;
     return Math.max(0, 200 - state.items.length);
   }
+  function syncLoadInputDisabled() {
+    const loadInput = $("load-input");
+    if (!loadInput) return;
+    setDisabled(loadInput, state.busy || importDraft.submitBlocked, {
+      fallbacks: [$("lines"), $("file"), $("dismiss")].filter(Boolean),
+      container: $("source-input"),
+    });
+  }
   function abortImportParse() {
     importDraft.parseSeq += 1;
     if (importDraft.parseController) {
       importDraft.parseController.abort();
       importDraft.parseController = null;
     }
+    importDraft.parsePromise = null;
     importDraft.parsing = false;
   }
   function clearImportFile({ focusTarget = null } = {}) {
@@ -3743,6 +3959,7 @@
     importDraft.ext = "";
     importDraft.parsedCsv = null;
     importDraft.parsedJson = null;
+    importDraft.parsedChem = null;
     importDraft.parseError = "";
     if ($("file")) $("file").value = "";
     if ($("file-selected-bar")) $("file-selected-bar").hidden = true;
@@ -3761,7 +3978,7 @@
       smiles: String(row[smilesCol] ?? ""),
     }));
   }
-  function analyzeImportCandidates(rawMolecules) {
+  function analyzeImportCandidates(rawMolecules, { totalRecords = null, truncated = false } = {}) {
     const remaining = remainingBatchCapacity();
     const appending = !(state.demo || state.library || !state.rows.length);
     const seenSmiles = new Set();
@@ -3792,12 +4009,19 @@
     const useTruncate = Boolean($("import-truncate")?.checked);
     let effective = useDedupe ? deduped : rawMolecules.slice();
     if (useTruncate) effective = effective.slice(0, remaining);
+    const total = Number.isInteger(totalRecords) && totalRecords > rawMolecules.length
+      ? totalRecords
+      : rawMolecules.length;
+    const isTruncated = Boolean(truncated || total > rawMolecules.length);
+    const exceeds = effective.length > remaining || (isTruncated && !useTruncate && !useDedupe);
     return {
-      total: rawMolecules.length,
+      total,
+      parsedCount: rawMolecules.length,
+      truncated: isTruncated,
       duplicateCount,
       remaining,
       effective,
-      exceeds: effective.length > remaining,
+      exceeds,
     };
   }
   function updateImportPreview() {
@@ -3812,6 +4036,8 @@
     if (hasConflict || (!file && !text)) {
       previewEl.hidden = true;
       previewEl.classList.remove("is-over");
+      importDraft.submitBlocked = true;
+      syncLoadInputDisabled();
       return;
     }
     if (file) {
@@ -3821,6 +4047,8 @@
         summaryEl.textContent = t("正在解析文件…", "Parsing file…");
         if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = true;
         if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = true;
+        importDraft.submitBlocked = true;
+        syncLoadInputDisabled();
         return;
       }
       if (importDraft.parseError) {
@@ -3829,19 +4057,36 @@
         summaryEl.textContent = importDraft.parseError;
         if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = true;
         if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = true;
+        importDraft.submitBlocked = true;
+        syncLoadInputDisabled();
         return;
       }
-      if (!importDraft.parsedCsv && !importDraft.parsedJson) {
-        // Binary/chemistry formats (.sdf, .mol, .inchi, .selfies) are parsed server-side on submit.
+      if (!importDraft.parsedCsv && !importDraft.parsedJson && !importDraft.parsedChem) {
         previewEl.hidden = true;
         previewEl.classList.remove("is-over");
+        importDraft.submitBlocked = true;
+        syncLoadInputDisabled();
         return;
       }
     }
-    const rawMolecules = file
-      ? (importDraft.parsedJson ? importDraft.parsedJson.molecules : getMappedCsvMolecules())
-      : parseLines(text);
-    const stats = analyzeImportCandidates(rawMolecules);
+    let rawMolecules;
+    let candidateOpts = {};
+    if (file) {
+      if (importDraft.parsedJson) {
+        rawMolecules = importDraft.parsedJson.molecules;
+      } else if (importDraft.parsedCsv) {
+        rawMolecules = getMappedCsvMolecules();
+      } else {
+        rawMolecules = importDraft.parsedChem.molecules || [];
+        candidateOpts = {
+          totalRecords: importDraft.parsedChem.total_records,
+          truncated: Boolean(importDraft.parsedChem.truncated),
+        };
+      }
+    } else {
+      rawMolecules = parseLines(text);
+    }
+    const stats = analyzeImportCandidates(rawMolecules, candidateOpts);
     previewEl.hidden = false;
     previewEl.classList.toggle("is-over", stats.exceeds);
     if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = false;
@@ -3857,6 +4102,8 @@
       ? t("（超出剩余容量，可勾选去重或截断）", " (exceeds remaining capacity — enable skip duplicates or truncate)")
       : "";
     summaryEl.textContent = baseText + tailText + overText;
+    importDraft.submitBlocked = stats.exceeds || stats.effective.length === 0;
+    syncLoadInputDisabled();
   }
   function populateCsvMapping(data) {
     const mappingEl = $("csv-mapping");
@@ -3887,6 +4134,7 @@
     importDraft.file = file || null;
     importDraft.parsedCsv = null;
     importDraft.parsedJson = null;
+    importDraft.parsedChem = null;
     importDraft.parseError = "";
     if ($("csv-mapping")) $("csv-mapping").hidden = true;
     if (!file) {
@@ -3908,19 +4156,24 @@
     if (ext === "json") {
       importDraft.parsing = true;
       updateImportPreview();
-      try {
-        const parsed = parseStudioJsonText(await file.text());
-        if (seq !== importDraft.parseSeq) return;
-        importDraft.parsedJson = parsed;
-      } catch (err) {
-        if (seq !== importDraft.parseSeq) return;
-        importDraft.parseError = err?.message || t("无法解析 Studio JSON。", "Could not parse Studio JSON.");
-      } finally {
-        if (seq === importDraft.parseSeq) {
-          importDraft.parsing = false;
-          updateImportPreview();
+      const promise = (async () => {
+        try {
+          const parsed = parseStudioJsonText(await file.text());
+          if (seq !== importDraft.parseSeq) return;
+          importDraft.parsedJson = parsed;
+        } catch (err) {
+          if (seq !== importDraft.parseSeq) return;
+          importDraft.parseError = err?.message || t("无法解析 Studio JSON。", "Could not parse Studio JSON.");
+        } finally {
+          if (seq === importDraft.parseSeq) {
+            importDraft.parsePromise = null;
+            importDraft.parsing = false;
+            updateImportPreview();
+          }
         }
-      }
+      })();
+      importDraft.parsePromise = promise;
+      await promise;
       return;
     }
     if (ext === "csv" || ext === "smi") {
@@ -3928,37 +4181,80 @@
       importDraft.parseController = controller;
       importDraft.parsing = true;
       updateImportPreview();
-      try {
-        const form = new FormData();
-        form.set("file", file);
-        const data = await request("parse-csv", form, {}, false, controller.signal);
-        if (seq !== importDraft.parseSeq) return;
-        importDraft.parsedCsv = data;
-        populateCsvMapping(data);
-      } catch (err) {
-        if (err?.name === "AbortError" || seq !== importDraft.parseSeq) return;
-        importDraft.parseError = err?.message || t("CSV 解析失败。", "CSV parsing failed.");
-      } finally {
-        if (seq === importDraft.parseSeq) {
-          importDraft.parseController = null;
-          importDraft.parsing = false;
-          updateImportPreview();
+      const promise = (async () => {
+        try {
+          const form = new FormData();
+          form.set("file", file);
+          const data = await request("parse-csv", form, {}, false, controller.signal);
+          if (seq !== importDraft.parseSeq) return;
+          importDraft.parsedCsv = data;
+          populateCsvMapping(data);
+        } catch (err) {
+          if (err?.name === "AbortError" || seq !== importDraft.parseSeq) return;
+          importDraft.parseError = err?.message || t("CSV 解析失败。", "CSV parsing failed.");
+        } finally {
+          if (seq === importDraft.parseSeq) {
+            importDraft.parseController = null;
+            importDraft.parsePromise = null;
+            importDraft.parsing = false;
+            updateImportPreview();
+          }
         }
-      }
+      })();
+      importDraft.parsePromise = promise;
+      await promise;
       return;
     }
+    if (CHEM_IMPORT_EXTS.has(ext)) {
+      const controller = new AbortController();
+      importDraft.parseController = controller;
+      importDraft.parsing = true;
+      updateImportPreview();
+      const promise = (async () => {
+        try {
+          const form = new FormData();
+          form.set("file", file);
+          const data = await request("studio/import?truncate=true", form, {}, false, controller.signal);
+          if (seq !== importDraft.parseSeq) return;
+          importDraft.parsedChem = data;
+        } catch (err) {
+          if (err?.name === "AbortError" || seq !== importDraft.parseSeq) return;
+          importDraft.parseError = err?.message || t("结构文件解析失败。", "Structure file parsing failed.");
+        } finally {
+          if (seq === importDraft.parseSeq) {
+            importDraft.parseController = null;
+            importDraft.parsePromise = null;
+            importDraft.parsing = false;
+            updateImportPreview();
+          }
+        }
+      })();
+      importDraft.parsePromise = promise;
+      await promise;
+      return;
+    }
+    importDraft.parseError = t(
+      "请选择 CSV、SMI、MOL、SDF、SD、InChI、SELFIES 或 Studio JSON 文件。",
+      "Choose a CSV, SMI, MOL, SDF, SD, InChI, SELFIES, or Studio JSON file."
+    );
     updateImportPreview();
   }
   async function readFile(file) {
     if (file.size > 5 * 1024 * 1024) throw new Error(t("文件上限为 5 MiB。","File limit is 5 MiB."));
+    if (importDraft.file === file && importDraft.parsePromise) {
+      await importDraft.parsePromise;
+    }
+    if (importDraft.file === file && importDraft.parseError) {
+      throw new Error(importDraft.parseError);
+    }
     const ext = file.name.split(".").pop().toLowerCase();
     if (ext === "json") {
       if (importDraft.file === file && importDraft.parsedJson) return importDraft.parsedJson;
       return parseStudioJsonText(await file.text());
     }
     const form = new FormData();
-    form.set("file",file);
-    if (["csv","smi"].includes(ext)) {
+    form.set("file", file);
+    if (["csv", "smi"].includes(ext)) {
       const data = (importDraft.file === file && importDraft.parsedCsv)
         ? importDraft.parsedCsv
         : await request("parse-csv", form);
@@ -3969,7 +4265,15 @@
       }
       return { molecules: getMappedCsvMolecules() };
     }
-    return request("studio/import",form);
+    if (importDraft.file === file && importDraft.parsedChem) {
+      return importDraft.parsedChem;
+    }
+    const chemData = await request("studio/import?truncate=true", form);
+    if (importDraft.file !== file || !importDraft.parsedChem) {
+      importDraft.file = file;
+      importDraft.parsedChem = chemData;
+    }
+    return chemData;
   }
   $("file")?.addEventListener("change", () => {
     const file = $("file").files[0] || null;
@@ -4020,10 +4324,11 @@
       throw new Error(t("请选择文件或粘贴输入中的一种。","Choose either pasted text or a file."));
     }
     const data = file ? await readFile(file) : {molecules:parseLines(text)};
-    let molecules = data.molecules;
-    if (!file || ["csv", "smi", "json"].includes(file.name.split(".").pop().toLowerCase())) {
-      molecules = analyzeImportCandidates(molecules).effective;
-    }
+    const stats = analyzeImportCandidates(data.molecules, {
+      totalRecords: data.total_records,
+      truncated: Boolean(data.truncated),
+    });
+    const molecules = stats.effective;
     await add(molecules, {
       warning: data.warnings?.join(" ") || "",
       smarts: data.smarts || "",
