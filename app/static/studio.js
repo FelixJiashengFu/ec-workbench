@@ -1858,17 +1858,10 @@
     }
     return null;
   }
-  function showInspectIneligible(r, reason) {
+  function attachInspectRemediation(r, reason) {
     const info = $("inspect-status");
     const remediation = inspectRemediationAction(r);
-    if (!info || !remediation) {
-      setInspectorStatus(reason, true);
-      return;
-    }
-    guardStatusFocus(info);
-    info.classList.remove("is-stale");
-    info.classList.add("error", "is-error");
-    info.setAttribute("role", "alert");
+    if (!info || !remediation) return;
     const fixBtn = action(remediation.label, () => {
       if (state.busy) return;
       standardizeRows([r.index], {
@@ -2233,7 +2226,8 @@
     inspector.scrollTop = 0;
     setInspectorControlsDisabled(inspectIneligible);
     if (inspectIneligible) {
-      showInspectIneligible(r, reason);
+      setInspectorStatus(reason, true);
+      attachInspectRemediation(r, reason);
       return;
     }
     $("inspect-form").requestSubmit();
