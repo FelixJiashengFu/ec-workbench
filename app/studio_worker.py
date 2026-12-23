@@ -571,7 +571,7 @@ def _export(request: Any) -> str:
     return "".join(records)
 
 
-def _import(data: bytes, suffix: str) -> dict:
+def _import(data: bytes, suffix: str, *, truncate: bool = False) -> dict:
     from rdkit import Chem
     from rdkit.Chem import inchi
 
@@ -584,20 +584,37 @@ def _import(data: bytes, suffix: str) -> dict:
     lines = suffix in {".selfies", ".inchi"}
     if lines:
         records = []
+        total_records = 0
         for line in io.StringIO(text):
-            if line.strip() and not line.lstrip().startswith("#"):
-                records.append(line.strip())
-                if len(records) > MAX_ROWS:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                total_records += 1
+                if len(records) < MAX_ROWS:
+                    records.append(stripped)
+                elif not truncate:
                     break
     else:
         # Keep the title line even when empty. Splitting records before RDKit
         # parsing lets the next valid record survive a malformed mol block.
-        records = re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text, maxsplit=MAX_ROWS + 1)
-        if records and not records[-1].strip():
-            records.pop()
-        if suffix == ".mol" and len(records) > 1:
-            raise InputError("A MOL file must contain only one record. Use SDF for multiple records.")
-    if len(records) > MAX_ROWS:
+        if suffix == ".mol":
+            records = re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text, maxsplit=2)
+            if records and not records[-1].strip():
+                records.pop()
+            if len(records) > 1:
+                raise InputError("A MOL file must contain only one record. Use SDF for multiple records.")
+            total_records = len(records)
+        else:
+            all_records = (
+                re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text)
+                if truncate
+                else re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text, maxsplit=MAX_ROWS + 1)
+            )
+            if all_records and not all_records[-1].strip():
+                all_records.pop()
+            total_records = len(all_records)
+            records = all_records[:MAX_ROWS] if truncate else all_records
+    truncated = total_records > MAX_ROWS
+    if truncated and not truncate:
         raise InputError(f"Import up to {MAX_ROWS} records at a time.")
     if suffix == ".inchi" and not inchi.INCHI_AVAILABLE:
         raise InputError("This RDKit build lacks InChI support.")
@@ -638,7 +655,11 @@ def _import(data: bytes, suffix: str) -> dict:
             warnings.append(f"Record {n} could not be read as a small molecule.")
     if not molecules:
         raise InputError("No valid molecules were found in the file.")
-    return {"molecules": molecules, "warnings": warnings}
+    result: dict[str, Any] = {"molecules": molecules, "warnings": warnings}
+    if truncate:
+        result["total_records"] = total_records
+        result["truncated"] = truncated
+    return result
 
 
 def _inspect_chemistry(obj: dict[str, Any]) -> dict:
@@ -724,6 +745,8 @@ def _worker(operation: str, data: bytes) -> bytes:
         return _export(_parse_batch(data)).encode("utf-8")
     elif operation in FORMATS:
         result = _import(data, operation)
+    elif operation.endswith(":truncate") and operation.removesuffix(":truncate") in FORMATS:
+        result = _import(data, operation.removesuffix(":truncate"), truncate=True)
     else:
         raise InputError("Unknown structure operation.")
     return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
