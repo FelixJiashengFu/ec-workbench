@@ -82,6 +82,54 @@ class StudioWorkerModuleTests(unittest.TestCase):
         self.assertEqual(parsed["rows"][0]["smiles"], "CCN")
         self.assertTrue(parsed["rows"][0]["changed"])
 
+    def test_worker_dispatches_standardize_and_validates_flags(self):
+        from app import studio_worker
+
+        for bad in (
+            {"molecules": []},
+            {"molecules": [{"smiles": "CCO"}], "strip_salts": "yes"},
+            {"molecules": [{"smiles": "CCO"}], "neutralize": 1},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(studio_worker.InputError):
+                studio_worker._worker("standardize", json.dumps(bad).encode())
+
+        captured = []
+
+        def fake_standardize(req):
+            captured.append(([(m.name, m.smiles) for m in req.molecules], req.strip_salts, req.neutralize))
+            return {
+                "rows": [
+                    {
+                        "index": 0,
+                        "name": req.molecules[0].name,
+                        "smiles": "CC(=O)O",
+                        "canonical": "CC(=O)O",
+                        "valid": True,
+                        "changed": True,
+                        "charge_before": 0,
+                        "charge_after": 0,
+                        "neutralized": True,
+                        "permanently_charged": False,
+                    }
+                ]
+            }
+
+        with mock.patch.object(studio_worker, "_standardize", side_effect=fake_standardize):
+            raw = studio_worker._worker(
+                "standardize",
+                json.dumps({
+                    "molecules": [{"name": "NaAcetate", "smiles": "CC(=O)[O-].[Na+]"}],
+                    "strip_salts": True,
+                    "neutralize": True,
+                }).encode(),
+            )
+        self.assertEqual(captured, [([("NaAcetate", "CC(=O)[O-].[Na+]")], True, True)])
+        parsed = json.loads(raw.decode("utf-8"))
+        self.assertEqual(parsed["rows"][0]["canonical"], "CC(=O)O")
+        self.assertEqual(parsed["rows"][0]["charge_after"], 0)
+        self.assertTrue(parsed["rows"][0]["neutralized"])
+        self.assertFalse(parsed["rows"][0]["permanently_charged"])
+
 
 @unittest.skipUnless(HAS_STUDIO, "needs FastAPI, python-multipart and RDKit")
 class StudioChemistryTests(unittest.TestCase):
@@ -246,6 +294,79 @@ class StudioChemistryTests(unittest.TestCase):
         self.assertEqual(ethanol["smiles"], "CCO")
         self.assertFalse(invalid["valid"])
         self.assertTrue(invalid["error"])
+
+    def test_standardize_neutralizes_salts_and_reports_permanent_charges(self):
+        from app import studio_worker
+
+        req = self.studio.StandardizeRequest(
+            molecules=[
+                {"name": "NaAcetate", "smiles": "CC(=O)[O-].[Na+]"},
+                {"name": "QuatSalt", "smiles": "C[N+](C)(C)C.[Cl-]"},
+                {"name": "AcetateIon", "smiles": "CC(=O)[O-]"},
+                {"name": "Ethanol", "smiles": "CCO"},
+                {"name": "Invalid", "smiles": "C1"},
+            ],
+            strip_salts=True,
+            neutralize=True,
+        )
+        rows = self.studio._standardize(req)["rows"]
+        self.assertEqual(len(rows), 5)
+        na_acetate, quat_salt, acetate_ion, ethanol, invalid = rows
+
+        # Sodium acetate becomes neutral acetic acid and passes preflight + chemistry inspector.
+        self.assertTrue(na_acetate["valid"])
+        self.assertTrue(na_acetate["changed"])
+        self.assertEqual(na_acetate["canonical"], "CC(=O)O")
+        self.assertEqual(na_acetate["charge_after"], 0)
+        self.assertTrue(na_acetate["neutralized"])
+        self.assertFalse(na_acetate["permanently_charged"])
+
+        preflight_row = self.studio._preflight(
+            self.studio.PreflightRequest(molecules=[{"name": "Acetic", "smiles": na_acetate["canonical"]}])
+        )["rows"][0]
+        self.assertTrue(preflight_row["eligible"])
+        self.assertEqual(preflight_row["reasons"], [])
+        self.assertEqual(preflight_row["charge"], 0)
+
+        if all(importlib.util.find_spec(p) for p in ("molmass", "dimorphite_dl")):
+            inspected = studio_worker._inspect_chemistry({"smiles": na_acetate["canonical"], "ph_min": 6.4, "ph_max": 8.4})
+            self.assertEqual(inspected["formula"], "C2H4O2")
+            self.assertGreater(len(inspected["peaks"]), 0)
+
+        # Quaternary ammonium salt strips counterion and reports permanent charge cleanly.
+        self.assertTrue(quat_salt["valid"])
+        self.assertTrue(quat_salt["changed"])
+        self.assertEqual(quat_salt["canonical"], "C[N+](C)(C)C")
+        self.assertEqual(quat_salt["charge_after"], 1)
+        self.assertFalse(quat_salt["neutralized"])
+        self.assertTrue(quat_salt["permanently_charged"])
+
+        # Standalone charged ion is neutralized.
+        self.assertTrue(acetate_ion["valid"])
+        self.assertTrue(acetate_ion["changed"])
+        self.assertEqual(acetate_ion["charge_before"], -1)
+        self.assertEqual(acetate_ion["charge_after"], 0)
+        self.assertEqual(acetate_ion["canonical"], "CC(=O)O")
+        self.assertTrue(acetate_ion["neutralized"])
+        self.assertFalse(acetate_ion["permanently_charged"])
+
+        # Neutral molecule stays unchanged; invalid molecule reports error without crashing.
+        self.assertTrue(ethanol["valid"])
+        self.assertFalse(ethanol["changed"])
+        self.assertEqual(ethanol["charge_after"], 0)
+        self.assertFalse(invalid["valid"])
+        self.assertTrue(invalid["error"])
+
+        # Neutralize-only mode respects strip_salts=False.
+        neut_only = self.studio._standardize(
+            self.studio.StandardizeRequest(
+                molecules=[{"name": "Acetate", "smiles": "CC(=O)[O-]"}],
+                strip_salts=False,
+                neutralize=True,
+            )
+        )["rows"][0]
+        self.assertEqual(neut_only["canonical"], "CC(=O)O")
+        self.assertEqual(neut_only["charge_after"], 0)
 
     def test_match_skips_properties_fingerprints_and_drawing(self):
         req = self.studio.MatchRequest(
@@ -497,6 +618,27 @@ class StudioChemistryTests(unittest.TestCase):
             self.assertEqual(stripped.json()["rows"][0]["smiles"], "CCN")
             self.assertTrue(stripped.json()["rows"][0]["changed"])
             self.assertEqual(client.post("largest-fragment", json={"molecules": []}).status_code, 422)
+            standardized = client.post(
+                "standardize",
+                json={
+                    "molecules": [
+                        {"name": "NaAcetate", "smiles": "CC(=O)[O-].[Na+]"},
+                        {"name": "Quat", "smiles": "C[N+](C)(C)C.[Cl-]"},
+                    ],
+                    "strip_salts": True,
+                    "neutralize": True,
+                },
+            )
+            self.assertEqual(standardized.status_code, 200)
+            self.assertEqual(standardized.headers["cache-control"], "no-store")
+            std_rows = standardized.json()["rows"]
+            self.assertEqual(std_rows[0]["canonical"], "CC(=O)O")
+            self.assertEqual(std_rows[0]["charge_after"], 0)
+            self.assertTrue(std_rows[0]["neutralized"])
+            self.assertEqual(std_rows[1]["canonical"], "C[N+](C)(C)C")
+            self.assertEqual(std_rows[1]["charge_after"], 1)
+            self.assertTrue(std_rows[1]["permanently_charged"])
+            self.assertEqual(client.post("standardize", json={"molecules": []}).status_code, 422)
             generated = client.post("conformers", json={"smiles": "CCO", "count": 1})
             self.assertEqual(generated.json()["conformers"][0]["relative_energy"], 0.0)
             exported = client.post("export", json=batch)

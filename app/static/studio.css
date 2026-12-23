@@ -202,9 +202,16 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio .scaffold-chip-meta { color:var(--text-secondary); font-variant-numeric:tabular-nums; white-space:nowrap; }
 #studio .presets { display:flex; align-items:center; flex-wrap:wrap; gap:6px; flex-basis:100%; margin-bottom:2px; }
 #studio .presets-label { font-size:var(--text-xs); font-weight:600; color:var(--text-secondary); margin-right:2px; }
+#studio .presets-sep { color:var(--text-muted); margin:0 2px; }
 #studio button.filter-chip {
   padding:3px 10px; font-size:var(--text-xs); border-radius:var(--radius-pill);
   background:var(--glass-inset); color:var(--text-secondary); border:1px solid var(--control-border);
+}
+#studio button.filter-chip.triage-chip {
+  color:var(--text-primary); border-color:var(--accent-border); background:var(--glass-strong);
+}
+#studio button.filter-chip.triage-chip:enabled:hover {
+  background:var(--accent-soft); color:var(--accent); border-color:var(--accent);
 }
 #studio button.filter-chip[aria-pressed="true"] {
   background:var(--accent-soft); color:var(--accent); border-color:var(--accent-border); font-weight:600;
@@ -231,6 +238,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio:not(.comparing) .zcol {display:none;}
 #studio:not(.has-qm) .qcol {display:none;}
 #studio .grid-scroll td.qm-gap { color:var(--accent); font-weight:600; }
+#studio .grid-scroll td.mpo-score { font-weight:600; color:var(--text-primary); cursor:help; }
 #studio .quantum-hint {
   display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; padding:3px 9px; border-radius:8px;
   font-size:var(--text-xs); font-weight:600; background:var(--amber-soft); color:var(--warn);
