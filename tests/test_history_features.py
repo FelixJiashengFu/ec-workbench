@@ -76,6 +76,40 @@ class HistorySearchPaginationSidecarTests(unittest.TestCase):
         self.assertEqual(id_total, 1)
         self.assertEqual(by_id[0]["job_id"], "run_007")
 
+    def test_query_records_with_stats_global_batch_counts_and_batch_id_filter(self):
+        # Create 70 records where batch_a spans page 1 (newest) and page 2 (older)
+        for i in range(70):
+            if i in (0, 1, 2, 65, 66, 67):
+                params = {"batch_id": "wl-batch-span", "name": f"Mol_{i}", "smiles": "C" * (i % 5 + 1)}
+                kind = "quantum"
+            elif i in (10, 11):
+                params = {"batch_id": "wl-batch-other", "name": f"Other_{i}", "smiles": "O"}
+                kind = "quantum"
+            else:
+                params = {"模型": f"model_{i}"}
+                kind = "train"
+            self._save(f"rec_{i:03d}", i, kind=kind, params=params)
+
+        page1, stats, total, batch_counts = history.query_records_with_stats(
+            self.jobs, limit=50, offset=0, include_batch_counts=True
+        )
+        self.assertEqual(len(page1), 50)
+        self.assertEqual(total, 70)
+        self.assertEqual(stats["total"], 70)
+        self.assertEqual(batch_counts, {"wl-batch-span": 6, "wl-batch-other": 2})
+
+        # Filtering by batch_id returns all 6 members across page boundaries while preserving global batch_counts
+        batch_recs, _b_stats, batch_total, b_counts = history.query_records_with_stats(
+            self.jobs, limit=300, offset=0, batch_id="wl-batch-span", include_batch_counts=True
+        )
+        self.assertEqual(batch_total, 6)
+        self.assertEqual(len(batch_recs), 6)
+        self.assertEqual(
+            [r["job_id"] for r in batch_recs],
+            ["rec_067", "rec_066", "rec_065", "rec_002", "rec_001", "rec_000"],
+        )
+        self.assertEqual(b_counts, {"wl-batch-span": 6, "wl-batch-other": 2})
+
     def test_result_sidecar_lifecycle_and_exclusion_from_records(self):
         self._save("job_a", 1, params={"模型": "m1"})
         self._save("job_b", 2, params={"模型": "m2"})
@@ -403,6 +437,58 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
         filtered = self.server.get_history(limit=20, offset=0, q="model_55")
         self.assertEqual(filtered["total"], 1)
         self.assertEqual(filtered["records"][0]["job_id"], "h_055")
+
+    def test_get_history_endpoint_batch_counts_and_batch_id_filter(self):
+        for i in range(60):
+            if i in (0, 1, 58, 59):
+                rec = history.build_record(
+                    f"qm_{i:03d}",
+                    "quantum",
+                    "done",
+                    params={
+                        "name": f"Mol_{i}",
+                        "smiles": "C" * ((i % 4) + 1),
+                        "batch_id": "wl-batch-split",
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                    },
+                    replay={
+                        "name": f"Mol_{i}",
+                        "smiles": "C" * ((i % 4) + 1),
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "esp": True,
+                        "charge": 0,
+                        "multiplicity": 1,
+                    },
+                )
+            else:
+                rec = history.build_record(
+                    f"tr_{i:03d}",
+                    "train",
+                    "done",
+                    params={"模型": f"model_{i}"},
+                )
+            history.save_record(self.server.JOBS_DIR, rec)
+            p = history.history_dir(self.server.JOBS_DIR) / f"{rec['job_id']}.json"
+            os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+
+        page1 = self.server.get_history(limit=50, offset=0, include_replay=False)
+        self.assertEqual(page1["batch_counts"], {"wl-batch-split": 4})
+
+        # Search filter still returns global batch_counts
+        searched = self.server.get_history(limit=50, offset=0, q="Mol_59", include_replay=False)
+        self.assertEqual(searched["total"], 1)
+        self.assertEqual(searched["batch_counts"], {"wl-batch-split": 4})
+
+        # batch_id filter retrieves all 4 members with replay payloads
+        batch_full = self.server.get_history(
+            limit=300, offset=0, batch_id="wl-batch-split", include_replay=True
+        )
+        self.assertEqual(batch_full["total"], 4)
+        self.assertEqual(len(batch_full["records"]), 4)
+        self.assertEqual(batch_full["records"][0]["replay"]["method"], "B3LYP")
+        self.assertIs(batch_full["records"][0]["replay"]["esp"], True)
 
     def test_get_history_include_replay_flag_and_detail_record(self):
         rec_with = history.build_record(
@@ -1123,6 +1209,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
             offset = int(qs.get("offset", ["0"])[0])
             kind = qs.get("kind", [""])[0]
             status = qs.get("status", [""])[0]
+            batch_id = qs.get("batch_id", [""])[0].strip()
             q = qs.get("q", [""])[0].strip().lower()
             matched = []
             for r in self.records:
@@ -1130,14 +1217,20 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                     continue
                 if status and r["status"] != status:
                     continue
+                if batch_id and str((r.get("params") or {}).get("batch_id") or "").strip() != batch_id:
+                    continue
                 if q and q not in json.dumps(r, ensure_ascii=False).lower():
                     continue
                 matched.append(r)
             by_kind = {}
             by_status = {}
+            batch_counts = {}
             for r in self.records:
                 by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
                 by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+                bid = str((r.get("params") or {}).get("batch_id") or "").strip()
+                if bid:
+                    batch_counts[bid] = batch_counts.get(bid, 0) + 1
             page_recs = matched[offset : offset + limit]
             return route.fulfill(
                 status=200,
@@ -1151,6 +1244,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                             "by_status": by_status,
                             "total_runtime_sec": 1200.0,
                         },
+                        "batch_counts": batch_counts,
                         "total": len(matched),
                         "offset": offset,
                         "limit": limit,
@@ -2944,6 +3038,215 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         expect(self.page.locator("#queue-inspect-log-card")).to_be_hidden()
         self.page.click("#btn-queue-jump-panel")
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+
+    def test_global_batch_counts_cross_page_select_export_and_lossless_replay(self):
+        # Build 65 records: 15-molecule batch split across page 1 (top 2) and page 2 (bottom 13)
+        batch15_smiles = [
+            "C", "CC", "CCC", "CCCC", "CCCCC",
+            "O", "CO", "CCO", "CCCO", "CCCCO",
+            "N", "CN", "CCN", "CCCN", "c1ccccc1",
+        ]
+        records = []
+        for idx in range(2):
+            records.append(
+                {
+                    "job_id": f"qm_b15_{idx:02d}",
+                    "kind": "quantum",
+                    "kind_label": "波函数",
+                    "status": "done",
+                    "engine": "PySCF",
+                    "params": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "smiles": batch15_smiles[idx],
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "batch_id": "wl-batch-15",
+                        "batch_label": "B3LYP/def2-svp · 15",
+                    },
+                    "summary": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "energy": -40.5 - idx,
+                        "gap_ev": 6.2 + idx * 0.1,
+                    },
+                    "replay": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "smiles": batch15_smiles[idx],
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "esp": True,
+                        "charge": 0,
+                        "multiplicity": 1,
+                    },
+                    "outputs": [],
+                    "has_replay": True,
+                    "finished_text": f"2026-12-22 10:{idx:02d}:00",
+                    "duration_sec": 3.0,
+                }
+            )
+        for filler in range(50):
+            records.append(
+                {
+                    "job_id": f"tr_fill_{filler:02d}",
+                    "kind": "train",
+                    "kind_label": "模型训练",
+                    "status": "done",
+                    "engine": "windows",
+                    "params": {"model_name": f"filler_{filler}"},
+                    "summary": {"r2": 0.8},
+                    "outputs": [],
+                    "finished_text": "2026-12-22 09:00:00",
+                    "duration_sec": 1.0,
+                }
+            )
+        for idx in range(2, 15):
+            records.append(
+                {
+                    "job_id": f"qm_b15_{idx:02d}",
+                    "kind": "quantum",
+                    "kind_label": "波函数",
+                    "status": "done",
+                    "engine": "PySCF",
+                    "params": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "smiles": batch15_smiles[idx],
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "batch_id": "wl-batch-15",
+                        "batch_label": "B3LYP/def2-svp · 15",
+                    },
+                    "summary": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "energy": -40.5 - idx,
+                        "gap_ev": 6.2 + idx * 0.1,
+                    },
+                    "replay": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "smiles": batch15_smiles[idx],
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "esp": True,
+                        "charge": 0,
+                        "multiplicity": 1,
+                    },
+                    "outputs": [],
+                    "has_replay": True,
+                    "finished_text": f"2026-12-22 08:{idx:02d}:00",
+                    "duration_sec": 3.0,
+                }
+            )
+        self.records = records
+
+        self.page.click("#tab-btn-history")
+        # Page 1 only has 2 records of wl-batch-15, yet badge and buttons must show full global count (15)
+        card = self.page.locator('.history-item[data-id="qm_b15_00"]')
+        expect(card.locator(".badge-batch")).to_contain_text("(15)")
+        card.locator("summary").click()
+        expect(card.locator('[data-select-batch="wl-batch-15"]')).to_contain_text("(15)")
+        expect(card.locator('[data-replay-batch="qm_b15_00"]')).to_contain_text("(15)")
+
+        # Search filter q narrows visible list to 1 item, yet global count (15) remains accurate
+        self.page.fill("#history-search", "B15_Mol_1")
+        self.page.locator("#history-search").press("Enter")
+        expect(self.page.locator('.history-item[data-id="qm_b15_00"] .badge-batch')).to_contain_text("(15)")
+
+        # Clicking Select batch under active search filter fetches all 15 members for compare & export
+        self.page.click('.history-item[data-id="qm_b15_00"] summary')
+        self.page.click('.history-item[data-id="qm_b15_00"] [data-select-batch="wl-batch-15"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+        expect(self.page.locator("#history-compare-count")).to_contain_text("15")
+
+        with self.page.expect_download() as dl_json:
+            self.page.click("#btn-history-export-json")
+        exported_json = json.loads(Path(dl_json.value.path()).read_text(encoding="utf-8"))
+        self.assertEqual(len(exported_json), 15)
+        self.assertIn("qm_b15_14", [r["job_id"] for r in exported_json])
+
+        # Replay 15-molecule batch -> all 15 molecules loaded with B3LYP, def2-svp, esp: true
+        stub_html = """<!doctype html><html><body><script>
+            window.__received = [];
+            window.addEventListener('message', (e) => {
+                window.__received.push(e.data);
+                if (e.data && e.data.kind === 'wl-geometry' && e.data.requestId) {
+                    window.parent.postMessage({
+                        kind: 'wl-geometry-ack',
+                        requestId: e.data.requestId,
+                        status: 'opened',
+                        count: Array.isArray(e.data.batch) ? e.data.batch.length : 0,
+                    }, location.origin);
+                }
+            });
+            window.parent.postMessage({ kind: 'wl-ready' }, location.origin);
+        </script></body></html>"""
+        self.page.route(
+            "**/wavelens.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html", body=stub_html),
+        )
+        self.page.click('.history-item[data-id="qm_b15_00"] [data-replay-batch="qm_b15_00"]')
+        expect(self.page.locator("#panel-wavelens")).to_have_class("tab-panel active")
+        expect(self.page.locator("#global-toast")).to_contain_text("15 molecule(s)")
+        received = self.page.frame_locator("#wavelens-frame").locator("body").evaluate("() => window.__received")
+        geo_msgs = [m for m in received if isinstance(m, dict) and m.get("kind") == "wl-geometry"]
+        self.assertEqual(len(geo_msgs[-1]["batch"]), 15)
+        self.assertEqual(geo_msgs[-1]["method"], "B3LYP")
+        self.assertEqual(geo_msgs[-1]["basis"], "def2-svp")
+        self.assertIs(geo_msgs[-1]["esp"], True)
+        self.assertNotIn("batchMeta", geo_msgs[-1])
+
+        # Now test an 18-molecule batch with mixed settings and a non-neutral row
+        self.records = [
+            {
+                "job_id": f"qm_b18_{i:02d}",
+                "kind": "quantum",
+                "kind_label": "波函数",
+                "status": "done",
+                "engine": "PySCF",
+                "params": {
+                    "name": f"B18_Mol_{i + 1}",
+                    "smiles": "[OH-]" if i == 1 else "C" * (i + 1),
+                    "method": "PBE0" if i == 2 else "B3LYP",
+                    "basis": "def2-svp",
+                    "batch_id": "wl-batch-18",
+                    "batch_label": "B3LYP/def2-svp · 18",
+                },
+                "summary": {"name": f"B18_Mol_{i + 1}", "energy": -50.0 - i},
+                "replay": {
+                    "name": f"B18_Mol_{i + 1}",
+                    "smiles": "[OH-]" if i == 1 else "C" * (i + 1),
+                    "method": "PBE0" if i == 2 else "B3LYP",
+                    "basis": "def2-svp",
+                    "esp": True,
+                    "charge": -1 if i == 1 else 0,
+                    "multiplicity": 1,
+                },
+                "outputs": [],
+                "has_replay": True,
+                "finished_text": f"2026-12-22 11:{i:02d}:00",
+                "duration_sec": 2.0,
+            }
+            for i in range(18)
+        ]
+        self.page.click("#tab-btn-history")
+        self.page.fill("#history-search", "")
+        self.page.locator("#history-search").press("Enter")
+        expect(self.page.locator('.history-item[data-id="qm_b18_00"] .badge-batch')).to_contain_text("(18)")
+        self.page.click('.history-item[data-id="qm_b18_00"] summary')
+        self.page.click('.history-item[data-id="qm_b18_00"] [data-replay-batch="qm_b18_00"]')
+        expect(self.page.locator("#panel-wavelens")).to_have_class("tab-panel active")
+        expect(self.page.locator("#global-toast")).to_contain_text("16 of 18")
+        expect(self.page.locator("#global-toast")).to_contain_text("2 omitted")
+        received2 = self.page.frame_locator("#wavelens-frame").locator("body").evaluate("() => window.__received")
+        geo_msgs2 = [m for m in received2 if isinstance(m, dict) and m.get("kind") == "wl-geometry"]
+        last_msg = geo_msgs2[-1]
+        self.assertEqual(len(last_msg["batch"]), 16)
+        self.assertEqual(last_msg["batch"][1]["charge"], -1)
+        self.assertEqual(last_msg["batch"][1]["multiplicity"], 1)
+        self.assertEqual(last_msg["method"], "B3LYP")
+        self.assertEqual(last_msg["basis"], "def2-svp")
+        self.assertIs(last_msg["esp"], True)
+        self.assertEqual(
+            last_msg["batchMeta"],
+            {"totalUnique": 18, "truncatedCount": 2, "mixedSettings": True, "nonNeutralCount": 1},
+        )
 
 
 if __name__ == "__main__":

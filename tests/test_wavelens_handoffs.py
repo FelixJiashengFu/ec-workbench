@@ -1393,5 +1393,115 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#dismiss").click()
         self.issues = [issue for issue in self.issues if not issue.endswith("/api/jobs/qm-3")]
 
+    def test_batch_replay_preserves_settings_caps_at_16_and_queues_without_overwriting_prefs(self):
+        p = self.page
+        wl = p.frame_locator("#wavelens-frame")
+        # Seed local preferences that differ from historical batch settings (HF / sto-3g / esp: false)
+        p.evaluate(
+            """() => {
+                localStorage.setItem('wavelens-lang', 'en');
+                localStorage.setItem('wavelens-calc-prefs-v1', JSON.stringify({ method: 'HF', basis: 'sto-3g', esp: false }));
+            }"""
+        )
+        p.click("#tab-btn-wavelens")
+        expect(wl.locator("#system")).to_contain_text("1,3-Butadiene", timeout=30000)
+
+        # 1. Send a 16-molecule wl-geometry batch replay with B3LYP / def2-svp / esp: true,
+        #    truncation metadata, mixed settings, and a non-neutral cation row.
+        rows16 = [
+            {"name": "Water", "smiles": "O", "charge": 0, "multiplicity": 1},
+            {"name": "BenzeneCation", "smiles": "c1ccccc1", "charge": 1, "multiplicity": 2},
+            {"name": "Hydroxide", "smiles": "[OH-]", "charge": -1, "multiplicity": 1},
+        ] + [{"name": f"Alkane_{i}", "smiles": "C" * i, "charge": 0, "multiplicity": 1} for i in range(1, 14)]
+
+        p.evaluate(
+            """(rows) => {
+                const frame = document.getElementById('wavelens-frame');
+                frame.contentWindow.postMessage({
+                    kind: 'wl-geometry',
+                    requestId: 'replay-16-test',
+                    name: rows[0].name,
+                    smiles: rows[0].smiles,
+                    batch: rows,
+                    method: 'B3LYP',
+                    basis: 'def2-svp',
+                    esp: true,
+                    batchMeta: { totalUnique: 18, truncatedCount: 2, mixedSettings: true, nonNeutralCount: 2 },
+                }, location.origin);
+            }""",
+            rows16,
+        )
+
+        expect(wl.locator("#dialog")).to_be_visible(timeout=15000)
+        expect(wl.locator("#dialog strong")).to_contain_text("16 selected, 16 unique")
+        # Controls are pre-filled with historical B3LYP / def2-svp / esp: true
+        selects = wl.locator("#dialog select")
+        expect(selects.nth(0)).to_have_value("B3LYP")
+        expect(selects.nth(1)).to_have_value("def2-svp")
+        expect(wl.locator("#batch-esp")).to_be_checked()
+
+        # Saved local calc prefs MUST NOT be overwritten merely by opening historical replay modal
+        saved_prefs = p.evaluate("() => JSON.parse(localStorage.getItem('wavelens-calc-prefs-v1'))")
+        self.assertEqual(saved_prefs, {"method": "HF", "basis": "sto-3g", "esp": False})
+
+        # Replay notice shows truncation (2 omitted), mixed settings, and non-neutral warning
+        notice_box = wl.locator("#batch-replay-notice")
+        expect(notice_box).to_be_visible()
+        expect(notice_box).to_contain_text("omitted 2")
+        expect(notice_box).to_contain_text("mixed method, basis, or ESP")
+        expect(notice_box).to_contain_text("non-neutral or open-shell")
+
+        # Opening BenzeneCation (neutral SMILES with historical charge +1, multiplicity 2) in Calculate preserves charge/multiplicity
+        wl.locator('#dialog button[aria-label="Open BenzeneCation in Calculate"]').click()
+        expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("1")
+        expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("2")
+        wl.locator("#dismiss").click()
+
+        # 2. Verify queued batch while WaveLens is busy preserves historical settings when resumed
+        def hold_job(path, _req):
+            if path.startswith("/api/jobs/"):
+                return {"status": 200, "json": {"status": "running", "progress": {"phase": "scf", "percent": 30}}}
+            return None
+
+        self.job_override = hold_job
+        wl.locator("#compute").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=10000)
+        wl.locator("#dialog button.primary").click()
+        expect(wl.locator("#cancel-job")).to_be_visible(timeout=15000)
+
+        # Dispatch a historical batch while busy -> queued
+        p.evaluate(
+            """() => {
+                const frame = document.getElementById('wavelens-frame');
+                frame.contentWindow.postMessage({
+                    kind: 'wl-geometry',
+                    requestId: 'replay-queued-test',
+                    name: 'Water',
+                    smiles: 'O',
+                    batch: [
+                        { name: 'Water', smiles: 'O', charge: 0, multiplicity: 1 },
+                        { name: 'Methane', smiles: 'C', charge: 0, multiplicity: 1 },
+                    ],
+                    method: 'B3LYP',
+                    basis: 'def2-svp',
+                    esp: true,
+                }, location.origin);
+            }"""
+        )
+        expect(wl.locator("#batch-pending")).to_be_visible(timeout=10000)
+
+        # Finish the active job -> Review queued batch button appears -> opens with B3LYP / def2-svp / esp: true
+        self.job_override = None
+        expect(wl.locator("#review-pending-batch")).to_be_visible(timeout=30000)
+        wl.locator("#review-pending-batch").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=15000)
+        expect(wl.locator("#dialog select").nth(0)).to_have_value("B3LYP")
+        expect(wl.locator("#dialog select").nth(1)).to_have_value("def2-svp")
+        expect(wl.locator("#batch-esp")).to_be_checked()
+        # Local prefs still untouched
+        saved_prefs_after = p.evaluate("() => JSON.parse(localStorage.getItem('wavelens-calc-prefs-v1'))")
+        self.assertEqual(saved_prefs_after, {"method": "HF", "basis": "sto-3g", "esp": False})
+        wl.locator("#dismiss").click()
+
 
 
