@@ -247,7 +247,7 @@
     updateSelection(false);
     renderContext();
   }
-  const axes = {mw:"MW",logp:"cLogP",qed:"QED",tpsa:"TPSA",fsp3:"Fsp³",rotors:t("可旋转键","Rotors"),
+  const axes = {mw:"MW",logp:"cLogP",qed:"QED",mpo_score:t("综合分","MPO"),tpsa:"TPSA",fsp3:"Fsp³",rotors:t("可旋转键","Rotors"),
     heavy_atoms:t("重原子","Heavy atoms"),similarity:"Tanimoto",cosine:"ZAO cos"};
   const quantumAxes = {qm_gap:"Δε / eV",qm_homo:"HOMO / eV",qm_lumo:"LUMO / eV"};
   const quantumFields = [...Object.keys(quantumAxes), "qm_source"];
@@ -321,6 +321,52 @@
       if (count > 0) parts.push(WAVELENS_ISSUE_META[code].batch(count));
     }
     return parts.join(t("、", ", "));
+  }
+  function compositeScoreBreakdown(r) {
+    if (!r?.valid) return null;
+    const qedRaw = Number.isFinite(r.qed) ? Math.max(0, Math.min(1, r.qed)) : 0;
+    const qed = Math.round(qedRaw * 40);
+    const violations = Number.isFinite(r.lipinski_violations) ? r.lipinski_violations : 0;
+    const lipinski = violations === 0 ? 20 : violations === 1 ? 10 : 0;
+    const alerts = Array.isArray(r.alerts) && r.alerts.length > 0 ? 0 : 20;
+    const wavelens = wavelensIssues(r).length === 0 ? 20 : 0;
+    return { total: qed + lipinski + alerts + wavelens, qed, lipinski, alerts, wavelens };
+  }
+  function compositeScore(r) {
+    const b = compositeScoreBreakdown(r);
+    return b ? b.total : null;
+  }
+  function formatCompositeBreakdown(r) {
+    const b = compositeScoreBreakdown(r);
+    if (!b) return "";
+    return t(
+      `综合分 ${b.total}/100（QED ${b.qed}/40 · 五规则 ${b.lipinski}/20 · 无警示 ${b.alerts}/20 · WaveLens ${b.wavelens}/20）`,
+      `MPO ${b.total}/100 (QED ${b.qed}/40 · Ro5 ${b.lipinski}/20 · No alerts ${b.alerts}/20 · WaveLens ${b.wavelens}/20)`
+    );
+  }
+  function refreshCompositeScores(rows) {
+    for (const r of rows) {
+      r.mpo_score = r?.valid ? compositeScore(r) : null;
+    }
+  }
+  function selectDiverseTop(candidates, limit = 12) {
+    const valid = candidates.filter(r => r?.valid);
+    if (!valid.length || limit <= 0) return [];
+    refreshCompositeScores(valid);
+    const ranked = valid.slice().sort((a, b) => {
+      const scoreDiff = (b.mpo_score ?? -1) - (a.mpo_score ?? -1);
+      if (scoreDiff) return scoreDiff;
+      const qedDiff = (Number.isFinite(b.qed) ? b.qed : -1) - (Number.isFinite(a.qed) ? a.qed : -1);
+      if (qedDiff) return qedDiff;
+      return a.index - b.index;
+    });
+    const k = Math.min(limit, ranked.length);
+    if (wasm && ranked.every(r => Array.isArray(r.bits))) {
+      setPool(ranked);
+      const n = wasm.pick(0, k);
+      if (n > 0) return Array.from({ length: n }, (_, i) => ranked[wasm.selected(i)]);
+    }
+    return ranked.slice(0, k);
   }
   function syncQuantumAxes() {
     const available = state.rows.some(row=>Number.isFinite(row.qm_gap));
@@ -804,10 +850,13 @@
           let preferredEl = triggerStringAction
             ? $("strings")?.querySelector(`[data-string-action="${CSS.escape(triggerStringAction)}"]`) || null
             : null;
-          if (!preferredEl && triggerId === "keep-largest-fragment") {
-            preferredEl = $("keep-largest-fragment") || $("quantum") || $("edit");
-          } else if (!preferredEl && triggerId === "keep-largest-fragment-batch") {
-            preferredEl = $("keep-largest-fragment-batch")
+          if (!preferredEl && (triggerId === "keep-largest-fragment" || triggerId === "standardize-wavelens" || triggerId === "neutralize-charge")) {
+            preferredEl = $(triggerId) || $("standardize-wavelens") || $("neutralize-charge") || $("keep-largest-fragment") || $("quantum") || $("edit");
+          } else if (!preferredEl && (triggerId === "keep-largest-fragment-batch" || triggerId === "standardize-wavelens-batch" || triggerId === "neutralize-charge-batch")) {
+            preferredEl = $(triggerId)
+              || $("standardize-wavelens-batch")
+              || $("neutralize-charge-batch")
+              || $("keep-largest-fragment-batch")
               || (!$("quantum-batch").disabled ? $("quantum-batch") : null)
               || ($("deselect-ineligible") && !$("deselect-ineligible").disabled ? $("deselect-ineligible") : null)
               || (!$("none").disabled ? $("none") : $("pick"));
@@ -922,9 +971,13 @@
     const first = new Map();
     rows.forEach((r, i) => {
       r.index = i;
-      if (!r.valid) return;
+      if (!r.valid) {
+        r.mpo_score = null;
+        return;
+      }
       r.duplicate_of = first.has(r.canonical) ? first.get(r.canonical) : null;
       if (!first.has(r.canonical)) first.set(r.canonical, i);
+      r.mpo_score = compositeScore(r);
     });
   }
   function copyQuantumFields(target, source) {
@@ -1095,6 +1148,7 @@
     return [...nonQmTags(r), wavelensIssues(r).length ? t("量化受限","QM?") : ""].filter(Boolean);
   }
   function visibleRows() {
+    refreshCompositeScores(state.rows);
     const text = $("find").value.trim().toLowerCase();
     const min = Math.max(0,Math.min(1,Number($("qed").value)));
     const activeRanges = [];
@@ -1208,6 +1262,8 @@
     const ineligibleRows = pickedRows.filter(r => wavelensIssues(r).length > 0);
     const ineligible = ineligibleRows.length;
     const saltRows = ineligibleRows.filter(r => wavelensIssues(r).includes("disconnected"));
+    const chargedRows = ineligibleRows.filter(r => wavelensIssues(r).includes("non_neutral"));
+    const standardizableIndices = [...new Set([...saltRows, ...chargedRows].map(r => r.index))];
     const breakdown = ineligible > 0 ? summarizeWavelensIssues(ineligibleRows) : "";
     $("all").disabled = state.busy || !visibleTotal;
     $("all").checked = visibleTotal > 0 && visibleTotal === visiblePicked;
@@ -1249,6 +1305,14 @@
             : t(`⚠ 批量量化上限 12 条（当前已选 ${totalPicked} 条）`, `⚠ Batch limit is 12 (${totalPicked} selected)`);
         const children = [node("span", hintText)];
         if (saltRows.length > 0) {
+          const stdBtn = action(t("为 WaveLens 标准化", "Standardize for WaveLens"), () => {
+            if (state.busy) return;
+            standardizeRows(standardizableIndices, { stripSalts: true, neutralize: true });
+          });
+          stdBtn.id = "standardize-wavelens-batch";
+          stdBtn.className = "quantum-hint-btn";
+          stdBtn.disabled = state.busy;
+          children.push(stdBtn);
           const stripBtn = action(t("保留最大片段", "Keep largest fragment"), () => {
             if (state.busy) return;
             stripCounterions(saltRows.map(r => r.index));
@@ -1257,6 +1321,15 @@
           stripBtn.className = "quantum-hint-btn";
           stripBtn.disabled = state.busy;
           children.push(stripBtn);
+        } else if (chargedRows.length > 0) {
+          const neutBtn = action(t("电中性化", "Neutralize charge"), () => {
+            if (state.busy) return;
+            standardizeRows(chargedRows.map(r => r.index), { stripSalts: false, neutralize: true });
+          });
+          neutBtn.id = "neutralize-charge-batch";
+          neutBtn.className = "quantum-hint-btn";
+          neutBtn.disabled = state.busy;
+          children.push(neutBtn);
         }
         if (ineligible > 0) {
           const deselectBtn = action(t("取消勾选不合规项", "Deselect ineligible"), () => {
@@ -1283,7 +1356,8 @@
             if (state.busy) return;
             const hadFocus = document.activeElement === trimBtn;
             const eligible = pickedRows.filter(r => wavelensIssues(r).length === 0);
-            const kept = (eligible.length ? eligible : pickedRows).slice(0, 12);
+            const pool = eligible.length ? eligible : pickedRows;
+            const kept = selectDiverseTop(pool, 12);
             state.picked = new Set(kept.map(r => r.index));
             updateSelection();
             if (hadFocus && !document.contains(trimBtn)) {
@@ -1291,8 +1365,8 @@
               target?.focus?.();
             }
             status(t(
-              `已裁剪至 ${kept.length} 条可送 WaveLens 的分子。`,
-              `Trimmed selection to ${kept.length} eligible ${kept.length === 1 ? "row" : "rows"}.`
+              `已按综合分与指纹多样性裁剪至 ${kept.length} 条可送 WaveLens 的分子。`,
+              `Trimmed selection to ${kept.length} diverse top-ranked ${kept.length === 1 ? "row" : "rows"}.`
             ));
           });
           trimBtn.id = "trim-wavelens";
@@ -1397,6 +1471,10 @@
         const td = tr.insertCell(); td.className = "zcol"; td.textContent = value;
       }
       for (const value of [num(r.mw,1),num(r.logp),num(r.tpsa,1),num(r.qed,3)]) tr.insertCell().textContent = value;
+      const mpoTd = tr.insertCell();
+      mpoTd.className = "mpo-score";
+      mpoTd.textContent = r.valid && Number.isFinite(r.mpo_score) ? String(r.mpo_score) : "—";
+      if (r.valid) mpoTd.title = formatCompositeBreakdown(r);
       for (const key of ["qm_gap","qm_homo","qm_lumo"]) {
         const td = tr.insertCell();
         td.className = key === "qm_gap" ? "qcol qm-gap" : "qcol";
@@ -1756,6 +1834,47 @@
     }
     return "";
   }
+  function inspectRemediationAction(r) {
+    const canonical = r?.canonical || r?.smiles || "";
+    const hasFragments = canonical.includes(".");
+    const hasCharge = Number.isFinite(r?.charge) && r.charge !== 0;
+    const hasIsotopes = hasIsotopeLabel(canonical) || hasIsotopeLabel(r?.smiles);
+    if (hasIsotopes) return null;
+    if (hasFragments) {
+      return {
+        id: "inspect-standardize",
+        label: t("为 WaveLens 标准化", "Standardize for WaveLens"),
+        stripSalts: true,
+        neutralize: true,
+      };
+    }
+    if (hasCharge) {
+      return {
+        id: "inspect-neutralize",
+        label: t("电中性化", "Neutralize charge"),
+        stripSalts: false,
+        neutralize: true,
+      };
+    }
+    return null;
+  }
+  function attachInspectRemediation(r, reason) {
+    const info = $("inspect-status");
+    const remediation = inspectRemediationAction(r);
+    if (!info || !remediation) return;
+    const fixBtn = action(remediation.label, () => {
+      if (state.busy) return;
+      standardizeRows([r.index], {
+        stripSalts: remediation.stripSalts,
+        neutralize: remediation.neutralize,
+        reopenInspector: true,
+      });
+    });
+    fixBtn.id = remediation.id;
+    fixBtn.className = "status-action inspect-remediate";
+    fixBtn.disabled = state.busy;
+    info.replaceChildren(node("span", reason), fixBtn);
+  }
   function inspectExportFilename(name, phMin, phMax) {
     const slug = String(name || "")
       .toLowerCase()
@@ -2108,6 +2227,7 @@
     setInspectorControlsDisabled(inspectIneligible);
     if (inspectIneligible) {
       setInspectorStatus(reason, true);
+      attachInspectRemediation(r, reason);
       return;
     }
     $("inspect-form").requestSubmit();
@@ -2155,12 +2275,19 @@
       fallbacks: [$("view"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
       container: detailTools,
     });
-    const stripBtn = $("keep-largest-fragment");
-    if (stripBtn) {
-      setDisabled(stripBtn, state.busy, {
-        fallbacks: [$("quantum"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
-        container: $("notice")?.closest(".detail") || $("studio"),
-      });
+    for (const id of ["standardize-wavelens", "neutralize-charge", "keep-largest-fragment"]) {
+      const btn = $(id);
+      if (btn) {
+        setDisabled(btn, state.busy, {
+          fallbacks: [$("quantum"), $("edit"), ...detailBusyFallbacks].filter(Boolean),
+          container: $("notice")?.closest(".detail") || $("studio"),
+        });
+      }
+    }
+    const hasValid = state.rows.some(row => row.valid);
+    for (const id of ["triage-wavelens-diverse", "triage-druglike-lead"]) {
+      const btn = $(id);
+      if (btn) btn.disabled = state.busy || !hasValid;
     }
   }
 
@@ -2230,6 +2357,14 @@
     if (noticeParts.length) {
       noticeEl.append(node("span", noticeParts.join(" · "), "notice-text"));
       if (qmIssues.includes("disconnected")) {
+        const stdBtn = action(t("为 WaveLens 标准化", "Standardize for WaveLens"), () => {
+          if (state.busy) return;
+          standardizeRows([r.index], { stripSalts: true, neutralize: true });
+        });
+        stdBtn.id = "standardize-wavelens";
+        stdBtn.className = "notice-action-btn";
+        stdBtn.disabled = state.busy;
+        noticeEl.append(stdBtn);
         const stripBtn = action(t("保留最大片段", "Keep largest fragment"), () => {
           if (state.busy) return;
           stripCounterions([r.index]);
@@ -2238,12 +2373,22 @@
         stripBtn.className = "notice-action-btn";
         stripBtn.disabled = state.busy;
         noticeEl.append(stripBtn);
+      } else if (qmIssues.includes("non_neutral")) {
+        const neutBtn = action(t("电中性化", "Neutralize charge"), () => {
+          if (state.busy) return;
+          standardizeRows([r.index], { stripSalts: false, neutralize: true });
+        });
+        neutBtn.id = "neutralize-charge";
+        neutBtn.className = "notice-action-btn";
+        neutBtn.disabled = state.busy;
+        noticeEl.append(neutBtn);
       }
     }
     const refRow = state.ref != null && state.ref !== r.index && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
-    function appendStat(label, text, val = null, refVal = null, digits = 2) {
+    function appendStat(label, text, val = null, refVal = null, digits = 2, title = "") {
       const pair = node("div");
       const dd = node("dd", text);
+      if (title) pair.title = title;
       if (refRow && Number.isFinite(val) && Number.isFinite(refVal)) {
         const deltaEl = makeDeltaSpan(val, refVal, digits, "stat-delta");
         if (deltaEl) dd.append(deltaEl);
@@ -2251,13 +2396,14 @@
       pair.append(node("dt", label), dd);
       $("stats").append(pair);
     }
-    for (const [label, text, val, refVal, digits] of [
+    for (const [label, text, val, refVal, digits, title] of [
       [t("分子式","Formula"), r.formula],
       ["MW", num(r.mw), r.mw, refRow?.mw, 2],
       ["cLogP", num(r.logp), r.logp, refRow?.logp, 2],
       ["TPSA / Å²", num(r.tpsa), r.tpsa, refRow?.tpsa, 2],
       ["HBD / HBA", r.hbd + " / " + r.hba],
       ["QED", num(r.qed, 3), r.qed, refRow?.qed, 3],
+      [t("综合分","MPO"), Number.isFinite(r.mpo_score) ? r.mpo_score + " / 100" : "—", null, null, 0, formatCompositeBreakdown(r)],
       ["Fsp³", num(r.fsp3, 3), r.fsp3, refRow?.fsp3, 3],
       [axes.rotors, r.rotors, r.rotors, refRow?.rotors, 0],
       [t("形式电荷","Formal charge"), r.charge, r.charge, refRow?.charge, 0],
@@ -2265,7 +2411,7 @@
       [axes.heavy_atoms, r.heavy_atoms, r.heavy_atoms, refRow?.heavy_atoms, 0],
       ["Tanimoto", num(r.similarity, 3)],
     ]) {
-      appendStat(label, text, val, refVal, digits);
+      appendStat(label, text, val, refVal, digits, title);
     }
     identifier("SMILES", r.canonical, [], "smiles");
     if (Number.isFinite(r.qm_gap)) {
@@ -4244,6 +4390,172 @@
       ));
     });
   }
+  function standardizeRows(indices, { stripSalts = true, neutralize = true, reopenInspector = false } = {}) {
+    if (state.busy) return;
+    const targetIndices = [...new Set(indices)].filter(i => {
+      const r = state.rows[i];
+      if (!r?.valid) return false;
+      const issues = wavelensIssues(r);
+      return (stripSalts && issues.includes("disconnected")) || (neutralize && issues.includes("non_neutral"));
+    });
+    if (!targetIndices.length) return;
+    if (state.library && !confirm(t(
+      "标准化结构后将退出近邻对照并保留当前结构，是否继续？",
+      "Standardizing structures exits the ZAO comparison and keeps these structures. Continue?"
+    ))) {
+      status();
+      return;
+    }
+    task(async () => {
+      const molecules = targetIndices.map(i => ({
+        name: state.rows[i].name,
+        smiles: state.rows[i].canonical || state.rows[i].smiles,
+      }));
+      const { rows: stdRows } = await request("studio/standardize", {
+        molecules,
+        strip_salts: stripSalts,
+        neutralize,
+      });
+      if (!Array.isArray(stdRows) || stdRows.length !== targetIndices.length) {
+        throw new Error(t("返回的分子数不一致。", "Molecule count mismatch."));
+      }
+      sourceTask?.signal.throwIfAborted();
+      const changedList = [];
+      const changedIndices = new Set();
+      let neutralizedCount = 0;
+      let permanentlyChargedCount = 0;
+      for (let k = 0; k < targetIndices.length; k++) {
+        const idx = targetIndices[k];
+        const res = stdRows[k];
+        if (!res?.valid) continue;
+        if (res.changed && typeof res.smiles === "string" && res.smiles) {
+          changedList.push({ idx, name: state.items[idx]?.name || state.rows[idx].name, smiles: res.smiles });
+          changedIndices.add(idx);
+        }
+        if (res.neutralized || (neutralize && res.changed && res.charge_after === 0)) {
+          neutralizedCount += 1;
+        }
+        if (res.permanently_charged || (neutralize && Number.isFinite(res.charge_after) && res.charge_after !== 0)) {
+          permanentlyChargedCount += 1;
+        }
+      }
+      if (changedList.length) {
+        if (state.demo || state.library) {
+          const nextItems = state.items.map(item => ({ ...item }));
+          for (const c of changedList) {
+            nextItems[c.idx] = { ...nextItems[c.idx], smiles: c.smiles };
+          }
+          const savedQm = new Map();
+          for (const r of state.rows) {
+            if (!changedIndices.has(r.index) && Number.isFinite(r.qm_gap)) {
+              const qm = {};
+              for (const key of quantumFields) qm[key] = r[key];
+              savedQm.set(r.index, qm);
+            }
+          }
+          await analyze(nextItems, {
+            active: state.active,
+            ref: state.ref ?? 0,
+            pattern: state.smarts,
+            subset: state.subset,
+            preserveFilters: true,
+            preservePicked: true,
+            recordUndo: true,
+            markDirty: true,
+          });
+          if (savedQm.size) {
+            for (const [idx, qm] of savedQm) {
+              if (state.rows[idx]?.valid) Object.assign(state.rows[idx], qm);
+            }
+            syncQuantumAxes();
+            render();
+          }
+        } else {
+          const deltaMolecules = normalizeMolecules(changedList.map(c => ({ name: c.name, smiles: c.smiles })));
+          wasm = await fp;
+          const { rows: updatedRows } = await request("studio/analyze", {
+            molecules: deltaMolecules,
+            smarts: state.smarts || null,
+            draw: false,
+            fingerprints: true,
+            query: null,
+          });
+          if (updatedRows.length !== changedList.length) {
+            throw new Error(t("返回的分子数不一致。", "Molecule count mismatch."));
+          }
+          sourceTask?.signal.throwIfAborted();
+          pushUndo();
+          for (let k = 0; k < changedList.length; k++) {
+            const { idx } = changedList[k];
+            const prev = state.rows[idx];
+            state.items[idx] = { ...state.items[idx], name: deltaMolecules[k].name, smiles: deltaMolecules[k].smiles };
+            state.rows[idx] = {
+              ...updatedRows[k],
+              cosine: null,
+              source: prev?.source || "",
+              id: prev?.id || "",
+              library_index: null,
+            };
+          }
+          syncQuantumAxes();
+          reindexAndDedupe(state.rows);
+          $("matches").disabled = !state.smarts;
+          reference(state.rows[state.ref]?.valid ? state.ref : state.rows.find(r => r.valid)?.index ?? null);
+          setDirty(true);
+          render();
+        }
+      }
+      const changedCount = changedList.length;
+      if (changedCount > 0 && permanentlyChargedCount > 0) {
+        status(t(
+          `已标准化 ${changedCount} 条结构（${neutralizedCount} 条已电中性化，${permanentlyChargedCount} 条含永久电荷无法中和；可撤销）。`,
+          `Standardized ${changedCount} ${changedCount === 1 ? "row" : "rows"} (${neutralizedCount} neutralized, ${permanentlyChargedCount} permanently charged; undoable).`
+        ), "warning");
+      } else if (changedCount > 0) {
+        if (!stripSalts && neutralize) {
+          status(t(
+            `已电中性化 ${changedCount} 条结构（可撤销）。`,
+            `Neutralized ${changedCount} ${changedCount === 1 ? "row" : "rows"} (undoable).`
+          ));
+        } else {
+          status(t(
+            `已为 WaveLens 标准化 ${changedCount} 条结构（${neutralizedCount} 条已电中性化；可撤销）。`,
+            `Standardized ${changedCount} ${changedCount === 1 ? "row" : "rows"} for WaveLens (${neutralizedCount} neutralized; undoable).`
+          ));
+        }
+      } else if (permanentlyChargedCount > 0) {
+        status(t(
+          `${permanentlyChargedCount} 条结构含永久电荷（如季铵盐），无法电中性化。`,
+          `${permanentlyChargedCount} ${permanentlyChargedCount === 1 ? "row has" : "rows have"} a permanent formal charge (e.g. quaternary ammonium) and could not be neutralized.`
+        ), "warning");
+      } else {
+        status(t("未发现需要标准化的结构。", "No structures required standardization."), "warning");
+      }
+      if (reopenInspector && inspector.open) {
+        const updated = state.rows[targetIndices[0]];
+        if (updated?.valid) {
+          inspectedSmiles = updated.canonical;
+          inspectedRow = { index: updated.index, name: updated.name, canonical: updated.canonical, smiles: updated.smiles };
+          $("inspect-name").textContent = [updated.name, updated.canonical].filter(Boolean).join(" · ");
+          const nextReason = inspectIneligibilityReason(updated);
+          inspectIneligible = Boolean(nextReason);
+          setInspectorControlsDisabled(inspectIneligible);
+          if (!inspectIneligible) {
+            $("inspect-form").requestSubmit();
+          } else {
+            const msg = permanentlyChargedCount > 0
+              ? t(
+                  `该结构含永久电荷（净电荷 ${updated.charge > 0 ? "+" + updated.charge : updated.charge}），无法电中性化，仅支持单个电中性分子。`,
+                  `Permanent formal charge (${updated.charge > 0 ? "+" + updated.charge : updated.charge}) cannot be neutralized. Choose a single neutral molecule.`
+                )
+              : nextReason;
+            setInspectorStatus(msg, true);
+            $("inspect-close")?.focus();
+          }
+        }
+      }
+    }, reopenInspector ? { restoreFocus: false } : {});
+  }
   function deleteRows(indices, statusMessage) {
     if (state.busy) return false;
     const toDelete = new Set([...indices].filter(i => Number.isInteger(i) && i >= 0 && i < state.rows.length));
@@ -4607,6 +4919,44 @@
     state.hasQmOnly = !state.hasQmOnly;
     render();
   });
+  function runGuidedTriage(profile) {
+    if (state.busy) return;
+    resetFilters();
+    state.wavelensReady = true;
+    $("unique").checked = true;
+    if (profile === "druglike-lead") {
+      $("passes").checked = true;
+      $("clean").checked = true;
+      $("qed").value = 0.5;
+    }
+    state.sort = "mpo_score";
+    state.direction = -1;
+    render();
+    const candidates = state.visible.filter(r => r.valid);
+    const kept = selectDiverseTop(candidates, 12);
+    state.picked = new Set(kept.map(r => r.index));
+    updateSelection();
+    const label = profile === "druglike-lead"
+      ? t("类药先导优选", "Drug-Like Lead Triage")
+      : t("WaveLens 多样优选", "WaveLens Ready + Diverse");
+    if (!kept.length) {
+      status(t(
+        `${label}：当前没有符合条件的分子。`,
+        `${label}: 0 molecules matched the eligibility filters.`
+      ), "warning");
+      return;
+    }
+    const scores = kept.map(r => r.mpo_score).filter(Number.isFinite);
+    const scoreRange = scores.length
+      ? (Math.min(...scores) === Math.max(...scores) ? `MPO ${scores[0]}` : `MPO ${Math.min(...scores)}–${Math.max(...scores)}`)
+      : "";
+    status(t(
+      `${label}：已选出 ${kept.length} 条多样高分分子${scoreRange ? "（" + scoreRange + "）" : ""}。`,
+      `${label}: selected ${kept.length} diverse top-ranked ${kept.length === 1 ? "molecule" : "molecules"}${scoreRange ? " (" + scoreRange + ")" : ""}.`
+    ));
+  }
+  $("triage-wavelens-diverse")?.addEventListener("click", () => runGuidedTriage("wavelens-diverse"));
+  $("triage-druglike-lead")?.addEventListener("click", () => runGuidedTriage("druglike-lead"));
   function clearSmarts() {
     state.smarts = "";
     for (const r of state.rows) { r.match = null; r.matched_atoms = []; }

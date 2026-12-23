@@ -87,6 +87,48 @@ def largest_fragment_fixture(request):
     return {"rows": rows}
 
 
+def standardize_fixture(request):
+    strip_salts = request.get("strip_salts", True)
+    neutralize = request.get("neutralize", True)
+    neutral_map = {
+        "CC(=O)[O-]": ("CC(=O)O", -1, 0),
+        "CC[NH3+]": ("CCN", 1, 0),
+        "[NH4+]": ("N", 1, 0),
+    }
+    rows = []
+    for i, item in enumerate(request["molecules"]):
+        smiles = item["smiles"]
+        if smiles == "BAD":
+            rows.append({
+                "index": i, "name": item.get("name", ""), "smiles": smiles, "valid": False,
+                "changed": False, "charge_before": None, "charge_after": None,
+                "neutralized": False, "permanently_charged": False, "error": "Invalid structure.",
+            })
+            continue
+        mol = smiles
+        if strip_salts and "." in mol:
+            parts = [p for p in mol.split(".") if p]
+            mol = max(parts, key=len)
+        frag_charge = -1 if "[O-]" in mol else (1 if "[N+]" in mol or "[NH3+]" in mol or "[NH4+]" in mol else 0)
+        charge_before = 0 if "." in smiles else frag_charge
+        charge_after = frag_charge
+        if neutralize and mol in neutral_map:
+            mol, _, charge_after = neutral_map[mol]
+        rows.append({
+            "index": i,
+            "name": item.get("name", ""),
+            "smiles": mol,
+            "canonical": mol,
+            "valid": True,
+            "changed": mol != smiles,
+            "charge_before": charge_before,
+            "charge_after": charge_after,
+            "neutralized": bool(neutralize and frag_charge != 0 and charge_after == 0),
+            "permanently_charged": bool(neutralize and charge_after != 0),
+        })
+    return {"rows": rows}
+
+
 @unittest.skipUnless(sync_playwright, "install Playwright to run Studio interactions")
 class StudioBrowserTests(unittest.TestCase):
     @classmethod
@@ -106,6 +148,7 @@ class StudioBrowserTests(unittest.TestCase):
         self.draws = []
         self.matches = []
         self.largest_fragments = []
+        self.standardizations = []
         self.lookups = []
         self.neighbors_calls = []
         self.library_mol_calls = []
@@ -120,6 +163,7 @@ class StudioBrowserTests(unittest.TestCase):
         self.draw_hook = None
         self.match_hook = None
         self.largest_fragment_hook = None
+        self.standardize_hook = None
         self.lookup_hook = None
         self.presets_hook = None
         self.neighbors_override = None
@@ -385,6 +429,12 @@ class StudioBrowserTests(unittest.TestCase):
             if self.largest_fragment_hook is not None:
                 return self.largest_fragment_hook(route, payload)
             return route.fulfill(json=largest_fragment_fixture(payload))
+        if path == "/api/studio/standardize":
+            payload = req.post_data_json
+            self.standardizations.append(payload)
+            if self.standardize_hook is not None:
+                return self.standardize_hook(route, payload)
+            return route.fulfill(json=standardize_fixture(payload))
         if path == "/api/studio/lookup":
             payload = req.post_data_json
             self.lookups.append((req.method, req.headers.get("x-zao-lookup"), payload))
@@ -4417,3 +4467,172 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(1)).to_have_text("-5.65")
         expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(2)).to_have_text("-1.55")
         expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(0)).to_have_text("6.25")
+
+    def test_standardize_for_wavelens_neutralize_inspector_and_undo(self):
+        def salt_batch(req):
+            rows = []
+            for i, item in enumerate(req["molecules"]):
+                smi = item["smiles"]
+                charge = -1 if smi == "CC(=O)[O-]" else (1 if smi == "C[N+](C)(C)C" else 0)
+                formula = "C2H4O2" if smi == "CC(=O)O" else ("C4H12N+" if smi == "C[N+](C)(C)C" else "C2H6O")
+                rows.append({
+                    **item, "index": i, "valid": True, "canonical": smi, "formula": formula,
+                    "inchi": "", "inchikey": f"K{i}", "charge": charge, "mw": 60.0 + i,
+                    "exact_mass": 60.0 + i, "logp": 0.5, "tpsa": 37.3, "hbd": 1, "hba": 2,
+                    "rotors": 0, "fsp3": 0.5, "heavy_atoms": 4, "scaffold": "",
+                    "unspecified_stereo": 0, "alerts": [], "lipinski_violations": 0,
+                    "qed": 0.65, "similarity": None, "bits": [i + 1, i + 10],
+                    "duplicate_of": None, "match": None, "matched_atoms": [], "svg": "",
+                })
+            return {"rows": rows}
+
+        inspect_calls = []
+
+        def inspect_route(route):
+            data = route.request.post_data_json
+            inspect_calls.append(data)
+            route.fulfill(json={
+                "formula": "C2H4O2", "ph_min": data["ph_min"], "ph_max": data["ph_max"],
+                "peaks": [{"nominal": 60, "mass": 60.021129, "intensity": 100}],
+                "variants": [{"smiles": "CC(=O)O", "formula": "C2H4O2", "charge": 0}],
+            })
+
+        self.analyze_hook = salt_batch
+        self.page.route("**/api/studio/inspect", inspect_route)
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            frame.contentWindow.postMessage({
+                kind: "studio-batch",
+                molecules: [
+                    { name: "NaAcetate", smiles: "CC(=O)[O-].[Na+]" },
+                    { name: "AcetateIon", smiles: "CC(=O)[O-]" },
+                    { name: "QuatSalt", smiles: "C[N+](C)(C)C.[Cl-]" },
+                    { name: "CleanRef", smiles: "CCO" },
+                ],
+            }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(4)
+
+        # Attach QM column to CleanRef so we verify preservation across standardization.
+        self.page.evaluate("""() => {
+            document.getElementById("studio-frame").contentWindow.postMessage({
+                kind: "studio-properties",
+                rows: [{ smiles: "CCO", qm_homo: -7.1, qm_lumo: 2.3, qm_gap: 9.4, qm_source: "PBE0/6-31g*" }],
+            }, location.origin);
+        }""")
+        expect(self.rows.filter(has_text="CleanRef").locator("td.qm-gap")).to_have_text("9.40")
+
+        # 1. Detail notice on AcetateIon offers Neutralize charge and updates in place with Undo.
+        self.rows.filter(has_text="AcetateIon").click()
+        expect(self.studio.locator("#neutralize-charge")).to_be_visible()
+        self.studio.locator("#neutralize-charge").click()
+        expect(self.studio.locator("#strings")).to_contain_text("CC(=O)O")
+        expect(self.studio.locator("#neutralize-charge")).to_have_count(0)
+        expect(self.studio.locator("#status")).to_contain_text("Neutralized 1 row")
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#strings")).to_contain_text("CC(=O)[O-]")
+        expect(self.studio.locator("#neutralize-charge")).to_be_visible()
+
+        # 2. Chemistry Inspector on NaAcetate offers inline Standardize for WaveLens and runs inspection.
+        self.rows.filter(has_text="NaAcetate").click()
+        self.studio.locator("#inspect").click()
+        expect(self.studio.locator("#inspect-standardize")).to_be_visible()
+        self.studio.locator("#inspect-standardize").click()
+        expect(self.studio.locator("#inspect-peaks")).to_contain_text("60.021129")
+        self.assertEqual(len(inspect_calls), 1)
+        self.assertEqual(inspect_calls[0]["smiles"], "CC(=O)O")
+        self.page.keyboard.press("Escape")
+        # Undo restores NaAcetate back to salt before batch test.
+        self.studio.locator("#undo").click()
+        expect(self.studio.locator("#strings")).to_contain_text("CC(=O)[O-].[Na+]")
+
+        # 3. Batch Standardize for WaveLens standardizes salts + ions, reports permanent charge, preserves QM, and supports Undo.
+        self.studio.locator("#all").check()
+        expect(self.studio.locator("#standardize-wavelens-batch")).to_be_visible()
+        self.studio.locator("#standardize-wavelens-batch").click()
+        expect(self.studio.locator("#status")).to_contain_text("Standardized 3 rows")
+        expect(self.studio.locator("#status")).to_contain_text("2 neutralized, 1 permanently charged")
+        expect(self.rows.filter(has_text="CleanRef").locator("td.qm-gap")).to_have_text("9.40")
+        expect(self.rows.filter(has_text="NaAcetate").locator(".qm-tag")).to_have_count(0)
+        expect(self.rows.filter(has_text="AcetateIon").locator(".qm-tag")).to_have_count(0)
+        expect(self.rows.filter(has_text="QuatSalt").locator(".qm-tag")).to_have_attribute("title", re.compile(r"Non-neutral charge"))
+        self.assertEqual(len(self.standardizations[-1]["molecules"]), 3)
+
+        # Undo restores original structures and QM values in one step.
+        self.studio.locator("#undo").click()
+        expect(self.rows.filter(has_text="NaAcetate").locator(".qm-tag")).to_have_attribute("title", re.compile(r"Disconnected salt"))
+        expect(self.rows.filter(has_text="CleanRef").locator("td.qm-gap")).to_have_text("9.40")
+
+    def test_composite_mpo_score_sorting_trim_to_12_and_guided_triage_profiles(self):
+        def triage_16(req):
+            rows = []
+            for i, item in enumerate(req["molecules"]):
+                is_high = i >= 12
+                is_salt = i == 0
+                is_alert = i in (1, 2)
+                rows.append({
+                    **item, "index": i, "valid": True, "canonical": item["smiles"],
+                    "formula": "C8H10N4O2", "inchi": "", "inchikey": f"M{i}", "charge": 0,
+                    "mw": 180.0 + i, "exact_mass": 180.0 + i, "logp": 1.2, "tpsa": 45.0,
+                    "hbd": 1, "hba": 3, "rotors": 2, "fsp3": 0.4, "heavy_atoms": 12,
+                    "scaffold": "c1ccccc1" if is_high else "C1CCCCC1",
+                    "unspecified_stereo": 0,
+                    "alerts": ["catechol"] if is_alert else [],
+                    "lipinski_violations": 2 if i in (3, 4) else 0,
+                    "qed": 0.92 if is_high else 0.30,
+                    "similarity": None, "bits": [i + 1, i + 100],
+                    "duplicate_of": None, "match": None, "matched_atoms": [], "svg": "",
+                })
+            return {"rows": rows}
+
+        self.analyze_hook = triage_16
+        self.page.evaluate("""() => {
+            const frame = document.getElementById("studio-frame");
+            const molecules = Array.from({ length: 16 }, (_, i) => ({
+                name: i >= 12 ? `TopLead_${i - 11}` : (i === 0 ? "SaltBad" : `LowMol_${i}`),
+                smiles: i === 0 ? "CCN.Cl" : "C".repeat(i + 2) + "O",
+            }));
+            frame.contentWindow.postMessage({ kind: "studio-batch", molecules }, location.origin);
+        }""")
+        expect(self.rows).to_have_count(16)
+
+        # 1. MPO column shows 0-100 score with breakdown tooltip and sorts descending on click.
+        top_cell = self.rows.filter(has_text="TopLead_1").locator("td.mpo-score")
+        expect(top_cell).to_have_text("97")
+        expect(top_cell).to_have_attribute("title", re.compile(r"MPO 97/100.*QED 37/40.*Ro5 20/20.*WaveLens 20/20"))
+        self.studio.locator('button[data-sort="mpo_score"]').click()
+        expect(self.rows.nth(0)).to_contain_text("TopLead_1")
+
+        # Reset sort to original table order, select all 16, and click Trim to 12.
+        self.studio.locator("#clear").click()
+        expect(self.rows.nth(0)).to_contain_text("SaltBad")
+        self.studio.locator("#all").check()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 16 / 16")
+        self.studio.locator("#trim-wavelens").click()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 12 / 16")
+        expect(self.rows.filter(has_text="SaltBad").get_by_role("checkbox")).not_to_be_checked()
+        # High-MPO rows at the bottom of the table must be selected (not table-order slicing).
+        for n in range(1, 5):
+            expect(self.rows.filter(has_text=f"TopLead_{n}").get_by_role("checkbox")).to_be_checked()
+
+        # 2. Guided triage profile: Drug-Like Lead Triage selects only the 4 drug-like WaveLens-ready leads.
+        self.studio.locator("#triage-druglike-lead").click()
+        expect(self.rows).to_have_count(4)
+        expect(self.studio.locator("#selected")).to_have_text("Selected 4 / 4")
+        expect(self.studio.locator("#status")).to_contain_text("Drug-Like Lead Triage: selected 4 diverse top-ranked molecules")
+
+        # 3. Guided triage profile: WaveLens Ready + Diverse selects 12 diverse eligible molecules sorted by MPO.
+        self.studio.locator("#triage-wavelens-diverse").click()
+        expect(self.rows).to_have_count(15)
+        expect(self.studio.locator("#selected")).to_have_text("Selected 12 / 15")
+        expect(self.rows.nth(0)).to_contain_text("TopLead_1")
+        expect(self.studio.locator("#status")).to_contain_text("WaveLens Ready + Diverse: selected 12 diverse top-ranked molecules")
+
+        # 4. Existing manual controls (#clear, #preset-druglike, #preset-wavelens, #pick) stay intact.
+        self.studio.locator("#clear").click()
+        expect(self.rows).to_have_count(16)
+        self.studio.locator("#preset-druglike").click()
+        expect(self.rows).to_have_count(4)
+        self.studio.locator("#k").fill("2")
+        self.studio.locator("#pick").click()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 2 / 4")

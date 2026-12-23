@@ -93,6 +93,10 @@
             <button type="button" id="preset-druglike" class="filter-chip" aria-pressed="false" data-en="Drug-like">类药筛选</button>
             <button type="button" id="preset-wavelens" class="filter-chip" aria-pressed="false" data-en="WaveLens-ready">可送 WaveLens</button>
             <button type="button" id="preset-has-qm" class="filter-chip qcol" aria-pressed="false" data-en="Has QM">含 QM 结果</button>
+            <span class="presets-sep" aria-hidden="true">·</span>
+            <span class="presets-label" data-en="Triage (≤12):">一键优选 (≤12)：</span>
+            <button type="button" id="triage-wavelens-diverse" class="filter-chip triage-chip" data-en="WaveLens Ready + Diverse">WaveLens 多样优选</button>
+            <button type="button" id="triage-druglike-lead" class="filter-chip triage-chip" data-en="Drug-Like Lead Triage">类药先导优选</button>
           </div>
           <label><input type="checkbox" id="unique"><span data-en="Unique">去重</span></label>
           <label><input type="checkbox" id="passes"><span data-en="0 Ro5 violations">五规则全通过</span></label>
@@ -168,6 +172,7 @@
               <th><button data-sort="logp">cLogP</button></th>
               <th><button data-sort="tpsa">TPSA</button></th>
               <th><button data-sort="qed">QED</button></th>
+              <th><button data-sort="mpo_score" data-en="MPO">综合分</button></th>
               <th class="qcol"><button data-sort="qm_gap">Δε (eV)</button></th>
               <th class="qcol"><button data-sort="qm_homo">HOMO (eV)</button></th>
               <th class="qcol"><button data-sort="qm_lumo">LUMO (eV)</button></th>

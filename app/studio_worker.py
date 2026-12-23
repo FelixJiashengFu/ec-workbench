@@ -71,6 +71,12 @@ class _PreflightData(_BatchData):
     basis: str = "6-31g*"
 
 
+@dataclass(frozen=True)
+class _StandardizeData(_BatchData):
+    strip_salts: bool = True
+    neutralize: bool = True
+
+
 def _read_exact(stream: Any, size: int) -> bytes | None:
     if size == 0:
         return b""
@@ -206,6 +212,20 @@ def _parse_preflight(data: bytes) -> _PreflightData:
     if not isinstance(basis, str) or basis not in quantum.BASES:
         raise InputError("Unsupported basis for preflight.")
     return _PreflightData(molecules=molecules, basis=basis)
+
+
+def _parse_standardize(data: bytes) -> _StandardizeData:
+    obj = _load_json_object(data)
+    molecules = _parse_molecules(obj.get("molecules"))
+    strip_salts = obj.get("strip_salts", True)
+    neutralize = obj.get("neutralize", True)
+    if not isinstance(strip_salts, bool) or not isinstance(neutralize, bool):
+        raise InputError("Invalid standardization flags.")
+    return _StandardizeData(
+        molecules=molecules,
+        strip_salts=strip_salts,
+        neutralize=neutralize,
+    )
 
 
 def _check_mol(mol: Any) -> Any:
@@ -545,6 +565,62 @@ def _largest_fragment(request: Any) -> dict:
     return {"rows": rows}
 
 
+def _standardize(request: Any) -> dict:
+    from rdkit import Chem
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+
+    strip_salts = bool(getattr(request, "strip_salts", True))
+    neutralize = bool(getattr(request, "neutralize", True))
+    chooser = rdMolStandardize.LargestFragmentChooser(preferOrganic=True) if strip_salts else None
+    uncharger = rdMolStandardize.Uncharger() if neutralize else None
+    rows = []
+    for index, item in enumerate(request.molecules):
+        row: dict[str, Any] = {
+            "index": index,
+            "name": item.name,
+            "smiles": item.smiles,
+            "valid": False,
+            "changed": False,
+            "charge_before": None,
+            "charge_after": None,
+            "neutralized": False,
+            "permanently_charged": False,
+        }
+        try:
+            source = _parse(item.smiles)
+            original = Chem.MolToSmiles(source, isomericSmiles=True)
+            charge_before = int(Chem.GetFormalCharge(source))
+            mol = source
+            if chooser is not None and len(Chem.GetMolFrags(mol)) > 1:
+                mol = _check_mol(chooser.choose(mol))
+            fragment_charge = int(Chem.GetFormalCharge(mol))
+            if uncharger is not None:
+                mol = _check_mol(uncharger.uncharge(mol))
+            canonical = Chem.MolToSmiles(mol, isomericSmiles=True)
+            if len(canonical) > MAX_SMILES:
+                raise InputError("SMILES too long.")
+            charge_after = int(Chem.GetFormalCharge(mol))
+            changed = canonical != original
+            neutralized = bool(neutralize and fragment_charge != 0 and charge_after == 0)
+            permanently_charged = bool(neutralize and charge_after != 0)
+            row.update(
+                valid=True,
+                smiles=canonical,
+                canonical=canonical,
+                changed=changed,
+                charge_before=charge_before,
+                charge_after=charge_after,
+                neutralized=neutralized,
+                permanently_charged=permanently_charged,
+            )
+        except InputError as exc:
+            row["error"] = str(exc)
+        except (ValueError, RuntimeError, OverflowError):
+            row["error"] = "RDKit could not process this molecule."
+        rows.append(row)
+    return {"rows": rows}
+
+
 def _export(request: Any) -> str:
     from rdkit import Chem
     from rdkit.Chem import rdDepictor
@@ -720,6 +796,8 @@ def _worker(operation: str, data: bytes) -> bytes:
         result = _preflight(_parse_preflight(data))
     elif operation == "largest_fragment":
         result = _largest_fragment(_parse_batch(data))
+    elif operation == "standardize":
+        result = _standardize(_parse_standardize(data))
     elif operation == "export":
         return _export(_parse_batch(data)).encode("utf-8")
     elif operation in FORMATS:
