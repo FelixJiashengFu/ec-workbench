@@ -963,6 +963,18 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
     return {k: v for k, v in summary.items() if v not in (None, "")}, outputs
 
 
+def _extract_provenance(req: Any) -> dict[str, Any]:
+    """Extract optional workflow-chain and session provenance fields from a request model."""
+    return {
+        "chain_id": getattr(req, "chain_id", None),
+        "recipe_id": getattr(req, "recipe_id", None),
+        "chain_step": getattr(req, "chain_step", None),
+        "parent_job_id": getattr(req, "parent_job_id", None),
+        "session_id": getattr(req, "session_id", None),
+        "session_name": getattr(req, "session_name", None),
+    }
+
+
 def record_history(
     job_id: str,
     kind: str,
@@ -974,6 +986,12 @@ def record_history(
     replay: dict[str, Any] | None = None,
     error: str | None = None,
     started_at: float | None = None,
+    chain_id: str | None = None,
+    recipe_id: str | None = None,
+    chain_step: int | None = None,
+    parent_job_id: str | None = None,
+    session_id: str | None = None,
+    session_name: str | None = None,
 ) -> None:
     """Persist one finished job. History is a convenience, so disk errors stay silent."""
     try:
@@ -981,6 +999,19 @@ def record_history(
         with _jobs_lock:
             job = _jobs.get(job_id)
             log_snapshot = list(job.get("logs") or []) if job is not None else []
+            meta_prov = (_job_meta.get(job_id) or {}).get("provenance") or {}
+        if chain_id is None:
+            chain_id = meta_prov.get("chain_id")
+        if recipe_id is None:
+            recipe_id = meta_prov.get("recipe_id")
+        if chain_step is None:
+            chain_step = meta_prov.get("chain_step")
+        if parent_job_id is None:
+            parent_job_id = meta_prov.get("parent_job_id")
+        if session_id is None:
+            session_id = meta_prov.get("session_id")
+        if session_name is None:
+            session_name = meta_prov.get("session_name")
         has_logs = False
         log_lines = 0
         if status in _TERMINAL_JOB_STATUSES and log_snapshot:
@@ -1018,6 +1049,12 @@ def record_history(
                 has_logs=has_logs,
                 log_lines=log_lines,
                 started_at=started_at,
+                chain_id=chain_id,
+                recipe_id=recipe_id,
+                chain_step=chain_step,
+                parent_job_id=parent_job_id,
+                session_id=session_id,
+                session_name=session_name,
             ),
         )
         if status == "done" and isinstance(result, dict):
@@ -2172,6 +2209,7 @@ def start_encode(req: EncodeRequest):
                     result=res,
                     replay={**replay, "source_csv": res.get("output_csv_name")},
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
@@ -2190,6 +2228,7 @@ def start_encode(req: EncodeRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 
@@ -2659,6 +2698,7 @@ def start_train(req: TrainRequest):
                     result={**res, "model_filename": model_path.name},
                     replay=replay,
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
@@ -2675,6 +2715,7 @@ def start_train(req: TrainRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 
@@ -2893,6 +2934,7 @@ def start_predict(req: PredictRequest):
                     result={**res, "count": len(req.smiles), "model_name": model_stem},
                     replay={**replay, "source_csv": res.get("output_csv_name")},
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
@@ -2911,6 +2953,7 @@ def start_predict(req: PredictRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 
@@ -3242,6 +3285,7 @@ def split_scaffolds(req: ScaffoldRequest):
             "source_csv": out_csv.name,
         },
         started_at=started,
+        **_extract_provenance(req),
     )
     return res
 
@@ -3979,14 +4023,14 @@ def start_search(req: SearchRequest):
                     return
                 started = time.time()
                 res = run()
-            record_history(job_id, "search", "done", params=params, result=res, replay=replay, started_at=started)
+            record_history(job_id, "search", "done", params=params, result=res, replay=replay, started_at=started, **_extract_provenance(req))
             _finish_job(job_id, "done", result=res)
         except ProcessCancelled as exc:
             append_job_log(job_id, str(exc))
             _finish_cancelled_job(job_id, str(exc), started_at=started)
         except Exception as exc:
             append_job_log(job_id, f"检索失败：{exc}")
-            record_history(job_id, "search", "error", params=params, replay=replay, error=str(exc), started_at=started)
+            record_history(job_id, "search", "error", params=params, replay=replay, error=str(exc), started_at=started, **_extract_provenance(req))
             _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
@@ -4162,14 +4206,14 @@ def start_cluster(req: ClusterRequest):
             sil_text = "不适用" if silhouette is None else f"{silhouette:.3f}"
             _set_job_progress(job_id, "done", 4, 4, 100.0)
             append_job_log(job_id, f"聚类完成：{len(clusters)} 个非空簇，轮廓系数 {sil_text}")
-            record_history(job_id, "cluster", "done", params=params, result=res, replay=replay, started_at=started)
+            record_history(job_id, "cluster", "done", params=params, result=res, replay=replay, started_at=started, **_extract_provenance(req))
             _finish_job(job_id, "done", result=res)
         except ProcessCancelled as exc:
             append_job_log(job_id, str(exc))
             _finish_cancelled_job(job_id, str(exc), started_at=started)
         except Exception as exc:
             append_job_log(job_id, f"聚类失败：{exc}")
-            record_history(job_id, "cluster", "error", params=params, replay=replay, error=str(exc), started_at=started)
+            record_history(job_id, "cluster", "error", params=params, replay=replay, error=str(exc), started_at=started, **_extract_provenance(req))
             _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
@@ -4556,11 +4600,15 @@ def get_history(
     kind: str | None = None,
     status: str | None = None,
     q: str | None = None,
+    chain_id: str | None = None,
+    session_id: str | None = None,
     include_replay: bool = True,
 ):
     limit = max(1, min(int(limit), job_history.DEFAULT_KEEP))
     offset = max(0, int(offset))
     query = q.strip() if isinstance(q, str) and q.strip() else None
+    chain_filter = chain_id.strip() if isinstance(chain_id, str) and chain_id.strip() else None
+    session_filter = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
     records, summary, total = job_history.query_records_with_stats(
         JOBS_DIR,
         limit=limit,
@@ -4568,6 +4616,8 @@ def get_history(
         kind=kind,
         status=status,
         q=query,
+        chain_id=chain_filter,
+        session_id=session_filter,
         include_replay=include_replay,
     )
     return {
@@ -5395,7 +5445,7 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                         raise quantum.Cancelled
                     # Commit point. No cancellation can race the history write.
                     _cancel_events.pop(job_id, None)
-                record_history(job_id, "quantum", "done", engine="PySCF", params=params, result=result, replay=replay, started_at=started)
+                record_history(job_id, "quantum", "done", engine="PySCF", params=params, result=result, replay=replay, started_at=started, **_extract_provenance(req))
                 _set_job_progress(job_id, "done", percent=100)
                 _finish_job(job_id, "done", result=result)
             except quantum.Cancelled:
@@ -5406,7 +5456,7 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                     return
                 error = str(exc) if isinstance(exc, quantum.QuantumError) else "Could not run the PySCF worker."
                 diagnostics = exc.diagnostics if isinstance(exc, quantum.QuantumError) else None
-                record_history(job_id, "quantum", "error", engine="PySCF", params=params, replay=replay, error=error, started_at=started)
+                record_history(job_id, "quantum", "error", engine="PySCF", params=params, replay=replay, error=error, started_at=started, **_extract_provenance(req))
                 _finish_job(job_id, "error", error=error, diagnostics=diagnostics)
 
     _start_job_worker(job_id, worker)
@@ -5668,6 +5718,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     result=full_result,
                     replay=replay,
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(
                     job_id,
@@ -5690,6 +5741,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 
@@ -5771,6 +5823,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     result=res,
                     replay=replay,
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
@@ -5789,6 +5842,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 

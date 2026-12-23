@@ -192,12 +192,169 @@
   };
 
   const STATE_STORAGE_KEY = "zao-workbench-state";
+  const SESSION_REGISTRY_KEY = "zao-workbench-sessions-v1";
+  const SESSION_STATE_PREFIX = "zao-workbench-session:";
+  const CUSTOM_RECIPES_STORAGE_KEY = "zao-workbench-custom-recipes-v1";
+  const DEFAULT_SESSION_ID = "default";
   const MAX_TEXTAREA_BYTES = 200 * 1024;
   const DRAFT_SPILLOVER_PREFIX = "draft:";
   const SNAPSHOT_DB_NAME = "zao-workbench-snapshots";
   const SNAPSHOT_DB_VERSION = 1;
   const SNAPSHOT_STORE_NAME = "snapshots";
   const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024;
+
+  state.activeSessionId = DEFAULT_SESSION_ID;
+  state.sessions = [];
+  state.customRecipes = [];
+  state.historySessionFilter = "";
+
+  function sessionStateStorageKey(sessionId = state.activeSessionId) {
+    return `${SESSION_STATE_PREFIX}${sessionId || DEFAULT_SESSION_ID}`;
+  }
+
+  function sessionSnapshotPrefix(sessionId = state.activeSessionId) {
+    return `session:${sessionId || DEFAULT_SESSION_ID}:`;
+  }
+
+  function scopedSnapshotKey(key, sessionId = state.activeSessionId) {
+    const raw = String(key || "");
+    if (!raw || raw.startsWith("session:")) return raw;
+    if ((sessionId || DEFAULT_SESSION_ID) === DEFAULT_SESSION_ID) return raw;
+    return `${sessionSnapshotPrefix(sessionId)}${raw}`;
+  }
+
+  function getActiveSession() {
+    const found = (state.sessions || []).find((s) => s && s.id === state.activeSessionId);
+    if (found) return found;
+    const fallback = {
+      id: state.activeSessionId || DEFAULT_SESSION_ID,
+      name: t("session.default_name"),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    return fallback;
+  }
+
+  function persistSessionRegistry() {
+    try {
+      const payload = {
+        version: 1,
+        activeSessionId: state.activeSessionId || DEFAULT_SESSION_ID,
+        sessions: Array.isArray(state.sessions) ? state.sessions : [],
+      };
+      localStorage.setItem(SESSION_REGISTRY_KEY, JSON.stringify(payload));
+      state.storageAvailable = true;
+    } catch (_) {
+      state.storageAvailable = false;
+    }
+  }
+
+  function initSessionRegistry() {
+    const now = Date.now();
+    let registry = null;
+    try {
+      const raw = localStorage.getItem(SESSION_REGISTRY_KEY);
+      state.storageAvailable = true;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && Array.isArray(parsed.sessions) && parsed.sessions.length) {
+          registry = parsed;
+        }
+      }
+    } catch (_) {
+      registry = null;
+    }
+
+    if (!registry) {
+      state.sessions = [
+        {
+          id: DEFAULT_SESSION_ID,
+          name: t("session.default_name"),
+          createdAt: now,
+          updatedAt: now,
+        },
+      ];
+      state.activeSessionId = DEFAULT_SESSION_ID;
+      try {
+        const legacyRaw = localStorage.getItem(STATE_STORAGE_KEY);
+        if (legacyRaw && !localStorage.getItem(sessionStateStorageKey(DEFAULT_SESSION_ID))) {
+          localStorage.setItem(sessionStateStorageKey(DEFAULT_SESSION_ID), legacyRaw);
+        }
+      } catch (_) {
+        // ignore storage errors
+      }
+      persistSessionRegistry();
+    } else {
+      state.sessions = registry.sessions
+        .filter((s) => s && typeof s.id === "string" && s.id.trim())
+        .map((s) => ({
+          id: s.id.trim(),
+          name: typeof s.name === "string" && s.name.trim() ? s.name.trim() : t("session.default_name"),
+          createdAt: Number.isFinite(s.createdAt) ? s.createdAt : now,
+          updatedAt: Number.isFinite(s.updatedAt) ? s.updatedAt : now,
+        }));
+      if (!state.sessions.length) {
+        state.sessions = [
+          {
+            id: DEFAULT_SESSION_ID,
+            name: t("session.default_name"),
+            createdAt: now,
+            updatedAt: now,
+          },
+        ];
+      }
+      const requestedId = typeof registry.activeSessionId === "string" ? registry.activeSessionId : DEFAULT_SESSION_ID;
+      state.activeSessionId = state.sessions.some((s) => s.id === requestedId)
+        ? requestedId
+        : state.sessions[0].id;
+    }
+    renderSessionSelector();
+    renderHistorySessionFilterOptions();
+  }
+
+  function renderSessionSelector() {
+    const select = $("session-select");
+    if (!select) return;
+    select.innerHTML = "";
+    (state.sessions || []).forEach((sess) => {
+      const opt = document.createElement("option");
+      opt.value = sess.id;
+      opt.textContent = sess.name;
+      opt.selected = sess.id === state.activeSessionId;
+      select.appendChild(opt);
+    });
+    select.value = state.activeSessionId;
+    const deleteBtn = $("btn-session-delete");
+    if (deleteBtn) {
+      deleteBtn.disabled = (state.sessions || []).length <= 1;
+    }
+  }
+
+  function renderHistorySessionFilterOptions() {
+    const select = $("history-session-filter");
+    if (!select) return;
+    const prev = state.historySessionFilter || "";
+    const active = getActiveSession();
+    select.innerHTML = "";
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = t("history.session_all");
+    select.appendChild(allOpt);
+    (state.sessions || []).forEach((sess) => {
+      const opt = document.createElement("option");
+      opt.value = sess.id;
+      opt.textContent = sess.id === active.id
+        ? t("history.session_current", { name: sess.name })
+        : sess.name;
+      select.appendChild(opt);
+    });
+    if (prev && Array.from(select.options).some((o) => o.value === prev)) {
+      select.value = prev;
+    } else {
+      select.value = "";
+      state.historySessionFilter = "";
+    }
+  }
   const TRAIN_SCORING_OPTIONS_BY_TASK = {
     regression: new Set(["auto", "r2", "neg_root_mean_squared_error"]),
     classification: new Set(["auto", "roc_auc", "average_precision", "f1_macro"]),
@@ -2446,32 +2603,53 @@
   }
 
   async function deleteSnapshot(key) {
-    const pending = pendingSnapshotWrites.get(key);
+    const storageKey = scopedSnapshotKey(key);
+    const pending = pendingSnapshotWrites.get(storageKey);
     if (pending) {
-      pendingSnapshotWrites.delete(key);
+      pendingSnapshotWrites.delete(storageKey);
       pending.resolvers.forEach((resolve) => resolve(false));
       if (pendingSnapshotWrites.size === 0) cancelScheduledSnapshotFlush();
     }
-    snapshotWriteSeq.set(key, (snapshotWriteSeq.get(key) || 0) + 1);
+    snapshotWriteSeq.set(storageKey, (snapshotWriteSeq.get(storageKey) || 0) + 1);
     const db = snapshotDb || (await openSnapshotDb());
-    return deleteSnapshotFromDb(db, key);
+    const ok = await deleteSnapshotFromDb(db, storageKey);
+    if (state.activeSessionId === DEFAULT_SESSION_ID && storageKey !== key) {
+      await deleteSnapshotFromDb(db, key);
+    }
+    return ok;
   }
 
-  async function clearAllSnapshots() {
+  async function clearSessionSnapshots(sessionId = state.activeSessionId) {
+    const prefix = sessionSnapshotPrefix(sessionId);
+    const isDefault = sessionId === DEFAULT_SESSION_ID;
     clearPendingSnapshotHydration();
-    cancelScheduledSnapshotFlush();
     snapshotClearGeneration += 1;
-    pendingSnapshotWrites.forEach((entry) => {
-      entry.resolvers.forEach((resolve) => resolve(false));
+    Array.from(pendingSnapshotWrites.entries()).forEach(([k, entry]) => {
+      if (k.startsWith(prefix) || (isDefault && !k.startsWith("session:"))) {
+        entry.resolvers.forEach((resolve) => resolve(false));
+        pendingSnapshotWrites.delete(k);
+        snapshotWriteSeq.delete(k);
+      }
     });
-    pendingSnapshotWrites.clear();
-    snapshotWriteSeq.clear();
+    if (pendingSnapshotWrites.size === 0) {
+      cancelScheduledSnapshotFlush();
+    }
     const db = snapshotDb || (await openSnapshotDb());
     if (!db) return false;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
-        tx.objectStore(SNAPSHOT_STORE_NAME).clear();
+        const store = tx.objectStore(SNAPSHOT_STORE_NAME);
+        const req = store.getAllKeys();
+        req.onsuccess = () => {
+          const allKeys = Array.isArray(req.result) ? req.result : [];
+          allKeys.forEach((k) => {
+            const ks = String(k);
+            if (ks.startsWith(prefix) || (isDefault && !ks.startsWith("session:"))) {
+              store.delete(k);
+            }
+          });
+        };
         tx.oncomplete = () => resolve(true);
         tx.onerror = () => resolve(false);
         tx.onabort = () => resolve(false);
@@ -2479,6 +2657,10 @@
         resolve(false);
       }
     });
+  }
+
+  async function clearAllSnapshots() {
+    return clearSessionSnapshots(state.activeSessionId);
   }
 
   function putSnapshotRecord(db, key, record) {
@@ -2599,14 +2781,20 @@
 
   function saveSnapshot(key, value) {
     markSnapshotKeyHydrated(key);
-    const seq = (snapshotWriteSeq.get(key) || 0) + 1;
-    snapshotWriteSeq.set(key, seq);
-    const existing = pendingSnapshotWrites.get(key);
+    const storageKey = scopedSnapshotKey(key);
+    if ((value === null || value === undefined) && state.activeSessionId === DEFAULT_SESSION_ID && storageKey !== key) {
+      openSnapshotDb().then((db) => {
+        if (db) deleteSnapshotFromDb(db, key);
+      });
+    }
+    const seq = (snapshotWriteSeq.get(storageKey) || 0) + 1;
+    snapshotWriteSeq.set(storageKey, seq);
+    const existing = pendingSnapshotWrites.get(storageKey);
     const resolvers = existing ? existing.resolvers : [];
     const promise = new Promise((resolve) => {
       resolvers.push(resolve);
     });
-    pendingSnapshotWrites.set(key, {
+    pendingSnapshotWrites.set(storageKey, {
       value,
       seq,
       clearGen: snapshotClearGeneration,
@@ -2616,35 +2804,46 @@
     return promise;
   }
 
-  async function loadSnapshot(key) {
+  async function loadSnapshot(key, sessionId = state.activeSessionId) {
     const db = await openSnapshotDb();
     if (!db) return null;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(SNAPSHOT_STORE_NAME, "readonly");
-        const req = tx.objectStore(SNAPSHOT_STORE_NAME).get(key);
-        req.onsuccess = () => {
-          resolve(decodeSnapshotRecord(req.result));
-        };
-        req.onerror = () => resolve(null);
-        tx.onerror = () => resolve(null);
-        tx.onabort = () => resolve(null);
-      } catch (_) {
-        resolve(null);
-      }
-    });
+    const storageKey = scopedSnapshotKey(key, sessionId);
+    const readOne = (k) =>
+      new Promise((resolve) => {
+        try {
+          const tx = db.transaction(SNAPSHOT_STORE_NAME, "readonly");
+          const req = tx.objectStore(SNAPSHOT_STORE_NAME).get(k);
+          req.onsuccess = () => {
+            resolve(req.result === undefined ? undefined : decodeSnapshotRecord(req.result));
+          };
+          req.onerror = () => resolve(undefined);
+          tx.onerror = () => resolve(undefined);
+          tx.onabort = () => resolve(undefined);
+        } catch (_) {
+          resolve(undefined);
+        }
+      });
+    const val = await readOne(storageKey);
+    if (val !== undefined) return val;
+    if (sessionId === DEFAULT_SESSION_ID && storageKey !== key) {
+      const legacy = await readOne(key);
+      return legacy === undefined ? null : legacy;
+    }
+    return null;
   }
 
-  async function loadSnapshotsByKeys(keys) {
+  async function loadSnapshotsByKeys(keys, sessionId = state.activeSessionId) {
     const keyList = Array.from(new Set(Array.isArray(keys) ? keys.filter(Boolean) : []));
     if (!keyList.length) return {};
     const db = await openSnapshotDb();
     if (!db) return null;
+    const allowLegacy = sessionId === DEFAULT_SESSION_ID;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(SNAPSHOT_STORE_NAME, "readonly");
         const store = tx.objectStore(SNAPSHOT_STORE_NAME);
-        const result = {};
+        const scopedResults = {};
+        const legacyResults = {};
         let settled = false;
         const finish = (val) => {
           if (settled) return;
@@ -2652,15 +2851,33 @@
           resolve(val);
         };
         keyList.forEach((key) => {
-          const req = store.get(key);
+          const sKey = scopedSnapshotKey(key, sessionId);
+          const req = store.get(sKey);
           req.onsuccess = () => {
-            const val = req.result;
-            if (val !== undefined) {
-              result[key] = decodeSnapshotRecord(val);
+            if (req.result !== undefined) {
+              scopedResults[key] = decodeSnapshotRecord(req.result);
             }
           };
+          if (allowLegacy && sKey !== key) {
+            const legReq = store.get(key);
+            legReq.onsuccess = () => {
+              if (legReq.result !== undefined) {
+                legacyResults[key] = decodeSnapshotRecord(legReq.result);
+              }
+            };
+          }
         });
-        tx.oncomplete = () => finish(result);
+        tx.oncomplete = () => {
+          const merged = {};
+          keyList.forEach((key) => {
+            if (key in scopedResults) {
+              merged[key] = scopedResults[key];
+            } else if (key in legacyResults) {
+              merged[key] = legacyResults[key];
+            }
+          });
+          finish(merged);
+        };
         tx.onerror = () => {
           state.snapshotStorageAvailable = false;
           updateSessionStatusIndicator();
@@ -2806,10 +3023,24 @@
     return err.code === 22 || err.code === 1014;
   }
 
-  function readWorkbenchState() {
-    let raw;
+  function readWorkbenchState(sessionId = state.activeSessionId) {
+    let raw = null;
+    const scopedKey = sessionStateStorageKey(sessionId);
     try {
-      raw = localStorage.getItem(STATE_STORAGE_KEY);
+      if (sessionId === DEFAULT_SESSION_ID) {
+        const legacyRaw = localStorage.getItem(STATE_STORAGE_KEY);
+        const scopedRaw = localStorage.getItem(scopedKey);
+        raw = legacyRaw || scopedRaw;
+        if (legacyRaw && !scopedRaw) {
+          try {
+            localStorage.setItem(scopedKey, legacyRaw);
+          } catch (_) {
+            // ignore migration quota error
+          }
+        }
+      } else {
+        raw = localStorage.getItem(scopedKey);
+      }
       state.storageAvailable = true;
     } catch (_) {
       state.storageAvailable = false;
@@ -2921,9 +3152,24 @@
       wavelens: state.wavelensSnapshot || null,
     };
 
+    const targetStorageKey =
+      state.activeSessionId === DEFAULT_SESSION_ID
+        ? STATE_STORAGE_KEY
+        : sessionStateStorageKey(state.activeSessionId);
+    const writeSessionPayload = (serialized) => {
+      localStorage.setItem(targetStorageKey, serialized);
+      if (state.activeSessionId === DEFAULT_SESSION_ID) {
+        try {
+          localStorage.setItem(sessionStateStorageKey(DEFAULT_SESSION_ID), serialized);
+        } catch (_) {
+          // ignore secondary mirror quota error
+        }
+      }
+    };
+
     let savedOk = false;
     try {
-      localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(payload));
+      writeSessionPayload(JSON.stringify(payload));
       savedOk = true;
     } catch (err) {
       if (isQuotaExceededError(err)) {
@@ -2938,7 +3184,7 @@
           payload.spilledTextareas = spilledTextareas;
           payload.draftInputsOmitted = draftInputsOmitted;
           try {
-            localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(payload));
+            writeSessionPayload(JSON.stringify(payload));
             savedOk = true;
           } catch (retryErr) {
             if (!isQuotaExceededError(retryErr)) {
@@ -6809,6 +7055,351 @@
     }
   }
 
+  function resetPanelDomAndMemoryForSessionSwitch() {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+    clearTimeout(state.inspectTimer);
+    state.inspectTimer = null;
+    clearTimeout(state.predictPreflightTimer);
+    state.predictPreflightTimer = null;
+    clearTimeout(state.scaffoldPreflightTimer);
+    state.scaffoldPreflightTimer = null;
+    clearTimeout(predLibMatchTimer);
+    predLibMatchTimer = null;
+
+    inspectRunner.abort();
+    trainPreflightRunner.abort();
+    dirtyTabs.preflight.clear();
+    cancelTrainAutoMatch();
+    cancelPredictAutoMatch();
+    predictHandoffSeq += 1;
+    state.trainLibrarySuggestion = state.predictLibrarySuggestion = null;
+    state.manualLibraryLock = { train: null, predict: null };
+    state.dismissedLibrarySuggestions = { train: null, predict: null };
+
+    state.workflowChain = null;
+    renderWorkflowChainBanner();
+
+    state.hasSavedSession = false;
+    state.draftInputsOmitted = false;
+    state.snapshotOmittedKeys.clear();
+    state.spilledTextareaIds.clear();
+    state.pendingSpilledTextareas.clear();
+    spilledTextareaValues.clear();
+    state.savedPredModel = null;
+    state.savedTrainLibrary = null;
+    state.savedPredictLibrary = null;
+    state.savedSearchLibrary = null;
+    state.savedClusterLibrary = null;
+    state.savedSearchQueryIndex = null;
+
+    PERSISTED_TEXTAREA_IDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.value = "";
+    });
+    PERSISTED_VALUE_IDS.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      if (el.tagName === "SELECT") {
+        const defaultOpt = Array.from(el.options).find((opt) => opt.defaultSelected);
+        el.value = defaultOpt ? defaultOpt.value : (el.options[0]?.value ?? "");
+      } else {
+        el.value = el.defaultValue ?? "";
+      }
+    });
+    PERSISTED_CHECK_IDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.checked = Boolean(el.defaultChecked);
+    });
+
+    for (const importer of [encodeImporter, predictImporter, scaffoldImporter]) importer.reset();
+    renderPredictHoldoutBadge();
+    state.trainCsvData = null;
+    state.trainDataset = null;
+    state.trainDatasetCleaned = false;
+    state.wavelensSnapshot = null;
+    state.trainCsvFileName = null;
+    state.trainTargetProfile = null;
+    state.lastTrainDatasetInfo = null;
+    $("train-csv-mapper")?.classList.add("hidden");
+    const trainStatusEl = $("train-dataset-status");
+    if (trainStatusEl) {
+      trainStatusEl.textContent = t("train.no_dataset");
+      trainStatusEl.dataset.i18n = "train.no_dataset";
+    }
+    $("tr-task-autodetect")?.classList.add("hidden");
+
+    state.lastInspect = null;
+    state.trainPreflight = null;
+    state.trainPreflightLoading = false;
+    state.trainPreflightError = null;
+    state.predictPreflight = null;
+    state.predictPreflightLoading = false;
+    state.predictPreflightError = null;
+    state.lastEncodeResult = null;
+    state.lastTrainResult = null;
+    state.lastPredictResult = null;
+    state.lastScaffoldResult = null;
+    state.lastSearchResult = null;
+    state.lastClusterResult = null;
+    state.egmofMofs = [];
+    state.egmofExtracted = null;
+
+    // Re-arm lazy snapshot hydration for the incoming session.
+    snapshotHydrationEpoch += 1;
+    snapshotHydrationInFlight.clear();
+    dirtyTabs.snapshot.clear();
+    Object.entries(PANEL_SNAPSHOT_KEYS).forEach(([panelId, keys]) => {
+      pendingSnapshotKeysByPanel.set(panelId, new Set(keys));
+      dirtyTabs.snapshot.add(panelId);
+    });
+  }
+
+  async function copySessionSnapshots(sourceSessionId, targetSessionId) {
+    const db = snapshotDb || (await openSnapshotDb());
+    if (!db) return false;
+    const srcPrefix = sessionSnapshotPrefix(sourceSessionId);
+    const dstPrefix = sessionSnapshotPrefix(targetSessionId);
+    const includeLegacy = sourceSessionId === DEFAULT_SESSION_ID;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SNAPSHOT_STORE_NAME, "readwrite");
+        const store = tx.objectStore(SNAPSHOT_STORE_NAME);
+        const req = store.getAllKeys();
+        req.onsuccess = () => {
+          const keys = Array.isArray(req.result) ? req.result : [];
+          const scopedLogical = new Set();
+          keys.forEach((k) => {
+            const ks = String(k);
+            if (ks.startsWith(srcPrefix)) {
+              scopedLogical.add(ks.slice(srcPrefix.length));
+            }
+          });
+          keys.forEach((k) => {
+            const ks = String(k);
+            let logical = null;
+            if (ks.startsWith(srcPrefix)) {
+              logical = ks.slice(srcPrefix.length);
+            } else if (includeLegacy && !ks.startsWith("session:") && !scopedLogical.has(ks)) {
+              logical = ks;
+            }
+            if (!logical) return;
+            const getReq = store.get(k);
+            getReq.onsuccess = () => {
+              if (getReq.result !== undefined) {
+                store.put(getReq.result, scopedSnapshotKey(logical, targetSessionId));
+              }
+            };
+          });
+        };
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  async function switchSession(targetSessionId, { notify = true, saveCurrent = true } = {}) {
+    const target = (state.sessions || []).find((s) => s.id === targetSessionId);
+    if (!target) return false;
+    if (target.id === state.activeSessionId && saveCurrent) {
+      renderSessionSelector();
+      return true;
+    }
+    if (saveCurrent) {
+      saveWorkbenchState();
+      saveWorkflowChainSnapshot();
+      flushPendingSnapshots();
+    }
+
+    resetPanelDomAndMemoryForSessionSwitch();
+    state.activeSessionId = target.id;
+    target.updatedAt = Date.now();
+    persistSessionRegistry();
+    renderSessionSelector();
+    renderHistorySessionFilterOptions();
+
+    restoreWorkbenchState();
+    syncLens();
+    await hydrateWorkflowChain();
+    await hydrateSpilledTextareas();
+    await hydrateSnapshots();
+    syncRecipeButtons();
+    refreshAllSmartNextSteps();
+    updateSessionStatusIndicator();
+
+    if ($("panel-history")?.classList.contains("active") && state.historySessionFilter) {
+      loadHistory();
+    }
+    if (notify) {
+      showToast(t("session.toast_switched", { name: target.name }), "info");
+    }
+    return true;
+  }
+
+  async function createSession(nameInput = null, { switchTo = true } = {}) {
+    const rawName = nameInput !== null ? String(nameInput) : window.prompt(t("session.prompt_new"), "");
+    if (rawName === null) return null;
+    const name = rawName.trim();
+    if (!name) {
+      showToast(t("session.toast_name_empty"), "error");
+      return null;
+    }
+    saveWorkbenchState();
+    saveWorkflowChainSnapshot();
+    flushPendingSnapshots();
+    const now = Date.now();
+    const id = `sess_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const session = { id, name, createdAt: now, updatedAt: now };
+    state.sessions.push(session);
+    persistSessionRegistry();
+    renderSessionSelector();
+    renderHistorySessionFilterOptions();
+    if (switchTo) {
+      await switchSession(id, { notify: false, saveCurrent: false });
+      showToast(t("session.toast_created", { name }), "success");
+    }
+    return session;
+  }
+
+  function renameSession(sessionId = state.activeSessionId, nameInput = null) {
+    const target = (state.sessions || []).find((s) => s.id === sessionId);
+    if (!target) return false;
+    const rawName = nameInput !== null ? String(nameInput) : window.prompt(t("session.prompt_rename"), target.name);
+    if (rawName === null) return false;
+    const name = rawName.trim();
+    if (!name) {
+      showToast(t("session.toast_name_empty"), "error");
+      return false;
+    }
+    target.name = name;
+    target.updatedAt = Date.now();
+    persistSessionRegistry();
+    renderSessionSelector();
+    renderHistorySessionFilterOptions();
+    showToast(t("session.toast_renamed", { name }), "success");
+    return true;
+  }
+
+  async function duplicateSession(sessionId = state.activeSessionId, nameInput = null) {
+    const source = (state.sessions || []).find((s) => s.id === sessionId);
+    if (!source) return null;
+    if (source.id === state.activeSessionId) {
+      saveWorkbenchState();
+      saveWorkflowChainSnapshot();
+      flushPendingSnapshots();
+    }
+    const defaultName = `${source.name} (${t("session.copy_suffix")})`;
+    const rawName = nameInput !== null ? String(nameInput) : defaultName;
+    const name = rawName.trim() || defaultName;
+    const now = Date.now();
+    const id = `sess_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const clone = { id, name, createdAt: now, updatedAt: now };
+    try {
+      const srcKey = source.id === DEFAULT_SESSION_ID
+        ? (localStorage.getItem(STATE_STORAGE_KEY) ? STATE_STORAGE_KEY : sessionStateStorageKey(DEFAULT_SESSION_ID))
+        : sessionStateStorageKey(source.id);
+      const raw = localStorage.getItem(srcKey);
+      if (raw) {
+        localStorage.setItem(sessionStateStorageKey(id), raw);
+      }
+    } catch (_) {
+      // ignore storage errors
+    }
+    await copySessionSnapshots(source.id, id);
+    state.sessions.push(clone);
+    persistSessionRegistry();
+    renderSessionSelector();
+    renderHistorySessionFilterOptions();
+    await switchSession(id, { notify: false, saveCurrent: false });
+    showToast(t("session.toast_duplicated", { name }), "success");
+    return clone;
+  }
+
+  async function deleteSession(sessionId = state.activeSessionId, { skipConfirm = false } = {}) {
+    if ((state.sessions || []).length <= 1) {
+      showToast(t("session.toast_cannot_delete_last"), "info");
+      return false;
+    }
+    const idx = (state.sessions || []).findIndex((s) => s.id === sessionId);
+    if (idx < 0) return false;
+    const target = state.sessions[idx];
+    if (!skipConfirm && !window.confirm(t("session.confirm_delete", { name: target.name }))) {
+      return false;
+    }
+    const wasActive = target.id === state.activeSessionId;
+    try {
+      localStorage.removeItem(sessionStateStorageKey(target.id));
+      if (target.id === DEFAULT_SESSION_ID) {
+        localStorage.removeItem(STATE_STORAGE_KEY);
+      }
+    } catch (_) {
+      // ignore
+    }
+    await clearSessionSnapshots(target.id);
+    state.sessions.splice(idx, 1);
+    const nextSession = state.sessions[0];
+    if (wasActive && nextSession) {
+      await switchSession(nextSession.id, { notify: false, saveCurrent: false });
+    } else {
+      persistSessionRegistry();
+      renderSessionSelector();
+      renderHistorySessionFilterOptions();
+    }
+    showToast(t("session.toast_deleted", { name: target.name }), "info");
+    return true;
+  }
+
+  $("session-select")?.addEventListener("change", (e) => {
+    const nextId = e.target.value;
+    if (nextId && nextId !== state.activeSessionId) {
+      void switchSession(nextId);
+    }
+  });
+  $("btn-session-new")?.addEventListener("click", () => {
+    void createSession();
+  });
+  $("btn-session-rename")?.addEventListener("click", () => {
+    renameSession(state.activeSessionId);
+  });
+  $("btn-session-duplicate")?.addEventListener("click", () => {
+    void duplicateSession(state.activeSessionId);
+  });
+  $("btn-session-delete")?.addEventListener("click", () => {
+    void deleteSession(state.activeSessionId);
+  });
+
+  function buildJobProvenance(target, { fromChain = false, chainId = null } = {}) {
+    const activeSess = getActiveSession();
+    const prov = {
+      session_id: activeSess.id || DEFAULT_SESSION_ID,
+      session_name: activeSess.name || t("session.default_name"),
+    };
+    const chain = state.workflowChain;
+    const matchesChain = Boolean(
+      chain &&
+        chain.chainId &&
+        (!chainId || chain.chainId === chainId) &&
+        (fromChain ||
+          (chain.status !== "completed" &&
+            (chain.waitingForSlot === target || chain.steps?.[chain.currentIndex]?.target === target)))
+    );
+    if (matchesChain) {
+      const idx = Number.isInteger(chain.currentIndex) && chain.currentIndex >= 0 ? chain.currentIndex : 0;
+      prov.chain_id = chain.chainId;
+      if (chain.recipeId) prov.recipe_id = chain.recipeId;
+      prov.chain_step = idx + 1;
+      const prevResult = idx > 0 && Array.isArray(chain.stepResults) ? chain.stepResults[idx - 1] : null;
+      if (prevResult?.jobId) {
+        prov.parent_job_id = prevResult.jobId;
+      }
+    }
+    return prov;
+  }
+  window.__zaoGetJobProvenance = () => buildJobProvenance("wavelens", { fromChain: false });
+
   function renderModelsDropdown(models, preferredName = null, force = false) {
     state.savedModels = Array.isArray(models) ? models : [];
     const sel = $("pred-model-select");
@@ -6947,7 +7538,10 @@
     predLibMatchTimer = null;
 
     try {
-      localStorage.removeItem(STATE_STORAGE_KEY);
+      localStorage.removeItem(sessionStateStorageKey(state.activeSessionId));
+      if (state.activeSessionId === DEFAULT_SESSION_ID) {
+        localStorage.removeItem(STATE_STORAGE_KEY);
+      }
       state.storageAvailable = true;
     } catch (_) {
       state.storageAvailable = false;
@@ -9253,6 +9847,7 @@
           chunk_size: Number($("enc-chunk").value) || 200,
           n_jobs: Number($("enc-jobs").value) || 4,
           save_prefix: $("enc-prefix").value || "zao_embeddings",
+          ...buildJobProvenance("encode", { fromChain, chainId }),
         }),
       });
       refreshQueue();
@@ -10883,6 +11478,7 @@
           n_jobs: Number($("tr-jobs").value) || 4,
           library: trainLibrary,
           source_dataset: sourceDataset,
+          ...buildJobProvenance("train", { fromChain, chainId }),
         }),
       });
       const job_id = trainResp.job_id;
@@ -12274,7 +12870,11 @@
       const { job_id } = await apiJson("/api/predict", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...reqBody, library: predLibrary }),
+        body: JSON.stringify({
+          ...reqBody,
+          library: predLibrary,
+          ...buildJobProvenance("predict", { fromChain, chainId }),
+        }),
       });
       refreshQueue();
       if (fromChain) {
@@ -14160,7 +14760,10 @@
           const res = await apiJson("/api/scaffold", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(reqBody),
+            body: JSON.stringify({
+              ...reqBody,
+              ...buildJobProvenance("scaffold"),
+            }),
           });
           renderScaffoldResults(res);
           if (fromRecovery && res.stratified) {
@@ -14912,6 +15515,7 @@
           capping_mode: $("egmof-cap-mode").value,
           deduplicate: $("egmof-dedup").checked,
           timeout_sec: Number($("egmof-timeout").value) || 1800,
+          ...buildJobProvenance("egmof_generate"),
         }),
       });
       refreshQueue();
@@ -14948,6 +15552,7 @@
           mof_names: selected,
           opt_engine: $("egmof-cif-opt").value || "mmff",
           timeout_sec: Number($("egmof-timeout").value) || 1800,
+          ...buildJobProvenance("egmof_cif"),
         }),
       });
       refreshQueue();
@@ -15086,6 +15691,7 @@
     const continueBtn = $("btn-continue-chain");
     const remediateBtn = $("btn-chain-remediate");
     const retryBtn = $("btn-retry-chain");
+    const saveRecipeBtn = $("btn-save-chain-recipe");
     const dismissBtn = $("btn-dismiss-chain");
     const cancelBtn = $("btn-cancel-chain");
     if (!banner || !textEl) return;
@@ -15107,6 +15713,7 @@
         remediateBtn._recoveryPanel = null;
       }
       if (retryBtn) retryBtn.classList.add("hidden");
+      if (saveRecipeBtn) saveRecipeBtn.classList.add("hidden");
       if (dismissBtn) dismissBtn.classList.add("hidden");
       if (cancelBtn) cancelBtn.classList.remove("hidden");
       refreshAllSmartNextSteps();
@@ -15181,6 +15788,7 @@
     if (continueBtn && isCheckpoint) shownChainButtons.push(continueBtn);
     if (remediateBtn && isPaused && pausedRemAction) shownChainButtons.push(remediateBtn);
     if (retryBtn && isPaused) shownChainButtons.push(retryBtn);
+    if (saveRecipeBtn && isCompleted) shownChainButtons.push(saveRecipeBtn);
     if (dismissBtn && !isRunning) shownChainButtons.push(dismissBtn);
     if (cancelBtn && isRunning) shownChainButtons.push(cancelBtn);
     shownChainButtons.forEach((btn) => ZaoFocus.setElementHidden(btn, false));
@@ -15193,6 +15801,9 @@
     }
     if (retryBtn && !isPaused) {
       ZaoFocus.setElementHidden(retryBtn, true, { fallbacks: chainButtonFallbacks });
+    }
+    if (saveRecipeBtn && !isCompleted) {
+      ZaoFocus.setElementHidden(saveRecipeBtn, true, { fallbacks: chainButtonFallbacks });
     }
     if (dismissBtn && isRunning) {
       ZaoFocus.setElementHidden(dismissBtn, true, { fallbacks: chainButtonFallbacks });
@@ -15388,7 +15999,7 @@
   }
 
   function startWorkflowChain(steps, { recipeId = null, pauseBetweenSteps = null } = {}) {
-    const chainId = `chain_${++workflowChainSeq}`;
+    const chainId = `chain_${Date.now().toString(36)}_${++workflowChainSeq}`;
     const pausePref =
       typeof pauseBetweenSteps === "boolean"
         ? pauseBetweenSteps
@@ -15857,8 +16468,523 @@
     },
   ];
 
+  const CUSTOM_RECIPE_ALLOWED_TARGETS = new Set([
+    "encode",
+    "train",
+    "predict",
+    "scaffold",
+    "search",
+    "cluster",
+    "egmof_generate",
+    "egmof_cif",
+  ]);
+
+  function targetToPanelAndTab(target) {
+    if (target === "train" || target === "predict") {
+      return { panel: "panel-train", tab: "tab-btn-train" };
+    }
+    if (target === "scaffold") return { panel: "panel-scaffold", tab: "tab-btn-scaffold" };
+    if (target === "search") return { panel: "panel-search", tab: "tab-btn-search" };
+    if (target === "cluster") return { panel: "panel-cluster", tab: "tab-btn-cluster" };
+    if (target === "egmof_generate" || target === "egmof_cif") {
+      return { panel: "panel-egmof", tab: "tab-btn-egmof" };
+    }
+    return { panel: "panel-encode", tab: "tab-btn-encode" };
+  }
+
+  function capturePanelParamsForTarget(target) {
+    if (target === "encode") {
+      return {
+        num_conformers: Number($("enc-conformers")?.value) || 10,
+        batch_size: Number($("enc-batch")?.value) || 16,
+        chunk_size: Number($("enc-chunk")?.value) || 200,
+        n_jobs: Number($("enc-jobs")?.value) || 4,
+        save_prefix: $("enc-prefix")?.value || "zao_embeddings",
+      };
+    }
+    if (target === "train") {
+      return {
+        task_type: $("tr-task-type")?.value || "regression",
+        model_name: $("tr-model-name")?.value || "zao_model",
+        n_trials: Number($("tr-trials")?.value) || 10,
+        cv: Number($("tr-cv")?.value) || 5,
+        scoring: $("tr-scoring")?.value || "auto",
+        search_blocks: Boolean($("tr-search-blocks")?.checked),
+        use_zao: Boolean($("tr-use-zao")?.checked),
+        use_mordred: Boolean($("tr-use-mordred")?.checked),
+        batch_size: Number($("tr-batch")?.value) || 16,
+        n_jobs: Number($("tr-jobs")?.value) || 4,
+      };
+    }
+    if (target === "predict") {
+      return {
+        model_name: $("pred-model-select")?.value || "",
+        library: $("pred-library-select")?.value || "",
+      };
+    }
+    if (target === "scaffold") {
+      return {
+        scaffold_type: $("scaf-type")?.value || "generic",
+        split_mode: $("scaf-mode")?.value || "kfold",
+        param: $("scaf-param")?.value || "5",
+        stratify_targets: Boolean($("scaf-stratify")?.checked),
+      };
+    }
+    if (target === "search") {
+      return {
+        top_k: Number($("search-topk")?.value) || 20,
+        min_score: Number($("search-min-score")?.value) || -1,
+        exclude_self: Boolean($("search-exclude-self")?.checked),
+      };
+    }
+    if (target === "cluster") {
+      return {
+        k: Number($("cluster-k")?.value) || 6,
+        pick_count: Number($("cluster-pick")?.value) || 12,
+        seed: Number($("cluster-seed")?.value) || 0,
+        max_molecules: Number($("cluster-max")?.value) || 4000,
+      };
+    }
+    return {};
+  }
+
+  function applyPanelParamsForTarget(target, params) {
+    if (!params || typeof params !== "object") return;
+    if (target === "encode") {
+      if (params.num_conformers !== undefined && $("enc-conformers")) $("enc-conformers").value = String(params.num_conformers);
+      if (params.batch_size !== undefined && $("enc-batch")) $("enc-batch").value = String(params.batch_size);
+      if (params.chunk_size !== undefined && $("enc-chunk")) $("enc-chunk").value = String(params.chunk_size);
+      if (params.n_jobs !== undefined && $("enc-jobs")) $("enc-jobs").value = String(params.n_jobs);
+      if (params.save_prefix && $("enc-prefix")) $("enc-prefix").value = String(params.save_prefix);
+    } else if (target === "train") {
+      if (params.task_type && $("tr-task-type")) {
+        $("tr-task-type").value = String(params.task_type);
+        syncTrainScoringOptions({ notify: false, persist: false });
+      }
+      if (params.model_name && $("tr-model-name")) $("tr-model-name").value = String(params.model_name);
+      if (params.n_trials !== undefined && $("tr-trials")) $("tr-trials").value = String(params.n_trials);
+      if (params.cv !== undefined && $("tr-cv")) $("tr-cv").value = String(params.cv);
+      if (params.scoring && $("tr-scoring")) $("tr-scoring").value = String(params.scoring);
+      if (params.search_blocks !== undefined && $("tr-search-blocks")) $("tr-search-blocks").checked = Boolean(params.search_blocks);
+      if (params.use_zao !== undefined && $("tr-use-zao")) $("tr-use-zao").checked = Boolean(params.use_zao);
+      if (params.use_mordred !== undefined && $("tr-use-mordred")) $("tr-use-mordred").checked = Boolean(params.use_mordred);
+      if (params.batch_size !== undefined && $("tr-batch")) $("tr-batch").value = String(params.batch_size);
+      if (params.n_jobs !== undefined && $("tr-jobs")) $("tr-jobs").value = String(params.n_jobs);
+    } else if (target === "predict") {
+      if (params.model_name && $("pred-model-select") && Array.from($("pred-model-select").options).some((o) => o.value === params.model_name)) {
+        $("pred-model-select").value = String(params.model_name);
+      }
+      if (params.library && $("pred-library-select") && Array.from($("pred-library-select").options).some((o) => o.value === params.library)) {
+        $("pred-library-select").value = String(params.library);
+      }
+    } else if (target === "scaffold") {
+      if (params.scaffold_type && $("scaf-type")) $("scaf-type").value = String(params.scaffold_type);
+      if (params.split_mode && $("scaf-mode")) {
+        $("scaf-mode").value = String(params.split_mode);
+        syncScaffoldParamBounds();
+      }
+      if (params.param !== undefined && $("scaf-param")) $("scaf-param").value = String(params.param);
+      if (params.stratify_targets !== undefined && $("scaf-stratify")) $("scaf-stratify").checked = Boolean(params.stratify_targets);
+    } else if (target === "search") {
+      if (params.top_k !== undefined && $("search-topk")) $("search-topk").value = String(params.top_k);
+      if (params.min_score !== undefined && $("search-min-score")) {
+        $("search-min-score").value = String(params.min_score);
+        updateSearchMinScoreVal();
+      }
+      if (params.exclude_self !== undefined && $("search-exclude-self")) $("search-exclude-self").checked = Boolean(params.exclude_self);
+    } else if (target === "cluster") {
+      if (params.k !== undefined && $("cluster-k")) $("cluster-k").value = String(params.k);
+      if (params.pick_count !== undefined && $("cluster-pick")) $("cluster-pick").value = String(params.pick_count);
+      if (params.seed !== undefined && $("cluster-seed")) $("cluster-seed").value = String(params.seed);
+      if (params.max_molecules !== undefined && $("cluster-max")) $("cluster-max").value = String(params.max_molecules);
+    }
+    saveWorkbenchState();
+  }
+
+  function normalizeCustomRecipe(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const name = typeof raw.name === "string" ? raw.name.trim() : "";
+    const rawSteps = Array.isArray(raw.steps) ? raw.steps : [];
+    const steps = rawSteps
+      .filter((s) => s && typeof s === "object" && CUSTOM_RECIPE_ALLOWED_TARGETS.has(String(s.target || "")))
+      .map((s) => ({
+        target: String(s.target),
+        autoRun: s.autoRun !== false,
+        params: s.params && typeof s.params === "object" ? { ...s.params } : {},
+      }));
+    if (!name || !steps.length) return null;
+    const id =
+      typeof raw.id === "string" && raw.id.trim()
+        ? raw.id.trim()
+        : `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    return {
+      id,
+      name: name.slice(0, 120),
+      description: typeof raw.description === "string" ? raw.description.trim().slice(0, 240) : "",
+      createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
+      steps,
+    };
+  }
+
+  function loadCustomRecipes() {
+    try {
+      const raw = localStorage.getItem(CUSTOM_RECIPES_STORAGE_KEY);
+      if (!raw) {
+        state.customRecipes = [];
+        renderCustomRecipesList();
+        return state.customRecipes;
+      }
+      const parsed = JSON.parse(raw);
+      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.recipes) ? parsed.recipes : [];
+      state.customRecipes = arr.map(normalizeCustomRecipe).filter(Boolean);
+    } catch (_) {
+      state.customRecipes = [];
+    }
+    renderCustomRecipesList();
+    return state.customRecipes;
+  }
+
+  function persistCustomRecipes() {
+    try {
+      localStorage.setItem(CUSTOM_RECIPES_STORAGE_KEY, JSON.stringify(state.customRecipes || []));
+    } catch (_) {
+      // ignore quota error
+    }
+    renderCustomRecipesList();
+  }
+
+  function buildCustomRecipeAdapter(raw) {
+    const firstStep = raw.steps[0];
+    const { panel, tab } = targetToPanelAndTab(firstStep.target);
+    const stepLabels = raw.steps.map((s) => `${s.target} ${chainStepLabel(s.target)}`).join(" ");
+    return {
+      id: raw.id,
+      name: raw.name,
+      description: raw.description || "",
+      isCustom: true,
+      sourcePanel: panel,
+      sourceTabId: tab,
+      keywords: `${raw.name} ${raw.description || ""} ${stepLabels} custom recipe 自定义 配方`,
+      steps: raw.steps.map((s) => ({
+        target: s.target,
+        autoRun: s.autoRun !== false,
+        params: s.params || {},
+      })),
+      checkReadiness: () => {
+        const tgt = firstStep.target;
+        if (tgt === "encode") {
+          const { smiles } = parseSmilesLines($("encode-smiles-input")?.value || "");
+          if (smiles.length > 0) return { ready: true, status: "ready" };
+          return {
+            ready: false,
+            status: "missing",
+            reasonKey: "chain.recipe_need_encode_smiles",
+            reason: t("chain.recipe_need_encode_smiles"),
+            shortReasonKey: "chain.recipe_short_encode_smiles",
+            shortReason: t("chain.recipe_short_encode_smiles"),
+          };
+        }
+        if (tgt === "train") {
+          if (state.trainDataset && Array.isArray(state.trainDataset.smiles) && state.trainDataset.smiles.length > 0) {
+            return { ready: true, status: "ready" };
+          }
+          return {
+            ready: false,
+            status: "missing",
+            reasonKey: "chain.recipe_need_train_data",
+            reason: t("chain.recipe_need_train_data"),
+            shortReasonKey: "chain.recipe_short_train_data",
+            shortReason: t("chain.recipe_short_train_data"),
+          };
+        }
+        if (tgt === "predict") {
+          const { smiles } = parseSmilesLines($("pred-smiles-input")?.value || "");
+          const hasModel = Boolean($("pred-model-select")?.value);
+          if (smiles.length > 0 && hasModel) return { ready: true, status: "ready" };
+          return {
+            ready: false,
+            status: "missing",
+            reasonKey: "chain.recipe_need_predict_selection",
+            reason: t("chain.recipe_need_predict_selection"),
+            shortReasonKey: "chain.recipe_short_predict_selection",
+            shortReason: t("chain.recipe_short_predict_selection"),
+          };
+        }
+        if (tgt === "scaffold") {
+          const { smiles } = parseSmilesLines($("scaffold-smiles-input")?.value || "");
+          if (smiles.length > 0) return { ready: true, status: "ready" };
+          return {
+            ready: false,
+            status: "missing",
+            reasonKey: "encode.toast_no_smiles",
+            reason: t("encode.toast_no_smiles"),
+            shortReasonKey: "encode.toast_no_smiles",
+            shortReason: t("encode.toast_no_smiles"),
+          };
+        }
+        if (tgt === "search") {
+          if ($("search-library")?.value) return { ready: true, status: "ready" };
+          return {
+            ready: false,
+            status: "missing",
+            reasonKey: "chain.recipe_need_encode_smiles",
+            reason: t("chain.recipe_need_encode_smiles"),
+            shortReasonKey: "chain.recipe_short_encode_smiles",
+            shortReason: t("chain.recipe_short_encode_smiles"),
+          };
+        }
+        if (tgt === "cluster") {
+          if ($("cluster-library")?.value) return { ready: true, status: "ready" };
+          return {
+            ready: false,
+            status: "missing",
+            reasonKey: "chain.recipe_need_encode_smiles",
+            reason: t("chain.recipe_need_encode_smiles"),
+            shortReasonKey: "chain.recipe_short_encode_smiles",
+            shortReason: t("chain.recipe_short_encode_smiles"),
+          };
+        }
+        return { ready: true, status: "ready" };
+      },
+      prepare: () => {
+        applyPanelParamsForTarget(firstStep.target, firstStep.params);
+        const restSteps = raw.steps.slice(1).map((s) => ({
+          target: s.target,
+          autoRun: s.autoRun !== false,
+          payload: {
+            customParams: s.params || {},
+          },
+        }));
+        const payload = {
+          autoRun: firstStep.autoRun !== false,
+          recipeId: raw.id,
+          chain: restSteps,
+          toast: t("recipe.toast_launched", { name: raw.name }),
+        };
+        if (firstStep.target === "encode") {
+          const { smiles, names } = parseSmilesLines($("encode-smiles-input")?.value || "");
+          payload.molecules = smiles.map((s, idx) => ({ name: names[idx] || `Mol_${idx + 1}`, smiles: s }));
+          if (firstStep.params?.save_prefix) payload.prefix = firstStep.params.save_prefix;
+        } else if (firstStep.target === "predict") {
+          const { smiles, names } = parseSmilesLines($("pred-smiles-input")?.value || "");
+          payload.molecules = smiles.map((s, idx) => ({ name: names[idx] || `Mol_${idx + 1}`, smiles: s }));
+          payload.modelName = firstStep.params?.model_name || $("pred-model-select")?.value || "";
+          if (firstStep.params?.library) payload.library = firstStep.params.library;
+        } else if (firstStep.target === "search") {
+          payload.library = $("search-library")?.value || "";
+        } else if (firstStep.target === "cluster") {
+          payload.library = $("cluster-library")?.value || "";
+        }
+        return { target: firstStep.target, payload };
+      },
+    };
+  }
+
+  function getWorkflowRecipe(recipeId) {
+    if (!recipeId) return null;
+    if (Object.prototype.hasOwnProperty.call(WORKFLOW_RECIPES, recipeId)) {
+      return WORKFLOW_RECIPES[recipeId];
+    }
+    const found = (state.customRecipes || []).find((r) => r.id === recipeId);
+    return found ? buildCustomRecipeAdapter(found) : null;
+  }
+
+  function getAllWorkflowRecipes() {
+    const builtins = Object.values(WORKFLOW_RECIPES);
+    const customs = (state.customRecipes || []).map(buildCustomRecipeAdapter);
+    return builtins.concat(customs);
+  }
+
+  function saveCustomRecipeFromSteps(steps, { name = null, description = "" } = {}) {
+    const cleanSteps = (Array.isArray(steps) ? steps : [])
+      .filter((s) => s && CUSTOM_RECIPE_ALLOWED_TARGETS.has(String(s.target || "")))
+      .map((s) => ({
+        target: String(s.target),
+        autoRun: s.autoRun !== false,
+        params: s.params && typeof s.params === "object" ? { ...s.params } : capturePanelParamsForTarget(String(s.target)),
+      }));
+    if (!cleanSteps.length) {
+      showToast(t("recipe.need_steps"), "error");
+      return null;
+    }
+    const fallbackName = t("recipe.default_name", { n: (state.customRecipes || []).length + 1 });
+    const rawName = name !== null ? String(name) : window.prompt(t("recipe.prompt_name"), fallbackName);
+    if (rawName === null) return null;
+    const finalName = rawName.trim() || fallbackName;
+    const recipe = normalizeCustomRecipe({
+      id: `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name: finalName,
+      description,
+      createdAt: Date.now(),
+      steps: cleanSteps,
+    });
+    if (!recipe) return null;
+    state.customRecipes.unshift(recipe);
+    persistCustomRecipes();
+    showToast(t("recipe.toast_saved", { name: recipe.name }), "success");
+    return recipe;
+  }
+
+  function saveActiveChainAsRecipe(nameOverride = null) {
+    const chain = state.workflowChain;
+    if (!chain || !Array.isArray(chain.steps) || !chain.steps.length) return null;
+    const steps = chain.steps.map((s) => ({
+      target: s.target,
+      autoRun: s.autoRun !== false,
+      params: capturePanelParamsForTarget(s.target),
+    }));
+    return saveCustomRecipeFromSteps(steps, { name: nameOverride });
+  }
+
+  function saveCurrentProfileAsRecipe(nameOverride = null) {
+    const panelId = activePanelId();
+    const targetMap = {
+      "panel-encode": "encode",
+      "panel-train": "train",
+      "panel-scaffold": "scaffold",
+      "panel-search": "search",
+      "panel-cluster": "cluster",
+      "panel-egmof": "egmof_generate",
+    };
+    const target = targetMap[panelId] || "encode";
+    return saveCustomRecipeFromSteps(
+      [{ target, autoRun: true, params: capturePanelParamsForTarget(target) }],
+      { name: nameOverride }
+    );
+  }
+
+  function deleteCustomRecipe(recipeId) {
+    const idx = (state.customRecipes || []).findIndex((r) => r.id === recipeId);
+    if (idx < 0) return false;
+    const [removed] = state.customRecipes.splice(idx, 1);
+    persistCustomRecipes();
+    showToast(t("recipe.toast_deleted", { name: removed.name }), "info");
+    return true;
+  }
+
+  function exportCustomRecipesJson() {
+    const list = state.customRecipes || [];
+    if (!list.length) {
+      showToast(t("recipe.toast_export_empty"), "info");
+      return false;
+    }
+    const payload = {
+      schema: "zao-custom-recipes-v1",
+      exportedAt: new Date().toISOString(),
+      recipes: list,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "zao-custom-recipes.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(t("recipe.toast_exported", { n: list.length }), "success");
+    return true;
+  }
+
+  function importCustomRecipesFromJsonText(rawText) {
+    let parsed;
+    try {
+      parsed = JSON.parse(String(rawText || ""));
+    } catch (_) {
+      showToast(t("recipe.toast_import_invalid"), "error");
+      return 0;
+    }
+    const candidates = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray(parsed.recipes)
+        ? parsed.recipes
+        : parsed && typeof parsed === "object" && Array.isArray(parsed.steps)
+          ? [parsed]
+          : [];
+    const normalized = candidates.map(normalizeCustomRecipe).filter(Boolean);
+    if (!normalized.length) {
+      showToast(t("recipe.toast_import_invalid"), "error");
+      return 0;
+    }
+    const existingIds = new Set((state.customRecipes || []).map((r) => r.id));
+    let imported = 0;
+    normalized.forEach((rec) => {
+      if (existingIds.has(rec.id)) {
+        rec.id = `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      }
+      existingIds.add(rec.id);
+      state.customRecipes.unshift(rec);
+      imported += 1;
+    });
+    persistCustomRecipes();
+    showToast(t("recipe.toast_imported", { n: imported }), "success");
+    return imported;
+  }
+
+  function renderCustomRecipesList() {
+    const container = $("custom-recipes-list");
+    if (!container) return;
+    const list = state.customRecipes || [];
+    if (!list.length) {
+      container.innerHTML = `<div class="empty-state">${escapeHtml(t("recipe.empty"))}</div>`;
+      return;
+    }
+    container.innerHTML = list
+      .map((rec) => {
+        const flow = rec.steps.map((s) => chainStepLabel(s.target)).join(" → ");
+        return `
+          <div class="custom-recipe-row" data-custom-recipe-id="${escapeHtml(rec.id)}">
+            <div class="custom-recipe-info">
+              <div class="custom-recipe-name">
+                <span class="badge badge-info">${escapeHtml(t("recipe.custom_badge"))}</span>
+                <span>${escapeHtml(rec.name)}</span>
+              </div>
+              <div class="custom-recipe-flow">${escapeHtml(flow)}</div>
+            </div>
+            <div class="custom-recipe-actions">
+              <button type="button" class="btn btn-primary btn-sm" data-run-custom-recipe="${escapeHtml(rec.id)}">${escapeHtml(t("history.replay_run"))}</button>
+              <button type="button" class="btn btn-danger-outline btn-sm" data-del-custom-recipe="${escapeHtml(rec.id)}">${escapeHtml(t("recipe.delete_btn"))}</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+    container.querySelectorAll("[data-run-custom-recipe]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        void runWorkflowRecipe(btn.dataset.runCustomRecipe, { skipReview: true, triggerEl: btn });
+      })
+    );
+    container.querySelectorAll("[data-del-custom-recipe]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        deleteCustomRecipe(btn.dataset.delCustomRecipe);
+      })
+    );
+  }
+
+  $("btn-save-chain-recipe")?.addEventListener("click", () => {
+    saveActiveChainAsRecipe();
+  });
+  $("btn-recipe-save-profile")?.addEventListener("click", () => {
+    saveCurrentProfileAsRecipe();
+  });
+  $("btn-recipe-export")?.addEventListener("click", () => {
+    exportCustomRecipesJson();
+  });
+  $("btn-recipe-import")?.addEventListener("click", () => {
+    $("recipe-import-file")?.click();
+  });
+  $("recipe-import-file")?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      importCustomRecipesFromJsonText(String(reader.result || ""));
+      e.target.value = "";
+    };
+    reader.readAsText(file, "utf-8");
+  });
+
   function evaluateRecipeReadiness(recipeId, options = {}) {
-    const recipe = WORKFLOW_RECIPES[recipeId];
+    const recipe = getWorkflowRecipe(recipeId);
     if (!recipe) {
       return {
         ready: false,
@@ -16629,7 +17755,7 @@
   }
 
   async function runWorkflowRecipe(recipeId, options = {}) {
-    const recipe = WORKFLOW_RECIPES[recipeId];
+    const recipe = getWorkflowRecipe(recipeId);
     if (!recipe) return false;
     const readiness = evaluateRecipeReadiness(recipeId, options);
     if (!readiness.ready) {
@@ -16641,7 +17767,7 @@
     let pauseBetweenSteps =
       typeof options.pauseBetweenSteps === "boolean" ? options.pauseBetweenSteps : null;
 
-    if (options.skipReview !== true) {
+    if (options.skipReview !== true && !recipe.isCustom) {
       const reviewResult = await openRecipeReviewDialog(recipeId, options, readiness);
       if (!reviewResult) return false;
       effectiveOptions = { ...options, ...reviewResult.overrides };
@@ -16917,9 +18043,12 @@
       return;
     }
 
-    const recipe = chain.recipeId ? WORKFLOW_RECIPES[chain.recipeId] : null;
+    const recipe = chain.recipeId ? getWorkflowRecipe(chain.recipeId) : null;
     const recipeStep = recipe?.steps?.[nextIndex];
     let mappedPayload = { ...(nextStep.payload || {}) };
+    if (mappedPayload.customParams && typeof mappedPayload.customParams === "object") {
+      applyPanelParamsForTarget(nextStep.target, mappedPayload.customParams);
+    }
     if (recipeStep && typeof recipeStep.mapInput === "function") {
       mappedPayload = recipeStep.mapInput(res, chain, mappedPayload);
     } else if (completedTarget === "encode" && nextStep.target === "cluster") {
@@ -19577,7 +20706,10 @@
       const { job_id } = await apiJson("/api/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          ...buildJobProvenance("search", { fromChain, chainId }),
+        }),
       });
       refreshQueue();
       if (fromChain) {
@@ -21282,6 +22414,7 @@
           pick_count: Number($("cluster-pick").value) || 12,
           seed: Number($("cluster-seed").value) || 0,
           max_molecules: Number($("cluster-max").value) || 4000,
+          ...buildJobProvenance("cluster", { fromChain, chainId }),
         }),
       });
       refreshQueue();
@@ -21847,21 +22980,31 @@
             </div>`
       : "";
     const checked = state.historySelected.has(rec.job_id) ? " checked" : "";
+    const provPairs = [];
+    if (rec.chain_id) provPairs.push([t("history.chain_id_label"), rec.chain_id]);
+    if (rec.recipe_id) provPairs.push([t("history.recipe_id_label"), rec.recipe_id]);
+    if (rec.chain_step !== undefined && rec.chain_step !== null) provPairs.push([t("history.chain_step_label", { step: rec.chain_step }), String(rec.chain_step)]);
+    if (rec.parent_job_id) provPairs.push([t("history.chain_parent_label"), rec.parent_job_id]);
+    if (rec.session_name || rec.session_id) provPairs.push([t("history.session_label"), rec.session_name || rec.session_id]);
+    const provHtml = provPairs.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(String(v))}</dd>`).join("");
+    const sessionBadge = rec.session_name
+      ? `<span class="badge badge-neutral" title="${escapeHtml(rec.session_id || "")}">${escapeHtml(rec.session_name)}</span>`
+      : "";
     return `
-      <div class="history-item" data-id="${escapeHtml(rec.job_id)}"${batchId ? ` data-batch-id="${escapeHtml(batchId)}"` : ""}>
+      <div class="history-item" data-id="${escapeHtml(rec.job_id)}"${batchId ? ` data-batch-id="${escapeHtml(batchId)}"` : ""}${rec.chain_id ? ` data-chain-id="${escapeHtml(rec.chain_id)}"` : ""}>
         <input type="checkbox" class="history-select-cb" data-select-id="${escapeHtml(rec.job_id)}" data-select-kind="${escapeHtml(rec.kind || "")}" aria-label="${escapeHtml(t("history.select_run_aria", { id: rec.job_id }))}"${checked} />
         <details class="history-details">
           <summary>
             <span class="h-time">${escapeHtml(rec.finished_text || "")}</span>
             <span class="h-kind">${escapeHtml(kindLabel(rec.kind || rec.kind_label))}</span>
             <span><span class="badge ${cls}">${escapeHtml(label)}</span></span>
-            <span class="h-summary">${batchBadge}${summary || (!batchBadge ? '<span class="muted-text">—</span>' : "")}</span>
+            <span class="h-summary">${batchBadge}${sessionBadge}${summary || (!batchBadge && !sessionBadge ? '<span class="muted-text">—</span>' : "")}</span>
             <span class="h-dur">${fmtDuration(rec.duration_sec)}</span>
           </summary>
           <div class="history-body">
             <div>
               <div class="eyebrow" style="margin-top:12px;">${escapeHtml(t("history.params_hdr"))}</div>
-              <dl class="kv-list">${params || "<dt>—</dt><dd></dd>"}<dt>${escapeHtml(t("history.engine"))}</dt><dd>${escapeHtml(engineLabel(rec.engine || "-"))}</dd><dt>${escapeHtml(t("history.task_id"))}</dt><dd>${escapeHtml(rec.job_id)}</dd></dl>
+              <dl class="kv-list">${params || "<dt>—</dt><dd></dd>"}<dt>${escapeHtml(t("history.engine"))}</dt><dd>${escapeHtml(engineLabel(rec.engine || "-"))}</dd><dt>${escapeHtml(t("history.task_id"))}</dt><dd>${escapeHtml(rec.job_id)}</dd>${provHtml}</dl>
             </div>
             <div>
               <div class="eyebrow" style="margin-top:12px;">${escapeHtml(t("history.outputs_hdr"))}</div>
@@ -22898,6 +24041,154 @@
     }
   }
 
+  function sortChainHistoryRecords(records) {
+    return (Array.isArray(records) ? records.slice() : []).sort((a, b) => {
+      const sa = Number.isFinite(Number(a?.chain_step)) ? Number(a.chain_step) : Number.MAX_SAFE_INTEGER;
+      const sb = Number.isFinite(Number(b?.chain_step)) ? Number(b.chain_step) : Number.MAX_SAFE_INTEGER;
+      if (sa !== sb) return sa - sb;
+      const ta = Number(a?.started_at ?? a?.finished_at ?? 0);
+      const tb = Number(b?.started_at ?? b?.finished_at ?? 0);
+      return ta - tb;
+    });
+  }
+
+  function resolveChainDisplayTitle(chainId, records) {
+    const recipeId = records.find((r) => r?.recipe_id)?.recipe_id || null;
+    if (recipeId) {
+      const recipe = getWorkflowRecipe(recipeId);
+      if (recipe) {
+        return recipe.labelKey ? t(recipe.labelKey) : (recipe.name || recipeId);
+      }
+      return recipeId;
+    }
+    return chainId;
+  }
+
+  function historyChainCard(chainId, records, batchCounts) {
+    const ordered = sortChainHistoryRecords(records);
+    const title = resolveChainDisplayTitle(chainId, ordered);
+    const sessionName = ordered.find((r) => r?.session_name)?.session_name || "";
+    const latestTime = ordered.reduce((acc, r) => (r?.finished_text && r.finished_text > acc ? r.finished_text : acc), "");
+    const totalDur = ordered.reduce((acc, r) => acc + (Number.isFinite(r?.duration_sec) ? r.duration_sec : 0), 0);
+    const hasError = ordered.some((r) => r?.status === "error" || r?.status === "cancelled");
+    const [statusCls, statusText] = statusBadge(hasError ? "error" : "done");
+    const flowHtml = ordered
+      .map((rec, idx) => {
+        const [sCls] = statusBadge(rec.status);
+        const artifact = Array.isArray(rec.outputs) && rec.outputs.length ? rec.outputs[0]?.name || "" : "";
+        const stepNo = rec.chain_step ?? (idx + 1);
+        const pill = `<span class="history-chain-step-pill"><span class="badge ${sCls}">${escapeHtml(String(stepNo))}</span>${escapeHtml(kindLabel(rec.kind || rec.kind_label))}${artifact ? ` · <code>${escapeHtml(artifact)}</code>` : ""}</span>`;
+        return idx > 0 ? `<span aria-hidden="true">→</span>${pill}` : pill;
+      })
+      .join("");
+    const stepsHtml = ordered
+      .map((rec, idx) => {
+        const stepNo = rec.chain_step ?? (idx + 1);
+        const parentMeta = rec.parent_job_id
+          ? `<span>${escapeHtml(t("history.chain_parent_label"))}: <code>${escapeHtml(rec.parent_job_id)}</code></span>`
+          : "";
+        return `
+          <div class="history-chain-step-row" data-chain-step="${escapeHtml(String(stepNo))}">
+            <div class="history-chain-step-meta">
+              <strong>${escapeHtml(t("history.chain_step_label", { step: stepNo }))}</strong>
+              ${parentMeta}
+            </div>
+            ${historyItem(rec, batchCounts)}
+          </div>`;
+      })
+      .join("");
+    const sessionBadge = sessionName
+      ? `<span class="badge badge-neutral">${escapeHtml(sessionName)}</span>`
+      : "";
+    return `
+      <details class="history-chain-card" data-chain-id="${escapeHtml(chainId)}">
+        <summary class="history-chain-summary">
+          <div class="history-chain-summary-left">
+            <span class="badge badge-info">${escapeHtml(t("history.chain_badge"))}</span>
+            <span class="history-chain-title">${escapeHtml(title)}</span>
+            <span class="badge ${statusCls}">${escapeHtml(statusText)}</span>
+            <span class="badge badge-neutral">${escapeHtml(t("history.chain_steps_count", { n: ordered.length }))}</span>
+            ${sessionBadge}
+            <span class="history-chain-flow">${flowHtml}</span>
+          </div>
+          <div class="history-chain-summary-right">
+            <span class="h-time">${escapeHtml(latestTime)}</span>
+            <span class="h-dur">${fmtDuration(totalDur)}</span>
+            <button type="button" class="btn btn-primary btn-sm" data-replay-chain="${escapeHtml(chainId)}">${escapeHtml(t("history.chain_replay_btn"))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-save-chain-recipe="${escapeHtml(chainId)}">${escapeHtml(t("history.chain_save_recipe_btn"))}</button>
+          </div>
+        </summary>
+        <div class="history-chain-steps">
+          ${stepsHtml}
+        </div>
+      </details>`;
+  }
+
+  async function replayHistoryChain(chainId) {
+    if (!chainId) return false;
+    let records = [];
+    try {
+      const data = await apiJson(`/api/history?chain_id=${encodeURIComponent(chainId)}&limit=50&include_replay=true`);
+      records = Array.isArray(data?.records) ? data.records : [];
+    } catch (err) {
+      if (!isAbortError(err)) {
+        showToast(err?.message || t("common.job_failed"), "error");
+      }
+      return false;
+    }
+    const ordered = sortChainHistoryRecords(records);
+    const first = ordered[0];
+    if (!first || !recordHasReplay(first)) {
+      showToast(t("history.chain_replay_unavailable"), "error");
+      return false;
+    }
+    const steps = ordered
+      .filter((r) => r && CUSTOM_RECIPE_ALLOWED_TARGETS.has(String(r.kind || "")))
+      .map((r) => ({
+        target: String(r.kind),
+        autoRun: true,
+        payload: {
+          customParams: r.replay && typeof r.replay === "object" ? { ...r.replay } : {},
+        },
+      }));
+    await replayHistoryRecord(first, { autoRun: false });
+    if (steps.length >= 2) {
+      startWorkflowChain(steps, {
+        recipeId: first.recipe_id || null,
+        pauseBetweenSteps: false,
+      });
+      checkpointWorkflowChain();
+      showToast(t("history.chain_replay_loaded", { n: steps.length }), "success");
+    }
+    return true;
+  }
+
+  async function saveHistoryChainAsRecipe(chainId) {
+    if (!chainId) return null;
+    let records = (state.lastHistory?.records || []).filter((r) => r?.chain_id === chainId);
+    try {
+      const data = await apiJson(`/api/history?chain_id=${encodeURIComponent(chainId)}&limit=50&include_replay=true`);
+      if (Array.isArray(data?.records) && data.records.length) {
+        records = data.records;
+      }
+    } catch (_) {
+      // fall back to loaded records
+    }
+    const ordered = sortChainHistoryRecords(records);
+    const steps = ordered
+      .filter((r) => r && CUSTOM_RECIPE_ALLOWED_TARGETS.has(String(r.kind || "")))
+      .map((r) => ({
+        target: String(r.kind),
+        autoRun: true,
+        params: r.replay && typeof r.replay === "object" ? { ...r.replay } : {},
+      }));
+    if (!steps.length) {
+      showToast(t("recipe.need_steps"), "error");
+      return null;
+    }
+    return saveCustomRecipeFromSteps(steps);
+  }
+
   function renderHistoryData(data) {
     state.lastHistory = data;
     const st = data.stats;
@@ -22951,14 +24242,56 @@
     state.historyOffset = offset;
 
     const batchCounts = new Map();
+    const chainGroups = new Map();
+    const renderedOrder = [];
     (data.records || []).forEach((r) => {
       const bid = r.params?.batch_id ? String(r.params.batch_id) : "";
       if (bid) batchCounts.set(bid, (batchCounts.get(bid) || 0) + 1);
+      const cid = typeof r.chain_id === "string" && r.chain_id.trim() ? r.chain_id.trim() : "";
+      if (cid) {
+        if (!chainGroups.has(cid)) {
+          chainGroups.set(cid, []);
+          renderedOrder.push({ type: "chain", chainId: cid });
+        }
+        chainGroups.get(cid).push(r);
+      } else {
+        renderedOrder.push({ type: "single", rec: r });
+      }
     });
 
-    $("history-list").innerHTML = data.records.length
-      ? data.records.map((rec) => historyItem(rec, batchCounts)).join("")
+    $("history-list").innerHTML = renderedOrder.length
+      ? renderedOrder
+          .map((entry) =>
+            entry.type === "chain"
+              ? historyChainCard(entry.chainId, chainGroups.get(entry.chainId), batchCounts)
+              : historyItem(entry.rec, batchCounts)
+          )
+          .join("")
       : `<div class="empty-state">${escapeHtml(t("history.empty_list"))}</div>`;
+
+    $("history-list").querySelectorAll("[data-replay-chain]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const cid = b.dataset.replayChain;
+        if (!cid) return;
+        return runPendingAction(
+          b,
+          () => replayHistoryChain(cid),
+          { busyKey: "pending.loading", idleKey: "history.chain_replay_btn" }
+        );
+      })
+    );
+
+    $("history-list").querySelectorAll("[data-save-chain-recipe]").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const cid = b.dataset.saveChainRecipe;
+        if (!cid) return;
+        void saveHistoryChainAsRecipe(cid);
+      })
+    );
 
     $("history-list").querySelectorAll(".history-select-cb").forEach((cb) => {
       cb.addEventListener("change", () => {
@@ -23303,9 +24636,12 @@
     const query = ($("history-search")?.value || "").trim();
     state.historyQuery = query;
     const statusFilter = $("history-status").value;
+    const sessionFilter = ($("history-session-filter")?.value || state.historySessionFilter || "").trim();
+    state.historySessionFilter = sessionFilter;
     const isUnfilteredFirstPage =
       !state.historyKind &&
       !statusFilter &&
+      !sessionFilter &&
       !query &&
       state.historyOffset === 0;
     const invalidationSeqAtStart = paletteHistoryInvalidationSeq;
@@ -23316,6 +24652,7 @@
     });
     if (state.historyKind) params.set("kind", state.historyKind);
     if (statusFilter) params.set("status", statusFilter);
+    if (sessionFilter) params.set("session_id", sessionFilter);
     if (query) params.set("q", query);
     setHistoryLoading(true);
     let resolveSharedPaletteHistory = null;
@@ -23374,6 +24711,11 @@
   }
 
   let historySearchTimer = null;
+  $("history-session-filter")?.addEventListener("change", (e) => {
+    state.historySessionFilter = e.target.value || "";
+    state.historyOffset = 0;
+    loadHistory();
+  });
   $("history-search")?.addEventListener("input", () => {
     clearTimeout(historySearchTimer);
     historySearchTimer = setTimeout(() => {
@@ -24293,7 +25635,7 @@
     }
 
     const recipeGroup = t("cmd.group_recipes");
-    const rankedRecipes = Object.values(WORKFLOW_RECIPES)
+    const rankedRecipes = getAllWorkflowRecipes()
       .map((recipe, order) => {
         const readiness = evaluateRecipeReadiness(recipe.id);
         const panelMatch = Boolean(activePanelId && recipe.sourcePanel === activePanelId);
@@ -24306,14 +25648,16 @@
         return a.order - b.order;
       });
     rankedRecipes.forEach(({ recipe, readiness }) => {
-      const label = t(recipe.labelKey);
+      const label = recipe.labelKey ? t(recipe.labelKey) : (recipe.name || recipe.id);
       const badgeKey =
         readiness.status === "ready"
           ? "chain.readiness_ready"
           : readiness.status === "blocked"
             ? "chain.readiness_blocked"
             : "chain.readiness_missing";
-      const badgeText = t(badgeKey);
+      const badgeText = recipe.isCustom
+        ? `${t("recipe.custom_badge")} · ${t(badgeKey)}`
+        : t(badgeKey);
       const stepFlow = recipe.steps.map((s) => chainStepLabel(s.target)).join(" → ");
       const subHint = !readiness.ready ? readiness.shortReason || readiness.reason : "";
       workflowActions.push({
@@ -24328,7 +25672,7 @@
         run: (ctx = {}) => {
           const latest = evaluateRecipeReadiness(recipe.id);
           if (latest.ready) {
-            return runWorkflowRecipe(recipe.id, { triggerEl: ctx.triggerEl || null });
+            return runWorkflowRecipe(recipe.id, { triggerEl: ctx.triggerEl || null, skipReview: Boolean(recipe.isCustom) });
           }
           if (latest.status === "missing" && recipe.sourceTabId) {
             activateTab(recipe.sourceTabId, { focusTarget: "panel" });
@@ -24345,6 +25689,53 @@
           return false;
         },
       });
+    });
+
+    const actionGroup = t("cmd.group_actions");
+    workflowActions.push({
+      id: "cmd-action-save-recipe-profile",
+      group: actionGroup,
+      label: t("cmd.recipe_save_profile"),
+      hint: t("recipe.custom_badge"),
+      keywords: `${t("cmd.recipe_save_profile")} save custom recipe profile template 保存 自定义 配方`.toLowerCase(),
+      run: () => saveCurrentProfileAsRecipe(),
+    });
+    workflowActions.push({
+      id: "cmd-action-export-recipes",
+      group: actionGroup,
+      label: t("cmd.recipe_export"),
+      hint: "JSON",
+      keywords: `${t("cmd.recipe_export")} export custom recipe json 导出 配方`.toLowerCase(),
+      run: () => exportCustomRecipesJson(),
+    });
+    workflowActions.push({
+      id: "cmd-action-import-recipes",
+      group: actionGroup,
+      label: t("cmd.recipe_import"),
+      hint: "JSON",
+      keywords: `${t("cmd.recipe_import")} import custom recipe json 导入 配方`.toLowerCase(),
+      run: () => $("recipe-import-file")?.click(),
+    });
+
+    const sessionGroup = t("cmd.group_sessions");
+    (state.sessions || []).forEach((sess) => {
+      const isCurrent = sess.id === state.activeSessionId;
+      workflowActions.push({
+        id: `cmd-session-${sess.id}`,
+        group: sessionGroup,
+        label: sess.name,
+        hint: isCurrent ? t("cmd.session_active") : t("cmd.session_switch"),
+        keywords: `${sess.name} ${sess.id} session workspace switch 会话 切换 工作区`.toLowerCase(),
+        run: () => switchSession(sess.id),
+      });
+    });
+    workflowActions.push({
+      id: "cmd-session-new",
+      group: sessionGroup,
+      label: t("cmd.session_new"),
+      hint: t("session.new_btn"),
+      keywords: `${t("cmd.session_new")} new create session workspace 新建 会话 工作区`.toLowerCase(),
+      run: () => createSession(),
     });
 
     // Dynamic cached workspace assets (no network calls)
@@ -24959,6 +26350,9 @@
       refreshToastOnLangChange();
       rerenderAllRecoveryBanners();
       renderWorkflowChainBanner();
+      renderSessionSelector();
+      renderHistorySessionFilterOptions();
+      renderCustomRecipesList();
       rerenderOpenRecipeReviewDialog();
       if (commandPalette.dialog?.open) {
         renderCommandPaletteList();
@@ -25354,6 +26748,8 @@
   // ---------------------------------------------------------------------------
 
   async function init() {
+    initSessionRegistry();
+    loadCustomRecipes();
     restoreWorkbenchState();
     updatePredictFilterResetUi();
     wirePersistenceListeners();

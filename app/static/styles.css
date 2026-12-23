@@ -4432,3 +4432,160 @@ math {
   outline-offset: 2px;
 }
 
+/* Named Workspace Sessions */
+.session-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+.session-manager-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.session-manager-label {
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.session-select {
+  width: 100%;
+  min-width: 0;
+}
+.session-manager-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.btn-xs {
+  padding: 4px 8px;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+/* History Workflow Chain Cards */
+.history-chain-card {
+  border: 1px solid var(--border-strong, var(--border-default));
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface, var(--bg-subtle));
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+.history-chain-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  cursor: pointer;
+  list-style: none;
+  background: var(--bg-subtle);
+}
+.history-chain-summary::-webkit-details-marker {
+  display: none;
+}
+.history-chain-summary-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.history-chain-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.history-chain-flow {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+}
+.history-chain-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface, transparent);
+}
+.history-chain-summary-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+.history-chain-steps {
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border-default);
+}
+.history-chain-step-row {
+  position: relative;
+  padding-left: 12px;
+  border-left: 2px solid var(--accent);
+}
+.history-chain-step-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+/* Custom Workflow Recipes */
+.custom-recipes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.custom-recipe-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-subtle);
+}
+.custom-recipe-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.custom-recipe-name {
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.custom-recipe-flow {
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+}
+.custom-recipe-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+

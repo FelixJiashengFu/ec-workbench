@@ -20,6 +20,18 @@ from .system_probes import env_positive_int
 MAX_SMILES_PER_REQUEST = env_positive_int("ZAO_MAX_SMILES_PER_REQUEST", 5000)
 MAX_BATCH_SEARCH_QUERIES = env_positive_int("ZAO_MAX_BATCH_SEARCH_QUERIES", 50)
 
+
+class ProvenanceMixin(BaseModel):
+    """Optional workflow-chain and workspace-session lineage metadata."""
+
+    chain_id: str | None = Field(default=None, max_length=128)
+    recipe_id: str | None = Field(default=None, max_length=128)
+    chain_step: int | None = Field(default=None, ge=0, le=99)
+    parent_job_id: str | None = Field(default=None, max_length=64)
+    session_id: str | None = Field(default=None, max_length=128)
+    session_name: str | None = Field(default=None, max_length=160)
+
+
 class InspectRequest(BaseModel):
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
@@ -38,7 +50,7 @@ class PreflightRequest(BaseModel):
     full_audit: bool = False
 
 
-class EncodeRequest(BaseModel):
+class EncodeRequest(ProvenanceMixin):
     engine: str = "windows"
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
@@ -120,7 +132,7 @@ def validate_train_scoring(task_type: str, scoring: str | None) -> str | None:
     return normalized
 
 
-class TrainRequest(BaseModel):
+class TrainRequest(ProvenanceMixin):
     engine: str = "windows"
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     y: list[Any] = Field(max_length=MAX_SMILES_PER_REQUEST)
@@ -155,7 +167,7 @@ class HoldoutValidationRequest(BaseModel):
     resamples: int = Field(default=1000, ge=0, le=5000, strict=True)
 
 
-class PredictRequest(BaseModel):
+class PredictRequest(ProvenanceMixin):
     model_name: str
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
@@ -171,7 +183,7 @@ class LibraryMatchRequest(BaseModel):
 VALID_SCAFFOLD_TYPES = ("generic", "murcko")
 
 
-class ScaffoldRequest(BaseModel):
+class ScaffoldRequest(ProvenanceMixin):
     smiles: list[str] = Field(max_length=MAX_SMILES_PER_REQUEST)
     names: list[str] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
     targets: list[str | float | int | None] | None = Field(default=None, max_length=MAX_SMILES_PER_REQUEST)
@@ -184,7 +196,7 @@ class ScaffoldRequest(BaseModel):
     stratify_targets: bool = False
 
 
-class SearchRequest(BaseModel):
+class SearchRequest(ProvenanceMixin):
     """Nearest-neighbour retrieval against one encoded library."""
 
     library: str
@@ -202,7 +214,7 @@ class SearchRequest(BaseModel):
     save_csv: bool = True
 
 
-class ClusterRequest(BaseModel):
+class ClusterRequest(ProvenanceMixin):
     """k-means over one encoded library, plus a MaxMin diverse subset."""
 
     library: str
@@ -247,7 +259,7 @@ MAX_EGMOF_NAME_LEN = 4096
 MAX_EGMOF_SVG_RENDER = DEFAULT_MAX_SVG_RENDER
 
 
-class EgmofGenerateRequest(BaseModel):
+class EgmofGenerateRequest(ProvenanceMixin):
     target: float = 25.0
     num_samples: int = Field(default=64, ge=1, le=2048)
     sampler: str = "ddim"
@@ -270,7 +282,7 @@ class EgmofExtractRequest(BaseModel):
     save_csv: bool = True
 
 
-class EgmofBuildCifRequest(BaseModel):
+class EgmofBuildCifRequest(ProvenanceMixin):
     mof_names: list[str] = Field(max_length=MAX_EGMOF_CIF_MOFS)
     opt_engine: str = "mmff"
     timeout_sec: int = Field(default=DEFAULT_SUBPROCESS_TIMEOUT_SEC, ge=30, le=86400)
@@ -281,7 +293,7 @@ class CompoundLookup(BaseModel):
     query: str = Field(min_length=1, max_length=100)
 
 
-class QuantumRequest(BaseModel):
+class QuantumRequest(ProvenanceMixin):
     name: str = Field(default="Molecule", min_length=1, max_length=128)
     smiles: str = Field(default="", max_length=2048)
     atoms: list[tuple[str, float, float, float]] = Field(min_length=1, max_length=quantum.MAX_ATOMS)

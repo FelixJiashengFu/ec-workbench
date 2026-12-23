@@ -193,6 +193,18 @@
             <div class="note-title" data-i18n="sidebar.note_title">默认运行参数</div>
             <p data-i18n-html="sidebar.note_html">默认使用 <code>batch_size=16</code> 和 <code>n_jobs=4</code>。使用 WSL2 引擎时会先卸载本机驻留模型。</p>
           </div>
+          <div class="session-manager" id="session-manager">
+            <div class="session-manager-head">
+              <label for="session-select" class="session-manager-label" data-i18n="session.section_title">工作区会话</label>
+            </div>
+            <select id="session-select" class="input-select input-sm session-select" aria-label="切换工作区会话" data-i18n-aria-label="session.select_aria"></select>
+            <div class="session-manager-actions">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-session-new" data-i18n="session.new_btn">新建</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-session-rename" data-i18n="session.rename_btn">重命名</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-session-duplicate" data-i18n="session.duplicate_btn">复制</button>
+              <button type="button" class="btn btn-danger-outline btn-xs" id="btn-session-delete" data-i18n="session.delete_btn">删除</button>
+            </div>
+          </div>
           <div class="session-status" id="session-save-status" aria-live="polite">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
               <circle cx="12" cy="12" r="9"></circle>
@@ -225,6 +237,7 @@
             <button type="button" class="btn btn-primary btn-sm hidden" id="btn-continue-chain" data-i18n="chain.continue_btn">继续下一步</button>
             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-chain-remediate"></button>
             <button type="button" class="btn btn-primary btn-sm hidden" id="btn-retry-chain" data-i18n="chain.retry_btn">重试当前步骤</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-save-chain-recipe" data-i18n="chain.save_recipe_btn">存为配方</button>
             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-dismiss-chain" data-i18n="chain.dismiss_btn">忽略</button>
             <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
           </div>
@@ -1857,6 +1870,9 @@
                   <span data-i18n="common.loading">加载中…</span>
                 </span>
                 <input type="search" id="history-search" class="input-text input-sm history-search-input" placeholder="搜索任务 ID、引擎、参数或结果…" data-i18n-placeholder="history.search_placeholder" aria-label="搜索历史记录" data-i18n-aria-label="history.search_aria" />
+                <select id="history-session-filter" class="input-select input-sm" aria-label="按会话筛选" data-i18n-aria-label="history.filter_session_aria">
+                  <option value="" data-i18n="history.session_all">全部会话</option>
+                </select>
                 <select id="history-status" class="input-select input-sm" aria-label="按状态筛选" data-i18n-aria-label="history.filter_status_aria">
                   <option value="" data-i18n="history.status_all">全部状态</option>
                   <option value="done" data-i18n="common.success">成功</option>
@@ -1888,6 +1904,21 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-history-prev" data-i18n="history.prev_page">上一页</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-history-next" data-i18n="history.next_page">下一页</button>
               </div>
+            </div>
+          </div>
+
+          <div class="card" id="custom-recipes-card">
+            <div class="card-header-row">
+              <h3 data-i18n="recipe.section_title">自定义工作流配方</h3>
+              <div class="control-row">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-recipe-save-profile" data-i18n="recipe.save_profile_btn">保存当前参数为配方</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-recipe-export" data-i18n="recipe.export_btn">导出配方 JSON</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-recipe-import" data-i18n="recipe.import_btn">导入配方 JSON</button>
+                <input type="file" id="recipe-import-file" accept=".json,application/json" class="hidden" />
+              </div>
+            </div>
+            <div id="custom-recipes-list" class="custom-recipes-list">
+              <div class="empty-state" data-i18n="recipe.empty">暂无自定义配方，完成工作流链后可一键保存。</div>
             </div>
           </div>
         </section>
