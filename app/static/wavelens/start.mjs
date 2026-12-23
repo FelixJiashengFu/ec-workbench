@@ -37,7 +37,7 @@ import {
 } from "./model.mjs";
 import { title, method, formulaLabel, samples, inspect, ledger, panel } from "./inspect.mjs";
 import { display, updateAppearance, PLUS, MINUS, initViewer, clearModels, savePicture } from "./viewer.mjs";
-import { slice, initSlice } from "./slice.mjs";
+import { slice, initSlice, setSliceState, getSliceState } from "./slice.mjs";
 import { dialogs } from "./dialogs.mjs";
 import { calculation } from "./calculate.mjs";
 import { normalizeBatchTriage } from "./batch.mjs";
@@ -81,6 +81,10 @@ let worker,
     messageChain = Promise.resolve(),
     lastBatchResults = [];
 const VALID_MODES = new Set(["single", "split", "diff", "slice", "map"]);
+const VALID_RESOLUTIONS = new Set([40, 64, 96, 128]);
+const VALID_OPERATIONS = new Set(["squared", "raw"]);
+const VALID_STYLES = new Set(["ball", "stick", "hidden", "atoms"]);
+const VALID_SLICE_PLANES = new Set(["XY", "XZ", "YZ"]);
 const ISO_DEBOUNCE_MS = 120;
 const MAP_LIMIT_DEBOUNCE_MS = 50;
 const pending = new Map(),
@@ -119,6 +123,7 @@ function resetIsoAuto() {
     iso = null;
     isoLocked = false;
     syncIsoLock();
+    markSnapshotDirty();
     schedule(true);
     announceStatus(t("已恢复自动等值。", "Isovalue reset to auto."));
 }
@@ -141,6 +146,7 @@ function showStageNote(message, { gridMismatch = false, uncoveredGrid = false } 
                 t("启用插值", "Enable interpolation"),
                 () => {
                     $("interpolate").checked = true;
+                    markSnapshotDirty();
                     schedule(true);
                     announceStatus(t("已启用插值并重新计算。", "Interpolation enabled."));
                 },
@@ -372,6 +378,32 @@ function normalizeSnapshot(raw) {
     const fieldA = typeof raw.fieldA === "string" ? raw.fieldA.slice(0, 32) : "";
     const fieldB = typeof raw.fieldB === "string" ? raw.fieldB.slice(0, 32) : "";
     const spin = raw.spin === "β" ? "β" : "α";
+    const rawIso = raw.iso != null && raw.iso !== "" && typeof raw.iso !== "boolean" ? Number(raw.iso) : NaN;
+    const snapIso = Number.isFinite(rawIso) && rawIso > 0 ? Math.min(1e6, Math.max(1e-8, rawIso)) : null;
+    const snapIsoLocked = Boolean(raw.isoLocked) && snapIso !== null;
+    const rawRes = Number(raw.resolution);
+    const resolution = VALID_RESOLUTIONS.has(rawRes) ? rawRes : 64;
+    const operation = VALID_OPERATIONS.has(raw.operation) ? raw.operation : "squared";
+    const align = Boolean(raw.align);
+    const interpolate = Boolean(raw.interpolate);
+    const rawMapLimit =
+        raw.mapLimit != null && raw.mapLimit !== "" && typeof raw.mapLimit !== "boolean"
+            ? Number(raw.mapLimit)
+            : NaN;
+    const mapLimit =
+        Number.isFinite(rawMapLimit) && rawMapLimit > 0 ? Math.min(1e6, Math.max(1e-6, rawMapLimit)) : 0.04;
+    const rawOpacity =
+        raw.opacity != null && raw.opacity !== "" && typeof raw.opacity !== "boolean" ? Number(raw.opacity) : NaN;
+    const opacity = Number.isFinite(rawOpacity) ? Math.max(10, Math.min(100, Math.round(rawOpacity))) : 78;
+    const wire = Boolean(raw.wire);
+    const style = VALID_STYLES.has(raw.style) ? raw.style : "ball";
+    const slicePlane = VALID_SLICE_PLANES.has(raw.slicePlane) ? raw.slicePlane : "XY";
+    const rawSliceLayer =
+        raw.sliceLayer != null && raw.sliceLayer !== "" && typeof raw.sliceLayer !== "boolean"
+            ? Number(raw.sliceLayer)
+            : NaN;
+    const sliceLayer =
+        Number.isFinite(rawSliceLayer) && rawSliceLayer >= 0 ? Math.min(4096, Math.trunc(rawSliceLayer)) : null;
     return {
         datasets,
         activeRef: activeRef || datasets[0] || null,
@@ -380,6 +412,18 @@ function normalizeSnapshot(raw) {
         fieldA,
         fieldB,
         spin,
+        iso: snapIso,
+        isoLocked: snapIsoLocked,
+        resolution,
+        operation,
+        align,
+        interpolate,
+        mapLimit,
+        opacity,
+        wire,
+        style,
+        slicePlane,
+        sliceLayer,
         lastBatchResults: batchRows,
         batchRun,
     };
@@ -399,6 +443,11 @@ function buildSnapshot() {
     const batchRows = normalizeBatchRows(lastBatchResults);
     const batchRun = calcRef?.exportBatchState?.() || null;
     if (!datasets.length && !batchRows.length && !batchRun) return null;
+    const snapIso = Number.isFinite(iso) && iso > 0 ? Math.min(1e6, Math.max(1e-8, iso)) : null;
+    const rawRes = Number($("resolution")?.value);
+    const rawMapLimit = Number($("map-limit")?.value);
+    const rawOpacity = Number($("opacity")?.value);
+    const sliceState = getSliceState();
     return {
         datasets,
         activeRef: datasetRef(active()),
@@ -407,6 +456,18 @@ function buildSnapshot() {
         fieldA: String($("field-a")?.value || "").slice(0, 32),
         fieldB: String($("field-b")?.value || "").slice(0, 32),
         spin: $("spin")?.value === "β" ? "β" : "α",
+        iso: snapIso,
+        isoLocked: Boolean(isoLocked) && snapIso !== null,
+        resolution: VALID_RESOLUTIONS.has(rawRes) ? rawRes : 64,
+        operation: VALID_OPERATIONS.has($("operation")?.value) ? $("operation").value : "squared",
+        align: Boolean($("align")?.checked),
+        interpolate: Boolean($("interpolate")?.checked),
+        mapLimit: Number.isFinite(rawMapLimit) && rawMapLimit > 0 ? Math.min(1e6, Math.max(1e-6, rawMapLimit)) : 0.04,
+        opacity: Number.isFinite(rawOpacity) ? Math.max(10, Math.min(100, Math.round(rawOpacity))) : 78,
+        wire: Boolean($("wire")?.checked),
+        style: VALID_STYLES.has($("style")?.value) ? $("style").value : "ball",
+        slicePlane: sliceState.plane,
+        sliceLayer: sliceState.layer,
         lastBatchResults: batchRows,
         batchRun,
     };
@@ -722,7 +783,7 @@ async function clearInactive() {
     markSnapshotDirty();
     return toRemove.length;
 }
-function activate(m, spin = null, keepMode = true, { silent = false } = {}) {
+function activate(m, spin = null, keepMode = true, { silent = false, deferRender = false } = {}) {
     const prev = currentMolecule;
     const prevKind = prev ? fieldKind(prev, $("field-a").value) : null;
     choose(
@@ -743,6 +804,7 @@ function activate(m, spin = null, keepMode = true, { silent = false } = {}) {
         $("spin").value = effectiveSpin;
     }
     refreshLedger(m);
+    if (deferRender) return;
     const nextKind = fieldKind(m, $("field-a").value);
     schedule(!(prev && shouldKeepIso(prevKind, nextKind)), { silent });
 }
@@ -1217,7 +1279,7 @@ function setLanguage(lang) {
     }
 }
 function bind() {
-    initSlice({ exportSliceCsv });
+    initSlice({ exportSliceCsv, onChange: () => markSnapshotDirty() });
     initViewer();
     const ui = dialogs({
         active,
@@ -1376,7 +1438,10 @@ function bind() {
         schedulePreservingIso(lastKindB, fieldKind(other(), $("field-b").value));
     };
     for (const id of ["operation", "interpolate", "align", "resolution"])
-        $(id).onchange = () => schedule(id !== "resolution");
+        $(id).onchange = () => {
+            markSnapshotDirty();
+            schedule(id !== "resolution");
+        };
     for (const id of ["assign", "sigma"]) $(id).onchange = () => inspect(active(), selectOrbital);
     $("spin").onchange = () => {
         const m = active(),
@@ -1401,6 +1466,7 @@ function bind() {
         $("map-limit").value = String(limit);
         caption();
         updateAppearance({ recolor: true });
+        markSnapshotDirty();
         announceStatus(t(`色标已自动适配为 ±${limit}。`, `Map scale fitted to ±${limit}.`));
     };
     $("iso").oninput = () => {
@@ -1408,6 +1474,7 @@ function bind() {
         isoLocked = true;
         syncIsoLock();
         $("iso-value").value = iso;
+        markSnapshotDirty();
         cancelIsoDebounce();
         isoTimer = setTimeout(() => {
             isoTimer = null;
@@ -1423,12 +1490,14 @@ function bind() {
             isoLocked = true;
         }
         syncIsoLock();
+        markSnapshotDirty();
         schedule();
     };
     for (const id of ["wire", "style", "map-limit", "opacity"])
         $(id).oninput = () => {
             if (id === "map-limit" && !(+$("map-limit").value > 0)) return;
             $("opacity-value").textContent = $("opacity").value + "%";
+            markSnapshotDirty();
             if (!frame || rendering) return;
             if (id === "style" || id === "map-limit") caption();
             if (mode === "slice") return;
@@ -1534,7 +1603,7 @@ function bind() {
                 loadDefaultSample();
                 return;
             }
-            activate(activeItem, snap.spin, true);
+            activate(activeItem, snap.spin, true, { deferRender: true });
             const otherItem = snap.otherRef ? refMap.get(refKey(snap.otherRef)) : null;
             if (otherItem && available(otherItem)) {
                 const availableOpts = entries()
@@ -1557,9 +1626,29 @@ function bind() {
             else if (snap.mode === "slice" && available(activeItem)) mode = "slice";
             else if (["split", "diff", "map"].includes(snap.mode) && canMulti) mode = snap.mode;
             else mode = "single";
+            $("resolution").value = String(snap.resolution);
+            $("operation").value = snap.operation;
+            $("align").checked = snap.align;
+            $("interpolate").checked = snap.interpolate;
+            $("map-limit").value = String(snap.mapLimit);
+            $("opacity").value = String(snap.opacity);
+            $("opacity-value").textContent = snap.opacity + "%";
+            $("wire").checked = snap.wire;
+            $("style").value = snap.style;
+            setSliceState({ plane: snap.slicePlane, layer: snap.sliceLayer });
+            if (snap.isoLocked && snap.iso !== null) {
+                iso = snap.iso;
+                isoLocked = true;
+                $("iso-value").value = String(iso);
+                $("iso").value = String(Math.log10(iso));
+            } else {
+                iso = null;
+                isoLocked = false;
+            }
+            syncIsoLock();
             setControls();
             refreshLedger(activeItem);
-            schedule(true);
+            schedule(!isoLocked);
             snapshotDirty = true;
         } finally {
             restoringSnapshot = false;
@@ -1627,7 +1716,7 @@ function bind() {
                     } else if (msg.kind === "wl-command") {
                         if (msg.command === "calculate") {
                             if ($("dialog").open) $("dialog").close();
-                            await calc.open();
+                            await calc.open(null, { preferDataset: "ifUnset" });
                         } else if (msg.command === "mode" && VALID_MODES.has(msg.mode)) {
                             if (!active() && defaultSamplePromise) {
                                 await defaultSamplePromise;

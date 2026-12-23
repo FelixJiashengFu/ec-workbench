@@ -12687,10 +12687,50 @@
     const batchRun = normalizeWaveLensBatchRun(raw.batchRun);
     if (!datasets.length && !batchRows.length && !batchRun) return null;
     const validModes = ["single", "split", "diff", "slice", "map"];
+    const validResolutions = [40, 64, 96, 128];
+    const validOperations = ["squared", "raw"];
+    const validStyles = ["ball", "stick", "hidden", "atoms"];
+    const validSlicePlanes = ["XY", "XZ", "YZ"];
     const mode = validModes.includes(raw.mode) ? raw.mode : "single";
     const fieldA = typeof raw.fieldA === "string" ? raw.fieldA.slice(0, 32) : "";
     const fieldB = typeof raw.fieldB === "string" ? raw.fieldB.slice(0, 32) : "";
     const spin = raw.spin === "β" ? "β" : "α";
+    const rawIso =
+      raw.iso != null && raw.iso !== "" && typeof raw.iso !== "boolean" ? Number(raw.iso) : NaN;
+    const iso =
+      Number.isFinite(rawIso) && rawIso > 0 ? Math.min(1e6, Math.max(1e-8, rawIso)) : null;
+    const isoLocked = Boolean(raw.isoLocked) && iso !== null;
+    const rawRes = Number(raw.resolution);
+    const resolution = validResolutions.includes(rawRes) ? rawRes : 64;
+    const operation = validOperations.includes(raw.operation) ? raw.operation : "squared";
+    const align = Boolean(raw.align);
+    const interpolate = Boolean(raw.interpolate);
+    const rawMapLimit =
+      raw.mapLimit != null && raw.mapLimit !== "" && typeof raw.mapLimit !== "boolean"
+        ? Number(raw.mapLimit)
+        : NaN;
+    const mapLimit =
+      Number.isFinite(rawMapLimit) && rawMapLimit > 0
+        ? Math.min(1e6, Math.max(1e-6, rawMapLimit))
+        : 0.04;
+    const rawOpacity =
+      raw.opacity != null && raw.opacity !== "" && typeof raw.opacity !== "boolean"
+        ? Number(raw.opacity)
+        : NaN;
+    const opacity = Number.isFinite(rawOpacity)
+      ? Math.max(10, Math.min(100, Math.round(rawOpacity)))
+      : 78;
+    const wire = Boolean(raw.wire);
+    const style = validStyles.includes(raw.style) ? raw.style : "ball";
+    const slicePlane = validSlicePlanes.includes(raw.slicePlane) ? raw.slicePlane : "XY";
+    const rawSliceLayer =
+      raw.sliceLayer != null && raw.sliceLayer !== "" && typeof raw.sliceLayer !== "boolean"
+        ? Number(raw.sliceLayer)
+        : NaN;
+    const sliceLayer =
+      Number.isFinite(rawSliceLayer) && rawSliceLayer >= 0
+        ? Math.min(4096, Math.trunc(rawSliceLayer))
+        : null;
     return {
       datasets,
       activeRef: activeRef || datasets[0] || null,
@@ -12699,6 +12739,18 @@
       fieldA,
       fieldB,
       spin,
+      iso,
+      isoLocked,
+      resolution,
+      operation,
+      align,
+      interpolate,
+      mapLimit,
+      opacity,
+      wire,
+      style,
+      slicePlane,
+      sliceLayer,
       lastBatchResults: batchRows,
       batchRun,
     };

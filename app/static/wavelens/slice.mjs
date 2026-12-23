@@ -3,6 +3,8 @@ import { BOHR, dot, norm } from "./model.mjs";
 import { offset, position } from "./field.mjs";
 
 let current;
+let restoredLayer = null;
+const VALID_PLANES = new Set(["XY", "XZ", "YZ"]);
 function axes() {
     return { XY: [0, 1, 2], YZ: [1, 2, 0], XZ: [0, 2, 1] }[$("plane").value];
 }
@@ -95,22 +97,55 @@ function draw() {
     Object.assign(current, { matrix, bitmap, nx, ny });
     paint(current.x ?? nx / 2, current.y ?? ny / 2);
 }
+export function setSliceState({ plane, layer } = {}) {
+    if (VALID_PLANES.has(plane)) {
+        $("plane").value = plane;
+    }
+    const rawLayer =
+        layer != null && layer !== "" && typeof layer !== "boolean" ? Number(layer) : NaN;
+    restoredLayer = Number.isFinite(rawLayer) && rawLayer >= 0 ? Math.trunc(rawLayer) : null;
+}
+
+export function getSliceState() {
+    const plane = VALID_PLANES.has($("plane")?.value) ? $("plane").value : "XY";
+    const layer = current ? Number($("layer").value) : restoredLayer;
+    return {
+        plane,
+        layer: Number.isFinite(layer) && layer >= 0 ? Math.trunc(layer) : null,
+    };
+}
+
 export function slice(grid, reset = true) {
     const [, , axis] = axes();
+    const maxLayer = Math.max(0, grid.dims[axis] - 1);
     if (reset || !current || current.grid !== grid) {
         current = { grid };
-        $("layer").max = grid.dims[axis] - 1;
-        $("layer").value = Math.floor(grid.dims[axis] / 2);
+        $("layer").max = maxLayer;
+        if (!reset && restoredLayer !== null) {
+            $("layer").value = Math.max(0, Math.min(maxLayer, restoredLayer));
+            restoredLayer = null;
+        } else {
+            restoredLayer = null;
+            $("layer").value = Math.floor(grid.dims[axis] / 2);
+        }
     }
     draw();
 }
 
-export function initSlice({ exportSliceCsv } = {}) {
+export function initSlice({ exportSliceCsv, onChange } = {}) {
     window.addEventListener("wavelens-stage-change", () => {
         if (current) draw();
     });
-    $("layer").oninput = draw;
-    $("plane").onchange = () => slice(current.grid);
+    $("layer").oninput = () => {
+        if (!current) return;
+        draw();
+        onChange?.();
+    };
+    $("plane").onchange = () => {
+        restoredLayer = null;
+        if (current) slice(current.grid, true);
+        onChange?.();
+    };
     $("slice").onpointerdown = (e) => {
         const box = e.target.getBoundingClientRect();
         const p = current.matrix
