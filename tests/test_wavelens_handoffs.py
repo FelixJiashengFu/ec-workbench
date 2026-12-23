@@ -1393,5 +1393,106 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#dismiss").click()
         self.issues = [issue for issue in self.issues if not issue.endswith("/api/jobs/qm-3")]
 
+    def test_single_molecule_quick_actions_from_smiles_cell_and_parity_bar(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # 1. Encode two molecules and uncheck row 1 (Ethanol) so only row 0 (Water) is checked
+        p.locator("#encode-smiles-input").fill("Water,O\nEthanol,CCO")
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#encode-results")).to_be_visible()
+        row0 = p.locator("#encode-result-tbody tr").nth(0)
+        row1 = p.locator("#encode-result-tbody tr").nth(1)
+        row1.locator(".encode-row-check").uncheck()
+        expect(row0.locator(".encode-row-check")).to_be_checked()
+        expect(row1.locator(".encode-row-check")).not_to_be_checked()
+
+        # Click WaveLens icon inside row 1's SMILES cell -> launches WaveLens with single molecule CCO
+        row1.locator('.smiles-action-btn[data-card-action="wavelens"]').click()
+        expect(p.locator("#panel-wavelens")).to_be_visible()
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("CCO")
+        wl.locator("#dismiss").click()
+
+        # Verify Encode checkboxes were NOT altered by the single-molecule WaveLens handoff
+        p.locator("#tab-btn-encode").click()
+        expect(row0.locator(".encode-row-check")).to_be_checked()
+        expect(row1.locator(".encode-row-check")).not_to_be_checked()
+
+        # Click Studio icon inside row 1's SMILES cell -> launches Studio with single molecule Ethanol
+        row1.locator('.smiles-action-btn[data-card-action="studio"]').click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#rows tr")).to_have_count(1, timeout=60000)
+        expect(st.locator("#rows tr").first).to_contain_text("Ethanol")
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        expect(row0.locator(".encode-row-check")).to_be_checked()
+        expect(row1.locator(".encode-row-check")).not_to_be_checked()
+
+        # 2. Train parity point action bar WaveLens handoff
+        p.route(
+            "**/api/parse-csv",
+            lambda r: r.fulfill(
+                json={
+                    "columns": ["name", "smiles", "logS"],
+                    "smiles_col": "smiles",
+                    "target_candidates": ["logS"],
+                    "row_count": 2,
+                    "rows": [
+                        {"name": "Ethanol", "smiles": "CCO", "logS": "-0.3"},
+                        {"name": "Water", "smiles": "O", "logS": "0.5"},
+                    ],
+                }
+            ),
+        )
+        p.route(
+            "**/api/train",
+            lambda r: r.fulfill(json={"job_id": "train-wl-1"}),
+        )
+        p.route(
+            "**/api/jobs/train-wl-1",
+            lambda r: r.fulfill(
+                json={
+                    "id": "train-wl-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "ok": True,
+                        "engine": "windows",
+                        "task_type": "regression",
+                        "model_name": "parity_wl_model",
+                        "n_samples": 2,
+                        "cv_scores": {"kernel": 0.9},
+                        "blocks": {"kernel": ["zao"]},
+                        "metrics": {"r2": 0.9, "rmse": 0.1, "mae": 0.1},
+                        "parity": [
+                            {"smiles": "CCO", "actual": -0.3, "predicted": -0.2},
+                            {"smiles": "O", "actual": 0.5, "predicted": 0.4},
+                        ],
+                        "elapsed_sec": 0.3,
+                    },
+                }
+            ),
+        )
+        p.locator("#tab-btn-train").click()
+        p.locator("#train-file-input").set_input_files(
+            {
+                "name": "parity_demo.csv",
+                "mimeType": "text/csv",
+                "buffer": b"name,smiles,logS\nEthanol,CCO,-0.3\nWater,O,0.5\n",
+            }
+        )
+        p.locator("#btn-run-train").click()
+        first_dot = p.locator("#parity-svg-wrap svg circle").first
+        expect(first_dot).to_be_visible()
+        first_dot.click()
+        parity_wl_btn = p.locator('#parity-point-actions [data-parity-action="wavelens"]')
+        expect(parity_wl_btn).to_be_visible()
+        expect(parity_wl_btn).to_have_text("Open in WaveLens")
+        parity_wl_btn.click()
+        expect(p.locator("#panel-wavelens")).to_be_visible()
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("CCO")
+        wl.locator("#dismiss").click()
+
+
 
 
