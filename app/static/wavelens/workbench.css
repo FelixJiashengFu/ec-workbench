@@ -1137,9 +1137,11 @@ dialog h2 {
   color: var(--accent);
   font-weight: 600;
 }
-#batch-status .batch-retry {
+#batch-status .batch-retry,
+#batch-status .batch-retry-stabilized {
   color: var(--amber);
   font-weight: 600;
+  white-space: nowrap;
 }
 #batch-status .batch-open-calc,
 .pf-open-calc {

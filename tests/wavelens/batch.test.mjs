@@ -2,8 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
     BATCH_WORKSPACE_LIMIT,
+    ALLOWED_CONVERGENCE,
     formatElapsed,
     batchPhaseLabel,
+    formatBatchPhaseText,
+    extractPollProgress,
     moleculeSubFraction,
     computeBatchProgress,
     getRetryableRows,
@@ -12,6 +15,11 @@ import {
     trimSelectionToFit,
     shouldAutoFocusBatchResult,
     queuePendingBatch,
+    normalizeConvergence,
+    normalizeRowDiagnostics,
+    createBatchJobError,
+    suggestStabilizedConvergence,
+    formatBatchFailureStatus,
     clampHandoffCharge,
     inferMultiplicity,
     buildCalcHandoff,
@@ -357,4 +365,169 @@ test("queuePendingHandoff supports single-molecule and batch payloads with singl
     assert.equal(third.replaced, true);
     assert.equal(third.pending.kind, "single");
     assert.equal(third.pending.name, "Benzene");
+});
+
+test("normalizeConvergence and normalizeBatchTriage preserve valid convergence and default missing/invalid values to standard", () => {
+    assert.deepEqual(ALLOWED_CONVERGENCE, ["standard", "damped", "second_order"]);
+    assert.equal(normalizeConvergence("standard"), "standard");
+    assert.equal(normalizeConvergence("damped"), "damped");
+    assert.equal(normalizeConvergence("second_order"), "second_order");
+    assert.equal(normalizeConvergence("invalid"), "standard");
+    assert.equal(normalizeConvergence(undefined), "standard");
+
+    const baseRow = [{ name: "Water", smiles: "O", status: "8.12 eV", skipped: false }];
+    const legacy = normalizeBatchTriage({ method: "PBE0", basis: "6-31g*", esp: false, rows: baseRow });
+    assert.equal(legacy.convergence, "standard");
+
+    const damped = normalizeBatchTriage({
+        method: "PBE0",
+        basis: "6-31g*",
+        esp: false,
+        convergence: "damped",
+        rows: baseRow,
+    });
+    assert.equal(damped.convergence, "damped");
+
+    const soscf = normalizeBatchTriage({
+        method: "B3LYP",
+        basis: "def2-svp",
+        esp: true,
+        convergence: "second_order",
+        rows: baseRow,
+    });
+    assert.equal(soscf.convergence, "second_order");
+
+    const invalid = normalizeBatchTriage({
+        method: "HF",
+        basis: "sto-3g",
+        esp: false,
+        convergence: "bogus",
+        rows: baseRow,
+    });
+    assert.equal(invalid.convergence, "standard");
+});
+
+test("formatBatchPhaseText and extractPollProgress forward live SCF cycle counts and streaming logs", () => {
+    assert.equal(formatBatchPhaseText("scf", 18, 100, "en"), "SCF · cycle 18/100");
+    assert.equal(formatBatchPhaseText("scf", 18, 100, "zh-CN"), "SCF 迭代 · 第 18/100 步");
+    assert.equal(formatBatchPhaseText("scf", 12, null, "en"), "SCF · cycle 12");
+    assert.equal(formatBatchPhaseText("scf", 0, 100, "en"), "SCF");
+    assert.equal(formatBatchPhaseText("population", 18, 100, "en"), "Population");
+
+    const extracted = extractPollProgress({
+        status: "running",
+        progress: { phase: "scf", percent: 42, current: 18, total: 100 },
+        logs: ["PySCF · starting", "PySCF · scf · cycle 18 E=-75.1234"],
+    });
+    assert.deepEqual(extracted, {
+        stage: "scf",
+        percent: 42,
+        current: 18,
+        total: 100,
+        logs: ["PySCF · starting", "PySCF · scf · cycle 18 E=-75.1234"],
+    });
+
+    assert.deepEqual(extractPollProgress({ status: "queued" }), {
+        stage: "queued",
+        percent: 0,
+        current: null,
+        total: null,
+        logs: null,
+    });
+    assert.equal(extractPollProgress(null), null);
+});
+
+test("createBatchJobError, formatBatchFailureStatus, and suggestStabilizedConvergence preserve and surface SCF diagnostics", () => {
+    const snapshot = {
+        status: "error",
+        error: "SCF did not converge after 100/100 cycles",
+        diagnostics: {
+            reason: "scf_not_converged",
+            cycles: 100,
+            max_cycle: 100,
+            convergence: "standard",
+            energy: -75.12345678,
+            delta_e: 1.2e-3,
+        },
+    };
+    const err = createBatchJobError(snapshot);
+    assert.equal(err.message, snapshot.error);
+    assert.deepEqual(err.diagnostics, snapshot.diagnostics);
+
+    const enStatus = formatBatchFailureStatus(err.message, err.diagnostics, "en");
+    assert.match(enStatus, /SCF not converged/);
+    assert.match(enStatus, /100\/100/);
+    assert.match(enStatus, /E = -75\.123457 Eh/);
+    assert.match(enStatus, /ΔE = \+1\.20e-3 Eh/);
+
+    const zhStatus = formatBatchFailureStatus(err.message, err.diagnostics, "zh-CN");
+    assert.match(zhStatus, /SCF 未收敛/);
+    assert.match(zhStatus, /100\/100/);
+
+    assert.equal(suggestStabilizedConvergence("standard", err.diagnostics), "damped");
+    assert.equal(
+        suggestStabilizedConvergence("damped", { ...err.diagnostics, convergence: "damped" }),
+        "second_order",
+    );
+    assert.equal(
+        suggestStabilizedConvergence("second_order", { ...err.diagnostics, convergence: "second_order" }),
+        "damped",
+    );
+    assert.equal(suggestStabilizedConvergence("damped", null), "damped");
+    assert.equal(normalizeRowDiagnostics({}), null);
+});
+
+test("buildCalcHandoff carries cloned cachedGeometry and active or stabilized convergence preset", () => {
+    const cachedAtoms = [
+        ["O", 0, 0, 0],
+        ["H", 0.757, 0.586, 0],
+        ["H", -0.757, 0.586, 0],
+    ];
+    const row = {
+        name: "Water",
+        smiles: "O",
+        charge: 0,
+        radicalElectrons: 0,
+        cachedGeometry: {
+            smiles: "O",
+            geometry: "ETKDGv3 · MMFF94 #1 · lowest converged",
+            atoms: cachedAtoms,
+        },
+        diagnostics: {
+            reason: "scf_not_converged",
+            cycles: 100,
+            max_cycle: 100,
+            convergence: "standard",
+            energy: -75.12,
+            delta_e: 1e-3,
+        },
+    };
+
+    const handoff = buildCalcHandoff(row, {
+        method: "PBE0",
+        basis: "6-31g*",
+        esp: false,
+        convergence: "standard",
+    });
+    assert.equal(handoff.convergence, "damped");
+    assert.equal(handoff.cachedGeometry.geometry, "ETKDGv3 · MMFF94 #1 · lowest converged");
+    assert.deepEqual(handoff.cachedGeometry.atoms, cachedAtoms);
+    // Cloned atoms array cannot mutate row cache.
+    handoff.cachedGeometry.atoms[0][1] = 42;
+    assert.equal(row.cachedGeometry.atoms[0][1], 0);
+
+    // If failed on damped, handoff upgrades to second_order.
+    const dampedFailed = buildCalcHandoff(
+        { ...row, diagnostics: { ...row.diagnostics, convergence: "damped" } },
+        { method: "PBE0", basis: "6-31g*", esp: false, convergence: "damped" },
+    );
+    assert.equal(dampedFailed.convergence, "second_order");
+
+    // Without scf_not_converged diagnostics, handoff preserves the active convergence preset.
+    const healthyHandoff = buildCalcHandoff(
+        { ...row, diagnostics: null },
+        { method: "B3LYP", basis: "def2-svp", esp: true, convergence: "second_order" },
+    );
+    assert.equal(healthyHandoff.convergence, "second_order");
+    assert.ok(healthyHandoff.cachedGeometry);
 });

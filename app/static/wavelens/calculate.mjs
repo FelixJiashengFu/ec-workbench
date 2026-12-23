@@ -206,7 +206,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
     };
     if (toggleLogsBtn) {
         toggleLogsBtn.onclick = () => {
-            if (!jobID || jobID === "browser" || jobID === "batch") return;
+            if (!jobID || jobID === "browser") return;
             setJobLogsOpen(!logsOpen);
             if (logsOpen) renderJobLogs(lastLogLines);
         };
@@ -214,21 +214,28 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
     const setJob = (job) => {
         const wasBusy = Boolean(jobID);
         jobID = job;
-        const isPyscfJob = Boolean(job) && job !== "browser" && job !== "batch";
+        const hasPyscfLogs = Boolean(job) && job !== "browser";
+        const isSinglePyscf = Boolean(job) && job !== "browser" && job !== "batch";
         setBusy($("cancel-job"), false);
         disableWithFallback($("cancel-job"), !job, $("compute"));
         hideWithFallback($("job"), !job, $("compute"));
-        if (toggleLogsBtn) hideWithFallback(toggleLogsBtn, !isPyscfJob, [$("cancel-job"), $("compute")]);
-        if (elapsedEl) elapsedEl.hidden = !isPyscfJob;
-        if (!isPyscfJob) {
+        if (toggleLogsBtn) hideWithFallback(toggleLogsBtn, !hasPyscfLogs, [$("cancel-job"), $("compute")]);
+        if (elapsedEl) elapsedEl.hidden = !isSinglePyscf;
+        if (!isSinglePyscf) {
             stopElapsedTimer();
             jobStartedAt = null;
             lastPhaseKey = "";
             lastProgress = null;
+            if (elapsedEl) elapsedEl.textContent = "0:00";
+        }
+        if (!hasPyscfLogs) {
             lastLogLines = [];
             setJobLogsOpen(false);
             if (logsEl) logsEl.textContent = "";
-            if (elapsedEl) elapsedEl.textContent = "0:00";
+        } else if (job === "batch") {
+            lastLogLines = [];
+            setJobLogsOpen(false);
+            renderJobLogs([]);
         }
         if (!job) {
             stateText.textContent = t("计算进度", "Calculation progress");
@@ -241,6 +248,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         if (jobID && jobID !== "browser" && jobID !== "batch") {
             renderJobStatusText(jobID, lastPhaseKey || "running", lastProgress);
             if (logsOpen) renderJobLogs(lastLogLines);
+        } else if (jobID === "batch" && logsOpen) {
+            renderJobLogs(lastLogLines);
         }
     };
     function buildRecoveryActions(reqPayload, { isBrowser = false } = {}) {
@@ -330,6 +339,12 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         restore,
         fromMolblock,
         setJob,
+        onJobLogs: (logs) => {
+            if (jobID === "batch") renderJobLogs(logs);
+        },
+        resetJobLogs: () => {
+            if (jobID === "batch") renderJobLogs([]);
+        },
         busy: () => Boolean(jobID),
         clearInactive,
         onBatchResults,
@@ -513,9 +528,17 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             forceEsp ||
                 ["HF", "PBE0", "B3LYP"].includes(source?.method) ||
                 ["sto-3g", "6-31g*", "def2-svp"].includes(source?.basis) ||
+                (ALLOWED_CONVERGENCE.has(source?.convergence) && source.convergence !== "standard") ||
                 ["HF", "PBE0", "B3LYP"].includes(options?.method) ||
                 ["sto-3g", "6-31g*", "def2-svp"].includes(options?.basis),
         );
+        const cachedHandoffGeometry =
+            source?.cachedGeometry &&
+            typeof source.cachedGeometry === "object" &&
+            Array.isArray(source.cachedGeometry.atoms) &&
+            source.cachedGeometry.atoms.length > 0
+                ? source.cachedGeometry
+                : null;
         const m = options?.dataset || active();
         const body = modal(t("分子单点计算", "Molecular single point"));
         const name = control("input", null, replaySource?.name || source?.name || title(m) || "Molecule");
@@ -527,11 +550,13 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         };
         const initialXyz = replaySource
             ? formatReplayXyz(replaySource.atoms, replaySource.name || "Molecule")
-            : fromHandoff
-              ? ""
-              : m?.atoms.length
-                ? xyz(m.atoms, title(m))
-                : "";
+            : cachedHandoffGeometry
+              ? formatReplayXyz(cachedHandoffGeometry.atoms, source?.name || "Molecule")
+              : fromHandoff
+                ? ""
+                : m?.atoms.length
+                  ? xyz(m.atoms, title(m))
+                  : "";
         const xyzField = control("textarea", null, initialXyz);
         xyzField.rows = 5;
         xyzField.spellcheck = false;
@@ -609,16 +634,24 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         smiles.type = "text";
         smiles.placeholder = "SMILES";
         smiles.maxLength = 2048;
-        let associated = replaySource ? (replaySource.smiles || "") : fromHandoff ? "" : m?.meta.smiles || "",
+        let associated = replaySource
+                ? (replaySource.smiles || "")
+                : cachedHandoffGeometry
+                  ? (source?.smiles || "")
+                  : fromHandoff
+                    ? ""
+                    : m?.meta.smiles || "",
             geometry = replaySource
                 ? (replaySource.geometry || "Cartesian · Å")
-                : fromHandoff
-                  ? ""
-                  : m?.meta.geometry || "Cartesian · Å";
+                : cachedHandoffGeometry
+                  ? (cachedHandoffGeometry.geometry || "Cartesian · Å")
+                  : fromHandoff
+                    ? ""
+                    : m?.meta.geometry || "Cartesian · Å";
         let curConformers = null;
         const conformer = control("select", [], 0);
         const conformerField = field(t("构象", "Conformer"), conformer);
-        const details = node("p", replaySource ? geometry : ""),
+        const details = node("p", replaySource || cachedHandoffGeometry ? geometry : ""),
             status = node("p"),
             error = node("div", null, "error");
         error.setAttribute("role", "alert");
@@ -643,6 +676,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         let lastAdvisorAnnouncement = "";
         const initialConvergence =
             (replaySource && ALLOWED_CONVERGENCE.has(replaySource.convergence) ? replaySource.convergence : null) ||
+            (ALLOWED_CONVERGENCE.has(source?.convergence) ? source.convergence : null) ||
             (ALLOWED_CONVERGENCE.has(options?.convergence) ? options.convergence : null) ||
             "standard";
         const convergence = control("select", convergenceOptions(), initialConvergence);
@@ -1149,7 +1183,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                     });
             }
             if (source?.conformers) populate(source, source.selected);
-            else if (source?.smiles) embed.click();
+            else if (source?.smiles && !cachedHandoffGeometry) embed.click();
         }
         return { status: "opened", replaced: false };
     }

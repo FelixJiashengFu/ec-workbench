@@ -12617,9 +12617,11 @@
     if (!Array.isArray(raw.rows) || !raw.rows.length) return null;
     const allowedMethods = ["HF", "PBE0", "B3LYP"];
     const allowedBases = ["sto-3g", "6-31g*", "def2-svp"];
+    const allowedConvergence = ["standard", "damped", "second_order"];
     const method = allowedMethods.includes(raw.method) ? raw.method : "HF";
     const basis = allowedBases.includes(raw.basis) ? raw.basis : "6-31g*";
     const esp = Boolean(raw.esp);
+    const convergence = allowedConvergence.includes(raw.convergence) ? raw.convergence : "standard";
     const rows = [];
     for (let i = 0; i < Math.min(raw.rows.length, 12); i++) {
       const r = raw.rows[i];
@@ -12653,7 +12655,7 @@
       });
     }
     if (!rows.length) return null;
-    return { method, basis, esp, rows };
+    return { method, basis, esp, convergence, rows };
   }
   function normalizeWaveLensSnapshot(raw) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
