@@ -187,6 +187,28 @@ export function queuePendingBatch(currentPending, incomingBatch) {
     return { pending: rows, replaced };
 }
 
+const ALLOWED_METHODS = ["HF", "PBE0", "B3LYP"];
+const ALLOWED_BASES = ["sto-3g", "6-31g*", "def2-svp"];
+const MAX_BATCH_ROWS = 12;
+
+export function extractBatchReviewOptions(source) {
+    if (!source || typeof source !== "object") return null;
+    const src = source.options && typeof source.options === "object" ? source.options : source;
+    const out = {};
+    if (ALLOWED_METHODS.includes(src.method)) out.method = src.method;
+    if (ALLOWED_BASES.includes(src.basis)) out.basis = src.basis;
+    if (typeof src.esp === "boolean") out.esp = src.esp;
+    if (src.batchMeta && typeof src.batchMeta === "object") {
+        out.batchMeta = {
+            totalUnique: Math.max(0, Math.trunc(Number(src.batchMeta.totalUnique) || 0)),
+            truncatedCount: Math.max(0, Math.trunc(Number(src.batchMeta.truncatedCount) || 0)),
+            mixedSettings: Boolean(src.batchMeta.mixedSettings),
+            nonNeutralCount: Math.max(0, Math.trunc(Number(src.batchMeta.nonNeutralCount) || 0)),
+        };
+    }
+    return Object.keys(out).length ? out : null;
+}
+
 export function queuePendingHandoff(currentPending, incoming) {
     const replaced = Boolean(
         currentPending &&
@@ -196,8 +218,11 @@ export function queuePendingHandoff(currentPending, incoming) {
     if (Array.isArray(incoming) || incoming?.kind === "batch" || Array.isArray(incoming?.batch)) {
         const rawRows = Array.isArray(incoming) ? incoming : incoming.rows || incoming.batch || [];
         const rows = rawRows.map((r) => ({ ...r }));
+        const pending = { kind: "batch", rows, count: rows.length };
+        const opts = Array.isArray(incoming) ? null : extractBatchReviewOptions(incoming);
+        if (opts) pending.options = opts;
         return {
-            pending: { kind: "batch", rows, count: rows.length },
+            pending,
             replaced,
         };
     }
@@ -213,14 +238,16 @@ export function queuePendingHandoff(currentPending, incoming) {
     };
 }
 
-const ALLOWED_METHODS = ["HF", "PBE0", "B3LYP"];
-const ALLOWED_BASES = ["sto-3g", "6-31g*", "def2-svp"];
-const MAX_BATCH_ROWS = 12;
-
 export function clampHandoffCharge(charge) {
     const n = Number(charge);
     if (!Number.isFinite(n)) return 0;
     return Math.max(-5, Math.min(5, Math.trunc(n)));
+}
+
+export function clampHandoffMultiplicity(multiplicity) {
+    const n = Number(multiplicity);
+    if (!Number.isFinite(n)) return 1;
+    return Math.max(1, Math.min(7, Math.trunc(n)));
 }
 
 export function inferMultiplicity(radicalElectrons) {
@@ -229,12 +256,14 @@ export function inferMultiplicity(radicalElectrons) {
     return Math.max(1, Math.min(7, rad + 1));
 }
 
-export function buildCalcHandoff(row, { method, basis, esp = false, charge, radicalElectrons } = {}) {
-    const rawCharge = charge !== undefined ? charge : row?.charge;
+export function buildCalcHandoff(row, { method, basis, esp = false, charge, radicalElectrons, multiplicity } = {}) {
+    const rawCharge = charge !== undefined && charge !== null ? charge : row?.charge;
+    const rawMult = multiplicity !== undefined && multiplicity !== null ? multiplicity : row?.multiplicity;
     const rawRadicals =
-        radicalElectrons !== undefined
+        radicalElectrons !== undefined && radicalElectrons !== null
             ? radicalElectrons
             : (row?.radicalElectrons ?? row?.radical_electrons ?? 0);
+    const hasExplicitMult = rawMult !== undefined && rawMult !== null && Number.isFinite(Number(rawMult));
     return {
         name: row?.name || "",
         smiles: row?.smiles || "",
@@ -242,7 +271,7 @@ export function buildCalcHandoff(row, { method, basis, esp = false, charge, radi
         basis,
         esp: Boolean(esp),
         charge: clampHandoffCharge(rawCharge),
-        multiplicity: inferMultiplicity(rawRadicals),
+        multiplicity: hasExplicitMult ? clampHandoffMultiplicity(rawMult) : inferMultiplicity(rawRadicals),
     };
 }
 
@@ -453,8 +482,9 @@ export function batches({
                     t("预检暂存批次", "Review queued batch"),
                     () => {
                         const queued = pendingHandoff?.rows;
+                        const queuedOpts = pendingHandoff?.options || null;
                         clearPendingHandoff([$("system"), $("open")]);
-                        if (queued?.length) review(queued).catch((e) => notice(e.message));
+                        if (queued?.length) review(queued, queuedOpts).catch((e) => notice(e.message));
                     },
                     "primary",
                 );
@@ -1093,10 +1123,18 @@ export function batches({
         }
         return { status: "queued", replaced: queued.replaced };
     }
-    async function review(batch) {
-        check(Array.isArray(batch) && batch.length > 0 && batch.length <= 12, "Select 1–12 rows");
+    async function review(batch, options = null) {
+        check(
+            Array.isArray(batch) && batch.length > 0 && batch.length <= BATCH_WORKSPACE_LIMIT,
+            `Select 1–${BATCH_WORKSPACE_LIMIT} rows`,
+        );
+        const reviewOpts = extractBatchReviewOptions(options);
         if (busy()) {
-            const queued = queuePendingHandoff(pendingHandoff, { kind: "batch", rows: batch });
+            const queued = queuePendingHandoff(pendingHandoff, {
+                kind: "batch",
+                rows: batch,
+                options: reviewOpts,
+            });
             pendingHandoff = queued.pending;
             renderPendingBanner({ replaced: queued.replaced, announce: true });
             if (queued.replaced) {
@@ -1115,22 +1153,25 @@ export function batches({
         const included = rows.map(() => true);
         const body = modal(t("批量单点计算", "Batch single points"));
         const prefs = loadCalcPrefs({ local: true });
+        const initialMethod = reviewOpts?.method || prefs.method;
+        const initialBasis = reviewOpts?.basis || prefs.basis;
+        const initialEsp = typeof reviewOpts?.esp === "boolean" ? reviewOpts.esp : prefs.esp;
         const method = node("select"),
             basis = node("select");
         choose(
             method,
             ALLOWED_METHODS.map((s) => [s, s]),
-            prefs.method,
+            initialMethod,
         );
         choose(
             basis,
             ALLOWED_BASES.map((s) => [s, s]),
-            prefs.basis,
+            initialBasis,
         );
         const esp = node("input");
         esp.type = "checkbox";
         esp.id = "batch-esp";
-        esp.checked = prefs.esp;
+        esp.checked = initialEsp;
         const espChoice = add(
             node("label"),
             esp,
@@ -1138,6 +1179,48 @@ export function batches({
                 t("计算静电势 · 40³ 网格，需额外时间", "Compute electrostatic potential · 40³ grid, extra time"),
             ),
         );
+        const rowNonNeutralCount = rows.filter(
+            (r) =>
+                (r?.charge != null && Number.isFinite(Number(r.charge)) && Math.trunc(Number(r.charge)) !== 0) ||
+                (r?.multiplicity != null &&
+                    Number.isFinite(Number(r.multiplicity)) &&
+                    Math.trunc(Number(r.multiplicity)) !== 1),
+        ).length;
+        const truncatedCount = reviewOpts?.batchMeta?.truncatedCount || 0;
+        const totalUnique = reviewOpts?.batchMeta?.totalUnique || rows.length + truncatedCount;
+        const hasMixedSettings = Boolean(reviewOpts?.batchMeta?.mixedSettings);
+        const nonNeutralCount = Math.max(rowNonNeutralCount, reviewOpts?.batchMeta?.nonNeutralCount || 0);
+        const replayNotices = [];
+        if (truncatedCount > 0) {
+            replayNotices.push(
+                t(
+                    `该历史批次共包含 ${totalUnique} 个唯一分子，受工作区 ${BATCH_WORKSPACE_LIMIT} 体系上限限制，已载入前 ${rows.length} 个并省略 ${truncatedCount} 个。`,
+                    `This historical batch has ${totalUnique} unique molecules; loaded ${rows.length} and omitted ${truncatedCount} due to the ${BATCH_WORKSPACE_LIMIT}-system workspace limit.`,
+                ),
+            );
+        }
+        if (hasMixedSettings) {
+            replayNotices.push(
+                t(
+                    "该历史批次包含不同的方法、基组或静电势设置；已按主要历史参数预填控件，可在开始前调整。",
+                    "This historical batch used mixed method, basis, or ESP settings; controls are pre-filled with the primary historical settings and can be adjusted before starting.",
+                ),
+            );
+        }
+        if (nonNeutralCount > 0) {
+            replayNotices.push(
+                t(
+                    `该历史批次包含 ${nonNeutralCount} 个非中性或开壳层记录；批量模式仅运行中性闭壳层，可点击对应行的「在计算器打开」以保留原始电荷与多重度。`,
+                    `This historical batch includes ${nonNeutralCount} non-neutral or open-shell record(s); batch mode runs neutral closed-shell systems only — use Open in Calculate on flagged rows to preserve their saved charge and multiplicity.`,
+                ),
+            );
+        }
+        const replayNoticeBox = replayNotices.length ? node("div", null, "advisor warn") : null;
+        if (replayNoticeBox) {
+            replayNoticeBox.id = "batch-replay-notice";
+            replayNoticeBox.setAttribute("role", "status");
+            replayNotices.forEach((msg) => replayNoticeBox.append(node("p", msg)));
+        }
         const heading = node(
             "strong",
             batch.length + t(" 条输入，去重后 ", " selected, ") + rows.length + t(" 个体系", " unique systems"),
@@ -1284,16 +1367,32 @@ export function batches({
                                     renderReview();
                                 };
                                 let actionCell = "";
-                                if (eligible === false && openCalc) {
+                                const hasHistoricalNonNeutral =
+                                    (row?.charge != null &&
+                                        Number.isFinite(Number(row.charge)) &&
+                                        Math.trunc(Number(row.charge)) !== 0) ||
+                                    (row?.multiplicity != null &&
+                                        Number.isFinite(Number(row.multiplicity)) &&
+                                        Math.trunc(Number(row.multiplicity)) !== 1);
+                                if ((eligible === false || hasHistoricalNonNeutral) && openCalc) {
                                     const calcBtn = button(
                                         t("在计算器打开", "Open in Calculate"),
                                         () => {
+                                            const rowCharge =
+                                                row?.charge != null && Number.isFinite(Number(row.charge))
+                                                    ? row.charge
+                                                    : info?.charge;
+                                            const rowMult =
+                                                row?.multiplicity != null && Number.isFinite(Number(row.multiplicity))
+                                                    ? row.multiplicity
+                                                    : undefined;
                                             openCalc(
                                                 buildCalcHandoff(row, {
                                                     method: method.value,
                                                     basis: basis.value,
                                                     esp: Boolean(esp.checked),
-                                                    charge: info?.charge,
+                                                    charge: rowCharge,
+                                                    multiplicity: rowMult,
                                                     radicalElectrons: info?.radical_electrons,
                                                 }),
                                             );
@@ -1499,6 +1598,7 @@ export function batches({
                     "Neutral closed shells only. Up to eight conformers each, using the lowest converged force-field energy. Preflight flags unspecified stereo, radicals, and oversized structures upfront.",
                 ),
             ),
+            ...(replayNoticeBox ? [replayNoticeBox] : []),
             triageBar,
             tableWrap,
             add(

@@ -22548,6 +22548,9 @@
   async function replayHistoryRecord(rec, opts = {}) {
     const autoRun = Boolean(opts.autoRun);
     if (opts.batch && rec?.kind === "quantum" && rec?.params?.batch_id) {
+      const WAVELENS_BATCH_LIMIT = 16;
+      const ALLOWED_QM_METHODS = new Set(["HF", "PBE0", "B3LYP"]);
+      const ALLOWED_QM_BASES = new Set(["sto-3g", "6-31g*", "def2-svp"]);
       const targetBatchId = String(rec.params.batch_id);
       const pool = [];
       const seenIds = new Set();
@@ -22558,44 +22561,139 @@
           pool.push(item);
         }
       };
+      try {
+        const resp = await apiJson(
+          `/api/history?batch_id=${encodeURIComponent(targetBatchId)}&limit=300&include_replay=true`
+        );
+        if (Array.isArray(resp?.records)) {
+          resp.records.forEach(addRec);
+        }
+      } catch (err) {
+        if (isAbortError(err)) return;
+      }
       (state.lastHistory?.records || []).forEach(addRec);
       state.historySelected.forEach(addRec);
       addRec(rec);
 
       const molecules = [];
       const seenSmiles = new Set();
+      const methodCounts = new Map();
+      const basisCounts = new Map();
+      const espCounts = new Map();
+      const bumpCount = (map, val) => map.set(val, (map.get(val) || 0) + 1);
+      const pickPrimary = (map, preferred) => {
+        let bestKey = null;
+        let bestCount = -1;
+        for (const [k, cnt] of map.entries()) {
+          if (cnt > bestCount || (cnt === bestCount && preferred !== undefined && k === preferred)) {
+            bestKey = k;
+            bestCount = cnt;
+          }
+        }
+        return bestKey;
+      };
+      const parseFiniteInt = (val) => {
+        if (val === null || val === undefined || val === "") return null;
+        const n = Number(val);
+        return Number.isFinite(n) ? Math.trunc(n) : null;
+      };
+
+      let preferredMethod;
+      let preferredBasis;
+      let preferredEsp;
+
       for (const item of pool) {
-        let smiles = String(item.params?.smiles || item.replay?.smiles || "").trim();
-        let name = String(item.params?.name || item.summary?.name || item.replay?.name || item.job_id || "").trim();
+        let replayObj = item.replay && typeof item.replay === "object" ? item.replay : null;
+        let smiles = String(item.params?.smiles || replayObj?.smiles || "").trim();
+        let name = String(item.params?.name || item.summary?.name || replayObj?.name || item.job_id || "").trim();
         if (!smiles && item.has_replay && item.job_id) {
           try {
             const detail = await apiJson(`/api/history/${encodeURIComponent(item.job_id)}`);
+            if (detail?.replay && typeof detail.replay === "object") {
+              replayObj = detail.replay;
+            }
             smiles = String(detail?.replay?.smiles || detail?.params?.smiles || "").trim();
             name = String(detail?.replay?.name || detail?.params?.name || name).trim();
           } catch (_) {
             // Skip unreadable record
           }
         }
+        const rawMethod = replayObj?.method ?? item.params?.method ?? item.summary?.method;
+        const methodVal = typeof rawMethod === "string" && ALLOWED_QM_METHODS.has(rawMethod) ? rawMethod : null;
+        const rawBasis = replayObj?.basis ?? item.params?.basis ?? item.summary?.basis;
+        const basisVal = typeof rawBasis === "string" && ALLOWED_QM_BASES.has(rawBasis) ? rawBasis : null;
+        const espVal =
+          typeof replayObj?.esp === "boolean"
+            ? replayObj.esp
+            : typeof item.params?.esp === "boolean"
+              ? item.params.esp
+              : null;
+        if (methodVal) bumpCount(methodCounts, methodVal);
+        if (basisVal) bumpCount(basisCounts, basisVal);
+        if (espVal !== null) bumpCount(espCounts, espVal);
+        if (item.job_id === rec.job_id) {
+          if (methodVal) preferredMethod = methodVal;
+          if (basisVal) preferredBasis = basisVal;
+          if (espVal !== null) preferredEsp = espVal;
+        }
+
         if (!smiles || seenSmiles.has(smiles)) continue;
         seenSmiles.add(smiles);
-        molecules.push({ name: name || `Mol_${molecules.length + 1}`, smiles });
+        const charge = parseFiniteInt(replayObj?.charge ?? item.params?.charge);
+        const multiplicity = parseFiniteInt(replayObj?.multiplicity ?? item.params?.multiplicity);
+        const mol = { name: name || `Mol_${molecules.length + 1}`, smiles };
+        if (charge !== null) mol.charge = charge;
+        if (multiplicity !== null) mol.multiplicity = multiplicity;
+        molecules.push(mol);
       }
       if (!molecules.length) {
         showToast(t("history.batch_replay_no_smiles"), "error");
         return;
       }
-      const batchMols = molecules.slice(0, 12);
+      const totalUnique = molecules.length;
+      const batchMols = molecules.slice(0, WAVELENS_BATCH_LIMIT);
+      const truncatedCount = Math.max(0, totalUnique - batchMols.length);
+      const primaryMethod = pickPrimary(methodCounts, preferredMethod);
+      const primaryBasis = pickPrimary(basisCounts, preferredBasis);
+      const primaryEsp = pickPrimary(espCounts, preferredEsp);
+      const mixedSettings = methodCounts.size > 1 || basisCounts.size > 1 || espCounts.size > 1;
+      const nonNeutralCount = batchMols.filter(
+        (m) => (m.charge !== undefined && m.charge !== 0) || (m.multiplicity !== undefined && m.multiplicity !== 1)
+      ).length;
+
       const requestId = "wl-geo-" + ++lensGeometrySeq;
       const ackPromise = waitForLensGeometryAck(requestId, lensReady ? 1500 : 2500);
-      showLens({
+      const geoMsg = {
         kind: "wl-geometry",
         requestId,
         name: batchMols[0].name,
         smiles: batchMols[0].smiles,
         batch: batchMols,
-      });
+      };
+      if (primaryMethod) geoMsg.method = primaryMethod;
+      if (primaryBasis) geoMsg.basis = primaryBasis;
+      if (typeof primaryEsp === "boolean") geoMsg.esp = primaryEsp;
+      if (truncatedCount > 0 || mixedSettings || nonNeutralCount > 0) {
+        geoMsg.batchMeta = {
+          totalUnique,
+          truncatedCount,
+          mixedSettings,
+          nonNeutralCount,
+        };
+      }
+      showLens(geoMsg);
       const ack = await ackPromise;
-      if (ack?.status === "queued") {
+      if (truncatedCount > 0 && ack?.status !== "error") {
+        showToast(
+          t(
+            ack?.status === "queued"
+              ? "history.batch_replay_truncated_queued"
+              : "history.batch_replay_truncated",
+            { n: batchMols.length, total: totalUnique, omitted: truncatedCount, limit: WAVELENS_BATCH_LIMIT }
+          ),
+          "info"
+        );
+      } else if (ack?.status === "queued") {
         showToast(t("handoff.toast_wavelens_batch_queued", { n: batchMols.length }));
       } else if (ack?.status !== "error") {
         showToast(t("handoff.toast_wavelens_batch", { n: batchMols.length }));
@@ -22951,10 +23049,21 @@
     state.historyOffset = offset;
 
     const batchCounts = new Map();
-    (data.records || []).forEach((r) => {
-      const bid = r.params?.batch_id ? String(r.params.batch_id) : "";
-      if (bid) batchCounts.set(bid, (batchCounts.get(bid) || 0) + 1);
-    });
+    const serverBatchCounts =
+      data.batch_counts && typeof data.batch_counts === "object" && !Array.isArray(data.batch_counts)
+        ? data.batch_counts
+        : null;
+    if (serverBatchCounts) {
+      Object.entries(serverBatchCounts).forEach(([bid, count]) => {
+        const n = Number(count);
+        if (bid && Number.isFinite(n) && n > 0) batchCounts.set(String(bid), Math.trunc(n));
+      });
+    } else {
+      (data.records || []).forEach((r) => {
+        const bid = r.params?.batch_id ? String(r.params.batch_id) : "";
+        if (bid) batchCounts.set(bid, (batchCounts.get(bid) || 0) + 1);
+      });
+    }
 
     $("history-list").innerHTML = data.records.length
       ? data.records.map((rec) => historyItem(rec, batchCounts)).join("")
@@ -23084,20 +23193,51 @@
         e.stopPropagation();
         const batchId = b.dataset.selectBatch;
         if (!batchId) return;
-        const matches = (state.lastHistory?.records || []).filter(
+        const onPageMatches = (state.lastHistory?.records || []).filter(
           (r) => String(r.params?.batch_id || "") === batchId
         );
-        if (!matches.length) return;
-        const batchKind = matches[0].kind;
-        for (const [id, rec] of state.historySelected.entries()) {
-          if (rec.kind !== batchKind) state.historySelected.delete(id);
+        const globalCount = batchCounts.get(batchId) || onPageMatches.length;
+        const applyBatchSelection = (records) => {
+          if (!records.length) return;
+          const batchKind = records[0].kind;
+          for (const [id, rec] of state.historySelected.entries()) {
+            if (rec.kind !== batchKind) state.historySelected.delete(id);
+          }
+          records.forEach((r) => {
+            if (r && r.job_id) state.historySelected.set(r.job_id, r);
+          });
+          $("history-list")?.querySelectorAll(".history-select-cb").forEach((cb) => {
+            cb.checked = state.historySelected.has(cb.dataset.selectId);
+          });
+          updateHistoryCompareBar();
+          showToast(t("history.batch_selected_toast", { n: records.length }), "success");
+        };
+        if (onPageMatches.length >= globalCount && onPageMatches.length > 0) {
+          applyBatchSelection(onPageMatches);
+          return;
         }
-        matches.forEach((r) => state.historySelected.set(r.job_id, r));
-        $("history-list")?.querySelectorAll(".history-select-cb").forEach((cb) => {
-          cb.checked = state.historySelected.has(cb.dataset.selectId);
-        });
-        updateHistoryCompareBar();
-        showToast(t("history.batch_selected_toast", { n: matches.length }), "success");
+        return runPendingAction(
+          b,
+          async () => {
+            try {
+              const resp = await apiJson(
+                `/api/history?batch_id=${encodeURIComponent(batchId)}&limit=300&include_replay=false`
+              );
+              const fetched = Array.isArray(resp?.records)
+                ? resp.records.filter((r) => String(r?.params?.batch_id || "") === batchId)
+                : [];
+              applyBatchSelection(fetched.length ? fetched : onPageMatches);
+            } catch (err) {
+              if (isAbortError(err)) return;
+              if (onPageMatches.length) {
+                applyBatchSelection(onPageMatches);
+              } else {
+                showToast(err?.message || t("common.job_failed"), "error");
+              }
+            }
+          },
+          { busyKey: "pending.loading" }
+        );
       })
     );
 

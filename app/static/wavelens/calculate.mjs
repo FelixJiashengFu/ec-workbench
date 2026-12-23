@@ -500,7 +500,14 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         }
     };
     async function open(source = null, options = null) {
-        if (source?.batch) return batch.review(source.batch);
+        if (source?.batch) {
+            return batch.review(source.batch, {
+                method: source.method,
+                basis: source.basis,
+                esp: source.esp,
+                batchMeta: source.batchMeta,
+            });
+        }
         const replaySource = options?.replay && typeof options.replay === "object" ? options.replay : null;
         const fromHandoff = Boolean(source && (source.smiles != null || source.conformers != null));
         if (fromHandoff && jobID) {
@@ -938,15 +945,32 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             }
             preview();
         };
-        charge.onchange = mult.onchange = preview;
+        let preserveHandoffCharge = handoffCharge !== null;
+        let preserveHandoffMult = handoffMult !== null;
+        charge.onchange = () => {
+            preserveHandoffCharge = false;
+            preview();
+        };
+        mult.onchange = () => {
+            preserveHandoffMult = false;
+            preview();
+        };
+        smiles.addEventListener("input", () => {
+            preserveHandoffCharge = false;
+            preserveHandoffMult = false;
+        });
         function selectConformer() {
             const index = Number(conformer.value),
                 data = curConformers;
             const conf = data.conformers[index];
             xyzField.value = fromMolblock(conf.molblock, name.value);
             associated = data.canonical;
-            charge.value = String(Math.max(-5, Math.min(5, Math.trunc(Number(data.charge ?? 0)))));
-            mult.value = String(Math.max(1, Math.min(7, 1 + Math.max(0, Math.trunc(Number(data.radical_electrons ?? 0))))));
+            if (!preserveHandoffCharge) {
+                charge.value = String(Math.max(-5, Math.min(5, Math.trunc(Number(data.charge ?? 0)))));
+            }
+            if (!preserveHandoffMult) {
+                mult.value = String(Math.max(1, Math.min(7, 1 + Math.max(0, Math.trunc(Number(data.radical_electrons ?? 0))))));
+            }
             geometry =
                 "ETKDGv3 · " +
                 data.method +
