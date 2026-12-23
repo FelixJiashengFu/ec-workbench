@@ -96,6 +96,7 @@
     predictPreflightError: null,
     predictPreflightSig: null,
     predictPreflightTimer: null,
+    savedModels: [],
     predictModelMatch: null,
     predictModelMatchSig: null,
     predictModelMatchTimer: null,
