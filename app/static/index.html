@@ -1831,10 +1831,10 @@
               <h4 data-i18n="history.background_title">后台任务</h4>
               <div class="queue-list" id="queue-background-list"></div>
             </div>
-            <div id="queue-inspect-log-card" class="queue-inspect-log-card hidden" role="region" aria-label="只读任务日志" data-i18n-aria-label="queue.inspect_region_aria" aria-live="polite">
+            <div id="queue-inspect-log-card" class="queue-inspect-log-card hidden" role="region" aria-label="只读任务日志" data-i18n-aria-label="queue.inspect_region_aria">
               <div class="queue-inspect-log-head">
                 <div>
-                  <strong id="queue-inspect-log-title"></strong>
+                  <strong id="queue-inspect-log-title" data-i18n="queue.inspect_region_aria">只读任务日志</strong>
                   <div class="muted-text" id="queue-inspect-log-hint" data-i18n="queue.inspect_readonly_hint">当前面板正在跟踪其他任务，此处以只读方式查看日志，不会中断活动任务。</div>
                 </div>
                 <div class="control-row">
@@ -1842,7 +1842,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-inspect-close" data-i18n="queue.inspect_close">关闭日志</button>
                 </div>
               </div>
-              <pre id="queue-inspect-log-box" class="qn-log-box" tabindex="0"></pre>
+              <pre id="queue-inspect-log-box" class="qn-log-box" tabindex="0" role="region" aria-labelledby="queue-inspect-log-title"></pre>
             </div>
           </div>
 

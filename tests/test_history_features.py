@@ -2945,6 +2945,172 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.page.click("#btn-queue-jump-panel")
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
 
+    def test_queue_inspect_log_focus_and_concise_status_announcements(self):
+        self.queue = {
+            "running": {
+                "job_id": "enc_active_1",
+                "kind": "encode",
+                "label": "Encode 10 molecules",
+                "job_status": "running",
+                "running_sec": 4.0,
+                "cancellable": True,
+                "progress": {"phase": "encoding", "current": 3, "total": 10, "percent": 30},
+            },
+            "queued": [
+                {
+                    "job_id": "enc_queued_2",
+                    "kind": "encode",
+                    "label": "Encode 8 molecules",
+                    "position": 1,
+                    "waiting_sec": 12.0,
+                    "cancellable": True,
+                }
+            ],
+            "background": [],
+            "total": 2,
+            "active_total": 2,
+        }
+        self.page.route(
+            "**/api/jobs/enc_active_1",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "enc_active_1",
+                    "kind": "encode",
+                    "status": "running",
+                    "progress": {"phase": "encoding", "current": 3, "total": 10, "percent": 30},
+                    "logs": ["[10:00:01] Active encode job running"],
+                }),
+            ),
+        )
+        self.page.route(
+            "**/api/jobs/enc_queued_2",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "enc_queued_2",
+                    "kind": "encode",
+                    "status": "queued",
+                    "logs": [
+                        "[10:00:05] RAW_LOG_LINE_ONE_SHOULD_NOT_BE_SPOKEN",
+                        "[10:00:06] RAW_LOG_LINE_TWO_SHOULD_NOT_BE_SPOKEN",
+                    ],
+                }),
+            ),
+        )
+        self.page.evaluate(
+            """() => {
+                sessionStorage.setItem('zao_active_jobs_v1', JSON.stringify({ encode: 'enc_active_1' }));
+            }"""
+        )
+        self.page.reload()
+        self.page.click("#tab-btn-history")
+
+        trigger = self.page.locator('[data-queue-inspect="enc_queued_2"]')
+        expect(trigger).to_be_visible()
+        trigger.focus()
+        trigger.press("Enter")
+
+        card = self.page.locator("#queue-inspect-log-card")
+        box = self.page.locator("#queue-inspect-log-box")
+        announcer = self.page.locator("#a11y-status-announcer")
+        expect(card).to_be_visible()
+        expect(box).to_contain_text("RAW_LOG_LINE_ONE_SHOULD_NOT_BE_SPOKEN")
+
+        # Card has no aria-live; box exposes role="region" + aria-labelledby="queue-inspect-log-title".
+        self.assertIsNone(card.get_attribute("aria-live"))
+        self.assertEqual(box.get_attribute("role"), "region")
+        self.assertEqual(box.get_attribute("aria-labelledby"), "queue-inspect-log-title")
+        expect(announcer).to_contain_text("enc_queued_2")
+        expect(announcer).not_to_contain_text("RAW_LOG_LINE_ONE_SHOULD_NOT_BE_SPOKEN")
+
+        # Simulate a queue polling DOM re-render (replaces #queue-list via innerHTML) before closing.
+        self.queue["queued"][0]["waiting_sec"] = 18.0
+        self.page.locator("#btn-refresh-history").click()
+        expect(announcer).to_contain_text("Refresh finished")
+        expect(self.page.locator('[data-queue-inspect="enc_queued_2"]')).to_be_visible()
+
+        # Activate close button via keyboard -> focus returns to live [data-queue-inspect="enc_queued_2"], never BODY.
+        close_btn = self.page.locator("#btn-queue-inspect-close")
+        close_btn.focus()
+        expect(close_btn).to_be_focused()
+        close_btn.press("Enter")
+
+        expect(card).to_be_hidden()
+        expect(self.page.locator('[data-queue-inspect="enc_queued_2"]')).to_be_focused()
+        active_tag = self.page.evaluate("document.activeElement?.tagName || ''")
+        self.assertNotEqual(active_tag, "BODY")
+        expect(announcer).to_contain_text("Closed read-only job log")
+
+    def test_history_compare_bar_clear_and_delete_preserve_keyboard_focus(self):
+        self.records = [
+            {
+                "job_id": "tr_1",
+                "kind": "train",
+                "status": "done",
+                "engine": "windows",
+                "params": {"model": "m1"},
+                "summary": {"r2": 0.9},
+                "outputs": [],
+                "finished_text": "2026-12-21 10:00:00",
+                "duration_sec": 3.0,
+            },
+            {
+                "job_id": "tr_2",
+                "kind": "train",
+                "status": "done",
+                "engine": "windows",
+                "params": {"model": "m2"},
+                "summary": {"r2": 0.92},
+                "outputs": [],
+                "finished_text": "2026-12-21 10:01:00",
+                "duration_sec": 2.5,
+            },
+        ]
+        self.page.click("#tab-btn-history")
+        self.page.check('.history-select-cb[data-select-id="tr_1"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+
+        # 1. Clear selection via keyboard -> focus moves to first visible .history-select-cb and announces status.
+        clear_btn = self.page.locator("#btn-history-clear-selection")
+        clear_btn.focus()
+        expect(clear_btn).to_be_focused()
+        clear_btn.press("Enter")
+
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+        expect(self.page.locator('.history-select-cb[data-select-id="tr_1"]')).to_be_focused()
+        expect(self.page.locator("#a11y-status-announcer")).to_contain_text("Cleared history selection")
+
+        # 2. Delete one of two records via keyboard -> after loadHistory() re-renders #history-list,
+        #    focus lands on the remaining visible .history-select-cb instead of document.body.
+        self.page.check('.history-select-cb[data-select-id="tr_1"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+        self.page.on("dialog", lambda d: d.accept())
+        del_btn = self.page.locator("#btn-history-delete-selected")
+        del_btn.focus()
+        expect(del_btn).to_be_focused()
+        del_btn.press("Enter")
+
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+        expect(self.page.locator('.history-item[data-id="tr_1"]')).to_have_count(0)
+        expect(self.page.locator('.history-select-cb[data-select-id="tr_2"]')).to_be_focused()
+
+        # 3. Delete the final remaining record via keyboard -> #history-list becomes empty,
+        #    so focus falls back to #history-search instead of document.body.
+        self.page.check('.history-select-cb[data-select-id="tr_2"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+        del_btn.focus()
+        expect(del_btn).to_be_focused()
+        del_btn.press("Enter")
+
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+        expect(self.page.locator('.history-item[data-id="tr_2"]')).to_have_count(0)
+        expect(self.page.locator("#history-search")).to_be_focused()
+        active_tag = self.page.evaluate("document.activeElement?.tagName || ''")
+        self.assertNotEqual(active_tag, "BODY")
+
 
 if __name__ == "__main__":
     unittest.main()

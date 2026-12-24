@@ -543,6 +543,38 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIn("ZaoFocus.setElementHidden(pauseToggleWrap, isCompleted, { fallbacks: chainButtonFallbacks })", chain_body)
         self.assertNotIn('pauseToggleWrap.classList.toggle("hidden", isCompleted)', chain_body)
 
+        # Queue inspect log card and History compare bar hide through ZaoFocus.setElementHidden,
+        # and #btn-history-delete-selected preserves focus across async loadHistory().
+        close_queue_match = re.search(
+            r"function closeQueueInspectLogCard\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(close_queue_match, "missing closeQueueInspectLogCard in app.js")
+        close_queue_body = close_queue_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(card, true", close_queue_body)
+        self.assertNotIn('card.classList.add("hidden")', close_queue_body)
+        self.assertIn("[data-queue-inspect]", close_queue_body)
+        self.assertIn('$("btn-refresh-history")', close_queue_body)
+
+        compare_bar_match = re.search(
+            r"function updateHistoryCompareBar\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(compare_bar_match, "missing updateHistoryCompareBar in app.js")
+        compare_bar_body = compare_bar_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(bar, true", compare_bar_body)
+        self.assertNotIn('bar.classList.add("hidden")', compare_bar_body)
+
+        delete_selected_match = re.search(
+            r'\$\("btn-history-delete-selected"\)\?\.addEventListener\("click",.*?\n  \}\);',
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(delete_selected_match, "missing #btn-history-delete-selected handler in app.js")
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(() => loadHistory()", delete_selected_match.group(0))
+
     def test_studio_async_flows_use_zao_focus_handoff_guards(self) -> None:
         studio_js = (STATIC / "studio.js").read_text(encoding="utf-8")
         studio_viewer_js = (STATIC / "studio-viewer.js").read_text(encoding="utf-8")
