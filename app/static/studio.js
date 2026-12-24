@@ -52,7 +52,8 @@
     const btn = $("toggle-ranges");
     if (!btn) return;
     const activeCount = countActiveRanges();
-    btn.setAttribute("aria-pressed", String(activeCount > 0));
+    btn.classList.toggle("is-active", activeCount > 0);
+    btn.removeAttribute("aria-pressed");
     btn.textContent = activeCount > 0
       ? t(`范围筛选 (${activeCount})`, `Ranges (${activeCount})`)
       : t("范围筛选", "Ranges");
@@ -2473,7 +2474,6 @@
           fullLabel: t("其他或无环分子", "Other or acyclic molecules"),
           color: "var(--cat-other)",
           count: otherCount,
-          pressed: false,
           onClick() {
             const ids = rows.filter(r => !r.scaffold || !map.has(r.scaffold)).map(r => r.index);
             state.picked = new Set(ids);
@@ -2507,7 +2507,7 @@
         fullLabel: d.label,
         color: d.color,
         count: rows.filter(r => bucket(r) === d.code).length,
-        pressed: d.code === 0 ? Boolean($("passes")?.checked) : false,
+        ...(d.code === 0 ? { pressed: Boolean($("passes")?.checked) } : {}),
         onClick() {
           if (d.code === 0) {
             $("passes").checked = !$("passes").checked;
@@ -2553,7 +2553,6 @@
           fullLabel: t("含 PAINS 提醒", "Has PAINS alerts"),
           color: "var(--cat-7)",
           count: rows.filter(hasAlerts).length,
-          pressed: false,
           onClick() {
             state.picked = new Set(rows.filter(hasAlerts).map(r => r.index));
             updateSelection();
@@ -2609,7 +2608,9 @@
         const btn = action("", item.onClick);
         btn.className = "legend-cat-btn";
         btn.dataset.legendKey = item.key;
-        btn.setAttribute("aria-pressed", String(Boolean(item.pressed)));
+        if (typeof item.pressed === "boolean") {
+          btn.setAttribute("aria-pressed", String(item.pressed));
+        }
         btn.title = `${item.fullLabel} (${item.count})`;
         const dot = node("span", null, "color-cat-dot");
         dot.style.background = item.color;

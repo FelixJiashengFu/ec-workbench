@@ -206,7 +206,8 @@ body { background: var(--app-background); background-attachment: fixed; }
   padding:3px 10px; font-size:var(--text-xs); border-radius:var(--radius-pill);
   background:var(--glass-inset); color:var(--text-secondary); border:1px solid var(--control-border);
 }
-#studio button.filter-chip[aria-pressed="true"] {
+#studio button.filter-chip[aria-pressed="true"],
+#studio button.filter-chip.is-active {
   background:var(--accent-soft); color:var(--accent); border-color:var(--accent-border); font-weight:600;
 }
 #studio input[type=checkbox] {width:16px; height:16px; margin:0;cursor:pointer; accent-color:var(--accent);}
