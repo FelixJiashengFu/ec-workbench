@@ -4037,6 +4037,189 @@ class FrontendBrowserTests(unittest.TestCase):
                         self.assertEqual(info["alpha"], 1.0, f"{theme} {key} background not opaque: {info}")
                         self.assertGreaterEqual(info["zIndex"], 1, f"{theme} {key} missing z-index: {info}")
 
+    def test_wavelens_sticky_table_scroll_padding_prevents_reverse_tab_obscuration(self):
+        # Stub start.mjs so WaveLens loads its real HTML + theme.css + wavelens/workbench.css
+        # without launching WebGL/3Dmol workers in the lightweight frontend test harness.
+        self.page.route(
+            "http://workbench.test/static/wavelens/start.mjs",
+            lambda route: route.fulfill(body="export {};", content_type="text/javascript"),
+        )
+        self.page.goto("http://workbench.test/static/wavelens.html?lang=en&theme=light")
+        expect(self.page.locator("#ledger")).to_be_attached()
+
+        setup = self.page.evaluate("""() => {
+            const ledger = document.getElementById('ledger');
+            ledger.innerHTML = `
+                <thead>
+                    <tr><th>System</th><th>Method</th><th>Gap (eV)</th><th>Action</th></tr>
+                </thead>
+                <tbody>
+                    ${Array.from({ length: 30 }, (_, i) => `
+                        <tr>
+                            <td>Mol-${i}</td>
+                            <td>B3LYP/6-31G*</td>
+                            <td>${(3.5 + i * 0.05).toFixed(2)}</td>
+                            <td><button type="button" id="wl-ledger-btn-${i}">Inspect ${i}</button></td>
+                        </tr>
+                    `).join('')}
+                </tbody>
+            `;
+
+            let batchStatus = document.getElementById('batch-status');
+            if (!batchStatus) {
+                batchStatus = document.createElement('section');
+                batchStatus.id = 'batch-status';
+                batchStatus.className = 'pane';
+                document.querySelector('main').prepend(batchStatus);
+            }
+            batchStatus.hidden = false;
+            batchStatus.innerHTML = `
+                <div class="scroll" tabindex="0" role="region" aria-label="Batch status">
+                    <table>
+                        <thead>
+                            <tr><th>#</th><th>Molecule</th><th>Status</th><th>Action</th></tr>
+                        </thead>
+                        <tbody>
+                            ${Array.from({ length: 30 }, (_, i) => `
+                                <tr>
+                                    <td>${i + 1}</td>
+                                    <td>BatchMol-${i}</td>
+                                    <td>Done</td>
+                                    <td><button type="button" id="wl-batch-btn-${i}">Open ${i}</button></td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+
+            const dialog = document.getElementById('dialog');
+            const dialogBody = document.getElementById('dialog-body');
+            dialogBody.innerHTML = `
+                <div class="scroll" tabindex="0" role="region" aria-label="Preflight">
+                    <table>
+                        <thead>
+                            <tr><th>Include</th><th>Molecule</th><th>Atoms</th></tr>
+                        </thead>
+                        <tbody>
+                            ${Array.from({ length: 30 }, (_, i) => `
+                                <tr>
+                                    <td><input type="checkbox" class="pf-check" id="wl-pf-chk-${i}" aria-label="Include Mol ${i}" checked></td>
+                                    <td>PreflightMol-${i}</td>
+                                    <td>${12 + (i % 10)}</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+                <div class="actions end"><button type="button" id="wl-pf-start">Start</button></div>
+            `;
+
+            const ledgerScroll = ledger.closest('.scroll');
+            const batchScroll = batchStatus.querySelector('.scroll');
+            const dialogScroll = dialogBody.querySelector('.scroll');
+            const ledgerTh = ledger.querySelector('thead th');
+            const batchTh = batchScroll.querySelector('thead th');
+            dialog.showModal();
+            const dialogMetrics = {
+                scrollPaddingTop: parseFloat(getComputedStyle(dialogScroll).scrollPaddingTop),
+                thHeight: dialogScroll.querySelector('thead th').getBoundingClientRect().height,
+            };
+            dialog.close();
+
+            return {
+                ledgerScrollPaddingTop: parseFloat(getComputedStyle(ledgerScroll).scrollPaddingTop),
+                ledgerThHeight: ledgerTh.getBoundingClientRect().height,
+                batchScrollPaddingTop: parseFloat(getComputedStyle(batchScroll).scrollPaddingTop),
+                batchThHeight: batchTh.getBoundingClientRect().height,
+                dialogScrollPaddingTop: dialogMetrics.scrollPaddingTop,
+                dialogThHeight: dialogMetrics.thHeight,
+            };
+        }""")
+
+        for prefix in ("ledger", "batch", "dialog"):
+            self.assertGreaterEqual(setup[f"{prefix}ScrollPaddingTop"], 44.0)
+            self.assertGreaterEqual(setup[f"{prefix}ScrollPaddingTop"], setup[f"{prefix}ThHeight"])
+
+        def assert_reverse_tab_clear(scroll_selector: str, id_prefix: str) -> None:
+            self.page.locator(f"#{id_prefix}-29").focus()
+            obscured = []
+            for expected_idx in range(29, -1, -1):
+                metrics = self.page.evaluate(
+                    """(scrollSel) => {
+                        const active = document.activeElement;
+                        const wrap = document.querySelector(scrollSel);
+                        const th = wrap.querySelector('thead th');
+                        const aRect = active.getBoundingClientRect();
+                        const thRect = th.getBoundingClientRect();
+                        const wRect = wrap.getBoundingClientRect();
+                        return {
+                            id: active.id,
+                            top: aRect.top,
+                            bottom: aRect.bottom,
+                            thBottom: thRect.bottom,
+                            wrapBottom: wRect.bottom,
+                        };
+                    }""",
+                    scroll_selector,
+                )
+                self.assertEqual(metrics["id"], f"{id_prefix}-{expected_idx}")
+                if metrics["top"] < metrics["thBottom"]:
+                    obscured.append(metrics)
+                self.assertLessEqual(metrics["bottom"], metrics["wrapBottom"] + 1)
+                if expected_idx > 0:
+                    self.page.keyboard.press("Shift+Tab")
+            self.assertEqual(obscured, [], f"Controls obscured behind sticky thead in {scroll_selector}: {obscured}")
+
+        assert_reverse_tab_clear(".ledger .scroll", "wl-ledger-btn")
+        assert_reverse_tab_clear("#batch-status .scroll", "wl-batch-btn")
+
+        self.page.evaluate("() => document.getElementById('dialog').showModal()")
+        try:
+            assert_reverse_tab_clear("#dialog-body .scroll", "wl-pf-chk")
+        finally:
+            self.page.evaluate("() => document.getElementById('dialog').close()")
+
+        # Verify opaque sticky header background and explicit z-index in both light and dark themes
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                header_styles = self.page.evaluate("""(theme) => {
+                    if (theme === 'dark') {
+                        document.documentElement.setAttribute('data-theme', 'dark');
+                    } else {
+                        document.documentElement.removeAttribute('data-theme');
+                    }
+                    const parseAlpha = (bg) => {
+                        const m = bg.match(/rgba?\\([^,]+,[^,]+,[^,]+(?:,\\s*([\\d.]+))?\\)/);
+                        if (!m) return 0;
+                        return m[1] === undefined ? 1 : parseFloat(m[1]);
+                    };
+                    const dialog = document.getElementById('dialog');
+                    dialog.showModal();
+                    const read = (sel) => {
+                        const el = document.querySelector(sel);
+                        if (!el) return null;
+                        const cs = getComputedStyle(el);
+                        return {
+                            bg: cs.backgroundColor,
+                            alpha: parseAlpha(cs.backgroundColor),
+                            zIndex: Number(cs.zIndex),
+                        };
+                    };
+                    const result = {
+                        ledgerTh: read('#ledger thead th'),
+                        batchTh: read('#batch-status .scroll thead th'),
+                        dialogTh: read('#dialog-body .scroll thead th'),
+                    };
+                    dialog.close();
+                    return result;
+                }""", theme)
+                for key in ("ledgerTh", "batchTh", "dialogTh"):
+                    info = header_styles[key]
+                    self.assertIsNotNone(info, f"{theme} {key} missing")
+                    self.assertEqual(info["alpha"], 1.0, f"{theme} {key} background not opaque: {info}")
+                    self.assertGreaterEqual(info["zIndex"], 1, f"{theme} {key} missing z-index: {info}")
+
     def test_pagination_focus_boundaries_and_background_refresh_guard(self):
         p = self.page
         # 1. System outputs pagination (#sys-outputs-next -> #sys-outputs-prev) + background refresh guard.
