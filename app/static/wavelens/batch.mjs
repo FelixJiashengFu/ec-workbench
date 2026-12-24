@@ -246,6 +246,20 @@ export function buildCalcHandoff(row, { method, basis, esp = false, charge, radi
     };
 }
 
+export function createOpenInCalcButton(row, handoffSource, openCalc, cls, focusKey = null) {
+    const btn = button(
+        t("在计算器打开", "Open in Calculate"),
+        () => {
+            const source = typeof handoffSource === "function" ? handoffSource() : handoffSource;
+            openCalc(buildCalcHandoff(row, source));
+        },
+        cls,
+        { context: row?.name },
+    );
+    if (focusKey != null) btn.dataset.focusKey = focusKey;
+    return btn;
+}
+
 export function getCachedRowGeometry(row) {
     const cached = row?.cachedGeometry;
     if (!cached || typeof cached !== "object") return null;
@@ -705,18 +719,7 @@ export function batches({
                 const rowActions = node("div", null, "batch-row-actions");
                 rowActions.append(retryBtn);
                 if (openCalc) {
-                    const calcBtn = button(
-                        t("在计算器打开", "Open in Calculate"),
-                        () => {
-                            openCalc(buildCalcHandoff(r, run));
-                        },
-                        "batch-open-calc",
-                    );
-                    calcBtn.setAttribute(
-                        "aria-label",
-                        t("在计算器中打开 ", "Open ") + r.name + t("", " in Calculate"),
-                    );
-                    rowActions.append(calcBtn);
+                    rowActions.append(createOpenInCalcButton(r, run, openCalc, "batch-open-calc"));
                 }
                 cell.replaceChildren(rowActions);
             } else if (canOpenSkippedCalc) {
@@ -724,18 +727,7 @@ export function batches({
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl(summaryEl) || focusControl($("system"));
                 }
-                const calcBtn = button(
-                    t("在计算器打开", "Open in Calculate"),
-                    () => {
-                        openCalc(buildCalcHandoff(r, run));
-                    },
-                    "batch-open-calc",
-                );
-                calcBtn.setAttribute(
-                    "aria-label",
-                    t("在计算器中打开 ", "Open ") + r.name + t("", " in Calculate"),
-                );
-                cell.replaceChildren(calcBtn);
+                cell.replaceChildren(createOpenInCalcButton(r, run, openCalc, "batch-open-calc"));
             } else if (cell.childElementCount) {
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl($("cancel-job")) || focusControl(summaryEl) || focusControl($("system"));
@@ -1285,27 +1277,19 @@ export function batches({
                                 };
                                 let actionCell = "";
                                 if (eligible === false && openCalc) {
-                                    const calcBtn = button(
-                                        t("在计算器打开", "Open in Calculate"),
-                                        () => {
-                                            openCalc(
-                                                buildCalcHandoff(row, {
-                                                    method: method.value,
-                                                    basis: basis.value,
-                                                    esp: Boolean(esp.checked),
-                                                    charge: info?.charge,
-                                                    radicalElectrons: info?.radical_electrons,
-                                                }),
-                                            );
-                                        },
+                                    actionCell = createOpenInCalcButton(
+                                        row,
+                                        () => ({
+                                            method: method.value,
+                                            basis: basis.value,
+                                            esp: Boolean(esp.checked),
+                                            charge: info?.charge,
+                                            radicalElectrons: info?.radical_electrons,
+                                        }),
+                                        openCalc,
                                         "pf-open-calc",
+                                        "pf-calc-" + index,
                                     );
-                                    calcBtn.dataset.focusKey = "pf-calc-" + index;
-                                    calcBtn.setAttribute(
-                                        "aria-label",
-                                        t("在计算器中打开 ", "Open ") + row.name + t("", " in Calculate"),
-                                    );
-                                    actionCell = calcBtn;
                                 }
                                 return [cb, row.name, row.smiles, node("span", status, cls), actionCell];
                             }),

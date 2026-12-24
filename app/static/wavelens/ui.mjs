@@ -384,9 +384,20 @@ export function announceStatus(text) {
 export function announceAlert(text) {
     announceTo(announcerId("alert"), text);
 }
-export function button(text, fn, cls = "") {
+export function composeAccessibleLabel(visibleLabel, context = "") {
+    const label = visibleLabel == null ? "" : String(visibleLabel).trim();
+    const extra = context == null ? "" : String(context).trim();
+    if (label && extra) return `${label} · ${extra}`;
+    return label || extra;
+}
+export function button(text, fn, cls = "", options = null) {
     const btn = node("button", text, cls);
     btn.type = "button";
+    const extra = options?.context == null ? "" : String(options.context).trim();
+    if (extra) {
+        const ariaLabel = composeAccessibleLabel(text, extra);
+        if (ariaLabel) btn.setAttribute("aria-label", ariaLabel);
+    }
     btn.onclick = (e) => {
         if (isBusy(btn)) {
             e?.preventDefault?.();

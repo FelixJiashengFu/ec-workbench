@@ -1275,11 +1275,12 @@ class WaveLensHandoffBrowserTests(BrowserCase):
 
         # Preflight table renders Open in Calculate on both skipped rows (ion + radical) and not on eligible rows
         expect(wl.locator("#dialog .pf-open-calc")).to_have_count(2)
-        expect(wl.locator('#dialog button[aria-label="Open Hydroxide in Calculate"]')).to_be_visible()
-        expect(wl.locator('#dialog button[aria-label="Open MethylRad in Calculate"]')).to_be_visible()
+        expect(wl.locator('#dialog button[aria-label="Open in Calculate · Hydroxide"]')).to_be_visible()
+        expect(wl.locator('#dialog button[aria-label="Open in Calculate · MethylRad"]')).to_be_visible()
+        self._assert_open_calc_label_in_name(wl.locator("#dialog .pf-open-calc"), "Open in Calculate")
 
         # Clicking Open in Calculate on the skipped ion prefills SMILES, formal charge (-1), and multiplicity (1)
-        wl.locator('#dialog button[aria-label="Open Hydroxide in Calculate"]').click()
+        wl.locator('#dialog button[aria-label="Open in Calculate · Hydroxide"]').click()
         expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("Hydroxide")
         expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("[OH-]")
         expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("-1")
@@ -1291,7 +1292,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(p.locator("#studio-shell")).to_be_visible()
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
-        wl.locator('#dialog button[aria-label="Open MethylRad in Calculate"]').click()
+        wl.locator('#dialog button[aria-label="Open in Calculate · MethylRad"]').click()
         expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("MethylRad")
         expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("[CH3]")
         expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("0")
@@ -1318,10 +1319,11 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(wl.locator("#batch-status .batch-retry")).to_have_count(1)
         # 1 retryable row + 2 skipped rows = 3 Open in Calculate buttons in #batch-status
         expect(wl.locator("#batch-status .batch-open-calc")).to_have_count(3)
+        self._assert_open_calc_label_in_name(wl.locator("#batch-status .batch-open-calc"), "Open in Calculate")
         self.assertEqual(self.conformer_requests, ["O", "C"])
 
         # Verify skipped row button in post-run drawer also prefills charge/multiplicity
-        wl.locator('#batch-status button[aria-label="Open MethylRad in Calculate"]').click()
+        wl.locator('#batch-status button[aria-label="Open in Calculate · MethylRad"]').click()
         expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("0")
         expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("2")
         wl.locator("#dismiss").click()
@@ -1383,15 +1385,134 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(wl.locator("#batch-status .batch-retry")).to_have_count(1)
         expect(wl.locator('#batch-status button[aria-label="Retry Methane"]')).to_be_visible()
         expect(wl.locator("#batch-status .batch-open-calc")).to_have_count(3)
+        self._assert_open_calc_label_in_name(wl.locator("#batch-status .batch-open-calc"), "Open in Calculate")
         expect(wl.locator("#batch-retry-method")).to_have_value("B3LYP")
         expect(wl.locator("#batch-retry-basis")).to_have_value("sto-3g")
         expect(wl.locator("#batch-retry-esp")).to_be_checked()
         # Skipped ion button after reload still prefills formal charge -1
-        wl.locator('#batch-status button[aria-label="Open Hydroxide in Calculate"]').click()
+        wl.locator('#batch-status button[aria-label="Open in Calculate · Hydroxide"]').click()
         expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("-1")
         expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("1")
         wl.locator("#dismiss").click()
         self.issues = [issue for issue in self.issues if not issue.endswith("/api/jobs/qm-3")]
+
+    def _assert_open_calc_label_in_name(self, locator, expected_visible_label):
+        count = locator.count()
+        self.assertGreater(count, 0)
+        for i in range(count):
+            btn = locator.nth(i)
+            visible = (btn.inner_text() or "").strip()
+            aria_label = (btn.get_attribute("aria-label") or "").strip()
+            self.assertEqual(visible, expected_visible_label)
+            self.assertTrue(
+                aria_label.startswith(visible),
+                f"Expected aria-label {aria_label!r} to start with visible label {visible!r}",
+            )
+            self.assertTrue(
+                aria_label.startswith(f"{visible} · "),
+                f"Expected aria-label {aria_label!r} to include ' · <name>' context",
+            )
+
+    def test_batch_open_calc_buttons_prefix_visible_label_in_chinese(self):
+        p, st, wl = self.page, self.studio, self.lens
+        p.goto(self.base + "?lang=zh&theme=light")
+        expect(p.locator("#encode-smiles-input")).to_be_visible()
+
+        def mixed_preflight(body):
+            basis = body.get("basis", "6-31g*")
+            ao_map = {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24}
+            rows = []
+            for idx, m in enumerate(body.get("molecules", [])):
+                smiles = m.get("smiles", "")
+                if smiles == "[OH-]":
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", "Hydroxide"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": False,
+                            "atoms": 2,
+                            "electrons": 10,
+                            "charge": -1,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": ["non_neutral"],
+                            "error": None,
+                        }
+                    )
+                elif smiles == "[CH3]":
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", "MethylRad"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": False,
+                            "atoms": 4,
+                            "electrons": 9,
+                            "charge": 0,
+                            "radical_electrons": 1,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": ["radical", "odd_electrons"],
+                            "error": None,
+                        }
+                    )
+                else:
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": True,
+                            "atoms": 3,
+                            "electrons": 10,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": [],
+                            "error": None,
+                        }
+                    )
+            return {"basis": basis, "rows": rows}
+
+        def fail_methane(path, _req):
+            if path == "/api/jobs/qm-2":
+                return {"json": {"status": "error", "error": "SCF did not converge"}}
+            return None
+
+        self.preflight_override = mixed_preflight
+        self.job_override = fail_methane
+
+        p.locator("#encode-smiles-input").fill("Water,O\nMethane,C\nHydroxide,[OH-]\nMethylRad,[CH3]")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(4)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        expect(wl.locator("#dialog .pf-open-calc")).to_have_count(2)
+        expect(wl.locator('#dialog button[aria-label="在计算器打开 · Hydroxide"]')).to_be_visible()
+        expect(wl.locator('#dialog button[aria-label="在计算器打开 · MethylRad"]')).to_be_visible()
+        self._assert_open_calc_label_in_name(wl.locator("#dialog .pf-open-calc"), "在计算器打开")
+
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#retry-batch")).to_be_visible(timeout=60000)
+        expect(wl.locator("#batch-status .batch-open-calc")).to_have_count(3)
+        expect(wl.locator('#batch-status button[aria-label="在计算器打开 · Methane"]')).to_be_visible()
+        expect(wl.locator('#batch-status button[aria-label="在计算器打开 · Hydroxide"]')).to_be_visible()
+        expect(wl.locator('#batch-status button[aria-label="在计算器打开 · MethylRad"]')).to_be_visible()
+        self._assert_open_calc_label_in_name(wl.locator("#batch-status .batch-open-calc"), "在计算器打开")
 
 
 
