@@ -66,6 +66,26 @@ function formatFailureNotice(errorText, diagnostics) {
     return errorText || t("计算失败。", "Calculation failed.");
 }
 
+export function formatJobStatusText(id, phaseKey, progressData = null, lang) {
+    const useEn =
+        lang != null
+            ? lang === "en"
+            : typeof document !== "undefined" && document.documentElement?.lang === "en";
+    const pick = (zh, eng) => (useEn ? eng : zh);
+    const phaseLabel = batchPhaseLabel(phaseKey, lang);
+    const announcementText = "PySCF · " + id + "   /   " + phaseLabel;
+    let visualStage = phaseLabel;
+    if (String(phaseKey || "").toLowerCase() === "scf" && progressData?.current > 0) {
+        const totalPart = progressData.total > 0 ? `/${progressData.total}` : "";
+        visualStage += pick(
+            ` · 第 ${progressData.current}${totalPart} 步`,
+            ` · cycle ${progressData.current}${totalPart}`,
+        );
+    }
+    const visualText = "PySCF · " + id + "   /   " + visualStage;
+    return { visualText, announcementText };
+}
+
 export function formatReplayXyz(atoms, name = "Molecule") {
     if (!Array.isArray(atoms) || !atoms.length) return "";
     const lines = atoms.map((row) => {
@@ -192,17 +212,9 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         }
     };
     const renderJobStatusText = (id, phaseKey, progressData = null) => {
-        let stageText = batchPhaseLabel(phaseKey);
-        if (String(phaseKey || "").toLowerCase() === "scf" && progressData?.current > 0) {
-            const totalPart = progressData.total > 0 ? `/${progressData.total}` : "";
-            stageText += t(
-                ` · 第 ${progressData.current}${totalPart} 步`,
-                ` · cycle ${progressData.current}${totalPart}`,
-            );
-        }
-        const nextText = "PySCF · " + id + "   /   " + stageText;
-        stateText.textContent = nextText;
-        return nextText;
+        const formatted = formatJobStatusText(id, phaseKey, progressData);
+        stateText.textContent = formatted.visualText;
+        return formatted;
     };
     if (toggleLogsBtn) {
         toggleLogsBtn.onclick = () => {
@@ -239,7 +251,8 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
     };
     const refreshLanguage = () => {
         if (jobID && jobID !== "browser" && jobID !== "batch") {
-            renderJobStatusText(jobID, lastPhaseKey || "running", lastProgress);
+            const { announcementText } = renderJobStatusText(jobID, lastPhaseKey || "running", lastProgress);
+            lastJobAnnouncement = announcementText;
             if (logsOpen) renderJobLogs(lastLogLines);
         }
     };
@@ -377,7 +390,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                 updateElapsed();
                 lastPhaseKey = status.progress?.phase || status.status || "running";
                 lastProgress = status.progress || null;
-                const nextText = renderJobStatusText(id, lastPhaseKey, lastProgress);
+                const { announcementText } = renderJobStatusText(id, lastPhaseKey, lastProgress);
                 progress.value = status.progress?.percent || 0;
                 renderJobLogs(status.logs);
                 if (["done", "cancelled", "error"].includes(status.status)) {
@@ -407,9 +420,9 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                     }
                     return;
                 }
-                if (nextText !== lastJobAnnouncement) {
-                    lastJobAnnouncement = nextText;
-                    announceStatus(nextText);
+                if (announcementText !== lastJobAnnouncement) {
+                    lastJobAnnouncement = announcementText;
+                    announceStatus(announcementText);
                 }
             } catch (e) {
                 if (!jobID || ++failures >= 4) {
