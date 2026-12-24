@@ -161,8 +161,23 @@ class FocusTokenAndRuleTests(unittest.TestCase):
                 ".eq-math:focus-visible",
                 ".log-box:focus-visible",
                 ".qn-log-box:focus-visible",
+                ".recipe-review-steps:focus-visible",
             ):
                 self.assertIn(sel, css, f"{name}: missing {sel}")
+
+    def test_recipe_review_steps_scrollable_region_markup_and_i18n(self) -> None:
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        match = re.search(r'<div\b[^>]*\bid="recipe-review-steps"[^>]*>', html)
+        self.assertIsNotNone(match, "index.html: missing #recipe-review-steps container")
+        tag = match.group(0)
+        self.assertIn('tabindex="0"', tag)
+        self.assertIn('role="region"', tag)
+        self.assertIn('data-i18n-aria-label="chain.review_steps_aria"', tag)
+        self.assertRegex(tag, r'\baria-label="[^"]+"')
+
+        i18n_js = (STATIC / "i18n.js").read_text(encoding="utf-8")
+        matches = re.findall(r'"chain\.review_steps_aria"\s*:\s*"[^"]+"', i18n_js)
+        self.assertEqual(len(matches), 2, "i18n.js: expected zh and en entries for chain.review_steps_aria")
 
     def test_theory_containers_use_scroll_wrappers_instead_of_overflow_hidden(self) -> None:
         def block(selector: str) -> str:
