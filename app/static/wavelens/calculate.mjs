@@ -260,28 +260,30 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                 const label = isBrowser
                     ? t("用本机阻尼 SCF 重试", "Retry with Desktop Damped SCF")
                     : t("阻尼 SCF 重试", "Retry with Damped SCF");
-                actions.push(button(label, () => launchPreset("damped"), "notice-action primary"));
+                const dampedBtn = button(label, () => launchPreset("damped"), "notice-action primary");
+                dampedBtn.dataset.focusKey = "recovery-damped";
+                actions.push(dampedBtn);
             }
             if (!isBrowser && currentProfile !== "second_order") {
-                actions.push(
-                    button(
-                        t("二阶 SOSCF 重试", "Retry with Second-Order SCF"),
-                        () => launchPreset("second_order"),
-                        "notice-action",
-                    ),
+                const soscfBtn = button(
+                    t("二阶 SOSCF 重试", "Retry with Second-Order SCF"),
+                    () => launchPreset("second_order"),
+                    "notice-action",
                 );
+                soscfBtn.dataset.focusKey = "recovery-second-order";
+                actions.push(soscfBtn);
             }
         }
-        actions.push(
-            button(
-                t("编辑参数重试", "Reopen dialog"),
-                () => {
-                    notice();
-                    open(null, { replay: reqPayload });
-                },
-                "notice-action",
-            ),
+        const reopenBtn = button(
+            t("编辑参数重试", "Reopen dialog"),
+            () => {
+                notice();
+                open(null, { replay: reqPayload });
+            },
+            "notice-action",
         );
+        reopenBtn.dataset.focusKey = "recovery-reopen";
+        actions.push(reopenBtn);
         return actions;
     }
     async function restore(result, job, { select = true } = {}) {

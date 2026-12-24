@@ -2223,6 +2223,8 @@ class WaveLensStudioTests(BrowserCase):
             self.cancelled.append(path)
             return route.fulfill(json={"status": "cancelled"})
         if path.startswith("/api/jobs/water-"):
+            if isinstance(self.job_status, dict):
+                return route.fulfill(json=self.job_status)
             if self.job_status == "running":
                 return route.fulfill(
                     json={
@@ -3459,4 +3461,243 @@ class WaveLensStudioTests(BrowserCase):
         expect(wl.locator("#batch-pending")).to_be_hidden()
         expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("QueuedMethane")
         wl.locator("#dismiss").click()
+
+    def test_focus_continuity_modal_handoff_pending_banner_and_notice_actions(self):
+        p, st, wl = self.page, self.studio, self.lens
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        p.locator("#tab-btn-encode").click()
+        self.draft.fill("WaterA,O\nChiralSkip,CC(Cl)F")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+
+        expect(wl.locator("#dialog")).to_be_visible(timeout=60000)
+        expect(wl.locator("#dialog-body .pf-open-calc")).to_have_count(1, timeout=60000)
+        frame = p.frame(name=None, url=re.compile(r"/static/wavelens\.html"))
+        self.assertIsNotNone(frame)
+
+        def active_info():
+            return frame.evaluate(
+                """() => {
+                    const el = document.activeElement;
+                    const dialog = document.getElementById("dialog");
+                    const dialogBody = document.getElementById("dialog-body");
+                    const pending = document.getElementById("batch-pending");
+                    const notice = document.getElementById("notice");
+                    const noticeActions = notice?.querySelector(".notice-actions");
+                    return {
+                        tag: el?.tagName || "",
+                        id: el?.id || "",
+                        focusKey: el?.dataset?.focusKey || "",
+                        inDialog: Boolean(el && dialog?.contains(el)),
+                        inDialogBody: Boolean(el && dialogBody?.contains(el)),
+                        inPending: Boolean(el && pending?.contains(el)),
+                        inNotice: Boolean(el && notice?.contains(el)),
+                        inNoticeActions: Boolean(el && noticeActions?.contains(el)),
+                        isNoticeDismiss: Boolean(el && notice && el === notice.lastElementChild),
+                        focusVisible: Boolean(el && el.matches(":focus-visible")),
+                    };
+                }"""
+            )
+
+        # 1. Modal-to-modal handoff: activating .pf-open-calc via keyboard moves focus into
+        #    the new Calculate dialog controls and never drops to document.body.
+        open_calc_btn = wl.locator("#dialog-body .pf-open-calc").first
+        open_calc_btn.focus()
+        p.keyboard.press("Enter")
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator("#dialog-title")).to_have_text("Molecular single point")
+        expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("ChiralSkip")
+        info = active_info()
+        self.assertNotEqual(info["tag"], "BODY", info)
+        self.assertTrue(info["inDialog"], info)
+        self.assertTrue(info["inDialogBody"], info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Start a running PySCF job from this Calculate dialog so we can test #batch-pending live refreshes.
+        self.job_status = "running"
+        wl.locator("#dialog textarea").fill("3\nWater\nO 0 0 0\nH 0.757 0.586 0\nH -0.757 0.586 0\n")
+        wl.get_by_role("button", name="Run PySCF").click()
+        expect(wl.locator("#job")).to_be_visible(timeout=15000)
+
+        # 2. Pending handoff banner (#batch-pending): queue a batch while busy, focus #clear-pending-batch
+        #    with keyboard modality, then trigger queueSingle(), review(), refreshLanguage(), and onIdle() refreshes.
+        p.evaluate(
+            """() => {
+                document.getElementById("wavelens-frame").contentWindow.postMessage(
+                    {
+                        kind: "wl-geometry",
+                        batch: [{ name: "WaterA", smiles: "O" }],
+                    },
+                    window.location.origin,
+                );
+            }"""
+        )
+        expect(wl.locator("#batch-pending")).to_be_visible(timeout=15000)
+        clear_btn = wl.locator("#clear-pending-batch")
+        expect(clear_btn).to_have_attribute("data-focus-key", "pending-clear")
+        # Establish keyboard modality so Chromium applies :focus-visible on focus restoration.
+        clear_btn.focus()
+        p.keyboard.press("Shift+Tab")
+        p.keyboard.press("Tab")
+        info = active_info()
+        self.assertEqual(info["id"], "clear-pending-batch", info)
+        self.assertEqual(info["focusKey"], "pending-clear", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Replace queued batch with a queued single handoff (queueSingle) while #clear-pending-batch is focused.
+        p.evaluate(
+            """() => {
+                document.getElementById("wavelens-frame").contentWindow.postMessage(
+                    {
+                        kind: "wl-geometry",
+                        name: "QueuedEthane",
+                        smiles: "CC",
+                    },
+                    window.location.origin,
+                );
+            }"""
+        )
+        expect(wl.locator("#batch-pending")).to_contain_text("QueuedEthane")
+        info = active_info()
+        self.assertEqual(info["id"], "clear-pending-batch", info)
+        self.assertEqual(info["focusKey"], "pending-clear", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Trigger refreshLanguage() while #clear-pending-batch is focused.
+        p.evaluate(
+            """() => {
+                document.getElementById("wavelens-frame").contentWindow.postMessage(
+                    { kind: "wl-settings", lang: "zh", studioParked: true },
+                    window.location.origin,
+                );
+            }"""
+        )
+        expect(wl.locator("#clear-pending-batch")).to_have_text("清除暂存")
+        info = active_info()
+        self.assertEqual(info["id"], "clear-pending-batch", info)
+        self.assertEqual(info["focusKey"], "pending-clear", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        p.evaluate(
+            """() => {
+                document.getElementById("wavelens-frame").contentWindow.postMessage(
+                    { kind: "wl-settings", lang: "en", studioParked: true },
+                    window.location.origin,
+                );
+            }"""
+        )
+        expect(wl.locator("#clear-pending-batch")).to_have_text("Clear queued")
+        info = active_info()
+        self.assertEqual(info["id"], "clear-pending-batch", info)
+        self.assertEqual(info["focusKey"], "pending-clear", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Replace queued single handoff back with a queued batch (review) while #clear-pending-batch is focused.
+        p.evaluate(
+            """() => {
+                document.getElementById("wavelens-frame").contentWindow.postMessage(
+                    {
+                        kind: "wl-geometry",
+                        batch: [{ name: "WaterA", smiles: "O" }, { name: "MethaneB", smiles: "C" }],
+                    },
+                    window.location.origin,
+                );
+            }"""
+        )
+        expect(wl.locator("#batch-pending")).to_contain_text("2 molecule(s)")
+        info = active_info()
+        self.assertEqual(info["id"], "clear-pending-batch", info)
+        self.assertEqual(info["focusKey"], "pending-clear", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Complete the active job -> onIdle() re-renders #batch-pending with #review-pending-batch + #clear-pending-batch.
+        self.job_status = "done"
+        expect(wl.locator("#review-pending-batch")).to_be_visible(timeout=30000)
+        expect(wl.locator("#review-pending-batch")).to_have_attribute("data-focus-key", "pending-review")
+        info = active_info()
+        self.assertEqual(info["id"], "clear-pending-batch", info)
+        self.assertEqual(info["focusKey"], "pending-clear", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Clear queued batch cleanly via Enter on #clear-pending-batch.
+        p.keyboard.press("Enter")
+        expect(wl.locator("#batch-pending")).to_be_hidden()
+        self.assertNotEqual(active_info()["tag"], "BODY")
+
+        # 3. Live updates of SCF recovery actions in #notice:
+        #    Run a PySCF job that returns an SCF convergence failure so buildRecoveryActions() renders buttons.
+        self.job_status = {
+            "status": "error",
+            "error": "SCF did not converge",
+            "diagnostics": {"scf_not_converged": True, "max_cycle": 50},
+        }
+        wl.locator("#compute").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        wl.locator("#dialog textarea").fill("3\nWater\nO 0 0 0\nH 0.757 0.586 0\nH -0.757 0.586 0\n")
+        wl.get_by_role("button", name="Run PySCF").click()
+        expect(wl.locator("#notice")).to_be_visible(timeout=30000)
+        expect(wl.locator("#notice .notice-actions button")).to_have_count(3)
+
+        keys = frame.evaluate(
+            """() => [...document.querySelectorAll('#notice .notice-actions button')].map((b) => b.dataset.focusKey)"""
+        )
+        self.assertEqual(keys, ["recovery-damped", "recovery-second-order", "recovery-reopen"])
+
+        # Focus recovery-second-order with keyboard modality.
+        damped_btn = wl.locator('#notice .notice-actions button[data-focus-key="recovery-damped"]')
+        damped_btn.focus()
+        p.keyboard.press("Tab")
+        info = active_info()
+        self.assertTrue(info["inNoticeActions"], info)
+        self.assertEqual(info["focusKey"], "recovery-second-order", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Update #notice with a fresh set of actions still containing recovery-second-order -> focus stays on matching key.
+        frame.evaluate(
+            """async () => {
+                const { notice, button } = await import("./wavelens/ui.mjs");
+                const b1 = button("Retry with Damped SCF", () => {}, "notice-action primary");
+                b1.dataset.focusKey = "recovery-damped";
+                const b2 = button("Retry with Second-Order SCF", () => {}, "notice-action");
+                b2.dataset.focusKey = "recovery-second-order";
+                const b3 = button("Reopen dialog", () => {}, "notice-action");
+                b3.dataset.focusKey = "recovery-reopen";
+                notice("Updated SCF status with matching actions.", { actions: [b1, b2, b3] });
+            }"""
+        )
+        info = active_info()
+        self.assertTrue(info["inNoticeActions"], info)
+        self.assertEqual(info["focusKey"], "recovery-second-order", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Update #notice omitting recovery-second-order -> focus falls back to the first remaining action.
+        frame.evaluate(
+            """async () => {
+                const { notice, button } = await import("./wavelens/ui.mjs");
+                const b1 = button("Reopen dialog", () => {}, "notice-action");
+                b1.dataset.focusKey = "recovery-reopen";
+                notice("Updated SCF status with fewer actions.", { actions: [b1] });
+            }"""
+        )
+        info = active_info()
+        self.assertTrue(info["inNoticeActions"], info)
+        self.assertEqual(info["focusKey"], "recovery-reopen", info)
+        self.assertTrue(info["focusVisible"], info)
+
+        # Update #notice with empty actions -> focus falls back to the notice Dismiss button.
+        frame.evaluate(
+            """async () => {
+                const { notice } = await import("./wavelens/ui.mjs");
+                notice("Plain error notice without recovery actions.");
+            }"""
+        )
+        expect(wl.locator("#notice .notice-actions")).to_be_hidden()
+        info = active_info()
+        self.assertTrue(info["inNotice"], info)
+        self.assertTrue(info["isNoticeDismiss"], info)
+        self.assertTrue(info["focusVisible"], info)
+
 
