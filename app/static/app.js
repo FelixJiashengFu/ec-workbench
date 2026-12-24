@@ -3939,21 +3939,25 @@
     }
   }
 
-  function showTrainOverwriteGuard(collision, { focus = true } = {}) {
+  function showTrainOverwriteGuard(collision, { focus = true, announce = focus } = {}) {
     const guard = $("train-overwrite-guard");
     const textEl = $("train-overwrite-guard-text");
     const versionBtn = $("btn-train-guard-version");
     const overwriteBtn = $("btn-train-guard-overwrite");
     if (!guard || !textEl || !versionBtn || !overwriteBtn || !collision) return;
-    textEl.textContent = t("train.conflict_guard_text", {
+    const guardText = t("train.conflict_guard_text", {
       name: collision.stem,
       meta: collision.metaText,
     });
+    textEl.textContent = guardText;
     versionBtn.textContent = t("train.conflict_guard_version_btn", { next: collision.suggestedName });
     versionBtn.dataset.suggestedName = collision.suggestedName;
     overwriteBtn.textContent = t("train.conflict_guard_overwrite_btn", { name: collision.stem });
     overwriteBtn.dataset.overwriteName = collision.stem;
     ZaoFocus.setElementHidden(guard, false);
+    if (announce) {
+      ZAO_ANNOUNCE.alert(guardText);
+    }
     if (focus) {
       focusProgrammatic(versionBtn);
     }
@@ -3981,6 +3985,7 @@
           fallbacks: [$("tr-model-name"), $("panel-train")],
         });
       }
+      updateDescribedByToken($("tr-model-name"), "tr-model-name-hint-text", Boolean(collision));
     }
     const guard = $("train-overwrite-guard");
     if (guard && !guard.classList.contains("hidden")) {

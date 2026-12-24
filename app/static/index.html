@@ -652,8 +652,8 @@
                     <option value="classification" data-i18n="train.task_clf">分类 (ZAOClassifier)</option>
                   </select>
                 </div>
-                <div id="tr-model-name-hint" class="model-name-hint span-2 hidden" aria-live="polite">
-                  <span id="tr-model-name-hint-text" class="model-name-hint-text"></span>
+                <div id="tr-model-name-hint" class="model-name-hint span-2 hidden">
+                  <span id="tr-model-name-hint-text" class="model-name-hint-text" role="status" aria-live="polite" aria-atomic="true"></span>
                   <button type="button" class="btn btn-secondary btn-sm model-name-hint-btn" id="btn-apply-tr-model-version"></button>
                 </div>
                 <div class="param-field span-2">
@@ -705,9 +705,9 @@
               <div id="train-overwrite-guard" class="rec-clean-bar train-overwrite-guard hidden" role="region" aria-label="模型名称冲突确认" data-i18n-aria-label="train.conflict_guard_aria">
                 <span id="train-overwrite-guard-text" class="rec-clean-summary"></span>
                 <div class="rec-clean-actions">
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-train-guard-version"></button>
-                  <button type="button" class="btn btn-danger-outline btn-sm" id="btn-train-guard-overwrite"></button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-train-guard-cancel" data-i18n="common.cancel">取消</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-train-guard-version" aria-describedby="train-overwrite-guard-text"></button>
+                  <button type="button" class="btn btn-danger-outline btn-sm" id="btn-train-guard-overwrite" aria-describedby="train-overwrite-guard-text"></button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-train-guard-cancel" aria-describedby="train-overwrite-guard-text" data-i18n="common.cancel">取消</button>
                 </div>
               </div>
 
