@@ -21356,29 +21356,70 @@
     return map[slot] || { wrapEl: null, logEl: null };
   }
 
+  let queueInspectLogTrigger = null;
+
   function closeQueueInspectLogCard() {
     queueInspectLogRunner.abort();
     const card = $("queue-inspect-log-card");
-    if (card) {
-      card.classList.add("hidden");
-      card.dataset.jobId = "";
-      card.dataset.logText = "";
+    if (!card) return;
+    const wasOpen = !card.classList.contains("hidden");
+    const jobId = card.dataset.jobId || "";
+    const historyPanel = $("panel-history");
+    const liveTrigger =
+      jobId && historyPanel
+        ? Array.from(historyPanel.querySelectorAll("[data-queue-inspect]")).find(
+            (btn) => btn.dataset.queueInspect === jobId
+          ) || null
+        : null;
+    const opener = queueInspectLogTrigger && queueInspectLogTrigger.isConnected ? queueInspectLogTrigger : null;
+    const queueCard = card.closest(".card");
+    const firstQueueAction = queueCard
+      ? ZaoFocus.getVisibleFocusables(queueCard).find(
+          (el) => el !== card && !card.contains(el) && el.matches("button, [data-queue-inspect], [data-queue-cancel]")
+        ) || null
+      : null;
+    ZaoFocus.setElementHidden(card, true, {
+      fallbacks: [
+        liveTrigger,
+        opener,
+        firstQueueAction,
+        $("btn-refresh-history"),
+        historyPanel,
+        $("main-content"),
+      ].filter(Boolean),
+      container: historyPanel,
+      focusOptions: { preventScroll: true },
+    });
+    queueInspectLogTrigger = null;
+    card.dataset.jobId = "";
+    card.dataset.jobKind = "";
+    card.dataset.logText = "";
+    const titleEl = $("queue-inspect-log-title");
+    if (titleEl) {
+      titleEl.textContent = t("queue.inspect_region_aria");
+    }
+    if (wasOpen) {
+      ZAO_ANNOUNCE.status(t("queue.inspect_closed_status"));
     }
   }
 
-  async function inspectQueueJobLogReadOnly(jobId, kind) {
+  async function inspectQueueJobLogReadOnly(jobId, kind, triggerEl = null) {
     const card = $("queue-inspect-log-card");
     const titleEl = $("queue-inspect-log-title");
     const box = $("queue-inspect-log-box");
     if (!card || !box) return;
+    const opener = triggerEl || document.activeElement;
+    queueInspectLogTrigger =
+      opener && opener !== document.body && opener !== document.documentElement ? opener : null;
     card.dataset.jobId = jobId;
+    card.dataset.jobKind = kind || "";
     card.dataset.logText = "";
     if (titleEl) {
       titleEl.textContent = t("queue.inspect_readonly_title", { id: jobId, kind: kindLabel(kind) });
     }
     box.textContent = t("common.loading");
     box.setAttribute("aria-busy", "true");
-    card.classList.remove("hidden");
+    ZaoFocus.setElementHidden(card, false);
     try {
       const outcome = await queueInspectLogRunner.run(({ signal }) =>
         apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { signal })
@@ -21389,6 +21430,13 @@
       box.textContent = text;
       card.dataset.logText = lines.length ? text : "";
       box.scrollTop = box.scrollHeight;
+      if (lines.length) {
+        ZAO_ANNOUNCE.status(
+          t("queue.inspect_loaded_status", { id: jobId, kind: kindLabel(kind), n: lines.length })
+        );
+      } else {
+        ZAO_ANNOUNCE.status(t("queue.inspect_empty_status", { id: jobId, kind: kindLabel(kind) }));
+      }
     } catch (err) {
       if (isAbortError(err) || card.dataset.jobId !== jobId) return;
       const msg = t("queue.log_fetch_failed", { msg: err?.message || t("common.job_failed") });
@@ -21401,11 +21449,12 @@
     }
   }
 
-  async function inspectQueueJobLog(jobId, kind) {
+  async function inspectQueueJobLog(jobId, kind, triggerEl = null) {
+    const opener = triggerEl || document.activeElement;
     const slot = normalizeJobSlot(kind);
     const slotOwnedByOther = Boolean(slot && activePollers[slot] && activePollers[slot].jobId !== jobId);
     if (slotOwnedByOther) {
-      await inspectQueueJobLogReadOnly(jobId, kind);
+      await inspectQueueJobLogReadOnly(jobId, kind, opener);
       return;
     }
     const tabBtnId = jobKindToTabBtnId(kind);
@@ -21424,7 +21473,7 @@
       try {
         const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
         if (slot && activePollers[slot] && activePollers[slot].jobId !== jobId) {
-          await inspectQueueJobLogReadOnly(jobId, job.kind || kind);
+          await inspectQueueJobLogReadOnly(jobId, job.kind || kind, opener);
           return;
         }
         attachJobByKind(job.kind || kind, jobId, job);
@@ -21756,7 +21805,7 @@
       btn.addEventListener("click", () => cancelJob(btn.dataset.queueCancel, btn))
     );
     historyPanel.querySelectorAll("[data-queue-inspect]").forEach((btn) =>
-      btn.addEventListener("click", () => inspectQueueJobLog(btn.dataset.queueInspect, btn.dataset.queueKind))
+      btn.addEventListener("click", () => inspectQueueJobLog(btn.dataset.queueInspect, btn.dataset.queueKind, btn))
     );
   }
 
@@ -21985,15 +22034,29 @@
     }
   }
 
+  function getHistoryCompareBarFocusFallbacks() {
+    const listEl = $("history-list");
+    const firstCheckbox = listEl
+      ? Array.from(listEl.querySelectorAll(".history-select-cb")).find((cb) =>
+          ZaoFocus.isElementVisibleForFocus(cb)
+        ) || null
+      : null;
+    return [firstCheckbox, $("history-search"), $("panel-history"), $("main-content")].filter(Boolean);
+  }
+
   function updateHistoryCompareBar() {
     const bar = $("history-compare-bar");
     if (!bar) return;
     const selected = Array.from(state.historySelected.values());
     if (!selected.length) {
-      bar.classList.add("hidden");
+      ZaoFocus.setElementHidden(bar, true, {
+        fallbacks: getHistoryCompareBarFocusFallbacks(),
+        container: $("panel-history"),
+        focusOptions: { preventScroll: true },
+      });
       return;
     }
-    bar.classList.remove("hidden");
+    ZaoFocus.setElementHidden(bar, false);
     const kinds = new Set(selected.map((r) => r.kind));
     const sameKind = kinds.size === 1;
     const canCompare = selected.length >= 2 && sameKind;
@@ -23409,8 +23472,9 @@
     const selected = Array.from(state.historySelected.values());
     if (!selected.length) return;
     if (!confirm(t("history.confirm_delete_selected", { n: selected.length }))) return;
+    const deleteBtn = $("btn-history-delete-selected");
     return runPendingAction(
-      $("btn-history-delete-selected"),
+      deleteBtn,
       async () => {
         let deleted = 0;
         let failed = 0;
@@ -23437,18 +23501,30 @@
         } else {
           showToast(t("history.toast_deleted_selected", { n: deleted }), "success");
         }
-        await loadHistory();
+        await ZaoFocus.preserveFocusAcrossUpdate(() => loadHistory(), {
+          container: $("panel-history"),
+          resolveTarget: () =>
+            deleteBtn && document.activeElement === deleteBtn && ZaoFocus.isElementVisibleForFocus(deleteBtn)
+              ? deleteBtn
+              : getHistoryCompareBarFocusFallbacks()[0] || null,
+          fallbackEl: $("history-search") || $("panel-history") || $("main-content"),
+          focusOptions: { preventScroll: true },
+        });
       },
       { busyKey: "pending.deleting", idleKey: "history.delete_selected" }
     );
   });
   $("btn-history-clear-selection")?.addEventListener("click", () => {
+    const hadSelection = state.historySelected.size > 0;
     state.historySelected.clear();
     $("history-list")?.querySelectorAll(".history-select-cb").forEach((cb) => {
       cb.checked = false;
     });
     updateHistoryCompareBar();
-    closeHistoryCompareDrawer();
+    closeHistoryCompareDrawer({ restoreFocus: false });
+    if (hadSelection) {
+      ZAO_ANNOUNCE.status(t("history.selection_cleared_status"));
+    }
   });
   $("btn-history-compare-export-csv")?.addEventListener("click", exportHistoryCompareCsv);
   $("btn-history-compare-export-md")?.addEventListener("click", exportHistoryCompareMarkdown);
@@ -24937,6 +25013,14 @@
         const busy = Boolean(state.lastQueue.running);
         const waiting = (state.lastQueue.queued || []).length;
         setDynamicText($("queue-meta"), busy ? t("history.queue_busy", { waiting }) : t("history.idle"));
+      }
+      const inspectCard = $("queue-inspect-log-card");
+      const inspectTitle = $("queue-inspect-log-title");
+      if (inspectCard && inspectTitle && !inspectCard.classList.contains("hidden") && inspectCard.dataset.jobId) {
+        inspectTitle.textContent = t("queue.inspect_readonly_title", {
+          id: inspectCard.dataset.jobId,
+          kind: kindLabel(inspectCard.dataset.jobKind || ""),
+        });
       }
       if (state.egmofStatus) {
         renderEgmofStatusPills(state.egmofStatus);
