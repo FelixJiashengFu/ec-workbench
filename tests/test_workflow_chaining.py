@@ -2745,6 +2745,90 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         self.assertEqual(len(self.predict_payloads), 1)
 
+    def test_recipe_review_dialog_focus_warnings_and_keyboard_scroll(self):
+        dlg = self.page.locator("#recipe-review-dialog")
+        close_btn = self.page.locator("#recipe-review-close")
+        warnings = self.page.locator("#recipe-review-warnings")
+        steps = self.page.locator("#recipe-review-steps")
+
+        # 1. Without warnings: opening focuses #recipe-review-close and aria-describedby omits warnings
+        self.page.locator("#tab-btn-encode").click()
+        self.page.locator("#encode-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-encode-chain-search").click()
+        expect(dlg).to_be_visible()
+        expect(close_btn).to_be_focused()
+        expect(dlg).to_have_attribute("aria-describedby", "recipe-review-summary")
+        expect(warnings).to_be_hidden()
+        expect(steps).to_have_attribute("tabindex", "0")
+        expect(steps).to_have_attribute("role", "region")
+        expect(steps).to_have_attribute("aria-label", "Workflow recipe steps")
+
+        self.page.keyboard.press("Escape")
+        expect(dlg).to_be_hidden()
+
+        # 2. With warnings: opening focuses #recipe-review-close and includes #recipe-review-warnings in aria-describedby
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("4")
+        self.page.locator("#pred-smiles-input").fill("Stale1,CCO\nStale2,CCC")
+        self.page.locator("#btn-train-chain-predict").click()
+        expect(dlg).to_be_visible()
+        expect(close_btn).to_be_focused()
+        expect(warnings).to_be_visible()
+        expect(warnings).to_have_attribute("role", "status")
+        expect(warnings).to_have_attribute("aria-live", "polite")
+        expect(dlg).to_have_attribute("aria-describedby", "recipe-review-summary recipe-review-warnings")
+
+        # 3. Keyboard scroll on #recipe-review-steps when overflowing
+        self.page.evaluate("""() => {
+            const el = document.getElementById("recipe-review-steps");
+            el.style.maxHeight = "120px";
+            el.scrollTop = 0;
+        }""")
+        overflows = steps.evaluate("el => el.scrollHeight > el.clientHeight")
+        self.assertTrue(overflows, "#recipe-review-steps should overflow for keyboard scroll test")
+
+        # Tab from #recipe-review-close directly onto #recipe-review-steps
+        self.page.keyboard.press("Tab")
+        expect(steps).to_be_focused()
+        outline_style = steps.evaluate("el => getComputedStyle(el).outlineStyle")
+        self.assertNotEqual(outline_style, "none")
+
+        before_top = steps.evaluate("el => el.scrollTop")
+        self.page.keyboard.press("ArrowDown")
+        self.page.wait_for_function(
+            "prev => document.getElementById('recipe-review-steps').scrollTop > prev",
+            arg=before_top,
+            timeout=2000,
+        )
+        after_arrow = steps.evaluate("el => el.scrollTop")
+        self.assertGreater(after_arrow, before_top, "ArrowDown should scroll #recipe-review-steps")
+
+        self.page.keyboard.press("PageDown")
+        self.page.wait_for_function(
+            "prev => document.getElementById('recipe-review-steps').scrollTop > prev",
+            arg=after_arrow,
+            timeout=2000,
+        )
+        after_pagedown = steps.evaluate("el => el.scrollTop")
+        self.assertGreater(after_pagedown, after_arrow, "PageDown should scroll #recipe-review-steps further")
+
+        # Closing via Escape restores clean state
+        self.page.keyboard.press("Escape")
+        expect(dlg).to_be_hidden()
+
+        # Re-opening a recipe without warnings resets aria-describedby back to summary only
+        self.page.locator("#tab-btn-encode").click()
+        self.page.locator("#btn-encode-chain-search").click()
+        expect(dlg).to_be_visible()
+        expect(close_btn).to_be_focused()
+        expect(warnings).to_be_hidden()
+        expect(dlg).to_have_attribute("aria-describedby", "recipe-review-summary")
+        self.page.keyboard.press("Escape")
+        expect(dlg).to_be_hidden()
+
 
 if __name__ == "__main__":
     unittest.main()
