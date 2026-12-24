@@ -28,6 +28,12 @@
   --primary-shadow: inset 0 1px 0 rgb(255 255 255 / 30%), 0 6px 14px -8px rgb(179 54 36 / 64%);
   --accent-border: color-mix(in srgb, var(--accent) 38%, transparent);
   --structure-paper: #ffffff;
+  --structure-paper-ink: #525e6f;
+  --structure-paper-accent: var(--stage-accent-light);
+  --structure-paper-accent-soft: var(--stage-accent-soft-light);
+  --structure-paper-control-bg: #ffffff;
+  --structure-paper-border: var(--stage-control-border-light);
+  --structure-paper-focus: var(--stage-focus-light);
   --stage-focus-dark: #f67e6a;
   --stage-accent-dark: #f67e6a;
   --stage-accent-soft-dark: rgba(246, 126, 106, 0.14);
@@ -218,6 +224,10 @@
     --stage-focus-light: #962c1c;
     --stage-control-border-dark: #a8b7cc;
     --stage-control-border-light: #374354;
+    --structure-paper-ink: #344154;
+    --structure-paper-accent: #962c1c;
+    --structure-paper-border: #374354;
+    --structure-paper-focus: var(--stage-focus-light);
   }
 
   :root[data-theme="dark"] {
