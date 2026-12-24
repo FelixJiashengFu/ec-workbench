@@ -1298,7 +1298,7 @@
       "predict.toast_chain_cluster": "已自动启动编码（{n} 个分子），完成后将自动打开并运行「聚类与挑选」",
       "predict.holdout_badge": "已附带验证标签：{col}（{n} 条）",
       "predict.holdout_badge_partial": "验证标签：{col}（已匹配 {matched}/{total}，{unlabeled} 条无标签）",
-      "predict.holdout_clear": "清除标签",
+      "predict.holdout_clear": "清除",
       "predict.holdout_clear_aria": "清除验证标签",
       "predict.col_actual": "实际值",
       "predict.col_residual": "残差",

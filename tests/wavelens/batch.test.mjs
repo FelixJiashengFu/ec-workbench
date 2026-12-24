@@ -15,10 +15,12 @@ import {
     clampHandoffCharge,
     inferMultiplicity,
     buildCalcHandoff,
+    createOpenInCalcButton,
     getCachedRowGeometry,
     normalizeBatchTriage,
     queuePendingHandoff,
 } from "../../app/static/wavelens/batch.mjs";
+import { composeAccessibleLabel, button } from "../../app/static/wavelens/ui.mjs";
 
 test("formatElapsed renders m:ss and h:mm:ss cleanly", () => {
     assert.equal(formatElapsed(0), "0:00");
@@ -357,4 +359,100 @@ test("queuePendingHandoff supports single-molecule and batch payloads with singl
     assert.equal(third.replaced, true);
     assert.equal(third.pending.kind, "single");
     assert.equal(third.pending.name, "Benzene");
+});
+
+function withMockDocument(lang, fn) {
+    const prevDocument = globalThis.document;
+    globalThis.document = {
+        documentElement: { lang },
+        createElement(tag) {
+            const attrs = new Map();
+            return {
+                tagName: tag.toUpperCase(),
+                type: "",
+                className: "",
+                textContent: "",
+                dataset: {},
+                onclick: null,
+                setAttribute(name, value) {
+                    attrs.set(name, String(value));
+                },
+                getAttribute(name) {
+                    return attrs.has(name) ? attrs.get(name) : null;
+                },
+                hasAttribute(name) {
+                    return attrs.has(name);
+                },
+            };
+        },
+    };
+    try {
+        return fn();
+    } finally {
+        if (prevDocument === undefined) delete globalThis.document;
+        else globalThis.document = prevDocument;
+    }
+}
+
+test("composeAccessibleLabel formats label-prefixed names with middle dot separator", () => {
+    assert.equal(composeAccessibleLabel("Open in Calculate", "Benzene"), "Open in Calculate · Benzene");
+    assert.equal(composeAccessibleLabel("在计算器打开", "Benzene"), "在计算器打开 · Benzene");
+    assert.equal(composeAccessibleLabel("  Open in Calculate  ", "  Water  "), "Open in Calculate · Water");
+    assert.equal(composeAccessibleLabel("Open in Calculate", ""), "Open in Calculate");
+    assert.equal(composeAccessibleLabel("Open in Calculate", "   "), "Open in Calculate");
+    assert.equal(composeAccessibleLabel("", "Benzene"), "Benzene");
+    assert.equal(composeAccessibleLabel("", ""), "");
+});
+
+test("ui button helper applies context-prefixed aria-label only when context is non-empty", () => {
+    withMockDocument("en", () => {
+        const plain = button("Open in Calculate", () => {}, "batch-open-calc");
+        assert.equal(plain.textContent, "Open in Calculate");
+        assert.equal(plain.getAttribute("aria-label"), null);
+
+        const contextual = button("Open in Calculate", () => {}, "batch-open-calc", { context: "Benzene" });
+        assert.equal(contextual.textContent, "Open in Calculate");
+        assert.equal(contextual.getAttribute("aria-label"), "Open in Calculate · Benzene");
+        assert.ok(contextual.getAttribute("aria-label").startsWith(contextual.textContent));
+    });
+});
+
+test("createOpenInCalcButton prefixes aria-label with exact visible label in English and Chinese", () => {
+    const row = { name: "Benzene", smiles: "c1ccccc1", charge: 0, radicalElectrons: 0 };
+    const run = { method: "PBE0", basis: "6-31g*", esp: true };
+
+    for (const [lang, expectedLabel] of [
+        ["en", "Open in Calculate"],
+        ["zh-CN", "在计算器打开"],
+    ]) {
+        withMockDocument(lang, () => {
+            const received = [];
+            const batchBtn = createOpenInCalcButton(row, run, (payload) => received.push(payload), "batch-open-calc");
+            assert.equal(batchBtn.className, "batch-open-calc");
+            assert.equal(batchBtn.textContent, expectedLabel);
+            assert.equal(batchBtn.getAttribute("aria-label"), `${expectedLabel} · Benzene`);
+            assert.ok(batchBtn.getAttribute("aria-label").startsWith(batchBtn.textContent));
+            batchBtn.onclick();
+            assert.equal(received.length, 1);
+            assert.equal(received[0].name, "Benzene");
+            assert.equal(received[0].smiles, "c1ccccc1");
+
+            const pfBtn = createOpenInCalcButton(
+                { name: "Hydroxide", smiles: "[OH-]" },
+                () => ({ method: "B3LYP", basis: "sto-3g", esp: false, charge: -1, radicalElectrons: 0 }),
+                (payload) => received.push(payload),
+                "pf-open-calc",
+                "pf-calc-2",
+            );
+            assert.equal(pfBtn.className, "pf-open-calc");
+            assert.equal(pfBtn.dataset.focusKey, "pf-calc-2");
+            assert.equal(pfBtn.textContent, expectedLabel);
+            assert.equal(pfBtn.getAttribute("aria-label"), `${expectedLabel} · Hydroxide`);
+            assert.ok(pfBtn.getAttribute("aria-label").startsWith(pfBtn.textContent));
+            pfBtn.onclick();
+            assert.equal(received.length, 2);
+            assert.equal(received[1].charge, -1);
+            assert.equal(received[1].multiplicity, 1);
+        });
+    }
 });
