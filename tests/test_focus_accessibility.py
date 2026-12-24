@@ -616,6 +616,42 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
                 window_context = "\n".join(lines[max(0, idx - 2) : idx + 1])
                 self.assertIn("window.ZaoFocus &&", window_context, f"unguarded window.ZaoFocus call: {line.strip()}")
 
+    def test_studio_dynamic_controls_use_zao_focus_preservation(self) -> None:
+        studio_js = (STATIC / "studio.js").read_text(encoding="utf-8")
+
+        scaffold_match = re.search(r"function renderScaffoldStrip\(\)\s*\{.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(scaffold_match, "missing renderScaffoldStrip() in studio.js")
+        scaffold_body = scaffold_match.group(0)
+        self.assertIn("window.ZaoFocus.preserveFocusAcrossUpdate", scaffold_body)
+        self.assertIn("data-scaffold", scaffold_body)
+        self.assertIn(':scope > summary', scaffold_body)
+
+        legend_match = re.search(r"function renderColorLegend\(scale\)\s*\{.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(legend_match, "missing renderColorLegend() in studio.js")
+        legend_body = legend_match.group(0)
+        self.assertIn('setHidden(host, true, { useAttribute: true, fallbacks: [$("color-by"), $("plot")] })', legend_body)
+        self.assertLess(
+            legend_body.index('setHidden(host, true, { useAttribute: true, fallbacks: [$("color-by"), $("plot")] })'),
+            legend_body.index("host.replaceChildren()"),
+        )
+        self.assertIn("window.ZaoFocus.preserveFocusAcrossUpdate", legend_body)
+        self.assertIn("data-legend-key", legend_body)
+
+        draw_loading_match = re.search(r"function showDrawLoading\(focusIntent = null\)\s*\{.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(draw_loading_match, "missing showDrawLoading() in studio.js")
+        self.assertIn('box.setAttribute("role", "status")', draw_loading_match.group(0))
+        self.assertIn("window.ZaoFocus.focusProgrammatic", draw_loading_match.group(0))
+
+        draw_error_match = re.search(r'function showDrawError\(message = "", focusIntent = null\)\s*\{.*?\n  \}', studio_js, flags=re.S)
+        self.assertIsNotNone(draw_error_match, "missing showDrawError() in studio.js")
+        self.assertIn('box.setAttribute("role", "alert")', draw_error_match.group(0))
+        self.assertIn("window.ZaoFocus.captureFocusIntent", draw_error_match.group(0))
+        self.assertIn("restoreDrawFocus(focusIntent, { preferredEl: retryBtn })", draw_error_match.group(0))
+
+        restore_draw_match = re.search(r"function restoreDrawFocus\(.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(restore_draw_match, "missing restoreDrawFocus() in studio.js")
+        self.assertIn("window.ZaoFocus.restoreFocusFromIntent", restore_draw_match.group(0))
+
 
 def _synthetic_conformer(distance: float, energy: float) -> dict:
     block = (
@@ -644,12 +680,13 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
             raise unittest.SkipTest(f"Playwright Chromium unavailable: {exc}") from exc
         cls.addClassCleanup(cls.browser.close)
 
-    def _open_studio_page(self):
+    def _open_studio_page(self, *, molecules_text: str = "Ethanol,CCO\nEthylamine,CCN", row_meta: dict | None = None, draw_handler=None):
         page = self.browser.new_page(viewport={"width": 1280, "height": 900})
         self.addCleanup(page.close)
         errors: list[str] = []
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         self.addCleanup(lambda: self.assertEqual(errors, []))
+        meta_by_smiles = row_meta or {}
 
         def analyze_payload(req_json: dict) -> dict:
             rows = []
@@ -657,6 +694,7 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
             for i, item in enumerate(req_json["molecules"]):
                 smi = item["smiles"]
                 matched = ("N" in smi) if smarts else None
+                extra = meta_by_smiles.get(smi, {})
                 rows.append({
                     **item,
                     "index": i,
@@ -666,10 +704,10 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
                     "inchi": "",
                     "inchikey": "",
                     "charge": 0,
-                    "mw": 46 + i,
-                    "exact_mass": 46 + i,
-                    "logp": 0.5,
-                    "tpsa": 20,
+                    "mw": 46 + i * 25,
+                    "exact_mass": 46 + i * 25,
+                    "logp": 0.5 + i * 0.4,
+                    "tpsa": 20 + i * 5,
                     "hbd": 1,
                     "hba": 1,
                     "rotors": 0,
@@ -686,6 +724,7 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
                     "match": matched,
                     "matched_atoms": [0] if matched else [],
                     "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
+                    **extra,
                 })
             return {"rows": rows}
 
@@ -701,6 +740,8 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
             if path == "/api/studio/analyze":
                 return route.fulfill(json=analyze_payload(route.request.post_data_json))
             if path == "/api/studio/draw":
+                if draw_handler is not None:
+                    return draw_handler(route)
                 return route.fulfill(json={
                     "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
                     "match": None,
@@ -727,14 +768,15 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
             errors.append(route.request.url)
             return route.abort()
 
+        expected_count = len([line for line in molecules_text.splitlines() if line.strip()])
         page.route("**/*", serve)
         page.goto("http://studio.test/studio?lang=en")
         page.locator("#input").click()
         expect(page.locator("#source")).to_be_visible()
-        page.locator("#lines").fill("Ethanol,CCO\nEthylamine,CCN")
+        page.locator("#lines").fill(molecules_text)
         page.locator("#load-input").click()
         expect(page.locator("#source")).to_be_hidden()
-        expect(page.locator("#rows tr")).to_have_count(2)
+        expect(page.locator("#rows tr")).to_have_count(expected_count)
         expect(page.locator("#studio")).to_have_attribute("aria-busy", "false")
         return page
 
@@ -1012,6 +1054,241 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
                 self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
                 page.keyboard.press("Escape")
                 expect(dialog).to_have_count(0)
+
+    def test_scaffold_chips_preserve_focus_across_toggle_and_removal(self) -> None:
+        page = self._open_studio_page(
+            molecules_text="Benzene,c1ccccc1\nToluene,Cc1ccccc1\nPyridine,c1ccncc1\nEthanol,CCO",
+            row_meta={
+                "c1ccccc1": {"scaffold": "c1ccccc1", "qed": 0.6},
+                "Cc1ccccc1": {"scaffold": "c1ccccc1", "qed": 0.65},
+                "c1ccncc1": {"scaffold": "c1ccncc1", "qed": 0.55},
+                "CCO": {"scaffold": "", "qed": 0.4},
+            },
+        )
+        strip = page.locator("#scaffold-strip")
+        strip.locator(":scope > summary").click()
+        expect(page.locator("#scaffold-chips .scaffold-chip")).to_have_count(2)
+
+        benzene_chip = page.locator('#scaffold-chips .scaffold-chip[data-scaffold="c1ccccc1"]')
+        pyridine_chip = page.locator('#scaffold-chips .scaffold-chip[data-scaffold="c1ccncc1"]')
+
+        # Enter toggles aria-pressed and keeps focus on the matching data-scaffold chip.
+        benzene_chip.focus()
+        expect(benzene_chip).to_be_focused()
+        benzene_chip.press("Enter")
+        expect(benzene_chip).to_have_attribute("aria-pressed", "true")
+        expect(benzene_chip).to_be_focused()
+        expect(page.locator("#rows tr")).to_have_count(2)
+
+        # Space untoggles aria-pressed and keeps focus on the matching data-scaffold chip.
+        benzene_chip.press("Space")
+        expect(benzene_chip).to_have_attribute("aria-pressed", "false")
+        expect(benzene_chip).to_be_focused()
+        expect(page.locator("#rows tr")).to_have_count(4)
+
+        # Removing the focused scaffold moves focus to the nearest remaining chip, not BODY.
+        pyridine_chip.focus()
+        expect(pyridine_chip).to_be_focused()
+        page.evaluate("""() => {
+            const btn = document.querySelector('#rows tr[data-index="2"] input[type="checkbox"]');
+            if (btn) { btn.checked = true; btn.dispatchEvent(new Event("change", { bubbles: true })); }
+        }""")
+        # Keep focus on pyridine chip while removing that molecule via the delete-selected handler.
+        pyridine_chip.focus()
+        expect(pyridine_chip).to_be_focused()
+        page.evaluate("""() => {
+            document.getElementById("delete-selected").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        }""")
+        expect(page.locator("#scaffold-chips .scaffold-chip")).to_have_count(1)
+        expect(benzene_chip).to_be_focused()
+
+        # When all scaffolds disappear while a chip is focused, focus moves to #scaffold-strip > summary.
+        page.evaluate("""() => {
+            for (const idx of [0, 1]) {
+                const cb = document.querySelector(`#rows tr[data-index="${idx}"] input[type="checkbox"]`);
+                if (cb) { cb.checked = true; cb.dispatchEvent(new Event("change", { bubbles: true })); }
+            }
+        }""")
+        benzene_chip.focus()
+        expect(benzene_chip).to_be_focused()
+        page.evaluate("""() => {
+            document.getElementById("delete-selected").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        }""")
+        expect(page.locator("#scaffold-chips .scaffold-chip")).to_have_count(0)
+        expect(strip.locator(":scope > summary")).to_be_focused()
+
+    def test_color_legend_buttons_preserve_focus_across_toggle_and_hide(self) -> None:
+        page = self._open_studio_page(
+            molecules_text="CleanRing,c1ccccc1\nPainsRing,c1ccncc1\nHighRo5,CCCCCCCCCC",
+            row_meta={
+                "c1ccccc1": {"scaffold": "c1ccccc1", "lipinski_violations": 0, "alerts": []},
+                "c1ccncc1": {"scaffold": "c1ccncc1", "lipinski_violations": 1, "alerts": ["PAINS_A"]},
+                "CCCCCCCCCC": {"scaffold": "", "lipinski_violations": 2, "alerts": []},
+            },
+        )
+        color_by = page.locator("#color-by")
+        color_by.select_option("lipinski")
+        ro5_btn = page.locator('#plot-color-legend .legend-cat-btn[data-legend-key="ro5-0"]')
+        expect(ro5_btn).to_be_visible()
+
+        # Enter toggles Ro5 filter and keeps focus on the matching data-legend-key button.
+        ro5_btn.focus()
+        expect(ro5_btn).to_be_focused()
+        ro5_btn.press("Enter")
+        expect(ro5_btn).to_have_attribute("aria-pressed", "true")
+        expect(ro5_btn).to_be_focused()
+        expect(page.locator("#rows tr")).to_have_count(1)
+
+        # Space untoggles Ro5 filter and keeps focus on the same button.
+        ro5_btn.press("Space")
+        expect(ro5_btn).to_have_attribute("aria-pressed", "false")
+        expect(ro5_btn).to_be_focused()
+        expect(page.locator("#rows tr")).to_have_count(3)
+
+        # PAINS categorical legend button also preserves focus across toggle.
+        color_by.select_option("alerts")
+        clean_btn = page.locator('#plot-color-legend .legend-cat-btn[data-legend-key="pains-clean"]')
+        expect(clean_btn).to_be_visible()
+        clean_btn.focus()
+        clean_btn.press("Enter")
+        expect(clean_btn).to_have_attribute("aria-pressed", "true")
+        expect(clean_btn).to_be_focused()
+        clean_btn.press("Space")
+        expect(clean_btn).to_have_attribute("aria-pressed", "false")
+        expect(clean_btn).to_be_focused()
+
+        # Switching to default "state" while a legend button is focused hides the legend
+        # via ZaoFocus.setElementHidden and moves focus to #color-by (never BODY).
+        color_by.select_option("scaffold")
+        scaffold_btn = page.locator('#plot-color-legend .legend-cat-btn[data-legend-key="c1ccncc1"]')
+        expect(scaffold_btn).to_be_visible()
+        scaffold_btn.focus()
+        expect(scaffold_btn).to_be_focused()
+        # Removing the focused scaffold category moves focus to an adjacent legend button.
+        page.evaluate("""() => {
+            const cb = document.querySelector('#rows tr[data-index="1"] input[type="checkbox"]');
+            if (cb) { cb.checked = true; cb.dispatchEvent(new Event("change", { bubbles: true })); }
+        }""")
+        scaffold_btn.focus()
+        page.evaluate("""() => {
+            document.getElementById("delete-selected").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        }""")
+        adjacent_btn = page.locator('#plot-color-legend .legend-cat-btn[data-legend-key="__other__"]')
+        expect(adjacent_btn).to_be_focused()
+
+        # Hiding the legend (state scale) moves focus to #color-by instead of dropping to BODY.
+        page.evaluate("""() => {
+            const sel = document.getElementById("color-by");
+            sel.value = "state";
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+        }""")
+        expect(page.locator("#plot-color-legend")).to_be_hidden()
+        expect(color_by).to_be_focused()
+
+    def test_picture_retry_preserves_focus_across_loading_error_success_and_user_tab(self) -> None:
+        held_draws = []
+        draw_mode = {"mode": "fail"}
+
+        def handle_draw(route):
+            if draw_mode["mode"] == "fail":
+                return route.fulfill(status=500, json={"detail": "Draw backend unavailable"})
+            if draw_mode["mode"] == "hold":
+                held_draws.append(route)
+                return None
+            return route.fulfill(json={
+                "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+                "match": None,
+                "matched_atoms": [],
+            })
+
+        page = self._open_studio_page(
+            molecules_text="Ethanol,CCO\nEthylamine,CCN\nPropane,CCC",
+            draw_handler=handle_draw,
+        )
+        retry_btn = page.locator("#picture .picture-retry-btn")
+        expect(retry_btn).to_be_visible()
+        expect(page.locator('#picture [role="alert"]')).to_be_visible()
+
+        # 1. Activate Retry with Enter while request is held in flight: focus stays anchored on #picture (not BODY).
+        draw_mode["mode"] = "hold"
+        retry_btn.focus()
+        expect(retry_btn).to_be_focused()
+        retry_btn.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        expect(page.locator('#picture [role="status"]')).to_be_visible()
+        expect(page.locator("#picture")).to_have_attribute("aria-busy", "true")
+        active_loading = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+        })""")
+        self.assertEqual(active_loading["id"], "picture", active_loading)
+        self.assertNotEqual(active_loading["tag"], "BODY")
+
+        # 2. Repeated error: focus returns to the newly rendered .picture-retry-btn.
+        held_draws.pop().fulfill(status=500, json={"detail": "Still unavailable"})
+        expect(retry_btn).to_be_visible()
+        expect(retry_btn).to_be_focused()
+
+        # 3. Retry succeeds: focus moves to the first visible detail action (#edit).
+        retry_btn.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        held_draws.pop().fulfill(json={
+            "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+            "match": None,
+            "matched_atoms": [],
+        })
+        expect(page.locator("#picture img")).to_be_visible()
+        expect(page.locator("#edit")).to_be_focused()
+
+        # 4. User tabs away to #rename while Retry is in flight: focus must NOT be stolen when request settles.
+        draw_mode["mode"] = "fail"
+        page.locator('#rows tr[data-index="1"] button').click()
+        expect(retry_btn).to_be_visible()
+        draw_mode["mode"] = "hold"
+        retry_btn.focus()
+        retry_btn.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        page.locator("#rename").focus()
+        expect(page.locator("#rename")).to_be_focused()
+        held_draws.pop().fulfill(json={
+            "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+            "match": None,
+            "matched_atoms": [],
+        })
+        expect(page.locator("#picture img")).to_be_visible()
+        expect(page.locator("#rename")).to_be_focused()
+
+        # 5. Rapid molecule switch while Retry is in flight: stale aborted retry must NOT move focus.
+        draw_mode["mode"] = "fail"
+        page.locator('#rows tr[data-index="2"] button').click()
+        expect(retry_btn).to_be_visible()
+        draw_mode["mode"] = "hold"
+        retry_btn.focus()
+        retry_btn.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        # Switch back to cached molecule 0 (Ethanol) while molecule 2's retry is in flight.
+        row0_btn = page.locator('#rows tr[data-index="0"] button')
+        row0_btn.focus()
+        row0_btn.press("Enter")
+        expect(page.locator("#picture img")).to_be_visible()
+        held_draws.pop().fulfill(status=500, json={"detail": "Late stale error"})
+        expect(row0_btn).to_be_focused()
 
 
 if __name__ == "__main__":
