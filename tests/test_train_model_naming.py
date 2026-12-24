@@ -584,24 +584,45 @@ class TrainModelNamingBrowserTests(unittest.TestCase):
         self.page.click("#btn-load-esol-demo")
         expect(self.page.locator("#tr-model-name")).to_have_value("esol_solubility_model_v2")
         expect(self.page.locator("#tr-model-name-hint")).to_be_hidden()
+        self.assertNotIn(
+            "tr-model-name-hint-text",
+            (self.page.locator("#tr-model-name").get_attribute("aria-describedby") or "").split(),
+        )
 
         # Typing existing model name triggers live warning in hint + recommendation card
         self.page.fill("#tr-model-name", "esol_solubility_model")
         expect(self.page.locator("#tr-model-name-hint")).to_be_visible()
         expect(self.page.locator("#tr-model-name-hint-text")).to_contain_text("24 samples")
         expect(self.page.locator("#tr-model-name-hint-text")).to_contain_text("2026-12-20 10:00:00")
+        expect(self.page.locator("#tr-model-name-hint-text")).to_have_attribute("role", "status")
+        expect(self.page.locator("#tr-model-name-hint-text")).to_have_attribute("aria-live", "polite")
+        expect(self.page.locator("#tr-model-name-hint-text")).to_have_attribute("aria-atomic", "true")
+        self.assertIsNone(self.page.locator("#tr-model-name-hint").get_attribute("aria-live"))
+        self.assertIn(
+            "tr-model-name-hint-text",
+            (self.page.locator("#tr-model-name").get_attribute("aria-describedby") or "").split(),
+        )
+        self.assertIsNone(self.page.locator("#tr-model-name").get_attribute("aria-invalid"))
         expect(self.page.locator("#train-name-conflict-bar")).to_be_visible()
         expect(self.page.locator("#train-rec-bullets")).to_contain_text("esol_solubility_model_v2")
 
         # Clicking Train shows inline guard instead of submitting immediately
         self.page.click("#btn-run-train")
         expect(self.page.locator("#train-overwrite-guard")).to_be_visible()
+        expect(self.page.locator("#btn-train-guard-version")).to_be_focused()
+        for btn_id in ("#btn-train-guard-version", "#btn-train-guard-overwrite", "#btn-train-guard-cancel"):
+            expect(self.page.locator(btn_id)).to_have_attribute("aria-describedby", "train-overwrite-guard-text")
+        expect(self.page.locator("#a11y-alert-announcer")).to_contain_text("esol_solubility_model")
         self.assertEqual(len(self.state["train_payloads"]), 0)
 
         # Clicking "Save as esol_solubility_model_v2" submits with version policy
         self.page.click("#btn-train-guard-version")
         expect(self.page.locator("#train-overwrite-guard")).to_be_hidden()
         self.page.wait_for_function("() => document.querySelector('#tr-model-name').value === 'esol_solubility_model_v2'")
+        self.assertNotIn(
+            "tr-model-name-hint-text",
+            (self.page.locator("#tr-model-name").get_attribute("aria-describedby") or "").split(),
+        )
         self.assertEqual(len(self.state["train_payloads"]), 1)
         self.assertEqual(self.state["train_payloads"][0]["model_name"], "esol_solubility_model_v2")
         self.assertEqual(self.state["train_payloads"][0]["on_conflict"], "version")
