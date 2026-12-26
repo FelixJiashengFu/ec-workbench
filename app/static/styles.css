@@ -1126,7 +1126,7 @@ body:has(dialog.compare-drawer-dialog[open]) #global-toast {
 
 @media (max-width: 1080px) {
   .two-col-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .param-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -555,8 +555,16 @@ html[data-lang="en"] .lang-toggle [data-opt="en"] {
   font-size: var(--text-xs);
 }
 
+/* Long feature combinations have no spaces between descriptor names. */
+.model-summary-items, .model-summary-pill, .model-summary-pill strong {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .model-summary-pill {
   display: inline-flex;
+  white-space: nowrap;
   align-items: center;
   gap: 4px;
   padding: 2px 8px;
@@ -569,8 +577,14 @@ html[data-lang="en"] .lang-toggle [data-opt="en"] {
 }
 
 .model-summary-pill strong {
+  white-space: normal;
   color: var(--text-primary);
   font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .model-summary-pill { border-radius: var(--radius-sm); }
+  .model-summary-sep { display: none; }
 }
 
 .sidebar-footer {
@@ -3703,6 +3717,10 @@ input[type="range"].slider::-moz-range-thumb {
 #va-insights .table-wrap { max-height: 340px; }
 .va-page-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; margin: 8px 0; }
 #va-insights :is(td,th) { white-space: normal; min-width: 58px; max-width: 26ch; overflow-wrap: anywhere; }
+#va-insights .va-class :is(td,th) { padding: 7px 5px; min-width: 34px; }
+#va-insights .va-class thead th { letter-spacing: normal; text-transform: none; }
+#va-insights .va-class > div:last-child :is(td,thead th),
+#va-groups td { white-space: nowrap; overflow-wrap: normal; }
 #va-groups :is(td,th):first-child { min-width: 146px; }
 #va-groups .bridge-link-btn { white-space: normal; overflow-wrap: anywhere; text-align: left; }
 #va-groups .muted-text { margin: 10px 0; }

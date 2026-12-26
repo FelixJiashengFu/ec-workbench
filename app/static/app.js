@@ -4884,7 +4884,7 @@
     const blockEntries = Object.entries(model.blocks || {}).filter(([, list]) => Array.isArray(list) && list.length);
     if (blockEntries.length) {
       const blockText = blockEntries.map(([learner, list]) => `${learner}:${list.join("+")}`).join(" · ");
-      parts.push(`<span class="model-summary-pill">${escapeHtml(t("predict.model_blocks"))} <strong>${escapeHtml(blockText)}</strong></span>`);
+      parts.push(`<span class="model-summary-pill">${escapeHtml(t("predict.model_blocks"))} <strong>${escapeHtml(blockText).replaceAll("+", "+<wbr>")}</strong></span>`);
     }
     if (!parts.length) {
       strip.classList.add("hidden");
