@@ -9,8 +9,8 @@
 ## 0. 一分钟速览
 
 ```bash
-git clone https://github.com/FelixJiashengFu/zao-workbench.git
-cd zao-workbench
+git clone https://github.com/FelixJiashengFu/ec-workbench.git
+cd ec-workbench
 python -m venv .venv                      # 或 uv venv --python 3.12 .venv
 python -m pip install -r requirements.txt # 需按 README 先装 torch + zao
 python scripts/doctor.py                  # 零依赖环境体检，先跑这个
