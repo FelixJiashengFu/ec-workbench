@@ -43,8 +43,10 @@ except ImportError:
     from model_io import load_verified_model, save_signed_model
 
 try:
+    from .training_record import runtime_versions
     from .train_cache import fit_with_optional_groups, predict_with_cached_features
 except ImportError:
+    from training_record import runtime_versions
     from train_cache import fit_with_optional_groups, predict_with_cached_features
 
 
@@ -305,6 +307,7 @@ def run_train(req: dict, log_file: Path) -> dict:
         est = cls(
             features=features,
             n_trials=n_trials,
+            random_state=req.get("seed"),
             cv=cv,
             scoring=scoring,
             search_blocks=search_blocks,
@@ -382,6 +385,7 @@ def run_train(req: dict, log_file: Path) -> dict:
         "task_type": task_type,
         "model_name": model_path.stem,
         "n_samples": len(smiles),
+        "_runtime_versions": runtime_versions(),
         "cv_scores": cv_scores,
         "blocks": est.blocks_,
         "metrics": metrics,

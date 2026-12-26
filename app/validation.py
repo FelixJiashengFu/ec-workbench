@@ -8,11 +8,14 @@ import io
 import math
 import platform
 from collections import Counter
+from functools import cache
 from statistics import mean
+from threading import Event
 from typing import Any
 
 from . import __version__
 from .csv_safety import unsanitize_csv_cell
+from .validation_diagnostics import describe
 from .validation_pairs import prepare_rows, structure_keys
 from .validation_stats import MIN_GROUPS, MIN_RESAMPLES, summarize
 
@@ -67,17 +70,17 @@ def _parent_key(identity: str) -> str:
         raise ValueError("Parent standardization failed. Check training and holdout structures.") from exc
 
 
-def _training_index(text: str) -> tuple[dict, set[str], set[str], set[str]]:
+def _training_index(text: str, identify, parent_key) -> tuple[dict, set[str], set[str], set[str]]:
     rows = read_table(text, "Training", training=True)
     identities, scaffolds = set(), set()
     for i, row in enumerate(rows, 1):
         try:
-            identity, scaffold = structure_keys(row["smiles"])
+            identity, scaffold = identify(row["smiles"])
         except ValueError as exc:
             raise ValueError(f"Training row {i}: {exc}") from exc
         identities.add(identity)
         scaffolds.add(scaffold)
-    parents = {_parent_key(key) for key in identities}
+    parents = {parent_key(key) for key in identities}
     counts = {"n_input": len(rows), "n_unique": len(identities), "n_scaffolds": len(scaffolds), "n_parents": len(parents)}
     return counts, identities, scaffolds, parents
 
@@ -94,31 +97,51 @@ def _loss(actual, predicted, task_type):
 def validate_holdout(
     current_csv: str, *, task_type: str, reference_csv: str | None = None,
     training_csv: str | None = None, grouping: str = "murcko", target: str = "",
-    seed: int = 42, resamples: int = 1000,
+    seed: int = 42, resamples: int = 1000, cancel_event: Event | None = None,
 ) -> dict[str, Any]:
     """Audit A and optional B on their common complete cases, retaining every source row."""
     if type(seed) is not int or not 0 <= seed < 2**31:
         raise ValueError("Expected a seed between 0 and 2147483647.")
     if type(resamples) is not int or (resamples != 0 and not MIN_RESAMPLES <= resamples <= 5000):
         raise ValueError(f"Use 0 or {MIN_RESAMPLES}–5000 resamples.")
+
+    def check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Holdout validation cancelled.")
+
+    # Per-request caches: reuse work across both predictions, training and
+    # repeated measurements. Never persist user structures between requests.
+    identify_cached = cache(structure_keys)
+    parent_cached = cache(_parent_key)
+
+    def identify(smiles: str) -> tuple[str, str]:
+        check_cancel()
+        return identify_cached(smiles)
+
+    def parent_key(identity: str) -> str:
+        check_cancel()
+        return parent_cached(identity)
+
+    check_cancel()
     rows = read_table(current_csv, "A")
     reference = read_table(reference_csv, "B") if reference_csv is not None else None
-    data = prepare_rows(rows, task_type=task_type, reference=reference, grouping=grouping)
+    data = prepare_rows(rows, task_type=task_type, reference=reference, grouping=grouping, identify=identify)
     audit = data["audit"]
     audit["has_group_column"] = "group" in rows[0] or (reference is not None and "group" in reference[0])
     if audit["n_groups"] * resamples > MAX_DRAWS:
         raise ValueError("More than 5 million unit draws. Reduce resamples to 1000 or fewer.")
     training = None
     if training_csv is not None:
-        training, structures, scaffolds, parents = _training_index(training_csv)
+        training, structures, scaffolds, parents = _training_index(training_csv, identify, parent_key)
     included = {i: j for j, i in enumerate(data["indices"])}
     records = []
     for i, row in enumerate(rows):
+        check_cancel()
         identity, scaffold = data["identities"][i], data["scaffolds"][i]
         parent = None
         status = "unchecked"
         if training is not None:
-            parent = _parent_key(identity)
+            parent = parent_key(identity)
             if identity in structures:
                 status = "seen_structure"
             elif parent in parents:
@@ -128,12 +151,14 @@ def validate_holdout(
             else:
                 status = "new_scaffold"
         ref_i = data["all_reference_indices"][i] if reference is not None else None
-        loss_a = loss_b = None
+        loss_a = loss_b = actual = pred_a = pred_b = None
         if i in included:
             j = included[i]
-            loss_a = _loss(data["actual"][j], data["prediction"][j], task_type)
+            actual, pred_a = data["actual"][j], data["prediction"][j]
+            loss_a = _loss(actual, pred_a, task_type)
             if reference is not None:
-                loss_b = _loss(data["actual"][j], data["reference"][j], task_type)
+                pred_b = data["reference"][j]
+                loss_b = _loss(actual, pred_b, task_type)
         delta = None
         if loss_b is not None:
             # Account for binary rounding of equally distant decimal values.
@@ -148,6 +173,9 @@ def validate_holdout(
             "reference": reference[ref_i]["prediction"] if ref_i is not None else None,
             "loss_a": loss_a, "loss_b": loss_b,
             "loss_delta": delta,
+            "observed": actual, "estimated_a": pred_a, "estimated_b": pred_b,
+            "residual_a": pred_a - actual if task_type == "regression" and loss_a is not None else None,
+            "residual_b": pred_b - actual if task_type == "regression" and loss_b is not None else None,
         })
 
     if training is not None:
@@ -180,8 +208,10 @@ def validate_holdout(
         )
     stats = summarize(
         data["actual"], data["prediction"], task_type=task_type, reference=data["reference"],
-        groups=data["groups"], seed=seed, resamples=resamples,
+        groups=data["groups"], seed=seed, resamples=resamples, check_cancel=check_cancel,
     )
+    check_cancel()
+    diagnostics = describe(records, task_type=task_type, paired=reference is not None, grouping=grouping)
     sources = {"current": current_csv, "reference": reference_csv, "training": training_csv}
     return {
         "schema": "ec-workbench.holdout.v1", "workbench_version": __version__,
@@ -196,5 +226,6 @@ def validate_holdout(
             "delta": "A - B", "loss": "absolute_error" if task_type == "regression" else "misclassification",
             "missing": "complete cases across actual and all requested predictions",
         },
+        "diagnostics": diagnostics,
         "audit": audit, "training": training, "statistics": stats, "rows": records,
     }
