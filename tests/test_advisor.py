@@ -1200,7 +1200,11 @@ class StaticWiringTests(unittest.TestCase):
         self.assertIn('scaffolds: list[Literal["generic", "murcko"]] | None = None', schemas_src)
         self.assertIn("full_audit: bool = False", schemas_src)
         self.assertIn('"hardware_profile": build_hardware_profile', server_src)
-        self.assertIn('"target_profiles": target_profiles', server_src)
+        self.assertIn("return parse_molecule_table(raw_bytes, filename)", server_src)
+        from app.table_import import parse_molecule_table
+
+        table = parse_molecule_table(b"name,smiles,y\na,CCO,1.2\nb,CCN,2.1\n", "train.csv")
+        self.assertEqual(table["target_profiles"], infer_csv_target_profiles(table["rows"], ["name", "y"]))
         self.assertIn("_compute_training_domain_meta", server_src)
         self.assertIn('"generic_scaffold_count"', server_src)
         self.assertIn('"training_scaffolds"', server_src)

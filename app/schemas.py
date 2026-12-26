@@ -128,6 +128,7 @@ class TrainRequest(BaseModel):
     model_name: str = "zao_model"
     on_conflict: Literal["version", "fail", "overwrite"] = "version"
     n_trials: int = Field(default=10, ge=5, le=200)
+    seed: int | None = Field(default=None, ge=0, le=2**31 - 1, strict=True)
     cv: int = Field(default=5, ge=2, le=10)
     scoring: str | None = None
     search_blocks: bool = True

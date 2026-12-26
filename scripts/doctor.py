@@ -1,14 +1,16 @@
 """Zero-dependency environment doctor for the ZAO Molecular Workbench.
 
 Reports platform, Python, installed packages, Hugging Face weight cache,
-runtime directories, static assets and the default backend port. It never
-imports torch / zao / RDKit, so it runs in a bare Python and inside CI.
+runtime directories, static assets and the default backend port. The default
+checks require only the standard library. The opt-in training check imports
+native dependencies in a disposable child process without downloading weights.
 
 Usage::
 
     python scripts/doctor.py             # human-readable report
     python scripts/doctor.py --json      # machine-readable report
     python scripts/doctor.py --strict    # exit 1 when required pieces are missing
+    python scripts/doctor.py --check-training  # load native training libraries offline
 """
 
 from __future__ import annotations
@@ -17,8 +19,10 @@ from collections.abc import Mapping
 import argparse
 import importlib.util
 import json
+import os
 import platform
 import socket
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -42,7 +46,7 @@ OPTIONAL_PACKAGES = ("scipy", "optuna", "lightgbm", "selfies", "molmass", "dimor
 
 RUNTIME_DIRS = ("outputs", "models", "jobs", "logs")
 STATIC_ASSETS = (
-    "index.html", "app.js", "validation.js", "validation-demo.json", "decimer.js", "focus.js", "styles.css", "theme.css", "glass.css", "i18n.js", "theme.js", "theory.js", "theory_en.js",
+    "index.html", "app.js", "table-import.js", "validation-insights.js", "validation.js", "validation-demo.json", "decimer.js", "focus.js", "styles.css", "theme.css", "glass.css", "i18n.js", "theme.js", "theory.js", "theory_en.js",
     "studio.html", "studio.js", "studio.css", "studio-viewer.js", "studio-viewer.css", "space.wasm",
     "wavelens.html", "wavelens/start.mjs", "wavelens/worker.mjs", "wavelens/capability.mjs", "wavelens/workbench.css",
     "wavelens/samples/butadiene.json",
@@ -101,6 +105,37 @@ def engine_hint(system: str, machine: str) -> str:
     return "Unknown platform; native CPU engine"
 
 
+def check_training_runtime() -> dict[str, Any]:
+    """Isolate native loader errors and timeouts from the diagnostic process."""
+    code = """
+from zao import ZAOClassifier, ZAORegressor
+from lightgbm import LGBMRegressor
+import optuna
+from rdkit.Chem.Scaffolds.MurckoScaffold import MurckoScaffoldSmiles
+if MurckoScaffoldSmiles(smiles="Cc1ccccc1") != "c1ccccc1":
+    raise RuntimeError("Unexpected Murcko scaffold")
+"""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, errors="replace",
+            timeout=45, env={**os.environ, "HF_HUB_OFFLINE": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "detail": "Training import timed out after 45 seconds."}
+    except OSError:
+        return {"ok": False, "detail": "Unable to start the training probe with this Python interpreter."}
+    if result.returncode == 0:
+        return {"ok": True, "detail": "ZAO, LightGBM, Optuna and RDKit scaffold extraction loaded."}
+    message = result.stderr.lower()
+    if "libomp.dylib" in message:
+        detail = "LightGBM could not load libomp.dylib. On macOS install libomp for your Python architecture."
+    elif "murcko" in message or "rdkit" in message:
+        detail = "RDKit scaffold extraction failed. Check the RDKit wheel and platform pin in requirements.txt."
+    else:
+        detail = f"Training imports failed (exit {result.returncode}). Check the Python environment and native libraries."
+    return {"ok": False, "detail": detail}
+
+
 def build_report(
     root: Path = ROOT,
     home: Path | None = None,
@@ -108,6 +143,7 @@ def build_report(
     finder: Callable[[str], Any] | None = None,
     port_probe: Callable[[str, int], str] | None = None,
     env: Mapping[str, str] | None = None,
+    check_training: bool = False,
 ) -> dict[str, Any]:
     """Collect all diagnostics. All external world access is injectable."""
     hub_dir = resolve_hf_hub_dir(home=home, env=env)
@@ -145,8 +181,13 @@ def build_report(
     if system == "Darwin" and machine in ("arm64", "aarch64"):
         hints.append("Apple Silicon: keep rdkit==2026.9.1 (newer arm64 wheels break Murcko scaffolds).")
 
+    training = check_training_runtime() if check_training else None
+    failed = training is not None and not training["ok"]
+    if failed:
+        hints.append(training["detail"])
+
     status = "ok"
-    if py < MINIMUM_PYTHON or missing_required or not all(assets.values()) or blocked_dirs:
+    if py < MINIMUM_PYTHON or missing_required or not all(assets.values()) or blocked_dirs or failed:
         status = "incomplete"
     elif hints or any(state == "missing" for state in dirs.values()):
         status = "warning"
@@ -189,6 +230,7 @@ def build_report(
         "static_assets": {"root": str(static_dir), "files": assets},
         "port": {"host": "127.0.0.1", "port": port, "state": port_state},
         "egmof": egmof_info,
+        **({"training_runtime": training} if training is not None else {}),
         "status": status,
         "hints": hints,
     }
@@ -220,6 +262,9 @@ def print_human(report: dict[str, Any]) -> None:
         f"  {mark(bool(eg.get('catalog_present')))} EGMOF bridge "
         f"(catalog={eg.get('catalog_present')}, egmof-rs={eg.get('binary_found')}, models={eg.get('models_ready')})"
     )
+    if "training_runtime" in report:
+        probe = report["training_runtime"]
+        print(f"  {mark(probe['ok'])} Training runtime: {probe['detail']}")
     print(f"  Status   : {report['status']}")
     if report["hints"]:
         print("  Hints:")
@@ -230,6 +275,7 @@ def print_human(report: dict[str, Any]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Print a machine-readable JSON report")
+    parser.add_argument("--check-training", action="store_true", help="Probe native training imports offline")
     parser.add_argument("--strict", action="store_true", help="Exit 1 if the runtime status is incomplete")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Backend port to probe (default {DEFAULT_PORT})")
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root (useful for tests)")
@@ -237,7 +283,7 @@ def main() -> int:
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
 
-    report = build_report(root=args.root, port=args.port)
+    report = build_report(root=args.root, port=args.port, check_training=args.check_training)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

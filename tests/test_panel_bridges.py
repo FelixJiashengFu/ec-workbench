@@ -781,7 +781,7 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-bridge-meta")).to_have_text("0 of 2 molecules selected")
         self.page.locator("#btn-pred-to-scaffold").click()
         expect(self.page.locator("#panel-train")).to_have_class("tab-panel active")
-        expect(self.page.locator('[role="alert"]')).to_contain_text("Select at least 1 molecule")
+        expect(self.page.locator('#a11y-alert-announcer[role="alert"]')).to_contain_text("Select at least 1 molecule")
 
     def test_scaffold_target_passthrough_and_send_to_train(self):
         self.page.locator("#tab-btn-scaffold").click()

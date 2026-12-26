@@ -3867,7 +3867,7 @@
     const columns = Array.isArray(data.columns) ? data.columns : [];
     const hasStandard = columns.some(isStandardSmilesHeader);
     const defaultSmiles = data.smiles_col && columns.includes(data.smiles_col) ? data.smiles_col : (columns[0] || "");
-    const defaultName = inferDefaultNameCol(columns, defaultSmiles);
+    const defaultName = data.name_col ?? inferDefaultNameCol(columns, defaultSmiles);
     smilesSel.replaceChildren(...columns.map(col => new Option(col, col)));
     if (defaultSmiles) smilesSel.value = defaultSmiles;
     nameSel.replaceChildren(
@@ -3923,7 +3923,7 @@
       }
       return;
     }
-    if (ext === "csv" || ext === "smi") {
+    if (["csv", "tsv", "smi"].includes(ext)) {
       const controller = new AbortController();
       importDraft.parseController = controller;
       importDraft.parsing = true;
@@ -3958,7 +3958,7 @@
     }
     const form = new FormData();
     form.set("file",file);
-    if (["csv","smi"].includes(ext)) {
+    if (["csv", "tsv", "smi"].includes(ext)) {
       const data = (importDraft.file === file && importDraft.parsedCsv)
         ? importDraft.parsedCsv
         : await request("parse-csv", form);
@@ -4021,7 +4021,7 @@
     }
     const data = file ? await readFile(file) : {molecules:parseLines(text)};
     let molecules = data.molecules;
-    if (!file || ["csv", "smi", "json"].includes(file.name.split(".").pop().toLowerCase())) {
+    if (!file || ["csv", "tsv", "smi", "json"].includes(file.name.split(".").pop().toLowerCase())) {
       molecules = analyzeImportCandidates(molecules).effective;
     }
     await add(molecules, {

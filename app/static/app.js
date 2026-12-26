@@ -217,6 +217,7 @@
     "tr-task-type",
     "tr-scoring",
     "tr-trials",
+    "tr-seed",
     "tr-cv",
     "tr-jobs",
     "tr-batch",
@@ -2585,16 +2586,19 @@
     });
   }
 
+  function flushPendingSnapshot(key) {
+    const entry = pendingSnapshotWrites.get(key);
+    if (!entry) return;
+    pendingSnapshotWrites.delete(key);
+    if (!pendingSnapshotWrites.size) cancelScheduledSnapshotFlush();
+    writeSnapshotNow(key, entry.value, entry.seq, entry.clearGen).then((ok) => {
+      entry.resolvers.forEach((resolve) => resolve(ok));
+    });
+  }
+
   function flushPendingSnapshots() {
     cancelScheduledSnapshotFlush();
-    if (pendingSnapshotWrites.size === 0) return;
-    const batch = Array.from(pendingSnapshotWrites.entries());
-    pendingSnapshotWrites.clear();
-    batch.forEach(([key, entry]) => {
-      writeSnapshotNow(key, entry.value, entry.seq, entry.clearGen).then((ok) => {
-        entry.resolvers.forEach((resolve) => resolve(ok));
-      });
-    });
+    for (const key of Array.from(pendingSnapshotWrites.keys())) flushPendingSnapshot(key);
   }
 
   function saveSnapshot(key, value) {
@@ -2696,7 +2700,8 @@
       lastTrainDatasetInfo: state.lastTrainDatasetInfo,
       trainTargetProfile: state.trainTargetProfile,
       smilesCol: $("train-smiles-col")?.value || null,
-      targetCol: $("train-target-col")?.value || null,
+      targetCol: $("train-target-col")?.value ?? null,
+      nameCol: $("train-name-col")?.value ?? "",
       trainDatasetCleaned: Boolean(state.trainDatasetCleaned),
     };
     if (!canDeriveFromCsv) {
@@ -2743,7 +2748,10 @@
 
   function saveWorkflowChainSnapshot() {
     if (!state.workflowChain) {
+      // Commit cancellation now. A deferred delete on pagehide could
+      // otherwise erase a newer workflow created in another tab.
       saveSnapshot("workflowChain", null);
+      flushPendingSnapshot("workflowChain");
       return;
     }
     saveSnapshot("workflowChain", state.workflowChain);
@@ -4876,7 +4884,7 @@
     const blockEntries = Object.entries(model.blocks || {}).filter(([, list]) => Array.isArray(list) && list.length);
     if (blockEntries.length) {
       const blockText = blockEntries.map(([learner, list]) => `${learner}:${list.join("+")}`).join(" · ");
-      parts.push(`<span class="model-summary-pill">${escapeHtml(t("predict.model_blocks"))} <strong>${escapeHtml(blockText)}</strong></span>`);
+      parts.push(`<span class="model-summary-pill">${escapeHtml(t("predict.model_blocks"))} <strong>${escapeHtml(blockText).replaceAll("+", "+<wbr>")}</strong></span>`);
     }
     if (!parts.length) {
       strip.classList.add("hidden");
@@ -7006,12 +7014,14 @@
     renderPredictHoldoutBadge();
     state.trainCsvData = null;
     state.trainDataset = null;
+    validationPanel?.syncTraining();
     state.trainDatasetCleaned = false;
     state.wavelensSnapshot = null;
     syncLens();
     state.trainCsvFileName = null;
     state.trainTargetProfile = null;
     state.lastTrainDatasetInfo = null;
+    trainReview.render();
     $("train-csv-mapper")?.classList.add("hidden");
     const trainStatusEl = $("train-dataset-status");
     if (trainStatusEl) {
@@ -8938,6 +8948,9 @@
       } else {
         infoEl.textContent = t(infoKey, { name: ctx.fileName, n: ctx.appliedCount });
       }
+      if (ctx.data.rows.length !== ctx.appliedCount) {
+        infoEl.textContent += " · " + t("import.skipStructure", { n: ctx.data.rows.length - ctx.appliedCount });
+      }
       const autoOpt = nameSel.querySelector('option[value=""]');
       if (autoOpt) autoOpt.textContent = t("encode.auto_number");
       if (targetSel) {
@@ -8954,7 +8967,7 @@
       const molecules = ctx.data.rows
         .map((r, i) => {
           const smi = String(r[sCol] ?? "").trim();
-          if (!smi) return null;
+          if (!smi || /[\r\n]/.test(smi)) return null;
           const nm = nCol && r[nCol] ? String(r[nCol]).trim() : `Mol_${i + 1}`;
           const rawTarget = tCol ? (r[tCol] ?? "") : null;
           return { name: nm, smiles: smi, target: rawTarget };
@@ -8996,15 +9009,13 @@
               data.columns.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
             );
             nameSel.innerHTML = nameOpts.join("");
-            const guessName = data.columns.find((c) => /name|id|compound|mol/i.test(c) && c !== data.smiles_col) || "";
+            const { name: guessName, target: guessTarget } = window.ZaoTables.columns(data);
             nameSel.value = guessName;
             if (targetSel) {
               const targetOpts = [`<option value="">${escapeHtml(t(targetNoneKey))}</option>`].concat(
                 data.columns.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
               );
               targetSel.innerHTML = targetOpts.join("");
-              const candidates = (data.target_candidates || data.columns.filter((c) => c !== data.smiles_col));
-              const guessTarget = candidates.find((c) => c !== guessName && c !== data.smiles_col) || "";
               targetSel.value = guessTarget;
             }
             if (alwaysShowMapper || data.columns.length > 1) {
@@ -9701,6 +9712,7 @@
 
   function renderTrainDatasetStatus({ refreshMatch = true } = {}) {
     syncRecipeButtons();
+    validationPanel?.syncTraining();
     const statusEl = $("train-dataset-status");
     const info = state.lastTrainDatasetInfo;
     if (!statusEl || !info) return;
@@ -10291,6 +10303,37 @@
     updateTrainLibraryMatch();
   });
   $("tr-use-zao")?.addEventListener("change", () => updateTrainLibraryMatch());
+
+  // Feature-only, opt-in preset. Do not change the task, CV, tuning budget or selected library.
+  const trainFeatures = ["tr-use-zao", "tr-search-blocks", "tr-use-mordred"].map($);
+  const restoreFeatures = $("btn-train-restore-features");
+  let previousFeatures = null;
+  function clearFeatureUndo() {
+    previousFeatures = null;
+    restoreFeatures.classList.add("hidden");
+  }
+  function applyFeatureFlags(flags) {
+    trainFeatures.forEach((input, i) => { input.checked = flags[i]; });
+    updateTrainLibraryMatch();
+    renderTrainRecommendations();
+    saveWorkbenchState();
+  }
+  trainFeatures.forEach(input => input.addEventListener("change", clearFeatureUndo));
+  $("btn-train-classic").addEventListener("click", () => {
+    if (!trainFeatures.some(input => input.checked)) {
+      showToast(t("train.classicActive"));
+      return;
+    }
+    previousFeatures = trainFeatures.map(input => input.checked);
+    applyFeatureFlags([false, false, false]);
+    restoreFeatures.classList.remove("hidden");
+    showToast(t("train.classicActive"));
+  });
+  restoreFeatures.addEventListener("click", () => {
+    if (previousFeatures) applyFeatureFlags(previousFeatures);
+    clearFeatureUndo();
+    $("btn-train-classic").focus();
+  });
   $("pred-library-select")?.addEventListener("change", () => {
     predictHandoffSeq += 1;
     state.savedPredictLibrary = null;
@@ -10428,7 +10471,7 @@
     }
     syncTrainScoringOptions({ notify: notifyScoring, persist: false });
     if (changed && reformatDataset) {
-      if (state.trainCsvData) {
+      if (Array.isArray(state.trainCsvData?.rows)) {
         rebuildTrainDataset({ autoDetectTask: false, notify: false });
       } else if (state.trainDataset && Array.isArray(state.trainDataset.y)) {
         if (targetTask === "classification") {
@@ -10497,104 +10540,57 @@
     }
   }
 
+  const trainReview = window.ZaoTables.createReview({
+    $, t, escapeHtml, exportRowsToCsv, getTable: () => state.trainCsvData,
+  });
+
   function buildTrainDatasetFromCsv(csvData, sCol, tCol, taskType) {
-    const smiles = [];
-    const y = [];
-    let skipped = 0;
-    const isReg = taskType === "regression";
-    const rows = Array.isArray(csvData?.rows) ? csvData.rows : [];
-    rows.forEach((r) => {
-      const smi = String(r[sCol] ?? "").trim();
-      const rawY = String(r[tCol] ?? "").trim();
-      if (!smi || rawY === "") return;
-      if (isReg) {
-        const num = Number(rawY);
-        if (!Number.isFinite(num)) {
-          skipped += 1;
-          return;
-        }
-        smiles.push(smi);
-        y.push(num);
-      } else {
-        smiles.push(smi);
-        y.push(rawY);
-      }
-    });
-    return {
-      dataset: { smiles, y, names: smiles.map((_, i) => `Row_${i + 1}`) },
-      skipped,
-    };
+    return window.ZaoTables.train(csvData, sCol, tCol, taskType, $("train-name-col").value);
   }
 
   function rebuildTrainDataset({ autoDetectTask = false, notify = false } = {}) {
-    if (!state.trainCsvData) return;
+    if (!Array.isArray(state.trainCsvData?.rows)) return;
     const sCol = $("train-smiles-col").value;
     const tCol = $("train-target-col").value;
     state.trainTargetProfile = state.trainCsvData.target_profiles?.[tCol] || null;
     const autodetectEl = $("tr-task-autodetect");
     let autoSwitched = false;
-
-    if (autoDetectTask) {
-      let hasNonNumeric = false;
-      for (let i = 0; i < state.trainCsvData.rows.length; i++) {
-        const r = state.trainCsvData.rows[i];
-        const smi = String(r[sCol] ?? "").trim();
-        const rawY = String(r[tCol] ?? "").trim();
-        if (!smi || rawY === "") continue;
-        if (!Number.isFinite(Number(rawY))) {
-          hasNonNumeric = true;
-          break;
-        }
+    if (autoDetectTask && tCol && sCol !== tCol) {
+      const profile = state.trainTargetProfile || inferClientTargetProfile(
+        state.trainCsvData.rows.filter(row => String(row[sCol] ?? "").trim()).map(row => row[tCol]), tCol);
+      const task = $("tr-task-type");
+      if (profile?.non_empty_count) {
+        autoSwitched = task.value !== profile.inferred_task;
+        task.value = profile.inferred_task;
       }
-      if (hasNonNumeric) {
-        $("tr-task-type").value = "classification";
-        if (autodetectEl) autodetectEl.classList.remove("hidden");
-        autoSwitched = true;
-        showToast(t("train.toast_autodetect_clf", { col: tCol }));
-      } else if (autodetectEl) {
-        autodetectEl.classList.add("hidden");
-      }
+      autodetectEl?.classList.toggle("hidden", task.value !== "classification");
+      if (autoSwitched && task.value === "classification") showToast(t("train.toast_autodetect_clf", { col: tCol }));
     }
     syncTrainScoringOptions({ notify: autoSwitched, persist: false });
 
-    const { dataset, skipped } = buildTrainDatasetFromCsv(
-      state.trainCsvData,
-      sCol,
-      tCol,
-      $("tr-task-type").value
-    );
-
+    const mapping = buildTrainDatasetFromCsv(state.trainCsvData, sCol, tCol, $("tr-task-type").value);
+    const { dataset, skipped, invalid } = mapping;
+    trainReview.render(mapping);
     clearCleanUndo("train");
     state.trainDataset = dataset;
     state.trainDatasetCleaned = false;
     if (dataset.smiles.length) clearFieldError($("train-file-input"));
-    state.lastTrainDatasetInfo = { mode: "ready", count: dataset.smiles.length, skipped, sCol, tCol };
+    state.lastTrainDatasetInfo = { mode: invalid ? "missing" : "ready", count: dataset.smiles.length, skipped, sCol, tCol };
     renderTrainDatasetStatus();
     saveWorkbenchState();
     saveTrainDatasetSnapshot();
-    if (notify && !autoSwitched) {
+    if (!invalid && notify && !autoSwitched) {
       showToast(t("train.data_ready_toast", { n: dataset.smiles.length }));
     }
   }
 
   function triggerTrainCsvPreflight({ autoDetectTask = false, notify = false, updateModelName = false } = {}) {
-    if (!state.trainCsvData) return;
-    const sCol = $("train-smiles-col").value;
+    if (!Array.isArray(state.trainCsvData?.rows)) return;
     const tCol = $("train-target-col").value;
-    state.trainTargetProfile = state.trainCsvData.target_profiles?.[tCol] || null;
-    const rawSmiles = [];
-    const rawY = [];
-    const rawNames = [];
-    state.trainCsvData.rows.forEach((r, idx) => {
-      const smi = String(r[sCol] ?? "").trim();
-      const val = String(r[tCol] ?? "").trim();
-      if (!smi) return;
-      rawSmiles.push(smi);
-      rawY.push(val);
-      rawNames.push(`Row_${idx + 1}`);
-    });
     rebuildTrainDataset({ autoDetectTask, notify });
-    if (updateModelName) {
+    // Audit exactly what the model will receive, including names and exclusions.
+    const { smiles, y, names } = state.trainDataset;
+    if (updateModelName && smiles.length) {
       maybeApplyContextualModelName({
         fileName: state.trainCsvFileName,
         targetCol: tCol,
@@ -10602,7 +10598,7 @@
       });
       saveWorkbenchState();
     }
-    runTrainPreflight(rawSmiles, rawY, rawNames);
+    runTrainPreflight(smiles, y, names);
   }
 
   $("btn-load-esol-demo").addEventListener("click", () => {
@@ -10661,12 +10657,7 @@
           state.trainCsvFileName = file.name;
           state.trainPreflight = null;
           state.dismissedRecs.train = false;
-          $("train-smiles-col").innerHTML = data.columns.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
-          $("train-smiles-col").value = data.smiles_col;
-          $("train-target-col").innerHTML = data.columns.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
-          if (data.target_candidates.length) {
-            $("train-target-col").value = data.target_candidates[0];
-          }
+          trainReview.configure(data);
           $("train-csv-mapper").classList.remove("hidden");
           triggerTrainCsvPreflight({ autoDetectTask: true, notify: true, updateModelName: true });
         } catch (err) {
@@ -10688,6 +10679,7 @@
   attachFileDropzone(trainFileLabel, trainFileInput, handleTrainFile);
   attachFileDropzone(trainFileLabel?.closest(".toolbar-row"), trainFileInput, handleTrainFile);
 
+  $("train-name-col").addEventListener("change", () => triggerTrainCsvPreflight());
   $("train-smiles-col").addEventListener("change", () => triggerTrainCsvPreflight({ autoDetectTask: false, notify: false }));
   $("train-target-col").addEventListener("change", () => triggerTrainCsvPreflight({ autoDetectTask: true, notify: false, updateModelName: true }));
   $("tr-model-name")?.addEventListener("input", () => {
@@ -10726,7 +10718,7 @@
     const autodetectEl = $("tr-task-autodetect");
     if (autodetectEl) autodetectEl.classList.add("hidden");
     syncTrainScoringOptions({ notify: true, persist: false });
-    rebuildTrainDataset({ autoDetectTask: false, notify: false });
+    triggerTrainCsvPreflight();
     saveWorkbenchState();
   });
 
@@ -10807,6 +10799,11 @@
       return null;
     }
     clearFieldError($("train-file-input"));
+    // Validate manual and recipe submissions against the API bounds before queueing.
+    for (const id of ["tr-trials", "tr-cv", "tr-seed", "tr-jobs", "tr-batch"]) {
+      const input = $(id);
+      if (!input.reportValidity()) return null;
+    }
     const isAuto = Boolean(fromChain || autoRun);
     const conflictPolicy = onConflict || (isAuto ? "version" : null);
     if (!conflictPolicy) {
@@ -10873,6 +10870,7 @@
           model_name: $("tr-model-name").value || "zao_model",
           on_conflict: resolvedConflictPolicy,
           n_trials: Number($("tr-trials").value) || 10,
+          seed: $("tr-seed").value === "" ? null : $("tr-seed").valueAsNumber,
           cv: Number($("tr-cv").value) || 5,
           scoring: scoringVal && scoringVal !== "auto" ? scoringVal : null,
           search_blocks: $("tr-search-blocks").checked,
@@ -11316,10 +11314,18 @@
     }
   }
 
+  $("btn-training-record").addEventListener("click", () => {
+    const record = state.lastTrainResult?.training_record;
+    if (!record) return;
+    const blob = new Blob([JSON.stringify(record, null, 2) + "\n"], { type: "application/json" });
+    triggerBlobDownload(blob, "training-record.json");
+  });
+
   function renderTrainResults(res, { persist = true } = {}) {
     state.lastTrainResult = res;
     if (persist) saveSnapshot("trainResult", res);
     $("train-results").classList.remove("hidden");
+    $("btn-training-record").classList.toggle("hidden", !res.training_record);
     const trainBridgeMeta = $("train-bridge-meta");
     if (trainBridgeMeta) {
       trainBridgeMeta.textContent = t("train.bridge_meta", { name: res.model_name || "-" });
@@ -11715,7 +11721,7 @@
 
   const validationPanel = window.createHoldoutValidation?.({
     $, t, apiJson, escapeHtml, buildCsvContent, exportRowsToCsv, triggerBlobDownload,
-    createPaginationController, handoffToPanel,
+    createPaginationController, handoffToPanel, getTraining: () => state.trainDataset,
   });
 
   function displayPrediction(value, regression) {
@@ -15728,6 +15734,7 @@
             sourceLabel,
             autoRun: true,
             recipeId: "train_to_predict",
+            reuseCurrentTable: ds === state.trainDataset,
             chain: [{ target: "predict", autoRun: true, payload: {} }],
             toast: t("chain.toast_recipe_train_predict"),
           },
@@ -15982,7 +15989,7 @@
         kind: "number",
         label: t("chain.review_field_trials"),
         value: String(Number($("tr-trials")?.value) || 10),
-        min: 1,
+        min: 5,
         max: 200,
         step: 1,
         domId: "tr-trials",
@@ -15993,7 +16000,7 @@
         label: t("chain.review_field_cv"),
         value: String(Number($("tr-cv")?.value) || 5),
         min: 2,
-        max: 20,
+        max: 10,
         step: 1,
         domId: "tr-cv",
       },
@@ -16022,6 +16029,7 @@
     const lib = useZao ? ($("tr-library-select")?.value || "") : "";
     const params = [
       t("chain.review_param_task", { v: taskLabel }),
+      t("train.seedSummary", { v: $("tr-seed").value || "—" }),
       t("chain.review_param_scoring", { v: scoringLabel }),
       t("chain.review_param_features", { v: featLabel }),
       t("chain.review_param_search_blocks", { v: searchBlocks }),
@@ -16482,8 +16490,12 @@
           const nextVal = field.kind === "number" ? rawVal.trim() : rawVal.trim();
           if (nextVal !== "" && nextVal !== prevVal) {
             targetEl.value = nextVal;
-            if (field.domId === "tr-cv") {
-              state.dirtyFields.train.add("tr-cv");
+            // An explicit edit here has the same precedence as a manual edit
+            // of the original control before submitting the recipe.
+            state.dirtyFields[step.target]?.add(field.domId);
+            if (field.domId === "tr-model-name") {
+              hideTrainOverwriteGuard();
+              renderTrainModelNameCollisionHint();
             }
             shouldSaveState = true;
           }
@@ -17327,42 +17339,47 @@
         return false;
       }
       const tCol = payload.targetCol || "target";
-      const profile = inferClientTargetProfile(
-        labeled.map((m) => m.target),
-        tCol
-      );
-      state.dirtyFields.train.delete("tr-task-type");
-      const autodetectEl = $("tr-task-autodetect");
-      $("tr-task-type").value = profile.inferred_task;
-      if (autodetectEl) {
-        autodetectEl.classList.toggle("hidden", profile.inferred_task !== "classification");
-      }
-      syncTrainScoringOptions({ notify: !payload.autoRun, persist: false });
-      const isReg = $("tr-task-type").value === "regression";
-      const smiles = labeled.map((m) => m.smiles);
-      const names = labeled.map((m, i) => m.name || `Mol_${i + 1}`);
-      const y = labeled.map((m) => (isReg ? Number(String(m.target).trim()) : String(m.target).trim()));
       const source = payload.sourceLabel || t("nav.scaffold");
+      // A train → predict recipe starts on this very table. Round-tripping
+      // through generic handoff loses the mapping, cleanup and user task.
+      if (!payload.reuseCurrentTable || !state.trainDataset) {
+        const profile = inferClientTargetProfile(
+          labeled.map((m) => m.target),
+          tCol
+        );
+        state.dirtyFields.train.delete("tr-task-type");
+        const autodetectEl = $("tr-task-autodetect");
+        $("tr-task-type").value = profile.inferred_task;
+        if (autodetectEl) {
+          autodetectEl.classList.toggle("hidden", profile.inferred_task !== "classification");
+        }
+        syncTrainScoringOptions({ notify: !payload.autoRun, persist: false });
+        const isReg = $("tr-task-type").value === "regression";
+        const smiles = labeled.map((m) => m.smiles);
+        const names = labeled.map((m, i) => m.name || `Mol_${i + 1}`);
+        const y = labeled.map((m) => (isReg ? Number(String(m.target).trim()) : String(m.target).trim()));
 
-      state.trainCsvData = null;
-      state.trainDatasetCleaned = false;
-      state.trainCsvFileName = source;
-      state.trainTargetProfile = profile;
-      state.trainPreflight = null;
-      clearCleanUndo("train");
-      state.trainDataset = { smiles, y, names };
-      $("train-csv-mapper")?.classList.add("hidden");
-      state.lastTrainDatasetInfo = { mode: "handoff", count: smiles.length, tCol, source };
-      if (payload.modelName && !state.dirtyFields.train.has("tr-model-name")) {
-        $("tr-model-name").value = resolveUniqueModelStem(String(payload.modelName));
-      } else {
-        maybeApplyContextualModelName({
-          fileName: payload.sourceDatasetName || "",
-          sourceLabel: source,
-          targetCol: tCol,
-          taskType: $("tr-task-type").value,
-        });
+        state.trainCsvData = null;
+        state.trainDatasetCleaned = false;
+        state.trainCsvFileName = source;
+        state.trainTargetProfile = profile;
+        state.trainPreflight = null;
+        clearCleanUndo("train");
+        state.trainDataset = { smiles, y, names };
+        $("train-csv-mapper")?.classList.add("hidden");
+        state.lastTrainDatasetInfo = { mode: "handoff", count: smiles.length, tCol, source };
+        if (payload.modelName && !state.dirtyFields.train.has("tr-model-name")) {
+          $("tr-model-name").value = resolveUniqueModelStem(String(payload.modelName));
+        } else {
+          maybeApplyContextualModelName({
+            fileName: payload.sourceDatasetName || "",
+            sourceLabel: source,
+            targetCol: tCol,
+            taskType: $("tr-task-type").value,
+          });
+        }
       }
+      const { smiles, y, names } = state.trainDataset;
       hideTrainOverwriteGuard();
       renderTrainModelNameCollisionHint();
       renderTrainDatasetStatus();
@@ -22687,9 +22704,11 @@
       }
       syncTrainScoringOptions({ notify: false, persist: false });
       if (replay.n_trials !== undefined) $("tr-trials").value = String(replay.n_trials);
+      $("tr-seed").value = replay.seed == null ? "" : String(replay.seed);
       if (replay.cv !== undefined) $("tr-cv").value = String(replay.cv);
       if (replay.n_jobs !== undefined) $("tr-jobs").value = String(replay.n_jobs);
       if (replay.batch_size !== undefined) $("tr-batch").value = String(replay.batch_size);
+      clearFeatureUndo();
       if (replay.use_zao !== undefined) $("tr-use-zao").checked = Boolean(replay.use_zao);
       if (replay.search_blocks !== undefined) $("tr-search-blocks").checked = Boolean(replay.search_blocks);
       if (replay.use_mordred !== undefined) $("tr-use-mordred").checked = Boolean(replay.use_mordred);
@@ -23564,6 +23583,7 @@
         renderLibraryMatchStatus($("pred-library-match-status"), state.predictLibraryMatchState);
       }
       if (state.lastTrainDatasetInfo) {
+        trainReview.render();
         renderTrainDatasetStatus({ refreshMatch: false });
       }
       if (state.lastTrainResult) renderTrainResults(state.lastTrainResult, { persist: false });
@@ -24548,7 +24568,8 @@
 
   function renderCommandPaletteList({ preserveSelection = false } = {}) {
     if (!commandPalette.list || !commandPalette.input) return;
-    const prevActiveItem = preserveSelection ? commandPalette.items[commandPalette.activeIndex] || null : null;
+    const previous = commandPalette.items;
+    const prevActiveItem = preserveSelection ? previous[commandPalette.activeIndex] || null : null;
     const query = commandPalette.input.value.trim().toLowerCase();
     const allItems = buildCommandPaletteItems();
     const matched = query
@@ -24562,6 +24583,12 @@
       return next <= CMD_ASSET_GROUP_LIMIT;
     });
     commandPalette.items = filtered;
+
+    // Hydration may complete during keyboard navigation. Keep live option
+    // nodes if only the backing actions changed.
+    if (prevActiveItem && filtered.length === previous.length &&
+        filtered.every((item, i) => ["id", "label", "group", "hint", "badgeText", "badgeStatus", "subHint"]
+          .every(key => item[key] === previous[i][key]))) return;
 
     if (prevActiveItem && filtered.length) {
       const exactIdx = filtered.findIndex(
@@ -25123,25 +25150,8 @@
       if (td && typeof td === "object" && !state.trainDataset && !state.trainCsvData) {
         if (td.trainCsvData && Array.isArray(td.trainCsvData.columns)) {
           state.trainCsvData = td.trainCsvData;
-          const smilesSel = $("train-smiles-col");
-          const targetSel = $("train-target-col");
-          if (smilesSel && targetSel) {
-            const optsHtml = td.trainCsvData.columns
-              .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
-              .join("");
-            smilesSel.innerHTML = optsHtml;
-            targetSel.innerHTML = optsHtml;
-            if (td.smilesCol && td.trainCsvData.columns.includes(td.smilesCol)) {
-              smilesSel.value = td.smilesCol;
-            } else if (td.trainCsvData.smiles_col) {
-              smilesSel.value = td.trainCsvData.smiles_col;
-            }
-            if (td.targetCol && td.trainCsvData.columns.includes(td.targetCol)) {
-              targetSel.value = td.targetCol;
-            } else if (Array.isArray(td.trainCsvData.target_candidates) && td.trainCsvData.target_candidates.length) {
-              targetSel.value = td.trainCsvData.target_candidates[0];
-            }
-          }
+          trainReview.configure(td.trainCsvData, td);
+          trainReview.render();
           $("train-csv-mapper")?.classList.remove("hidden");
         }
         if (td.trainDataset && Array.isArray(td.trainDataset.smiles)) {
@@ -25149,7 +25159,7 @@
           state.trainDatasetCleaned = Boolean(td.trainDatasetCleaned);
         } else if (state.trainCsvData && Array.isArray(state.trainCsvData.rows)) {
           const sCol = $("train-smiles-col")?.value || td.smilesCol || state.trainCsvData.smiles_col;
-          const tCol = $("train-target-col")?.value || td.targetCol || state.trainCsvData.target_candidates?.[0];
+          const tCol = $("train-target-col").value;
           const taskType = $("tr-task-type")?.value || "regression";
           state.trainDataset = buildTrainDatasetFromCsv(state.trainCsvData, sCol, tCol, taskType).dataset;
           state.trainDatasetCleaned = false;

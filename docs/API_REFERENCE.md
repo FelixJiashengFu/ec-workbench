@@ -31,12 +31,12 @@
 | `POST` | `/api/studio/lookup` | 经用户操作向所选公开数据库请求结构 | `{molecules}` |
 | `GET` | `/api/decimer/status` | 检查 Rust 客户端和目标地址，不访问网络 | `{available, endpoint, reason, max_bytes, build_command}` |
 | `POST` | `/api/decimer/recognize` | 提交一个文件，取回结构裁片与 SMILES | `application/x-ndjson` 事件流，见 §5 |
-| `POST` | `/api/parse-csv` | 解析上传的 `.csv` / `.smi` | 列信息、行数据与目标列的 `target_profiles` |
+| `POST` | `/api/parse-csv` | 解析 CSV、TSV、SMI、TXT | 列建议、文件格式、原始行与 `target_profiles` |
 | `POST` | `/api/preflight` | 审计训练数据的化学域、骨架与目标分布 | 合格率、重复母核、标签冲突、推荐折数等 |
 | `POST` | `/api/encode` | 启动 4D 编码任务 | `{job_id}` |
 | `POST` | `/api/train` | 启动建模 / 调参任务 | `{job_id}` |
 | `POST` | `/api/predict` | 启动新分子预测任务 | `{job_id}` |
-| `POST` | `/api/holdout/validate` | 配对验证预测表并核查训练集重叠（同步） | 逐行记录、指标、重采样区间与方法 |
+| `POST` | `/api/holdout/validate` | 配对验证预测表并核查训练集重叠（同步） | 逐行记录、指标、重采样区间、诊断与方法 |
 | `GET` | `/api/jobs/{job_id}` | 查询异步任务状态与结果 | 任务对象 |
 | `POST` | `/api/jobs/{job_id}/cancel` | 请求取消排队中或运行中的任务 | `{ok, status}` |
 | `POST` | `/api/scaffold` | 骨架划分与防泄漏检查（同步） | 骨架统计 + 划分 CSV |
@@ -105,12 +105,17 @@
 | `model_name` | `str` | `"zao_model"` | 保存到 `models/` |
 | `on_conflict` | `str` | `"version"` | 重名冲突策略：`version`（自动顺延 `_v2`/`_v3`）、`fail`（返回 HTTP 409 与建议名称）、`overwrite`（显式覆盖原模型） |
 | `n_trials` | `int` | `10` | `5–200`，Optuna 试验次数 |
+| `seed` | `int \| null` | `null` | 严格整数 0–2,147,483,647，传给本机或 WSL2 估计器的 `random_state`。页面初始为 42，清空等同 `null` |
 | `cv` | `int` | `5` | `2–10`，内折数 |
 | `scoring` | `str \| null` | `null` | 自定义评分指标，`auto` 使用引擎默认值 |
 | `search_blocks` | `bool` | `true` | 搜索特征块组合 |
 | `use_zao` | `bool` | `true` | 是否拼接 ZAO 表征 |
 | `use_mordred` | `bool` | `false` | 是否加入 Mordred 描述符 |
 | `library` | 字符串或 `null` | `null` | 指定已保存的表征库名（去掉 `.npy`）。启用 `use_zao` 时可复用匹配行 |
+
+`engine` 取 `windows`（本机，包括 macOS 与 Linux）或 `wsl2`。空白、缺失、复合对象及非有限的回归目标在入队前返回 HTTP 400，提示从 1 开始的行号。选择经典特征时将 `use_zao`、`use_mordred` 和 `search_blocks` 设为 `false`，并清空 `library`。
+
+训练成功后，任务结果和 `models/*.meta.json` 中的 `training_record` 使用 `ec-workbench.training.v1` 格式。它包含引擎、运行库版本、样本数、骨架组数、是否请求了向量库和训练参数。`input_sha256` 对按原顺序组成的 `{"task_type": ..., "smiles": [...], "y": [...]}` 计算，`groups_sha256` 对相同顺序的分组列表计算。两者使用 `json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)` 后的 UTF-8 字节。记录里的摘要不包含向量库内容或模型文件。复现仍需保存原始输入、划分、环境及实际使用的向量库。旧任务可没有该字段。
 
 ### `PredictRequest` — `/api/predict`
 
@@ -156,7 +161,16 @@
 
 上例中两份表的行序不同，`CCO` 与 `OCC` 会配对。应得到 `statistics.metrics.mae` 的 A 值约 0.25、B 值约 0.50、差值约 −0.25。响应的 `schema` 为 `ec-workbench.holdout.v1`。`audit` 记录纳入和排除计数，`training` 记录重叠与分层损失，`rows` 保留 A 表的所有行及其对应的 B 表行号。`method`、`sha256` 和版本号用于复核。区间缺失或指标无定义时相应字段为 `null`。
 
-字段校验失败返回 HTTP 422。格式错误、无法配对、没有可评估记录或重采样超出预算返回 HTTP 400。详见[配对规则、区间与复算](HOLDOUT_VALIDATION.md)。
+`rows` 增加标准化后的 `observed`、`estimated_a`、`estimated_b` 以及回归的 `residual_a`、`residual_b`（预测值减实验值）。排除行的这些字段为 `null`，原始 `actual`、`prediction` 和 `reference` 保留，未提供 B 时 B 的相应字段也为 `null`。
+
+| `diagnostics` 字段 | 含义 |
+| --- | --- |
+| `models.A` 与可选的 `models.B` | 回归提供绝对误差中位数、P90、最大值和高估、相等、低估的个数。分类提供非空混淆单元 `cells` 与逐类 `classes`，缺少分母的精确率或召回率为 `null` |
+| `subsets` | `complete` 及提供训练表时的 `unseen_parent` 和 `new_scaffold`。每个条目含 `n`、`loss_a`、`loss_b`、`delta`。损失为 MAE 或误分类率，差值为 A − B |
+| `units` | 每组的键、纳入行数和损失，按行重采样时为空数组 |
+| `equal_unit_loss` | 各组平均损失的算术平均，`n` 为组数。无分组时与全体纳入行一致。不会影响主统计量和置信区间 |
+
+字段校验失败返回 HTTP 422。格式错误、无法配对、没有可评估记录或重采样超出预算返回 HTTP 400。服务监测客户端断开，结构处理与重采样在检查点停止。详见[配对规则、区间与复算](HOLDOUT_VALIDATION.md)。
 
 ### `ScaffoldRequest` — `/api/scaffold`
 
@@ -330,9 +344,11 @@ curl -fsS -X POST http://127.0.0.1:8765/api/inspect \
 
 ## 5. 上传与下载细节
 
-- `/api/parse-csv` 与 `/api/egmof/parse-mof-csv` 接收 `multipart/form-data` 的 `file` 字段，默认文件内容上限为 50 MiB。分子 CSV 使用 UTF-8，可带 BOM。
-- `.smi` 文件逐行解析，忽略空行和 `#` 注释。每行第一个空白分隔项为 SMILES，余下的文本是可选名称。
-- `.csv` 自动识别 `smiles` / `smi` / `canonical_smiles` / `mol` 列；找不到时退回第一列，其余列作为候选目标列返回。
+- `/api/parse-csv` 与 `/api/egmof/parse-mof-csv` 接收 `multipart/form-data` 的 `file` 字段，默认文件内容上限为 50 MiB。以下规则适用于分子表 `/api/parse-csv`，留出验证仍使用上文的严格 UTF-8 逗号表。
+- 支持 UTF-8（可带 BOM）与带 BOM 的 UTF-16，`.csv` 按表头识别逗号、分号或制表符，`.tsv` 固定使用制表符。表头去除两侧空白后须唯一且非空。列数须与表头一致，空值请保留单元格。错误编码、空表和行宽错误返回 HTTP 400。
+- `.smi` 逐行解析，忽略空行和 `#` 注释。第一个空白分隔项为 SMILES，余下文本是可选名称。`.txt` 包含已识别结构列表头时按表格处理，其余按分子列表处理。
+- `columns`、`rows`、`row_count` 描述源表，`smiles_col` 优先识别 `smiles`、`canonical_smiles`、`isomeric_smiles`、`smi`、`mol`，否则退回首列。`name_col` 与 `suggested_target` 可为 `null`。目标建议跳过常见名称、标识、分组、批次、结构和抽样内全空的列。表格的 `target_candidates` 仍保留结构列以外的列，供手动改选。
+- `source` 包含 `format`（`csv`、`semicolon`、`tsv`、`smi`）、`encoding`、`smiles_header` 和 `profile_rows`。`target_profiles` 最多使用前 5,000 条记录。表格上限为 250,000 行、1,024 列、2,000,000 个单元格，按行展开的列名 UTF-8 累计上限为 64 MiB。超出时拒绝而不截断，下游请求另受分子数量上限约束。
 - `/api/download/{folder}/{filename}` 仅允许 `outputs`、`models` 两个目录，并校验解析后的路径仍在目录内，防止路径穿越。
 
 ### 分子工作室
@@ -353,7 +369,7 @@ curl -fsS -X POST http://127.0.0.1:8765/api/inspect \
 - `/draw` 接受 `{"smiles":"CCO","smarts":null}`，为单个有效分子返回 320×190 的 RDKit SVG、匹配标志和命中原子索引。
 - `/match` 接受 `{"molecules":[...],"smarts":"c1ccccc1"}`，仅执行 SMARTS 子结构匹配并返回 `{rows:[{index,match,matched_atoms}]}`，不计算描述符、指纹或 SVG。
 - `/conformers` 使用 `{"smiles":"CCCO","count":4}`。一次 1–8 个候选，输入为连通结构，加氢后最多 120 个原子。返回包含 `molblock`、`energy`、`relative_energy`、`converged` 的列表，按能量升序排列。去重后可能少于请求数。
-- `/import` 接收 multipart 的 `file` 字段，扩展名为 `.mol`、`.sd`、`.sdf`、`.inchi` 或 `.selfies`，UTF-8、最大 5 MiB。只取结构和名称。CSV 与 SMI 沿用 `/api/parse-csv`。`/export` 接受与分析相同的 `molecules`。这四项化学操作使用本机独立工作进程，每个服务进程最多并发两个，25 秒超时，忙时 429，超时 408。
+- `/import` 接收 multipart 的 `file` 字段，扩展名为 `.mol`、`.sd`、`.sdf`、`.inchi` 或 `.selfies`，UTF-8、最大 5 MiB。只取结构和名称。CSV、TSV 与 SMI 沿用 `/api/parse-csv`。`/export` 接受与分析相同的 `molecules`。这四项化学操作使用本机独立工作进程，每个服务进程最多并发两个，25 秒超时，忙时 429，超时 408。
 - `/neighbors?library=demo&index=0&limit=30` 的 `index` 是原始库行号，从 0 开始。首行为参照，其后按余弦值降序排列，`limit` 为 1–199。无效参照返回 400。不会提交模型任务。
 - `/lookup` 需遵循主机控制策略，并提供单个 `X-ZAO-Lookup` 请求头，值与 `{"source":"pubchem","query":"aspirin"}` 中的 `source` 一致。来源为 `pubchem` 或 `chembl`，关键词最长 100 字符。只发送单个关键词或 ID，禁止客户端传 URL 或脚本路径。并发或频繁请求返回 429，客户端不可用返回 503。详见[使用条款和来源](../integrations/science-skills/NOTICE.md)。
 

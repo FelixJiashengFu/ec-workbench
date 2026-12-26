@@ -427,6 +427,12 @@ class LazySnapshotHydrationBrowserTests(unittest.TestCase):
         self.assertTrue(train_state["mapperVisible"])
         self.assertEqual(train_state["smilesCol"], "smiles")
         self.assertEqual(train_state["targetCol"], "bandgap")
+        # This legacy fixture stores a prepared dataset and headers, without
+        # any raw rows to remap or review.
+        for name in ("smiles", "name", "target"):
+            self.assertTrue(page.locator(f"#train-{name}-col").is_disabled())
+        self.assertTrue(page.locator("#train-import-details").is_hidden())
+        self.assertTrue(page.locator("#train-mapping-status").inner_text())
         self.assertTrue(train_state["holdoutVisible"])
 
         # Revisiting panel-train performs zero additional IDB reads

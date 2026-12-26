@@ -62,7 +62,6 @@ from .advisor import (
     build_hardware_profile,
     build_regression_quantile_bins,
     compute_scaffold_split_diagnostics,
-    infer_csv_target_profiles,
     infer_target_profile,
     stratified_scaffold_train_test_split,
 )
@@ -87,6 +86,7 @@ from .egmof_bridge import (
 )
 from .hf_cache import check_weights, resolve_hf_hub_dir
 from .holdout import build_predict_outputs, compute_classification_summary
+from .training_record import check_targets, runtime_versions, training_record
 from .validation import validate_holdout
 from .jobqueue import FifoJobLock, QueueFullError
 from .local_guard import (
@@ -97,6 +97,7 @@ from .local_guard import (
     is_host_control_allowed,
 )
 from .studio import router as studio_router
+from .table_import import parse_molecule_table
 from .train_cache import (
     fit_with_optional_groups,
     predict_with_cached_features,
@@ -1942,58 +1943,10 @@ async def preflight_audit(req: PreflightRequest, request: Request = None):
 
 
 def _parse_csv_payload(raw_bytes: bytes, filename: str) -> dict[str, Any]:
-    text = raw_bytes.decode("utf-8-sig", errors="replace")
-    if not text.strip():
-        raise HTTPException(status_code=400, detail="上传文件为空")
-
-    fname = filename.lower()
-    if fname.endswith(".smi"):
-        rows = []
-        for idx, line in enumerate(text.splitlines()):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split(maxsplit=1)
-            smi = parts[0]
-            nm = parts[1] if len(parts) > 1 else f"Mol_{idx + 1}"
-            rows.append({"name": nm, "smiles": smi})
-        return {
-            "columns": ["name", "smiles"],
-            "row_count": len(rows),
-            "smiles_col": "smiles",
-            "target_candidates": [],
-            "target_profiles": {},
-            "rows": rows,
-        }
-
-    reader = csv.DictReader(io.StringIO(text.lstrip("\r\n"), newline=""), strict=True)
     try:
-        columns = [name.strip() for name in (reader.fieldnames or [])]
-        if not columns or not all(columns) or len(set(columns)) != len(columns):
-            raise HTTPException(status_code=400, detail="CSV 表头必须使用非空且互不重复的列名")
-        reader.fieldnames = columns
-        rows = []
-        for row in reader:
-            if None in row:
-                raise HTTPException(status_code=400, detail=f"CSV 第 {reader.line_num} 行的字段数超过表头列数")
-            rows.append(dict(row))
-    except csv.Error as exc:
-        raise HTTPException(status_code=400, detail=f"CSV 第 {reader.line_num} 行解析失败：{exc}") from exc
-
-    smiles_col = next(
-        (c for c in columns if c.lower() in ("smiles", "smi", "canonical_smiles", "mol")),
-        columns[0],
-    )
-    target_candidates = [c for c in columns if c != smiles_col]
-    target_profiles = infer_csv_target_profiles(rows, target_candidates)
-    return {
-        "columns": columns,
-        "row_count": len(rows),
-        "smiles_col": smiles_col,
-        "target_candidates": target_candidates,
-        "target_profiles": target_profiles,
-        "rows": rows,
-    }
+        return parse_molecule_table(raw_bytes, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/parse-csv")
@@ -2295,11 +2248,17 @@ def _resolve_train_model_stem_locked(requested_stem: str, on_conflict: str) -> s
 
 @app.post("/api/train")
 def start_train(req: TrainRequest):
+    if req.engine not in ("windows", "wsl2"):
+        raise HTTPException(status_code=400, detail="engine 必须为 windows 或 wsl2")
     if len(req.smiles) < req.cv or len(req.smiles) != len(req.y):
         raise HTTPException(status_code=400, detail="SMILES 与标签数量不匹配，或样本数少于交叉验证折数")
     if req.task_type not in ("regression", "classification"):
         raise HTTPException(status_code=400, detail="task_type 必须为 regression 或 classification")
     scoring_arg = req.validated_scoring()
+    try:
+        check_targets(req.y, req.task_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if req.engine == "wsl2" and not IS_WINDOWS:
         raise HTTPException(status_code=400, detail="WSL2 引擎仅支持 Windows 系统，请使用本机引擎")
 
@@ -2332,6 +2291,7 @@ def start_train(req: TrainRequest):
         "任务": req.task_type,
         "样本数": len(req.smiles),
         "n_trials": req.n_trials,
+        "seed": req.seed,
         "cv": req.cv,
     }
     if library_stem:
@@ -2345,6 +2305,7 @@ def start_train(req: TrainRequest):
         "task_type": req.task_type,
         "model_name": requested_stem,
         "n_trials": req.n_trials,
+        "seed": req.seed,
         "cv": req.cv,
         "scoring": scoring_arg,
         "search_blocks": req.search_blocks,
@@ -2416,6 +2377,7 @@ def start_train(req: TrainRequest):
                         "y": req.y,
                         "task_type": req.task_type,
                         "n_trials": req.n_trials,
+                        "seed": req.seed,
                         "cv": req.cv,
                         "scoring": scoring_arg,
                         "search_blocks": req.search_blocks,
@@ -2537,6 +2499,7 @@ def start_train(req: TrainRequest):
                     est = cls(
                         features=features,
                         n_trials=req.n_trials,
+                        random_state=req.seed,
                         cv=req.cv,
                         scoring=scoring_arg,
                         search_blocks=req.search_blocks,
@@ -2630,10 +2593,15 @@ def start_train(req: TrainRequest):
 
                 _check_cancelled(cancel_event)
                 domain_meta = _compute_training_domain_meta(req.smiles, groups_list, scoring=req.scoring)
+                versions = res.pop("_runtime_versions", None) if req.engine == "wsl2" else runtime_versions()
+                res["training_record"] = training_record(
+                    replay, groups_list, version=workbench_version, versions=versions,
+                )
                 meta = {
                     "engine": res["engine"],
                     "task_type": res["task_type"],
                     "n_samples": res["n_samples"],
+                    "training_record": res["training_record"],
                     "cv_scores": res["cv_scores"],
                     "blocks": res["blocks"],
                     "metrics": res["metrics"],
@@ -2691,10 +2659,14 @@ def start_train(req: TrainRequest):
 
 
 @app.post("/api/holdout/validate")
-def audit_holdout(req: HoldoutValidationRequest):
+async def audit_holdout(req: HoldoutValidationRequest, request: Request = None):
     """Audit user-provided tables locally, without reading models or writing data."""
     try:
-        return validate_holdout(**req.model_dump())
+        return await _run_with_disconnect_cancel(
+            request, lambda event: validate_holdout(**req.model_dump(), cancel_event=event),
+        )
+    except InterruptedError as exc:
+        raise HTTPException(status_code=499, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

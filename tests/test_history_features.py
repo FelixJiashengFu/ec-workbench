@@ -1344,6 +1344,20 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         expect(self.page.locator("#pred-model-summary")).to_contain_text("800 samples")
         expect(self.page.locator("#pred-model-summary")).to_contain_text("ACCURACY")
 
+    def test_long_model_feature_summary_fits_a_narrow_screen(self):
+        blocks = ["ecfp", "fcfp", "atom_pair", "topological_torsion", "maccs", "rdkit", "descriptors"]
+        self.models[0]["blocks"] = {"kernel": blocks, "trees": list(reversed(blocks))}
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.page.reload()
+        self.page.click("#tab-btn-train")
+        summary = self.page.locator("#pred-model-summary")
+        expect(summary).to_contain_text("topological_torsion")
+        for width in (390, 360, 680, 768, 1080):
+            self.page.set_viewport_size({"width": width, "height": 844})
+            with self.subTest(width=width):
+                self.assertTrue(summary.evaluate("node => node.scrollWidth <= node.clientWidth + 1"))
+                self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
+
     def test_tab_badges_document_title_and_visibility_throttling(self):
         self.job_responses["job_new_1"] = [
             (200, {"job_id": "job_new_1", "kind": "encode", "status": "running", "logs": ["Running..."], "progress": {"phase": "encoding", "current": 1, "total": 4, "percent": 25}}),
@@ -2247,6 +2261,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                     "task_type": "classification",
                     "scoring": "f1_macro",
                     "n_trials": 25,
+                    "seed": 0,
                     "cv": 3,
                     "smiles": ["CCO", "CCC", "CCN"],
                     "y": ["0", "1", "1"],
@@ -2311,6 +2326,8 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator("#tr-model-name").input_value(), "bbbp_replay")
         self.assertEqual(self.page.locator("#tr-task-type").input_value(), "classification")
         self.assertEqual(self.page.locator("#tr-scoring").input_value(), "f1_macro")
+        self.assertEqual(self.train_payloads[-1]["seed"], 0)
+        self.assertEqual(self.page.locator("#tr-seed").input_value(), "0")
         self.assertEqual(self.page.locator("#tr-trials").input_value(), "25")
         self.assertEqual(self.page.locator("#tr-cv").input_value(), "3")
 

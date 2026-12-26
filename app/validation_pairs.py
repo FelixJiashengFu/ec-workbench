@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from functools import cache
-from typing import Any
+from typing import Any, Callable
 
 from .holdout import _normalize_class_label, _to_finite_float
 
@@ -68,6 +68,7 @@ def prepare_rows(
     task_type: str,
     reference: list[dict[str, Any]] | None = None,
     grouping: str = "murcko",
+    identify: Callable[[str], tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Match entire tables before excluding unavailable measurements.
 
@@ -87,7 +88,7 @@ def prepare_rows(
     if reference is not None and (not isinstance(reference, list) or not reference):
         raise ValueError("The reference table must contain holdout rows.")
 
-    identify = cache(structure_keys)  # Request-local; do not retain molecules between audits.
+    identify = identify or cache(structure_keys)  # Request-local; do not retain molecules between audits.
 
     def index_table(table: list[dict[str, Any]], source: str):
         by_key: dict[str, int] = {}
