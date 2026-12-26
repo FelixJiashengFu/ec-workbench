@@ -428,10 +428,14 @@ class WorkbenchUxBrowserTests(unittest.TestCase):
         expect(model_btn).to_be_visible()
 
         # Paired drugs_lib.npy has Search & Cluster buttons; orphan.npy, standalone.csv, mofs.zip do not
-        expect(self.page.locator('#sys-outputs-tbody button[data-library="drugs_lib"][data-handoff="search"]')).to_be_visible()
-        expect(self.page.locator('#sys-outputs-tbody button[data-library="drugs_lib"][data-handoff="cluster"]')).to_be_visible()
-        self.assertEqual(self.page.locator('#sys-outputs-tbody button[data-library="orphan"]').count(), 0)
-        self.assertEqual(self.page.locator('#sys-outputs-tbody button[data-library]').count(), 2)
+        expect(self.page.locator('#sys-libraries-tbody button[data-library="drugs_lib"][data-handoff="search"]')).to_be_visible()
+        expect(self.page.locator('#sys-libraries-tbody button[data-library="drugs_lib"][data-handoff="cluster"]')).to_be_visible()
+        self.assertEqual(self.page.locator('#sys-libraries-tbody button[data-library="orphan"]').count(), 0)
+        self.assertEqual(self.page.locator('#sys-libraries-tbody button[data-library]').count(), 2)
+
+        # The separate outputs list is for downloads, not library actions.
+        expect(self.page.locator('#sys-outputs-tbody a[download]').first).to_be_visible()
+        self.assertEqual(self.page.locator('#sys-outputs-tbody button[data-library]').count(), 0)
 
         # Clicking "Use in Predict" switches to panel-train and selects esol_rf
         model_btn.click()
@@ -441,13 +445,13 @@ class WorkbenchUxBrowserTests(unittest.TestCase):
 
         # Clicking Search hands off drugs_lib to panel-search
         self.page.locator("#tab-btn-system").click()
-        self.page.locator('#sys-outputs-tbody button[data-library="drugs_lib"][data-handoff="search"]').click()
+        self.page.locator('#sys-libraries-tbody button[data-library="drugs_lib"][data-handoff="search"]').click()
         expect(self.page.locator("#panel-search")).to_have_class(re.compile(r"\bactive\b"))
         expect(self.page.locator("#search-library")).to_have_value("drugs_lib")
 
         # Clicking Cluster hands off drugs_lib to panel-cluster
         self.page.locator("#tab-btn-system").click()
-        self.page.locator('#sys-outputs-tbody button[data-library="drugs_lib"][data-handoff="cluster"]').click()
+        self.page.locator('#sys-libraries-tbody button[data-library="drugs_lib"][data-handoff="cluster"]').click()
         expect(self.page.locator("#panel-cluster")).to_have_class(re.compile(r"\bactive\b"))
         expect(self.page.locator("#cluster-library")).to_have_value("drugs_lib")
 
@@ -461,7 +465,7 @@ class WorkbenchUxBrowserTests(unittest.TestCase):
           ta.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
         }""")
         self.assertEqual(self.parse_csv_calls, 0)
-        expect(self.page.locator('[role="alert"]')).to_contain_text("bad.png")
+        expect(self.page.locator('#a11y-alert-announcer[role="alert"]')).to_contain_text("bad.png")
 
         # Drop a valid .csv onto #encode-smiles-input -> calls /api/parse-csv and populates textarea
         self.page.evaluate("""() => {

@@ -2247,6 +2247,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                     "task_type": "classification",
                     "scoring": "f1_macro",
                     "n_trials": 25,
+                    "seed": 0,
                     "cv": 3,
                     "smiles": ["CCO", "CCC", "CCN"],
                     "y": ["0", "1", "1"],
@@ -2311,6 +2312,8 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator("#tr-model-name").input_value(), "bbbp_replay")
         self.assertEqual(self.page.locator("#tr-task-type").input_value(), "classification")
         self.assertEqual(self.page.locator("#tr-scoring").input_value(), "f1_macro")
+        self.assertEqual(self.train_payloads[-1]["seed"], 0)
+        self.assertEqual(self.page.locator("#tr-seed").input_value(), "0")
         self.assertEqual(self.page.locator("#tr-trials").input_value(), "25")
         self.assertEqual(self.page.locator("#tr-cv").input_value(), "3")
 

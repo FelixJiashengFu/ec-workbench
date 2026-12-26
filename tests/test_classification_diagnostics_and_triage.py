@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
 import importlib.util
+import io
 import json
 import re
 import shutil
@@ -475,6 +478,28 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
         self.assertEqual(len(self.predict_submissions), 1)
         self.assertEqual(self.predict_submissions[0].get("library"), "enc_lib_1")
 
+    def test_training_seed_bounds_prevent_queueing_and_manifest_download_preserves_zero(self):
+        loc = self.page.locator
+        loc("#btn-load-esol-demo").click()
+        expect(loc("#train-dataset-status")).to_contain_text("ESOL")
+        expect(loc("#tr-seed")).to_have_value("42")
+        loc("#tr-seed").fill("2147483648")
+        loc("#btn-run-train").click()
+        expect(loc("#tr-seed")).to_be_focused()
+        self.assertEqual(self.train_submissions, [])
+        record = {"schema": "ec-workbench.training.v1", "settings": {"seed": 0}}
+        self.train_job_result = {
+            "ok": True, "engine": "windows", "task_type": "regression", "model_name": "seeded",
+            "n_samples": 24, "cv_scores": {"kernel": 0.8, "trees": 0.8}, "blocks": {"kernel": ["ecfp"]},
+            "metrics": {"r2": 0.82}, "parity": [], "elapsed_sec": 1.0, "training_record": record,
+        }
+        loc("#tr-seed").fill("0")
+        loc("#btn-run-train").click()
+        expect(loc("#btn-training-record")).to_be_visible()
+        self.assertEqual(self.train_submissions[0]["seed"], 0)
+        loc("#tr-seed").fill("17")
+        self.assertEqual(json.loads(self._download("#btn-training-record")), record)
+
     def test_train_overfitting_callout_interactive_parity_and_classification_summary(self):
         # 1. Regression training with overfitting gap + SMILES/residual parity tooltips + activation
         self.page.locator("#btn-load-esol-demo").click()
@@ -576,8 +601,7 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
         self.page.locator("#btn-run-train").click()
         expect(self.page.locator("#parity-svg-wrap")).to_contain_text("Classification model ready")
 
-    @unittest.skipUnless(importlib.util.find_spec("rdkit"), "requires RDKit")
-    def test_holdout_validation_for_both_tasks_download_filter_and_reset(self):
+    def _open_validation(self):
         from app.validation import validate_holdout
 
         def audit(route):
@@ -588,6 +612,139 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
 
         self.page.route("**/api/holdout/validate", audit)
         self.page.locator("#holdout-validation > summary").click()
+
+    def _download(self, selector):
+        with self.page.expect_download() as download:
+            self.page.locator(selector).click()
+        return download.value.path().read_text(encoding="utf-8-sig")
+
+    @unittest.skipUnless(importlib.util.find_spec("rdkit"), "requires RDKit")
+    def test_charts_filter_rows_and_exports_keep_their_scope(self):
+        self._open_validation()
+        loc = self.page.locator
+        loc("#va-esol").click()
+        expect(loc("#va-chart .va-plot")).to_be_visible()
+        hashes = json.loads(self._download("#va-json"))["sha256"]
+        for source in ("current", "reference", "training"):
+            with self.page.expect_download() as file:
+                loc(f"#va-{source}-save").click()
+            self.assertEqual(hashlib.sha256(file.value.path().read_bytes()).hexdigest(), hashes[source])
+        loc("#va-model").select_option("b")
+        loc("#va-mode").select_option("parity")
+        loc("#va-cursor").press("End")
+        expect(loc("#va-point")).to_contain_text("Ketoconazole")
+        loc("#va-pick-point").click()
+        expect(loc("#va-preview tbody tr")).to_have_count(1)
+        selected, = csv.DictReader(io.StringIO(self._download("#va-filtered-csv")))
+        self.assertEqual(selected["name"], "Ketoconazole")
+        self.assertEqual(selected["row"], "7")
+        self.assertEqual(len(list(csv.DictReader(io.StringIO(self._download("#va-csv"))))), 7)
+        html = self._download("#va-html")
+        self.assertNotIn("<script", html.lower())
+        self.assertIn("default-src 'none'", html)
+        self.assertIn("Carbamazepine", html)
+        self.assertIn("Ketoconazole", html)
+        self.assertEqual(html.count('<svg '), 2)
+        loc("#va-slice").click()
+        loc("#va-query").fill("NAPROXEN")
+        loc("#va-sort").select_option("sourceOrder")
+        loc("#btn-lang-toggle").click()
+        expect(loc("#va-model")).to_have_value("b")
+        expect(loc("#va-sort")).to_have_value("sourceOrder")
+        expect(loc("#va-preview tbody tr")).to_have_count(1)
+        expect(loc("#va-preview")).to_contain_text("Naproxen")
+        loc("#va-group-details > summary").click()
+        groups = list(csv.DictReader(io.StringIO(self._download("[data-unit-save]"))))
+        self.assertEqual(len(groups), 6)
+        self.assertEqual(sum(int(g["n"]) for g in groups), 7)
+        loc("#va-groups [data-unit]").first.click()
+        expect(loc("#va-query")).to_have_value("")
+        expect(loc("#va-slice")).to_be_visible()
+        loc("#va-bbb").click()
+        expect(loc("#va-mode")).to_be_hidden()
+        loc("#va-model").select_option("b")
+        cell = loc("#va-chart .va-cell").first
+        count = int(cell.inner_text())
+        cell.click()
+        expect(loc("#va-preview tbody tr")).to_have_count(count)
+        expect(loc("#va-slice")).to_contain_text("B")
+        loc("#va-filter-clear").click()
+        expect(loc("#va-preview tbody tr")).to_have_count(10)
+
+    @unittest.skipUnless(importlib.util.find_spec("rdkit"), "requires RDKit")
+    def test_filtered_download_spans_pages_and_report_keeps_names_as_plain_text(self):
+        self._open_validation()
+        loc = self.page.locator
+        rows = "".join(f"tag-{i},CC,1,{i}\n" for i in range(23))
+        text = "name,smiles,actual,prediction\n<script>example</script>,O,1,2\n" + rows
+        loc("#va-current").set_input_files({"name": "a.csv", "mimeType": "text/csv", "buffer": text.encode()})
+        loc("#va-run").click()
+        expect(loc("#va-preview tbody tr")).to_have_count(20)
+        loc("#va-query").fill("tag-")
+        loc("#va-next").click()
+        expect(loc("#va-preview tbody tr")).to_have_count(3)
+        records = list(csv.DictReader(io.StringIO(self._download("#va-filtered-csv"))))
+        self.assertEqual(len(records), 23)
+        self.assertEqual(records[0]["name"], "tag-22")
+        html = self._download("#va-html")
+        self.assertIn("&lt;script&gt;example&lt;/script&gt;", html)
+        self.assertNotIn("<script", html.lower())
+        loc("#va-query").fill("missing")
+        expect(loc("#va-filtered-csv")).to_be_disabled()
+        expect(loc("#va-studio")).to_be_disabled()
+
+    @unittest.skipUnless(importlib.util.find_spec("rdkit"), "requires RDKit")
+    def test_large_confusion_and_group_views_paginate_without_losing_selection_identity(self):
+        self._open_validation()
+        loc = self.page.locator
+        text = "smiles,actual,prediction,group,name\n" + "".join(
+            f"O,L{i:02},L{i:02},g{i:02},molecule_{i:02}\n" for i in range(36)
+        )
+        loc("#va-current").set_input_files({"name": "large.csv", "mimeType": "text/csv", "buffer": text.encode()})
+        loc("#va-task").select_option("classification")
+        loc("#va-group").select_option("provided")
+        loc("#va-run").click()
+        expect(loc("#va-chart .va-cell")).to_have_count(25)
+        loc('[data-page="pairs"][data-step="1"]').click()
+        expect(loc("#va-chart .va-cell")).to_have_count(11)
+        expect(loc('[data-page="pairs"][data-step="-1"]')).to_be_focused()
+        loc("#va-chart .va-cell").first.click()
+        expect(loc("#va-preview tbody tr")).to_have_count(1)
+        expect(loc("#va-preview")).to_contain_text("molecule_25")
+        loc('[data-page="classes"][data-step="1"]').click()
+        expect(loc("#va-chart table").last.locator("tbody tr")).to_have_count(11)
+        loc("#va-group-details > summary").click()
+        expect(loc("#va-groups [data-unit]")).to_have_count(10)
+        loc('[data-page="units"][data-step="1"]').click()
+        loc("#va-groups [data-unit]").first.click()
+        expect(loc("#va-preview")).to_contain_text("molecule_10")
+        html = self._download("#va-html")
+        self.assertIn("molecule_35", html)
+        self.assertNotIn("data-page=", html)
+        self.assertEqual(len(list(csv.DictReader(io.StringIO(self._download("[data-unit-save]"))))), 36)
+
+    def test_holdout_cancel_discards_late_response_and_keeps_inputs(self):
+        pending = []
+        self.page.route("**/api/holdout/validate", lambda route: pending.append(route))
+        loc = self.page.locator
+        loc("#holdout-validation > summary").click()
+        with self.page.expect_request("**/api/holdout/validate"):
+            loc("#va-esol").click()
+        loc("#va-cancel").click()
+        expect(loc("#va-status")).to_contain_text("Inputs retained")
+        expect(loc("#va-run")).to_be_enabled()
+        expect(loc("#va-results")).to_be_hidden()
+        pending[0].fulfill(status=400, json={"detail": "stale"})
+        with self.page.expect_request("**/api/holdout/validate"):
+            loc("#va-run").click()
+        self.assertEqual(pending[0].request.post_data_json, pending[1].request.post_data_json)
+        pending[1].fulfill(status=400, json={"detail": "new error"})
+        expect(loc("#va-status")).to_contain_text("new error")
+        expect(loc("#va-results")).to_be_hidden()
+
+    @unittest.skipUnless(importlib.util.find_spec("rdkit"), "requires RDKit")
+    def test_holdout_validation_for_both_tasks_download_filter_and_reset(self):
+        self._open_validation()
         self.page.locator("#va-esol").click()
         expect(self.page.locator("#va-summary")).to_contain_text("Spearman")
         expect(self.page.locator("#va-preview tbody tr")).to_have_count(7)
@@ -653,6 +810,44 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
         payload = request.value.post_data_json
         self.assertIn("A,CCO,1e-8,0", payload["current_csv"])
         self.assertIn("B,CCC,2,0", payload["current_csv"])
+
+    def test_last_prediction_can_be_compared_against_a_file(self):
+        loc = self.page.locator
+        loc("#pred-model-select").select_option("demo_model")
+        loc("#pred-smiles-input").fill("CCO\nCCC")
+        self.predict_job_result = {
+            "ok": True, "engine": "windows", "task_type": "regression", "elapsed_sec": 0.1,
+            "output_csv_name": "recent.csv", "target_col": "logS", "n_evaluated": 2,
+            "rows": [
+                {"index": 0, "smiles": "CCO", "name": "A", "actual": 0, "prediction": 1, "residual": 1},
+                {"index": 1, "smiles": "CCC", "name": "B", "actual": 0, "prediction": 2, "residual": 2},
+            ],
+        }
+        loc("#btn-run-predict").click()
+        expect(loc("#va-use")).to_be_visible()
+        loc("#holdout-validation > summary").click()
+        expect(loc("#va-latest-b")).to_be_hidden()
+        data = b"smiles,actual,prediction\nCCC,0,3\nCCO,0,4"
+        loc("#va-current").set_input_files({"name": "a.csv", "mimeType": "text/csv", "buffer": data})
+        loc("#va-task").select_option("classification")
+        loc("#va-latest-b").click()
+        expect(loc("#va-status")).to_contain_text("tasks differ")
+        expect(loc("#va-reference-clear")).to_be_hidden()
+        loc("#va-task").select_option("regression")
+        loc("#va-latest-b").click()
+        expect(loc("#va-task")).to_be_disabled()
+        expect(loc("#va-reference-name")).to_contain_text("recent.csv")
+        expect(loc("#va-current-save")).to_be_hidden()
+        with self.page.expect_download() as download:
+            loc("#va-reference-save").click()
+        snapshot = download.value.path().read_bytes()
+        with self.page.expect_request("**/api/holdout/validate") as request:
+            loc("#va-run").click()
+        payload = request.value.post_data_json
+        self.assertEqual(payload["current_csv"], data.decode())
+        self.assertIn("A,CCO,1,0", payload["reference_csv"])
+        self.assertEqual(snapshot, payload["reference_csv"].encode("utf-8"))
+        self.assertIsNone(payload["training_csv"])
 
     def test_predict_holdout_controls_sorting_and_error_triage(self):
         self.page.locator("#pred-model-select").select_option("demo_model")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 import shutil
@@ -1720,6 +1722,75 @@ class FrontendBrowserTests(unittest.TestCase):
             res["gen_groups"] = [f"G{i}" for i in range(len(dedup))] if "generic" in scaffolds else []
             res["mur_groups"] = [f"M{i}" for i in range(len(dedup))] if "murcko" in scaffolds else []
         return res
+
+    def test_training_table_review_and_frozen_validation_copy(self):
+        from app.table_import import parse_molecule_table
+
+        raw = ("name\tsmiles\tlogS\tid\nFirst\tO\t-1.3\tA\n=bad\tN\tNA\tB\n"
+               "\tCC\t-2.4\tC\nLast\t\t-5.3\tD\n").encode("utf-16")
+        data = parse_molecule_table(raw, "lab.tsv")
+        self.parse_csv_handler = lambda route: route.fulfill(json=data)
+        self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
+        loc = self.page.locator
+        loc("#tab-btn-train").click()
+        with self.page.expect_response("**/api/preflight"):
+            loc("#train-file-input").set_input_files({"name": "lab.tsv", "mimeType": "text/plain", "buffer": raw})
+        expect(loc("#train-name-col")).to_have_value("name")
+        expect(loc("#train-target-col")).to_have_value("logS")
+        expect(loc("#train-mapping-status")).to_contain_text("Skipped 2")
+        self.assertEqual(self.preflight_inputs[-1]["names"], ["First", "Row_3"])
+        self.assertEqual(self.preflight_inputs[-1]["smiles"], ["O", "CC"])
+        loc("#train-import-details > summary").click()
+        loc("#train-skips-only").check()
+        expect(loc("#train-import-preview tbody tr")).to_have_count(2)
+        expect(loc("#train-import-preview")).to_contain_text("Missing label")
+        with self.page.expect_download() as download:
+            loc("#train-skips-export").click()
+        rows = list(csv.DictReader(io.StringIO(download.value.path().read_text(encoding="utf-8-sig"))))
+        self.assertEqual([r["source_row"] for r in rows], ["2", "4"])
+        self.assertEqual(rows[0]["name"], "'=bad")
+        loc("#holdout-validation > summary").click()
+        loc("#va-training-copy").click()
+        expect(loc("#va-copy-note")).to_be_visible()
+        with self.page.expect_response("**/api/preflight"):
+            loc("#train-name-col").select_option("id")
+        self.assertEqual(self.preflight_inputs[-1]["names"], ["A", "C"])
+        loc("#train-target-col").select_option("smiles")
+        expect(loc("#train-target-col")).to_have_attribute("aria-invalid", "true")
+        expect(loc("#va-training-copy")).to_be_hidden()
+        loc("#va-current").set_input_files({
+            "name": "test.csv", "mimeType": "text/csv", "buffer": b"smiles,actual,prediction\nC,0,1",
+        })
+        with self.page.expect_request("**/api/holdout/validate") as request:
+            loc("#va-run").click()
+        snapshot = request.value.post_data_json["training_csv"]
+        self.assertEqual(snapshot.lstrip("\ufeff").strip().splitlines(), ["smiles", "O", "CC"])
+        loc("#va-training-clear").click()
+        expect(loc("#va-copy-note")).to_be_hidden()
+
+    def test_classic_preset_is_reversible_and_keeps_other_parameters(self):
+        loc = self.page.locator
+        loc("#tab-btn-train").click()
+        loc("#tr-use-zao").check()
+        loc("#tr-search-blocks").uncheck()
+        loc("#tr-use-mordred").check()
+        loc("#tr-cv").fill("3")
+        loc("#tr-model-name").fill("local_trial")
+        loc("#btn-train-classic").click()
+        for option in ("tr-use-zao", "tr-search-blocks", "tr-use-mordred"):
+            expect(loc("#" + option)).not_to_be_checked()
+        expect(loc("#tr-library-select")).to_be_disabled()
+        expect(loc("#tr-cv")).to_have_value("3")
+        expect(loc("#tr-model-name")).to_have_value("local_trial")
+        loc("#btn-train-restore-features").click()
+        expect(loc("#tr-use-zao")).to_be_checked()
+        expect(loc("#tr-search-blocks")).not_to_be_checked()
+        expect(loc("#tr-use-mordred")).to_be_checked()
+        expect(loc("#tr-library-select")).to_be_enabled()
+        loc("#btn-train-classic").click()
+        loc("#tr-use-zao").check()
+        expect(loc("#btn-train-restore-features")).to_be_hidden()
+        self.assertNotIn("/api/train", self.requested_paths)
 
     def test_train_clean_deduplicate_and_undo(self):
         self.parse_csv_handler = lambda route: route.fulfill(json={
