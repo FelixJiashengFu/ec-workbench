@@ -1224,18 +1224,48 @@ class FrontendBrowserTests(unittest.TestCase):
         sv_dialog = self.page.locator("#sv-draw")
         expect(sv_dialog).to_be_visible()
         expect(sv_dialog).to_have_class(re.compile(r"\bsv-dialog-wide\b"))
+        expect(sv_dialog.locator("input[aria-label='SMILES']")).to_be_enabled()
         ref_pane = sv_dialog.locator(".sv-reference-pane")
+        ref_viewport = sv_dialog.locator(".sv-reference-viewport")
         ref_img = sv_dialog.locator("img.sv-reference-img")
         zoom_btn = sv_dialog.locator(".sv-reference-zoom")
         expect(ref_pane).to_be_visible()
+        expect(ref_viewport).to_be_visible()
+        expect(ref_viewport).to_have_attribute("tabindex", "0")
+        expect(ref_viewport).to_have_attribute("role", "region")
+        expect(ref_viewport).to_have_attribute("aria-labelledby", "sv-reference-title")
+        expect(sv_dialog.locator("#sv-reference-title")).to_be_visible()
         expect(ref_img).to_be_visible()
         expect(zoom_btn).to_have_attribute("aria-pressed", "false")
+        initial_zoom_label = zoom_btn.text_content()
 
         zoom_btn.click()
         expect(zoom_btn).to_have_attribute("aria-pressed", "true")
+        expect(zoom_btn).to_have_text(initial_zoom_label)
         expect(ref_pane).to_have_class(re.compile(r"\bis-zoomed\b"))
+
+        self.page.wait_for_function(
+            "() => { const el = document.querySelector('#sv-draw .sv-reference-viewport');"
+            " return !!el && el.scrollWidth > el.clientWidth && el.scrollHeight > el.clientHeight; }",
+            timeout=3000,
+        )
+        self.page.keyboard.press("Tab")
+        expect(ref_viewport).to_be_focused()
+        for key, prop in (("ArrowRight", "scrollLeft"), ("ArrowDown", "scrollTop")):
+            for _ in range(5):
+                self.page.keyboard.press(key)
+                self.page.wait_for_timeout(120)
+                if ref_viewport.evaluate(f"el => el.{prop}") > 0:
+                    break
+        scrolled = ref_viewport.evaluate("el => ({ left: el.scrollLeft, top: el.scrollTop })")
+        self.assertGreater(scrolled["left"], 0)
+        self.assertGreater(scrolled["top"], 0)
+
         zoom_btn.click()
         expect(zoom_btn).to_have_attribute("aria-pressed", "false")
+        expect(zoom_btn).to_have_text(initial_zoom_label)
+        reset_scroll = ref_viewport.evaluate("el => ({ left: el.scrollLeft, top: el.scrollTop })")
+        self.assertEqual(reset_scroll, {"left": 0, "top": 0})
 
         self.page.keyboard.press("Escape")
         expect(sv_dialog).to_have_count(0)

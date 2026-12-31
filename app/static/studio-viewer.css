@@ -56,6 +56,12 @@
   font-weight: 600;
   color: var(--text-secondary);
 }
+.sv-reference-zoom[aria-pressed="true"],
+.sv-reference-zoom[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]):not(.is-busy) {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
 .sv-reference-viewport {
   flex: 1 1 auto;
   min-height: 0;
@@ -92,6 +98,7 @@
 .sv-sketch { background: var(--structure-paper); color-scheme: light; height: clamp(422px, 54dvh, 560px); }
 .sv-stage { background: var(--viewer-bg); touch-action: none; }
 .sv-stage:focus-visible, .sv-sketch:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.sv-reference-viewport:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 .sv-pending { opacity: .45; }
 .sv-distance output, .sv-energy { font: 600 var(--text-md) var(--font-mono); color: var(--accent); }
 .sv-distance .input-select { min-width: 68px; }

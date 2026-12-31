@@ -105,18 +105,25 @@
       const workspace = node(body, "div", "sv-draw-workspace has-reference");
       const refPane = node(workspace, "div", "sv-reference-pane");
       const refHead = node(refPane, "div", "sv-reference-head");
-      node(refHead, "span", "", t("原图参考", "Original crop"));
+      const refTitle = node(refHead, "span", "", t("原图参考", "Original crop"));
+      refTitle.id = "sv-reference-title";
       let zoomed = false;
       const zoomBtn = button(refHead, t("放大", "Zoom"), () => toggleZoom());
       zoomBtn.classList.add("sv-reference-zoom");
       zoomBtn.setAttribute("aria-pressed", "false");
+      const refViewport = node(refPane, "div", "sv-reference-viewport");
+      refViewport.tabIndex = 0;
+      refViewport.setAttribute("role", "region");
+      refViewport.setAttribute("aria-labelledby", "sv-reference-title");
       function toggleZoom() {
         zoomed = !zoomed;
         refPane.classList.toggle("is-zoomed", zoomed);
         zoomBtn.setAttribute("aria-pressed", String(zoomed));
-        zoomBtn.textContent = zoomed ? t("还原", "Reset zoom") : t("放大", "Zoom");
+        if (!zoomed) {
+          refViewport.scrollTop = 0;
+          refViewport.scrollLeft = 0;
+        }
       }
-      const refViewport = node(refPane, "div", "sv-reference-viewport");
       const refImg = node(refViewport, "img", "sv-reference-img");
       refImg.src = validReference;
       refImg.alt = t("原始结构裁剪图", "Original structure crop");
