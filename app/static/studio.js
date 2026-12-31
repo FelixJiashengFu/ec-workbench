@@ -1686,8 +1686,36 @@
     pic.classList.remove("loading");
     pic.setAttribute("aria-busy", "false");
   }
-  function showDrawLoading() {
+  function detailActionFallback() {
+    return [$("edit"), $("rename"), $("view"), $("picture")].find(
+      el => el && (!window.ZaoFocus || window.ZaoFocus.isElementVisibleForFocus(el))
+    ) || $("picture");
+  }
+  function restoreDrawFocus(focusIntent, { preferredEl = null, fallbackEl = null } = {}) {
+    if (!focusIntent || !focusIntent.hadFocus || focusIntent.consumed) return false;
+    const active = document.activeElement;
+    const stillOnHandoff = Boolean(focusIntent.handoffEl && active === focusIntent.handoffEl);
+    const resolvedFallback = fallbackEl || detailActionFallback();
+    if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
+      return window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
+        preferredEl,
+        container: focusIntent.container,
+        fallbackEl: resolvedFallback,
+        force: stillOnHandoff,
+      });
+    }
+    if (stillOnHandoff || !active || active === document.body || active === document.documentElement) {
+      focusIntent.consumed = true;
+      return focusElement(preferredEl || resolvedFallback);
+    }
+    focusIntent.consumed = true;
+    return false;
+  }
+  function showDrawLoading(focusIntent = null) {
     const pic = $("picture");
+    const hadFocusInside = Boolean(
+      pic && document.activeElement && (document.activeElement === pic || pic.contains(document.activeElement))
+    );
     pic.classList.add("loading");
     pic.setAttribute("aria-busy", "true");
     const box = node("div", null, "picture-loading");
@@ -1697,15 +1725,25 @@
     spinner.setAttribute("aria-hidden", "true");
     box.append(spinner, node("span", t("正在渲染结构图…", "Rendering structure…")));
     pic.replaceChildren(box);
+    if (hadFocusInside) {
+      const anchored =
+        window.ZaoFocus && typeof window.ZaoFocus.focusProgrammatic === "function"
+          ? window.ZaoFocus.focusProgrammatic(pic, { preventScroll: true })
+          : focusElement(pic);
+      if (anchored && focusIntent) {
+        focusIntent.handoffEl = pic;
+      }
+    }
   }
-  function showSvg(svg, r) {
+  function showSvg(svg, r, focusIntent = null) {
     clearDrawLoading();
     const image = node("img");
     image.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     image.alt = r.name + " · " + r.canonical;
     $("picture").replaceChildren(image);
+    restoreDrawFocus(focusIntent, { fallbackEl: detailActionFallback() });
   }
-  function showDrawError(message = "") {
+  function showDrawError(message = "", focusIntent = null) {
     clearDrawLoading();
     const box = node("div", null, "picture-error");
     box.setAttribute("role", "alert");
@@ -1713,12 +1751,18 @@
     const retryBtn = action(t("重试", "Retry"), () => {
       const active = state.rows[state.active];
       if (!active || !active.valid) return;
-      requestRowDraw(active, { force: true });
+      const detailPane = $("picture")?.closest(".pane.detail") || $("picture")?.parentElement || null;
+      const retryIntent =
+        window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
+          ? window.ZaoFocus.captureFocusIntent(retryBtn, detailPane)
+          : null;
+      requestRowDraw(active, { force: true, focusIntent: retryIntent });
     });
     retryBtn.className = "picture-retry-btn";
     retryBtn.setAttribute("aria-label", t("重试渲染结构图", "Retry structure rendering"));
     box.append(text, retryBtn);
     $("picture").replaceChildren(box);
+    restoreDrawFocus(focusIntent, { preferredEl: retryBtn });
   }
   function sleepWithSignal(ms, signal) {
     return new Promise((resolve, reject) => {
@@ -1811,22 +1855,22 @@
     drawSeq += 1;
     clearDrawLoading();
   }
-  function requestRowDraw(r, { force = false } = {}) {
+  function requestRowDraw(r, { force = false, focusIntent = null } = {}) {
     const key = r.canonical + "\0" + state.smarts;
     const cached = force ? null : getCachedSvg(key);
     if (cached) {
       abortDraw();
-      showSvg(cached, r);
+      showSvg(cached, r, focusIntent);
       scheduleAdjacentPrefetch();
       return;
     }
     const needFetch = force || !drawController || drawKey !== key;
     if (!needFetch) {
-      showDrawLoading();
+      showDrawLoading(focusIntent);
       return;
     }
     abortDraw();
-    showDrawLoading();
+    showDrawLoading(focusIntent);
     const seq = drawSeq;
     const controller = new AbortController();
     drawController = controller;
@@ -1840,20 +1884,20 @@
           setCachedSvg(key, svg);
           const active = state.rows[state.active];
           if (active && active.valid && active.canonical === r.canonical) {
-            showSvg(svg, active);
+            showSvg(svg, active, focusIntent);
             scheduleAdjacentPrefetch();
           } else {
             clearDrawLoading();
           }
         } else {
-          showDrawError();
+          showDrawError("", focusIntent);
         }
       })
       .catch(err => {
         if (err?.name === "AbortError" || seq !== drawSeq) return;
         drawController = null;
         drawKey = "";
-        showDrawError();
+        showDrawError("", focusIntent);
       });
   }
   function closeRenameForm({ restoreFocus = false } = {}) {
@@ -2628,12 +2672,13 @@
     const host = $("scaffold-chips");
     const countEl = $("scaffold-strip-count");
     if (!host || !countEl) return;
-    const focusedInside = host.contains(document.activeElement);
-    const focusedKey = focusedInside
-      ? (document.activeElement?.id === "scaffold-toggle-all"
-        ? "__toggle__"
-        : document.activeElement?.dataset?.scaffold || null)
+    const activeInHost = Boolean(document.activeElement && host.contains(document.activeElement));
+    const activeChip = activeInHost
+      ? (document.activeElement.closest?.("#scaffold-toggle-all, button[data-scaffold]") || document.activeElement)
       : null;
+    const capturedIsToggle = activeChip?.id === "scaffold-toggle-all";
+    const capturedScaffold = capturedIsToggle ? "" : (activeChip?.dataset?.scaffold || "");
+    const fallbackEl = $("scaffold-strip")?.querySelector(":scope > summary") || $("scaffold-strip");
     const series = aggregateScaffolds(state.rows);
     const validCount = state.rows.filter(r => r.valid).length;
     const acyclicRows = state.rows.filter(r => r.valid && !r.scaffold);
@@ -2669,88 +2714,97 @@
       );
       return chip;
     };
-    if (!series.length) {
-      countEl.textContent = validCount
-        ? t(`0 种环状骨架（${acyclicCount} 条无环）`, `0 ring scaffolds (${acyclicCount} acyclic)`)
-        : "";
+    const applyUpdate = () => {
+      if (!series.length) {
+        countEl.textContent = validCount
+          ? t(`0 种环状骨架（${acyclicCount} 条无环）`, `0 ring scaffolds (${acyclicCount} acyclic)`)
+          : "";
+        const frag = document.createDocumentFragment();
+        frag.append(node("span", t("当前批次没有可聚合的 Murcko 环状骨架。", "No Murcko ring scaffolds in this batch."), "scaffold-empty"));
+        if (acyclicCount > 0) frag.append(buildAcyclicChip());
+        host.replaceChildren(frag);
+        return;
+      }
+      countEl.textContent = t(
+        `${series.length} 种骨架${acyclicCount ? ` · ${acyclicCount} 条无环` : ""}`,
+        `${series.length} ${series.length === 1 ? "scaffold" : "scaffolds"}${acyclicCount ? ` · ${acyclicCount} acyclic` : ""}`
+      );
+      const SCAFFOLD_LIMIT = 12;
       const frag = document.createDocumentFragment();
-      frag.append(node("span", t("当前批次没有可聚合的 Murcko 环状骨架。", "No Murcko ring scaffolds in this batch."), "scaffold-empty"));
-      if (acyclicCount > 0) frag.append(buildAcyclicChip());
-      host.replaceChildren(frag);
-      if (focusedKey === "__acyclic__") host.querySelector('[data-scaffold="__acyclic__"]')?.focus();
-      return;
-    }
-    countEl.textContent = t(
-      `${series.length} 种骨架${acyclicCount ? ` · ${acyclicCount} 条无环` : ""}`,
-      `${series.length} ${series.length === 1 ? "scaffold" : "scaffolds"}${acyclicCount ? ` · ${acyclicCount} acyclic` : ""}`
-    );
-    const SCAFFOLD_LIMIT = 12;
-    const frag = document.createDocumentFragment();
-    let visibleEntries;
-    if (state.scaffoldExpanded || series.length <= SCAFFOLD_LIMIT) {
-      visibleEntries = series.map((entry, idx) => ({ entry, idx }));
-    } else {
-      visibleEntries = series.slice(0, SCAFFOLD_LIMIT).map((entry, idx) => ({ entry, idx }));
-      if (state.scaffold && state.scaffold !== "__acyclic__" && state.scaffold !== "__other__") {
-        const activeIdx = series.findIndex(entry => entry.scaffold === state.scaffold);
-        if (activeIdx >= SCAFFOLD_LIMIT) {
-          visibleEntries.push({ entry: series[activeIdx], idx: activeIdx });
+      let visibleEntries;
+      if (state.scaffoldExpanded || series.length <= SCAFFOLD_LIMIT) {
+        visibleEntries = series.map((entry, idx) => ({ entry, idx }));
+      } else {
+        visibleEntries = series.slice(0, SCAFFOLD_LIMIT).map((entry, idx) => ({ entry, idx }));
+        if (state.scaffold && state.scaffold !== "__acyclic__" && state.scaffold !== "__other__") {
+          const activeIdx = series.findIndex(entry => entry.scaffold === state.scaffold);
+          if (activeIdx >= SCAFFOLD_LIMIT) {
+            visibleEntries.push({ entry: series[activeIdx], idx: activeIdx });
+          }
         }
       }
-    }
-    visibleEntries.forEach(({ entry, idx }) => {
-      const active = state.scaffold === entry.scaffold;
-      const chip = action("", () => {
-        state.scaffold = state.scaffold === entry.scaffold ? "" : entry.scaffold;
-        render();
+      visibleEntries.forEach(({ entry, idx }) => {
+        const active = state.scaffold === entry.scaffold;
+        const chip = action("", () => {
+          state.scaffold = state.scaffold === entry.scaffold ? "" : entry.scaffold;
+          render();
+        });
+        chip.className = "scaffold-chip";
+        chip.dataset.scaffold = entry.scaffold;
+        chip.setAttribute("aria-pressed", String(active));
+        chip.title = `${entry.scaffold} · n=${entry.count} · QED ${num(entry.meanQed, 2)}${entry.meanSim != null ? " · Sim " + num(entry.meanSim, 2) : ""} · ${t("无警报", "Clean")} ${entry.cleanCount}/${entry.count}`;
+        if (state.colorBy === "scaffold") {
+          const dot = node("span", null, "scaffold-chip-dot");
+          dot.style.background = idx < CAT_TOKENS.length ? CAT_TOKENS[idx] : "var(--cat-other)";
+          dot.setAttribute("aria-hidden", "true");
+          chip.append(dot);
+        }
+        const metaParts = [
+          `n=${entry.count}`,
+          `QED ${num(entry.meanQed, 2)}`,
+        ];
+        if (entry.meanSim != null) metaParts.push(`Sim ${num(entry.meanSim, 2)}`);
+        metaParts.push(t(`清洁 ${entry.cleanCount}/${entry.count}`, `Clean ${entry.cleanCount}/${entry.count}`));
+        chip.append(
+          node("span", entry.scaffold, "scaffold-chip-smiles"),
+          node("span", metaParts.join(" · "), "scaffold-chip-meta")
+        );
+        frag.append(chip);
       });
-      chip.className = "scaffold-chip";
-      chip.dataset.scaffold = entry.scaffold;
-      chip.setAttribute("aria-pressed", String(active));
-      chip.title = `${entry.scaffold} · n=${entry.count} · QED ${num(entry.meanQed, 2)}${entry.meanSim != null ? " · Sim " + num(entry.meanSim, 2) : ""} · ${t("无警报", "Clean")} ${entry.cleanCount}/${entry.count}`;
-      if (state.colorBy === "scaffold") {
-        const dot = node("span", null, "scaffold-chip-dot");
-        dot.style.background = idx < CAT_TOKENS.length ? CAT_TOKENS[idx] : "var(--cat-other)";
-        dot.setAttribute("aria-hidden", "true");
-        chip.append(dot);
+      if (acyclicCount > 0) {
+        frag.append(buildAcyclicChip());
       }
-      const metaParts = [
-        `n=${entry.count}`,
-        `QED ${num(entry.meanQed, 2)}`,
-      ];
-      if (entry.meanSim != null) metaParts.push(`Sim ${num(entry.meanSim, 2)}`);
-      metaParts.push(t(`清洁 ${entry.cleanCount}/${entry.count}`, `Clean ${entry.cleanCount}/${entry.count}`));
-      chip.append(
-        node("span", entry.scaffold, "scaffold-chip-smiles"),
-        node("span", metaParts.join(" · "), "scaffold-chip-meta")
-      );
-      frag.append(chip);
-    });
-    if (acyclicCount > 0) {
-      frag.append(buildAcyclicChip());
-    }
-    if (series.length > SCAFFOLD_LIMIT) {
-      const toggleLabel = state.scaffoldExpanded
-        ? t("仅看前 12", "Show top 12")
-        : t(`显示全部 (${series.length})`, `Show all (${series.length})`);
-      const toggleBtn = action(toggleLabel, () => {
-        state.scaffoldExpanded = !state.scaffoldExpanded;
-        renderScaffoldStrip();
+      if (series.length > SCAFFOLD_LIMIT) {
+        const toggleLabel = state.scaffoldExpanded
+          ? t("仅看前 12", "Show top 12")
+          : t(`显示全部 (${series.length})`, `Show all (${series.length})`);
+        const toggleBtn = action(toggleLabel, () => {
+          state.scaffoldExpanded = !state.scaffoldExpanded;
+          renderScaffoldStrip();
+        });
+        toggleBtn.id = "scaffold-toggle-all";
+        toggleBtn.className = "filter-chip scaffold-chip-toggle";
+        toggleBtn.setAttribute("aria-expanded", String(state.scaffoldExpanded));
+        frag.append(toggleBtn);
+      }
+      host.replaceChildren(frag);
+    };
+    if (activeChip && window.ZaoFocus && typeof window.ZaoFocus.preserveFocusAcrossUpdate === "function") {
+      window.ZaoFocus.preserveFocusAcrossUpdate(applyUpdate, {
+        triggerEl: activeChip,
+        container: host,
+        fallbackEl,
+        resolveTarget: () => {
+          if (capturedIsToggle) return $("scaffold-toggle-all");
+          if (capturedScaffold) {
+            return host.querySelector(`button[data-scaffold="${CSS.escape(capturedScaffold)}"]`)
+              || $("scaffold-toggle-all");
+          }
+          return null;
+        },
       });
-      toggleBtn.id = "scaffold-toggle-all";
-      toggleBtn.className = "filter-chip scaffold-chip-toggle";
-      toggleBtn.setAttribute("aria-expanded", String(state.scaffoldExpanded));
-      frag.append(toggleBtn);
-    }
-    host.replaceChildren(frag);
-    if (focusedKey) {
-      if (focusedKey === "__toggle__") {
-        $("scaffold-toggle-all")?.focus();
-      } else {
-        const match = Array.from(host.querySelectorAll("button[data-scaffold]"))
-          .find(btn => btn.dataset.scaffold === focusedKey);
-        (match || $("scaffold-toggle-all"))?.focus();
-      }
+    } else {
+      applyUpdate();
     }
   }
   function colorByOptions() {
@@ -2949,56 +3003,69 @@
   function renderColorLegend(scale) {
     const host = $("plot-color-legend");
     if (!host) return;
-    const activeLegendKey = host.contains(document.activeElement)
-      ? document.activeElement?.dataset?.legendKey || null
-      : null;
     if (!scale || scale.kind === "state") {
-      host.hidden = true;
+      setHidden(host, true, { useAttribute: true, fallbacks: [$("color-by"), $("plot")] });
       host.replaceChildren();
       return;
     }
-    host.hidden = false;
-    const frag = document.createDocumentFragment();
-    frag.append(node("span", scale.label + ":", "color-scale-label"));
-    if (scale.kind === "continuous") {
-      if (scale.hasValues) {
-        frag.append(
-          node("span", num(scale.min, scale.digits), "color-scale-num"),
-          node("span", null, "color-scale-bar"),
-          node("span", num(scale.max, scale.digits), "color-scale-num")
-        );
-      } else {
-        frag.append(node("span", t("无数值", "N/A"), "color-scale-num"));
-      }
-      if (scale.hasMissing) {
-        const naDot = node("span", null, "color-cat-dot");
-        naDot.style.background = "var(--cat-other)";
-        naDot.setAttribute("aria-hidden", "true");
-        const naWrap = node("span", null, "legend-item");
-        naWrap.append(naDot, node("span", t("缺失", "N/A")));
-        frag.append(naWrap);
-      }
-    } else if (scale.kind === "categorical") {
-      for (const item of scale.items) {
-        const btn = action("", item.onClick);
-        btn.className = "legend-cat-btn";
-        btn.dataset.legendKey = item.key;
-        if (typeof item.pressed === "boolean") {
-          btn.setAttribute("aria-pressed", String(item.pressed));
+    const activeInHost = Boolean(document.activeElement && host.contains(document.activeElement));
+    const activeBtn = activeInHost
+      ? (document.activeElement.closest?.(".legend-cat-btn") || document.activeElement)
+      : null;
+    const capturedKey = activeBtn?.dataset?.legendKey || "";
+    const applyUpdate = () => {
+      setHidden(host, false, { useAttribute: true });
+      const frag = document.createDocumentFragment();
+      frag.append(node("span", scale.label + ":", "color-scale-label"));
+      if (scale.kind === "continuous") {
+        if (scale.hasValues) {
+          frag.append(
+            node("span", num(scale.min, scale.digits), "color-scale-num"),
+            node("span", null, "color-scale-bar"),
+            node("span", num(scale.max, scale.digits), "color-scale-num")
+          );
+        } else {
+          frag.append(node("span", t("无数值", "N/A"), "color-scale-num"));
         }
-        btn.title = `${item.fullLabel} (${item.count})`;
-        const dot = node("span", null, "color-cat-dot");
-        dot.style.background = item.color;
-        dot.setAttribute("aria-hidden", "true");
-        btn.append(dot, node("span", `${item.label} (${item.count})`));
-        frag.append(btn);
+        if (scale.hasMissing) {
+          const naDot = node("span", null, "color-cat-dot");
+          naDot.style.background = "var(--cat-other)";
+          naDot.setAttribute("aria-hidden", "true");
+          const naWrap = node("span", null, "legend-item");
+          naWrap.append(naDot, node("span", t("缺失", "N/A")));
+          frag.append(naWrap);
+        }
+      } else if (scale.kind === "categorical") {
+        for (const item of scale.items) {
+          const btn = action("", item.onClick);
+          btn.className = "legend-cat-btn";
+          btn.dataset.legendKey = item.key;
+          if (typeof item.pressed === "boolean") {
+            btn.setAttribute("aria-pressed", String(item.pressed));
+          }
+          btn.title = `${item.fullLabel} (${item.count})`;
+          const dot = node("span", null, "color-cat-dot");
+          dot.style.background = item.color;
+          dot.setAttribute("aria-hidden", "true");
+          btn.append(dot, node("span", `${item.label} (${item.count})`));
+          frag.append(btn);
+        }
       }
-    }
-    host.replaceChildren(frag);
-    if (activeLegendKey) {
-      const match = Array.from(host.querySelectorAll("button.legend-cat-btn"))
-        .find(btn => btn.dataset.legendKey === activeLegendKey);
-      match?.focus();
+      host.replaceChildren(frag);
+    };
+    if (activeBtn && window.ZaoFocus && typeof window.ZaoFocus.preserveFocusAcrossUpdate === "function") {
+      window.ZaoFocus.preserveFocusAcrossUpdate(applyUpdate, {
+        triggerEl: activeBtn,
+        container: host,
+        fallbackEl: $("color-by") || $("plot"),
+        resolveTarget: () => (
+          capturedKey
+            ? host.querySelector(`.legend-cat-btn[data-legend-key="${CSS.escape(capturedKey)}"]`)
+            : null
+        ),
+      });
+    } else {
+      applyUpdate();
     }
   }
   function abortHoverDraw() {
@@ -5490,7 +5557,7 @@
     if (profile === "druglike-lead") {
       $("passes").checked = true;
       $("clean").checked = true;
-      $("qed").value = 0.5;
+      setQedMin("0.5");
     }
     state.sort = "mpo_score";
     state.direction = -1;
