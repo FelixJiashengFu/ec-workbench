@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | 一个量化输出文件，或只想看示例 | [打开 WaveLens](https://felixjiashengfu.github.io/ec-workbench/)，试试丁二烯的 HOMO / LUMO 对照 | 浏览器即可，在线版仅含 WaveLens |
 | SMILES、CSV、SDF 或手绘结构 | [在本机启动](#本机启动)，打开分子工作室 | 工作台依赖，无需 ZAO 权重 |
-| 带实验标签的分子表 | 做骨架划分，用经典描述符训练，再看留出集误差 | 本机 CPU 即可，关闭 ZAO 特征和自动优选特征块 |
+| 带实验标签的分子表 | 做骨架划分，用经典描述符训练，再看留出集误差 | 本机 CPU 即可，点击 **只用经典特征** |
 | 配对的向量与索引 | 选择表征库，按库内行检索或聚类 | 无需重新编码，查询新 SMILES 时需要编码引擎 |
 | 想从头建立表征库 | 预览结构，处理不合格行，再批量编码 | [ZAO 权重与推理环境](#权重与可选引擎) |
 
@@ -88,7 +88,16 @@ Apple Silicon 可使用 MPS。macOS 另有[桌面启动器](launch_zao_ui_mac.py
 
 用 [ESOL 24 行示例](examples/data/esol_demo_24.csv) 练习回归，或用 [BBB 示例](examples/data/cns_bbb_demo_30.csv) 练习分类。先查无效结构、重复项和冲突标签，再对照 `generic` 与 `murcko` 的分组。保存划分后，串联训练和留出集预测，在步骤栏追踪进度。区分训练拟合、交叉验证与留出集指标，避免用小样例推断泛化能力。
 
-启动本机服务后，打开[留出集验证与模型比较](http://127.0.0.1:8765/#holdout-validation)，点击 **试用 ESOL 回归** 或 **试用 BBB 分类**。也可从预测结果选择 **用完整留出集验证**，再导入对照模型 CSV 和训练集。工作台按分子结构配对，核查训练集重叠，给出 A − B 的配对差值和主要指标的 95% 区间。点击误差分段查看具体分子，可将本页送进工作室或导出全部记录。[输入格式与复算方法](docs/HOLDOUT_VALIDATION.md)
+导入 CSV 或 TSV 后，先核对 **SMILES、名称、目标** 三列。对于 ESOL，应看到 `logS`。展开 **核对原始记录与跳过原因**，可导出所有跳过的记录。点击 **只用经典特征** 可在没有 ZAO 权重的情况下训练，保留自己的模型名、折数和调参次数。填写训练随机种子，完成后下载训练记录，另存原始数据和划分表。[操作步骤](docs/USER_MANUAL.md#训练模型并预测新分子)
+
+启动本机服务后，打开[留出集验证与模型比较](http://127.0.0.1:8765/#holdout-validation)，点击 **试用 ESOL 回归** 或 **试用 BBB 分类**。也可从预测结果选择 **用完整留出集验证**，再导入对照模型 CSV 和训练集。工作台按分子结构配对，核查训练集重叠，给出 A − B 的配对差值和主要指标的 95% 区间。在残差图中选点，或点击混淆矩阵中的数字，追查对应分子。可导出跨页筛选结果，或下载包含全量记录和图表的离线 HTML。[输入格式与复算方法](docs/HOLDOUT_VALIDATION.md)
+
+只想复核统计时，在项目根目录用安装了 RDKit 的 Python 运行下列命令。PowerShell 和 Bash 均可，输出目录须为新目录。
+
+```bash
+python scripts/holdout_audit.py --demo esol --output outputs/esol-check
+python scripts/holdout_audit.py --demo esol --verify outputs/esol-check/report.json
+```
 
 **Ctrl+K** 可查找面板、模型、表征库与历史记录。查看任务时可以核对来源、载入参数或复跑。大批次请另存原始输入与实际划分，历史摘要可能省略输入行。[工作流指南](docs/guides/WORKFLOW_GUIDE.md) · [实验设计与评估](docs/guides/EXPERIMENT_GUIDE.md)
 

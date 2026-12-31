@@ -6,7 +6,7 @@ import math
 import random
 import sys
 from collections import Counter
-from typing import Any
+from typing import Any, Callable
 
 
 MIN_GROUPS = 5
@@ -128,6 +128,7 @@ def summarize(
     groups: list[str] | None = None,
     seed: int = 42,
     resamples: int = 1000,
+    check_cancel: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Estimate row-weighted metrics and 95% percentile intervals for primary scores.
 
@@ -186,6 +187,8 @@ def summarize(
     if len(units) >= MIN_GROUPS and resamples >= MIN_RESAMPLES:
         rng = random.Random(seed)
         for _ in range(resamples):
+            if check_cancel is not None:
+                check_cancel()
             draw = rng.choices(indices, k=len(units))
             rows = sum(map(sizes.__getitem__, draw))
             current = scores[0](draw, rows)

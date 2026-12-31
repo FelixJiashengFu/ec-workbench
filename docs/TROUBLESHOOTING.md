@@ -6,7 +6,10 @@
 python scripts/doctor.py             # 人类可读
 python scripts/doctor.py --json      # 便于附到 Issue / CI
 python scripts/doctor.py --strict    # 运行环境不完整时返回非零退出码
+python scripts/doctor.py --check-training --strict  # 离线加载本机训练依赖并提取测试骨架
 ```
+
+普通体检只检查模块是否存在。`--check-training` 会在同一个 Python 解释器的子进程里加载 ZAO、LightGBM、Optuna 和 RDKit，检查一个简单的 Murcko 骨架，最多等待 45 秒。它不下载模型，也不运行训练。`--json` 结果中可查看 `training_runtime.ok` 和 `detail`。与 `--strict` 合用时，子进程失败会令体检返回 1。它只检查本机，WSL2 环境需要单独验证。
 
 服务运行时，可以查询健康状态和环境状态。
 
@@ -21,9 +24,10 @@ curl -s "http://127.0.0.1:8765/api/system?refresh_wsl=true"
 
 | 症状 | 原因 | 处理 |
 | --- | --- | --- |
-| `ModuleNotFoundError: No module named 'zao'` | 常见原因是装包和启动用了不同的 Python | 在启动环境中运行 `python -m pip show zao`。先选择适合平台的 PyTorch，再安装包含 `zao` 的 `requirements.txt`。[安装与平台](../README.md#安装与平台) |
+| `ModuleNotFoundError: No module named 'zao'` | 常见原因是装包和启动用了不同的 Python | 在启动环境中运行 `python -m pip show zao`。先选择适合平台的 PyTorch，再安装包含 `zao` 的 `requirements.txt`。[安装与平台](../README.md#本机启动) |
 | NVIDIA 机器上 `torch.cuda.is_available()` 为 `False` | 当前环境采用 CPU 版 PyTorch，或驱动与 CUDA wheel 不匹配 | 运行 `nvidia-smi`，并查看 `torch.version.cuda`。按驱动与操作系统选择受支持的 PyTorch wheel。[PyTorch 安装选择器](https://pytorch.org/get-started/locally/) |
-| macOS 在外置卷上安装报 `RECORD` 或 `._*` 文件错误 | exFAT 上的 AppleDouble 伴随文件可能干扰解包 | 将工作区和新虚拟环境放到 APFS 卷后重装。[安装与平台](../README.md#安装与平台) |
+| macOS 上训练时提示 `libomp.dylib` 加载失败 | LightGBM 的 OpenMP 运行库缺失或架构不匹配 | 在与 Python 架构相同的终端检查 `brew list --versions libomp`。若使用 Homebrew 且未安装，运行 `brew install libomp`，重启工作台并复查 `--check-training` |
+| macOS 在外置卷上安装报 `RECORD` 或 `._*` 文件错误 | exFAT 上的 AppleDouble 伴随文件可能干扰解包 | 将工作区和新虚拟环境放到 APFS 卷后重装。[安装与平台](../README.md#本机启动) |
 | Apple Silicon 上 Murcko 骨架提取报错 | RDKit 的部分 macOS arm64 wheel 有已知回归 | 用 `python -m pip show rdkit` 核对版本，应用 `requirements.txt` 对该平台的版本固定。[RDKit #9836](https://github.com/rdkit/rdkit/issues/9836) |
 | 首次编码报 401 或 403 | 匿名下载、账号尚未接受协议或令牌缺少授权 | 在模型页确认访问许可，再以运行工作台的账号执行 `hf auth login`。`doctor.py` 会报告缓存位置与文件是否存在。[Hugging Face 模型页](https://huggingface.co/syntheticgestalt/zao) |
 
@@ -50,7 +54,7 @@ curl -s "http://127.0.0.1:8765/api/system?refresh_wsl=true"
 | 症状 | 原因 | 处理 |
 | --- | --- | --- |
 | `CUDA out of memory` | 批量、构象数或同时运行的 GPU 进程超出显存 | 等当前任务结束后用顶栏 **释放显存**，缩小 `batch_size` 再重试。先用少量输入确认峰值，必要时降低 `num_conformers` |
-| Windows 上 WSL2 引擎显示「不可用」 | `Ubuntu` 发行版、`~/zao-workspace/.venv`、`nvmolkit` 或 WSL 内 GPU 探测异常 | 用 `wsl --list --verbose` 检查发行版，再在 WSL 中检查 `nvidia-smi -L` 和对应虚拟环境，最后请求 `/api/system?refresh_wsl=true`。[安装与平台](../README.md#安装与平台) |
+| Windows 上 WSL2 引擎显示「不可用」 | `Ubuntu` 发行版、`~/zao-workspace/.venv`、`nvmolkit` 或 WSL 内 GPU 探测异常 | 用 `wsl --list --verbose` 检查发行版，再在 WSL 中检查 `nvidia-smi -L` 和对应虚拟环境，最后请求 `/api/system?refresh_wsl=true`。[安装与平台](../README.md#本机启动) |
 | 切换到 WSL2 后本机显存没释放 | 互斥逻辑依赖 `unload_windows_model()` | 手动调 `POST /api/unload`，返回 `was_loaded` 与最新 `gpu` 状态；若仍占用，重启服务 |
 | 任务长时间处于 `running` 或 `cancelling` | 某个批次、底层训练步骤或外部进程仍在运行 | 查看实时日志或 `/api/jobs/{job_id}`。运行中取消需等待批次或安全检查点。重启服务前检查其他任务并保存已有结果 |
 | 编码结果出现 `NaN` 行 | 输入域检查、构象生成或其他单行计算失败 | 查看逐行状态并复查输入，与同名 CSV 保持行对齐。静态检查包括 `100 < MW < 1000` Da、含氢总原子数不超过 100、MMFF94 参数可用。[操作指南](guides/WORKFLOW_GUIDE.md) |

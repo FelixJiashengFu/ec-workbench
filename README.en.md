@@ -18,7 +18,7 @@ Explore one molecule or compare a library. In Molecular Studio, inspect a struct
 | --- | --- | --- |
 | A quantum chemistry file or just a browser | [Open WaveLens](https://felixjiashengfu.github.io/ec-workbench/?lang=en) and compare the HOMO and LUMO of butadiene | Browser only. The hosted site contains WaveLens alone |
 | SMILES, CSV, SDF or a sketch | [Start locally](#start-locally) and open Molecular Studio | Workbench dependencies, no ZAO weights |
-| Structures with measured labels | Split by scaffold and train with classical descriptors | CPU. Disable ZAO features and automatic feature-block selection |
+| Structures with measured labels | Split by scaffold and train with classical descriptors | CPU. Choose **Classic features only** |
 | An embedding matrix and its index | Search by library row or cluster the vectors | Reuse existing vectors. New SMILES queries require an encoder |
 | Structures to encode from scratch | Preview, resolve invalid rows and run batch encoding | [ZAO weights and inference environment](#weights-and-optional-engines) |
 
@@ -88,7 +88,16 @@ Batch search reuses duplicate queries and filters Top-K results by cosine score.
 
 Try [24 ESOL rows](examples/data/esol_demo_24.csv) for regression or the [BBB example](examples/data/cns_bbb_demo_30.csv) for classification. Inspect invalid structures, duplicates and conflicting labels. Compare `generic` and `murcko` groups, save the split, then chain training and holdout prediction. The step indicators show progress. Read training fit, cross-validation and holdout scores separately. These small datasets illustrate the workflow.
 
-With the local server running, open [Holdout validation & model comparison](http://127.0.0.1:8765/?lang=en#holdout-validation) and click **Try ESOL regression** or **Try BBB classification**. Choose **Validate full holdout** on your own predictions to compare with a second CSV. Add training structures to check for overlap. Inspect paired differences (A − B) and 95% intervals for primary metrics, filter by per-molecule loss, then open a page in Studio or export all records. [Data and replay guide](docs/HOLDOUT_VALIDATION.md#english-quick-start)
+For CSV or TSV input, check the structure, name and target columns. ESOL should select `logS`. Expand the import review to export skipped records with reasons. **Classic features only** keeps your model name, fold count and tuning budget, and runs without ZAO weights. Choose a training seed and download the training record. Keep the source table and split alongside it. [Walkthrough (中文)](docs/USER_MANUAL.md#训练模型并预测新分子)
+
+With the local server running, open [Holdout validation & model comparison](http://127.0.0.1:8765/?lang=en#holdout-validation) and click **Try ESOL regression** or **Try BBB classification**. Choose **Validate full holdout** on your own predictions to compare with a second CSV. Add training structures to check for overlap. Inspect paired differences (A − B) and 95% intervals for primary metrics, then select a residual point or confusion matrix cell to inspect the molecules. Export all matching rows across pages or download a standalone HTML report with charts and every record. [Data and replay guide](docs/HOLDOUT_VALIDATION.md#english-quick-start)
+
+To replay an audit, run these commands from the repository root in Bash or PowerShell with RDKit installed. Choose a new output directory.
+
+```bash
+python scripts/holdout_audit.py --demo esol --output outputs/esol-check
+python scripts/holdout_audit.py --demo esol --verify outputs/esol-check/report.json
+```
 
 Use **Ctrl+K** to find panels, models, libraries and history. Inspect the source of an artifact, reload parameters or rerun a job. Archive original data and the actual split, since large jobs may omit input rows from history. [Workflow guide](docs/guides/WORKFLOW_GUIDE.en.md) · [Experiment design](docs/guides/EXPERIMENT_GUIDE.en.md)
 
