@@ -134,7 +134,8 @@
     const btn = $("toggle-ranges");
     if (!btn) return;
     const activeCount = countActiveRanges();
-    btn.setAttribute("aria-pressed", String(activeCount > 0));
+    btn.classList.toggle("is-active", activeCount > 0);
+    btn.removeAttribute("aria-pressed");
     btn.textContent = activeCount > 0
       ? t(`范围筛选 (${activeCount})`, `Ranges (${activeCount})`)
       : t("范围筛选", "Ranges");
@@ -2982,7 +2983,9 @@
         const btn = action("", item.onClick);
         btn.className = "legend-cat-btn";
         btn.dataset.legendKey = item.key;
-        btn.setAttribute("aria-pressed", String(Boolean(item.pressed)));
+        if (typeof item.pressed === "boolean") {
+          btn.setAttribute("aria-pressed", String(item.pressed));
+        }
         btn.title = `${item.fullLabel} (${item.count})`;
         const dot = node("span", null, "color-cat-dot");
         dot.style.background = item.color;
