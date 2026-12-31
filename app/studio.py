@@ -41,6 +41,7 @@ from app.studio_worker import (
     _parse,
     _preflight,
     _properties,
+    _standardize,
     _unspecified,
     _worker,
     read_response,
@@ -92,6 +93,11 @@ class MatchRequest(Batch):
 
 class PreflightRequest(Batch):
     basis: Literal["sto-3g", "6-31g*", "def2-svp"] = "6-31g*"
+
+
+class StandardizeRequest(Batch):
+    strip_salts: bool = True
+    neutralize: bool = True
 
 
 class _WorkerError(RuntimeError):
@@ -346,6 +352,11 @@ def preflight(request: PreflightRequest) -> Response:
 @router.post("/largest-fragment")
 def largest_fragment(request: Batch) -> Response:
     return _run("largest_fragment", request.model_dump_json().encode())
+
+
+@router.post("/standardize")
+def standardize(request: StandardizeRequest) -> Response:
+    return _run("standardize", request.model_dump_json().encode())
 
 
 @router.post("/export")
