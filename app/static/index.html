@@ -763,10 +763,27 @@
               </div>
 
               <div class="param-field" style="margin-bottom: 10px;">
-                <label for="pred-model-select" data-i18n="predict.select_model">选择本地模型 (models/*.joblib)</label>
+                <div class="field-label-row">
+                  <label for="pred-model-select" data-i18n="predict.select_model">选择本地模型 (models/*.joblib)</label>
+                  <div class="multi-model-header-actions">
+                    <span id="pred-multi-count-badge" class="badge badge-info hidden"></span>
+                    <button type="button" class="bridge-link-btn" id="btn-toggle-multi-model" aria-expanded="false" aria-controls="pred-multi-model-panel" data-i18n="predict.multi_toggle_btn">多模型批量筛选</button>
+                  </div>
+                </div>
                 <select id="pred-model-select" class="input-select">
                   <option value="" data-i18n="predict.no_models">暂无已保存模型，请先在左侧训练</option>
                 </select>
+                <div id="pred-multi-model-panel" class="multi-model-panel hidden" role="region" aria-label="多模型批量筛选" data-i18n-aria-label="predict.multi_toggle_btn">
+                  <div class="multi-model-toolbar">
+                    <span class="muted-text" id="pred-multi-model-hint"></span>
+                    <div class="multi-model-toolbar-actions">
+                      <button type="button" class="bridge-link-btn" id="btn-pred-multi-select-top" data-i18n="predict.multi_select_top">选用高匹配模型</button>
+                      <span class="bridge-sep" aria-hidden="true">|</span>
+                      <button type="button" class="bridge-link-btn muted" id="btn-pred-multi-clear" data-i18n="predict.multi_clear">切回单模型</button>
+                    </div>
+                  </div>
+                  <div id="pred-multi-model-list" class="multi-model-list"></div>
+                </div>
               </div>
 
               <div class="param-field" style="margin-bottom: 10px;">
@@ -795,6 +812,14 @@
                 </div>
                 <ul class="rec-bullets" id="predict-rec-bullets"></ul>
                 <div id="predict-clean-undo-bar" class="clean-undo-bar hidden" data-clean-undo-panel="predict"></div>
+                <div id="predict-model-rec-bar" class="rec-model-bar hidden">
+                  <span class="rec-model-summary" id="predict-model-rec-summary"></span>
+                  <div class="rec-library-actions">
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-apply-predict-model-rec" data-i18n="rec.model_switch_btn">切换至该模型</button>
+                    <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-add-predict-models-rec"></button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-predict-model-rec" data-i18n="rec.dismiss">忽略</button>
+                  </div>
+                </div>
                 <div id="predict-lib-rec-bar" class="rec-library-bar hidden">
                   <span class="rec-library-summary" id="predict-lib-rec-summary"></span>
                   <div class="rec-library-actions">
@@ -858,6 +883,7 @@
               </div>
 
               <div id="pred-results" class="hidden" style="margin-top: 12px;">
+                <div id="pred-multi-summary" class="pred-multi-summary hidden" role="status" aria-live="polite"></div>
                 <button type="button" id="va-use" class="btn btn-secondary btn-sm hidden" data-i18n="val.fromPredict">用完整留出集验证</button>
                 <div id="pred-holdout-metrics" class="metrics-strip hidden" style="margin-bottom: 12px;"></div>
                 <div id="pred-holdout-clf-summary" class="hidden" style="margin-bottom: 12px;"></div>
@@ -936,7 +962,7 @@
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
-                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-applicability-th" data-i18n="predict.col_applicability">适用域</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
+                    <thead id="pred-result-thead"><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-applicability-th" data-i18n="predict.col_applicability">适用域</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
 
                     <tbody id="pred-result-tbody"></tbody>
                   </table>
