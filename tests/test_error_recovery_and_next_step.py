@@ -712,6 +712,9 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Control+k")
         self.page.fill("#command-palette-input", "Encode -> Similarity Search")
         self.page.locator("#command-palette-list [role='option']", has_text="Encode -> Similarity Search").first.click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_visible()
+        self.page.locator("#recipe-review-confirm").click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_hidden()
 
         chain_banner = self.page.locator("#workflow-chain-banner")
         expect(chain_banner).to_be_visible()
@@ -1111,6 +1114,9 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Control+k")
         self.page.fill("#command-palette-input", "Encode -> Similarity Search")
         self.page.locator("#command-palette-list [role='option']", has_text="Encode -> Similarity Search").first.click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_visible()
+        self.page.locator("#recipe-review-confirm").click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_hidden()
 
         chain_banner = self.page.locator("#workflow-chain-banner")
         expect(chain_banner).to_be_visible()
@@ -1166,6 +1172,9 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Control+k")
         self.page.fill("#command-palette-input", "Encode -> Similarity Search")
         self.page.locator("#command-palette-list [role='option']", has_text="Encode -> Similarity Search").first.click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_visible()
+        self.page.locator("#recipe-review-confirm").click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_hidden()
 
         rem_btn = self.page.locator("#btn-chain-remediate")
         expect(rem_btn).to_be_visible()
@@ -1549,6 +1558,9 @@ class ErrorRecoveryAndNextStepBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Control+k")
         self.page.fill("#command-palette-input", "Encode -> Similarity Search")
         self.page.locator("#command-palette-list [role='option']", has_text="Encode -> Similarity Search").first.click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_visible()
+        self.page.locator("#recipe-review-confirm").click()
+        expect(self.page.locator("#recipe-review-dialog")).to_be_hidden()
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-paused")
 
         self.page.click("#tab-btn-train")

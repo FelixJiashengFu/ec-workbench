@@ -41,6 +41,7 @@ from app.studio_worker import (
     _parse,
     _preflight,
     _properties,
+    _standardize,
     _unspecified,
     _worker,
     read_response,
@@ -92,6 +93,11 @@ class MatchRequest(Batch):
 
 class PreflightRequest(Batch):
     basis: Literal["sto-3g", "6-31g*", "def2-svp"] = "6-31g*"
+
+
+class StandardizeRequest(Batch):
+    strip_salts: bool = True
+    neutralize: bool = True
 
 
 class _WorkerError(RuntimeError):
@@ -348,6 +354,11 @@ def largest_fragment(request: Batch) -> Response:
     return _run("largest_fragment", request.model_dump_json().encode())
 
 
+@router.post("/standardize")
+def standardize(request: StandardizeRequest) -> Response:
+    return _run("standardize", request.model_dump_json().encode())
+
+
 @router.post("/export")
 def export_sdf(request: Batch) -> Response:
     response = _run("export", request.model_dump_json().encode(), "chemical/x-mdl-sdfile")
@@ -356,7 +367,7 @@ def export_sdf(request: Batch) -> Response:
 
 
 @router.post("/import")
-def import_file(file: UploadFile) -> Response:
+def import_file(file: UploadFile, truncate: bool = False) -> Response:
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in FORMATS:
         raise HTTPException(415, "Choose a MOL, SDF, SD, InChI or SELFIES file.")
@@ -367,4 +378,4 @@ def import_file(file: UploadFile) -> Response:
         raise HTTPException(413, "The structure file exceeds 5 MiB.")
     if not data.strip():
         raise HTTPException(400, "The structure file is empty.")
-    return _run(suffix, data)
+    return _run(f"{suffix}:truncate" if truncate else suffix, data)

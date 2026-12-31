@@ -193,6 +193,18 @@
             <div class="note-title" data-i18n="sidebar.note_title">默认运行参数</div>
             <p data-i18n-html="sidebar.note_html">默认使用 <code>batch_size=16</code> 和 <code>n_jobs=4</code>。使用 WSL2 引擎时会先卸载本机驻留模型。</p>
           </div>
+          <div class="session-manager" id="session-manager">
+            <div class="session-manager-head">
+              <label for="session-select" class="session-manager-label" data-i18n="session.section_title">工作区会话</label>
+            </div>
+            <select id="session-select" class="input-select input-sm session-select" aria-label="切换工作区会话" data-i18n-aria-label="session.select_aria"></select>
+            <div class="session-manager-actions">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-session-new" data-i18n="session.new_btn">新建</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-session-rename" data-i18n="session.rename_btn">重命名</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-session-duplicate" data-i18n="session.duplicate_btn">复制</button>
+              <button type="button" class="btn btn-danger-outline btn-xs" id="btn-session-delete" data-i18n="session.delete_btn">删除</button>
+            </div>
+          </div>
           <div class="session-status" id="session-save-status" aria-live="polite">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
               <circle cx="12" cy="12" r="9"></circle>
@@ -225,6 +237,7 @@
             <button type="button" class="btn btn-primary btn-sm hidden" id="btn-continue-chain" data-i18n="chain.continue_btn">继续下一步</button>
             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-chain-remediate"></button>
             <button type="button" class="btn btn-primary btn-sm hidden" id="btn-retry-chain" data-i18n="chain.retry_btn">重试当前步骤</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-save-chain-recipe" data-i18n="chain.save_recipe_btn">存为配方</button>
             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-dismiss-chain" data-i18n="chain.dismiss_btn">忽略</button>
             <button type="button" class="btn btn-danger-outline btn-sm" id="btn-cancel-chain" data-i18n="chain.cancel_btn">取消串联</button>
           </div>
@@ -252,8 +265,8 @@
               </div>
               <div class="toolbar-group">
                 <label for="encode-file-input" class="btn btn-secondary btn-sm file-label">
-                  <span data-i18n="encode.import_file">导入 .csv / .smi 文件</span>
-                  <input type="file" id="encode-file-input" accept=".csv,.smi,.txt" class="sr-only" />
+                  <span data-i18n="encode.import_file">导入 CSV / TSV / SMI</span>
+                  <input type="file" id="encode-file-input" accept=".csv,.tsv,.smi,.txt" class="sr-only" />
                 </label>
                 <button type="button" id="btn-decimer-encode" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="decimer-dialog" data-i18n="decimer.open">识别 PDF / 图片</button>
                   <button type="button" id="btn-studio-encode" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="studio-shell" data-i18n="studio.open">分子工作室</button>
@@ -472,6 +485,8 @@
               <div class="va-bar">
                 <p class="muted-text" data-i18n="val.guide">预测表需含 smiles、actual、prediction 三列。两张表必须使用同一批分子、同一终点和单位。训练表只需 smiles 列。</p>
                 <button type="button" id="va-latest" class="btn btn-secondary btn-sm hidden" data-i18n="val.latest">载入最近预测为 A</button>
+                <button type="button" id="va-latest-b" class="btn btn-secondary btn-sm hidden" data-i18n="val.latestB">载入最近预测为 B</button>
+                <button type="button" id="va-training-copy" class="btn btn-secondary btn-sm hidden" data-i18n="val.copyTraining">复制当前训练表</button>
                 <button type="button" id="va-esol" class="btn btn-secondary btn-sm" data-i18n="val.demoReg">试用 ESOL 回归</button>
                 <button type="button" id="va-bbb" class="btn btn-secondary btn-sm" data-i18n="val.demoClf">试用 BBB 分类</button>
               </div>
@@ -486,6 +501,7 @@
                     <span id="va-current-name" class="muted-text"></span>
                     <button type="button" id="va-current-clear" class="btn btn-sm btn-secondary hidden">×</button>
                   </div>
+                  <button type="button" class="bridge-link-btn va-source-save hidden" id="va-current-save" data-i18n="val.saveInput">保存输入 CSV</button>
                 </div>
                 <div class="va-source">
                   <label for="va-reference" data-i18n="val.reference">B · 对照模型（可选）</label>
@@ -497,6 +513,7 @@
                     <span id="va-reference-name" class="muted-text"></span>
                     <button type="button" id="va-reference-clear" class="btn btn-sm btn-secondary hidden">×</button>
                   </div>
+                  <button type="button" class="bridge-link-btn va-source-save hidden" id="va-reference-save" data-i18n="val.saveInput">保存输入 CSV</button>
                 </div>
                 <div class="va-source">
                   <label for="va-training" data-i18n="val.training">训练集（可选）</label>
@@ -508,9 +525,11 @@
                     <span id="va-training-name" class="muted-text"></span>
                     <button type="button" id="va-training-clear" class="btn btn-sm btn-secondary hidden">×</button>
                   </div>
+                  <button type="button" class="bridge-link-btn va-source-save hidden" id="va-training-save" data-i18n="val.saveInput">保存输入 CSV</button>
                 </div>
               </div>
               <p id="va-demo" class="muted-text hidden" data-i18n="val.demoHint">教学示例 · A 使用 8 个 RDKit 描述符，B 使用 Morgan 指纹。两者均为随机森林。小样本结果仅用于演示流程。</p>
+              <p id="va-copy-note" class="muted-text hidden" data-i18n="val.copyNote">已复制当前训练表的结构。请核对它与模型实际使用的训练集一致，后续编辑不会自动更新这份副本。</p>
               <form id="va-settings">
                 <div class="param-field">
                   <label for="va-task" data-i18n="train.task_type">任务类型</label>
@@ -545,20 +564,54 @@
               </form>
               <div class="va-bar">
                 <span role="status" id="va-status" class="muted-text" aria-live="polite"></span>
+                <button type="button" id="va-cancel" class="btn btn-secondary btn-sm hidden" data-i18n="val.cancel">停止验证</button>
                 <button type="button" id="va-reset" class="bridge-link-btn" data-i18n="val.reset">清空验证数据</button>
               </div>
               <div id="va-results" class="hidden">
                 <div id="va-summary"></div>
+                <section id="va-insights" aria-labelledby="va-diagnostic-title">
+                  <div class="va-bar">
+                    <h3 id="va-diagnostic-title" data-i18n="val.diagnostic">误差诊断</h3>
+                    <label for="va-model" class="sr-only" data-i18n="val.model">查看模型</label>
+                    <select id="va-model" class="input-select input-sm">
+                      <option value="a" data-i18n="val.resultA">A · 预测</option>
+                      <option value="b" data-i18n="val.resultB">B · 对照</option>
+                    </select>
+                    <label for="va-mode" class="sr-only" data-i18n="val.mode">回归图类型</label>
+                    <select id="va-mode" class="input-select input-sm">
+                      <option value="residual" data-i18n="val.residual">残差</option>
+                      <option value="parity" data-i18n="val.parity">预测与实验值</option>
+                    </select>
+                  </div>
+                  <div id="va-chart"></div>
+                  <details id="va-group-details">
+                    <summary data-i18n="val.groupTitle">分组误差与训练集重叠的影响</summary>
+                    <div id="va-groups"></div>
+                  </details>
+                </section>
                 <div class="va-bar">
                   <h3 data-i18n="val.peek">逐分子核查</h3>
                   <button type="button" id="va-studio" class="btn btn-secondary btn-sm" data-i18n="val.studio">在分子工作室查看本页</button>
                   <button type="button" id="va-csv" class="btn btn-secondary btn-sm" data-i18n="val.csv">下载逐分子 CSV</button>
+                  <button type="button" id="va-html" class="btn btn-secondary btn-sm" data-i18n="val.html">下载离线报告</button>
                   <button type="button" id="va-json" class="btn btn-secondary btn-sm" data-i18n="val.json">下载验证记录 JSON</button>
                 </div>
                 <div class="va-bar">
-                  <p class="muted-text" data-i18n="val.peekHint">按 A 的绝对误差或误分类标记降序，每页 20 行。CSV 包含全部记录及排除标记。</p>
+                  <p class="muted-text" data-i18n="val.peekHint">筛选只改变下表。全量 CSV 与 JSON 保留所有记录，离线报告包含结构与标签。</p>
+                </div>
+                <div class="va-bar va-tools">
+                  <label class="sr-only" for="va-query" data-i18n="val.search">搜索名称、结构、组或类别</label>
+                  <input type="search" id="va-query" class="input-text" maxlength="256" data-i18n-placeholder="val.search" />
+                  <label for="va-sort" class="sr-only" data-i18n="val.sort">排序</label>
+                  <select id="va-sort" class="input-select input-sm"></select>
                   <label for="va-filter" class="sr-only" data-i18n="val.filter">查看记录</label>
                   <select id="va-filter" class="input-select input-sm"></select>
+                  <button type="button" id="va-filtered-csv" class="btn btn-secondary btn-sm" data-i18n="val.filteredCsv">导出筛选结果</button>
+                  <button type="button" id="va-filter-clear" class="bridge-link-btn" data-i18n="val.clearFilters">重置筛选</button>
+                </div>
+                <div class="va-bar">
+                  <span id="va-count" class="muted-text" role="status"></span>
+                  <button type="button" id="va-slice" class="btn btn-secondary btn-sm hidden"></button>
                 </div>
                 <div id="va-pager" class="pagination-bar hidden">
                   <button type="button" class="btn btn-secondary btn-sm" id="va-prev" data-i18n="common.prev_page">上一页</button>
@@ -581,8 +634,8 @@
 
               <div class="toolbar-row">
                 <label for="train-file-input" class="btn btn-secondary btn-sm file-label">
-                  <span data-i18n="train.import_csv">导入训练 CSV</span>
-                  <input type="file" id="train-file-input" accept=".csv" class="sr-only" />
+                  <span data-i18n="train.import_csv">导入训练 CSV / TSV</span>
+                  <input type="file" id="train-file-input" accept=".csv,.tsv" class="sr-only" />
                 </label>
                 <span class="muted-text" id="train-dataset-status" data-i18n="train.no_dataset">尚未载入数据集</span>
               </div>
@@ -593,9 +646,25 @@
                   <select id="train-smiles-col" class="input-select input-sm"></select>
                 </span>
                 <span class="csv-mapper-field">
-                  <label for="train-target-col" data-i18n="train.target_col">目标标签列 (y)</label>
-                  <select id="train-target-col" class="input-select input-sm"></select>
+                  <label for="train-name-col" data-i18n="encode.csv_name_col">名称列</label>
+                  <select id="train-name-col" class="input-select input-sm"></select>
                 </span>
+                <span class="csv-mapper-field">
+                  <label for="train-target-col" data-i18n="train.target_col">目标标签列 (y)</label>
+                  <select id="train-target-col" class="input-select input-sm" aria-describedby="train-mapping-status"></select>
+                </span>
+                <div class="import-review">
+                  <div id="train-mapping-status" class="muted-text" role="status"></div>
+                  <details id="train-import-details">
+                    <summary data-i18n="import.review">核对原始记录与跳过原因</summary>
+                    <div class="toolbar-row">
+                      <label class="inline-check"><input id="train-skips-only" type="checkbox" />
+                        <span data-i18n="import.onlySkipped">只看跳过的行</span></label>
+                      <button id="train-skips-export" class="btn btn-secondary btn-sm" type="button" data-i18n="import.download">导出跳过记录</button>
+                    </div>
+                    <div id="train-import-preview"></div>
+                  </details>
+                </div>
               </div>
 
               <div id="train-hw-auto-badge" class="hw-auto-badge hidden" role="status" aria-live="polite"></div>
@@ -652,8 +721,8 @@
                     <option value="classification" data-i18n="train.task_clf">分类 (ZAOClassifier)</option>
                   </select>
                 </div>
-                <div id="tr-model-name-hint" class="model-name-hint span-2 hidden" aria-live="polite">
-                  <span id="tr-model-name-hint-text" class="model-name-hint-text"></span>
+                <div id="tr-model-name-hint" class="model-name-hint span-2 hidden">
+                  <span id="tr-model-name-hint-text" class="model-name-hint-text" role="status" aria-live="polite" aria-atomic="true"></span>
                   <button type="button" class="btn btn-secondary btn-sm model-name-hint-btn" id="btn-apply-tr-model-version"></button>
                 </div>
                 <div class="param-field span-2">
@@ -683,6 +752,12 @@
                   <label for="tr-batch" data-i18n="train.batch">ZAO 批大小 (batch_size)</label>
                   <input id="tr-batch" type="number" min="1" max="128" value="16" class="input-text" />
                 </div>
+                <div class="param-field span-2">
+                  <label for="tr-seed" data-i18n="train.seed">训练随机种子（可选）</label>
+                  <input id="tr-seed" type="number" min="0" max="2147483647" step="1" value="42"
+                    class="input-text" aria-describedby="tr-seed-hint" />
+                  <span id="tr-seed-hint" class="muted-text" data-i18n="train.seedHint">固定估计器的随机性。留空使用算法默认值，跨设备或软件版本的结果仍可能不同。</span>
+                </div>
               </div>
 
               <div class="library-reuse-box" id="train-library-reuse-box">
@@ -702,12 +777,18 @@
                 <label class="check-item"><input type="checkbox" id="tr-use-mordred" /> <span data-i18n="train.use_mordred">启用 Mordred 1,613 维描述符（较慢且吃内存）</span></label>
               </fieldset>
 
+              <div class="va-bar train-feature-actions">
+                <button type="button" id="btn-train-classic" class="btn btn-secondary btn-sm" data-i18n="train.classic">只用经典特征</button>
+                <button type="button" id="btn-train-restore-features" class="bridge-link-btn hidden" data-i18n="train.restoreFeatures">撤销特征更改</button>
+                <span class="muted-text" data-i18n="train.classicHint">关闭 ZAO、特征块搜索和 Mordred，保留其他训练设置。无需下载 ZAO 权重。</span>
+              </div>
+
               <div id="train-overwrite-guard" class="rec-clean-bar train-overwrite-guard hidden" role="region" aria-label="模型名称冲突确认" data-i18n-aria-label="train.conflict_guard_aria">
                 <span id="train-overwrite-guard-text" class="rec-clean-summary"></span>
                 <div class="rec-clean-actions">
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-train-guard-version"></button>
-                  <button type="button" class="btn btn-danger-outline btn-sm" id="btn-train-guard-overwrite"></button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-train-guard-cancel" data-i18n="common.cancel">取消</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-train-guard-version" aria-describedby="train-overwrite-guard-text"></button>
+                  <button type="button" class="btn btn-danger-outline btn-sm" id="btn-train-guard-overwrite" aria-describedby="train-overwrite-guard-text"></button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-train-guard-cancel" aria-describedby="train-overwrite-guard-text" data-i18n="common.cancel">取消</button>
                 </div>
               </div>
 
@@ -743,6 +824,7 @@
                     <div id="train-next-step-hint" class="next-step-banner hidden" role="status" aria-live="polite"></div>
                   </div>
                   <div class="toolbar-group">
+                    <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-training-record" data-i18n="train.record">下载训练记录</button>
                     <button type="button" class="btn btn-primary btn-sm" id="btn-train-to-predict" data-i18n="train.send_predict">使用该模型预测</button>
                   </div>
                 </div>
@@ -763,10 +845,27 @@
               </div>
 
               <div class="param-field" style="margin-bottom: 10px;">
-                <label for="pred-model-select" data-i18n="predict.select_model">选择本地模型 (models/*.joblib)</label>
+                <div class="field-label-row">
+                  <label for="pred-model-select" data-i18n="predict.select_model">选择本地模型 (models/*.joblib)</label>
+                  <div class="multi-model-header-actions">
+                    <span id="pred-multi-count-badge" class="badge badge-info hidden"></span>
+                    <button type="button" class="bridge-link-btn" id="btn-toggle-multi-model" aria-expanded="false" aria-controls="pred-multi-model-panel" data-i18n="predict.multi_toggle_btn">多模型批量筛选</button>
+                  </div>
+                </div>
                 <select id="pred-model-select" class="input-select">
                   <option value="" data-i18n="predict.no_models">暂无已保存模型，请先在左侧训练</option>
                 </select>
+                <div id="pred-multi-model-panel" class="multi-model-panel hidden" role="region" aria-label="多模型批量筛选" data-i18n-aria-label="predict.multi_toggle_btn">
+                  <div class="multi-model-toolbar">
+                    <span class="muted-text" id="pred-multi-model-hint"></span>
+                    <div class="multi-model-toolbar-actions">
+                      <button type="button" class="bridge-link-btn" id="btn-pred-multi-select-top" data-i18n="predict.multi_select_top">选用高匹配模型</button>
+                      <span class="bridge-sep" aria-hidden="true">|</span>
+                      <button type="button" class="bridge-link-btn muted" id="btn-pred-multi-clear" data-i18n="predict.multi_clear">切回单模型</button>
+                    </div>
+                  </div>
+                  <div id="pred-multi-model-list" class="multi-model-list"></div>
+                </div>
               </div>
 
               <div class="param-field" style="margin-bottom: 10px;">
@@ -795,6 +894,14 @@
                 </div>
                 <ul class="rec-bullets" id="predict-rec-bullets"></ul>
                 <div id="predict-clean-undo-bar" class="clean-undo-bar hidden" data-clean-undo-panel="predict"></div>
+                <div id="predict-model-rec-bar" class="rec-model-bar hidden">
+                  <span class="rec-model-summary" id="predict-model-rec-summary"></span>
+                  <div class="rec-library-actions">
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-apply-predict-model-rec" data-i18n="rec.model_switch_btn">切换至该模型</button>
+                    <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-add-predict-models-rec"></button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-dismiss-predict-model-rec" data-i18n="rec.dismiss">忽略</button>
+                  </div>
+                </div>
                 <div id="predict-lib-rec-bar" class="rec-library-bar hidden">
                   <span class="rec-library-summary" id="predict-lib-rec-summary"></span>
                   <div class="rec-library-actions">
@@ -806,8 +913,8 @@
 
               <div class="toolbar-row">
                 <label for="pred-file-input" class="btn btn-secondary btn-sm file-label">
-                  <span data-i18n="predict.import_file">导入 .csv / .smi</span>
-                  <input type="file" id="pred-file-input" accept=".csv,.smi,.txt" class="sr-only" />
+                  <span data-i18n="predict.import_file">导入 CSV / TSV / SMI</span>
+                  <input type="file" id="pred-file-input" accept=".csv,.tsv,.smi,.txt" class="sr-only" />
                 </label>
                 <button type="button" id="btn-decimer-pred" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="decimer-dialog" data-i18n="decimer.open">识别 PDF / 图片</button>
                 <button type="button" id="btn-studio-pred" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="studio-shell" data-i18n="studio.open">分子工作室</button>
@@ -832,7 +939,7 @@
               <label for="pred-smiles-input" class="field-label" data-i18n-html="predict.smiles_label_html">待预测 SMILES（每行一个，支持 <code>名称,SMILES</code>）</label>
               <div id="pred-holdout-badge" class="pred-holdout-badge hidden" role="status" aria-live="polite">
                 <span class="badge badge-info" id="pred-holdout-badge-text"></span>
-                <button type="button" class="bridge-link-btn muted" id="btn-pred-clear-holdout" data-i18n="predict.holdout_clear" data-i18n-aria-label="predict.holdout_clear_aria">清除标签</button>
+                <button type="button" class="bridge-link-btn muted" id="btn-pred-clear-holdout" data-i18n="predict.holdout_clear" aria-label="清除验证标签" data-i18n-aria-label="predict.holdout_clear_aria">清除</button>
               </div>
               <textarea id="pred-smiles-input" class="code-textarea" rows="6" placeholder="Aspirin,CC(=O)Oc1ccccc1C(=O)O&#10;Naproxen,COc1ccc2cc(C(C)C(=O)O)ccc2c1"></textarea>
 
@@ -858,6 +965,7 @@
               </div>
 
               <div id="pred-results" class="hidden" style="margin-top: 12px;">
+                <div id="pred-multi-summary" class="pred-multi-summary hidden" role="status" aria-live="polite"></div>
                 <button type="button" id="va-use" class="btn btn-secondary btn-sm hidden" data-i18n="val.fromPredict">用完整留出集验证</button>
                 <div id="pred-holdout-metrics" class="metrics-strip hidden" style="margin-bottom: 12px;"></div>
                 <div id="pred-holdout-clf-summary" class="hidden" style="margin-bottom: 12px;"></div>
@@ -936,7 +1044,7 @@
                 <div class="table-wrap" tabindex="0">
                   <table class="data-table">
                     <caption class="sr-only" data-i18n="predict.table_caption">新分子性质预测结果表</caption>
-                    <thead><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-applicability-th" data-i18n="predict.col_applicability">适用域</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
+                    <thead id="pred-result-thead"><tr><th scope="col" class="col-check"><input type="checkbox" id="pred-select-all" checked title="全选/取消全选" aria-label="全选/取消全选" data-i18n-title="egmof.select_all_title" data-i18n-aria-label="egmof.select_all_title" /></th><th scope="col" data-i18n="common.col_idx">#</th><th scope="col" data-i18n="common.col_name">名称</th><th scope="col" data-i18n="common.col_smiles">SMILES</th><th scope="col" id="pred-col-prediction" aria-sort="none" data-i18n="predict.col_pred">预测结果</th><th scope="col" id="pred-applicability-th" data-i18n="predict.col_applicability">适用域</th><th scope="col" id="pred-actual-th" class="hidden" data-i18n="predict.col_actual">实际值</th><th scope="col" id="pred-residual-th" class="hidden" data-i18n="predict.col_residual">残差</th></tr></thead>
 
                     <tbody id="pred-result-tbody"></tbody>
                   </table>
@@ -961,8 +1069,8 @@
               <div class="toolbar-group">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-load-scaffold-preset" data-i18n="scaffold.load_preset">载入骨架对比示例 (12 分子)</button>
                 <label for="scaffold-file-input" class="btn btn-secondary btn-sm file-label">
-                  <span data-i18n="scaffold.import_file">导入 .csv / .smi</span>
-                  <input type="file" id="scaffold-file-input" accept=".csv,.smi,.txt" class="sr-only" />
+                  <span data-i18n="scaffold.import_file">导入 CSV / TSV / SMI</span>
+                  <input type="file" id="scaffold-file-input" accept=".csv,.tsv,.smi,.txt" class="sr-only" />
                 </label>
                 <button type="button" id="btn-decimer-scaffold" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="decimer-dialog" data-i18n="decimer.open">识别 PDF / 图片</button>
                 <button type="button" id="btn-studio-scaffold" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="studio-shell" data-i18n="studio.open">分子工作室</button>
@@ -1476,8 +1584,8 @@
                 <label for="search-query-smiles" data-i18n="search.query_smiles_multi">查询 SMILES（每行一个，支持 名称,SMILES 批量检索）</label>
                 <div class="toolbar-row">
                   <label for="search-file-input" class="btn btn-secondary btn-sm file-label">
-                    <span data-i18n="search.import_file">导入 .csv / .smi</span>
-                    <input type="file" id="search-file-input" accept=".csv,.smi,.txt" class="sr-only" />
+                    <span data-i18n="search.import_file">导入 CSV / TSV / SMI</span>
+                    <input type="file" id="search-file-input" accept=".csv,.tsv,.smi,.txt" class="sr-only" />
                   </label>
                   <button type="button" id="btn-decimer-search" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="decimer-dialog" data-i18n="decimer.open">识别 PDF / 图片</button>
                   <button type="button" id="btn-studio-search" class="btn btn-secondary btn-sm" aria-haspopup="dialog" aria-controls="studio-shell" data-i18n="studio.open">分子工作室</button>
@@ -1831,10 +1939,10 @@
               <h4 data-i18n="history.background_title">后台任务</h4>
               <div class="queue-list" id="queue-background-list"></div>
             </div>
-            <div id="queue-inspect-log-card" class="queue-inspect-log-card hidden" role="region" aria-label="只读任务日志" data-i18n-aria-label="queue.inspect_region_aria" aria-live="polite">
+            <div id="queue-inspect-log-card" class="queue-inspect-log-card hidden" role="region" aria-label="只读任务日志" data-i18n-aria-label="queue.inspect_region_aria">
               <div class="queue-inspect-log-head">
                 <div>
-                  <strong id="queue-inspect-log-title"></strong>
+                  <strong id="queue-inspect-log-title" data-i18n="queue.inspect_region_aria">只读任务日志</strong>
                   <div class="muted-text" id="queue-inspect-log-hint" data-i18n="queue.inspect_readonly_hint">当前面板正在跟踪其他任务，此处以只读方式查看日志，不会中断活动任务。</div>
                 </div>
                 <div class="control-row">
@@ -1842,7 +1950,7 @@
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-queue-inspect-close" data-i18n="queue.inspect_close">关闭日志</button>
                 </div>
               </div>
-              <pre id="queue-inspect-log-box" class="qn-log-box" tabindex="0"></pre>
+              <pre id="queue-inspect-log-box" class="qn-log-box" tabindex="0" role="region" aria-labelledby="queue-inspect-log-title"></pre>
             </div>
           </div>
 
@@ -1857,6 +1965,9 @@
                   <span data-i18n="common.loading">加载中…</span>
                 </span>
                 <input type="search" id="history-search" class="input-text input-sm history-search-input" placeholder="搜索任务 ID、引擎、参数或结果…" data-i18n-placeholder="history.search_placeholder" aria-label="搜索历史记录" data-i18n-aria-label="history.search_aria" />
+                <select id="history-session-filter" class="input-select input-sm" aria-label="按会话筛选" data-i18n-aria-label="history.filter_session_aria">
+                  <option value="" data-i18n="history.session_all">全部会话</option>
+                </select>
                 <select id="history-status" class="input-select input-sm" aria-label="按状态筛选" data-i18n-aria-label="history.filter_status_aria">
                   <option value="" data-i18n="history.status_all">全部状态</option>
                   <option value="done" data-i18n="common.success">成功</option>
@@ -1888,6 +1999,21 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-history-prev" data-i18n="history.prev_page">上一页</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-history-next" data-i18n="history.next_page">下一页</button>
               </div>
+            </div>
+          </div>
+
+          <div class="card" id="custom-recipes-card">
+            <div class="card-header-row">
+              <h3 data-i18n="recipe.section_title">自定义工作流配方</h3>
+              <div class="control-row">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-recipe-save-profile" data-i18n="recipe.save_profile_btn">保存当前参数为配方</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-recipe-export" data-i18n="recipe.export_btn">导出配方 JSON</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-recipe-import" data-i18n="recipe.import_btn">导入配方 JSON</button>
+                <input type="file" id="recipe-import-file" accept=".json,application/json" class="hidden" />
+              </div>
+            </div>
+            <div id="custom-recipes-list" class="custom-recipes-list">
+              <div class="empty-state" data-i18n="recipe.empty">暂无自定义配方，完成工作流链后可一键保存。</div>
             </div>
           </div>
         </section>
@@ -2235,6 +2361,7 @@
           <span id="decimer-progress-queue" class="decimer-progress-queue"></span>
           <span id="decimer-progress-count" class="decimer-progress-count muted-text"></span>
           <span id="decimer-progress-elapsed" class="decimer-progress-elapsed muted-text">0:00</span>
+          <button type="button" id="decimer-stop-remaining" class="btn btn-secondary btn-sm decimer-stop-remaining hidden" data-i18n="decimer.stop_remaining">停止剩余文件</button>
         </div>
         <ol id="decimer-stages" class="decimer-stages">
           <li data-stage="upload" data-i18n="decimer.stage_upload">上传</li>
@@ -2288,6 +2415,7 @@
               <option value="order" data-i18n="decimer.sort_order">按文档顺序</option>
               <option value="confidence-asc" data-i18n="decimer.sort_confidence_asc">最低置信度优先</option>
             </select>
+            <select id="decimer-source-filter" class="input-select input-sm hidden" aria-label="按文件筛选" data-i18n-aria-label="decimer.source_filter_label"></select>
             <select id="decimer-page-filter" class="input-select input-sm hidden" aria-label="按页筛选" data-i18n-aria-label="decimer.page_filter_label"></select>
             <button type="button" id="decimer-filter-flagged" class="btn btn-secondary btn-sm decimer-btn-flagged" aria-pressed="false"></button>
             <button type="button" id="decimer-next-flagged" class="btn btn-secondary btn-sm" data-i18n="decimer.next_flagged">下一个标记项</button>
@@ -2347,7 +2475,7 @@
       </div>
       <p id="recipe-review-summary" class="recipe-review-summary"></p>
       <div id="recipe-review-warnings" class="recipe-review-warnings hidden" role="status" aria-live="polite"></div>
-      <div id="recipe-review-steps" class="recipe-review-steps"></div>
+      <div id="recipe-review-steps" class="recipe-review-steps" tabindex="0" role="region" aria-label="工作流配方步骤列表" data-i18n-aria-label="chain.review_steps_aria"></div>
       <div class="recipe-review-footer">
         <label class="recipe-review-pause-toggle" for="recipe-review-pause-toggle">
           <input type="checkbox" id="recipe-review-pause-toggle" />
@@ -2382,6 +2510,8 @@
 
   <script src="/static/studio-viewer.js"></script>
   <script src="/static/decimer.js"></script>
+  <script src="/static/table-import.js"></script>
+  <script src="/static/validation-insights.js"></script>
   <script src="/static/validation.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/theory_en.js"></script>

@@ -110,6 +110,22 @@ class LiveRegionMarkupTests(unittest.TestCase):
         self.assertNotIn("role", time_attrs)
         self.assertNotIn("aria-live", time_attrs)
 
+    def test_train_model_name_hint_scopes_live_region_to_text_span(self) -> None:
+        for el_id in ("tr-model-name-hint", "tr-model-name-hint-text", "btn-apply-tr-model-version"):
+            self.assertIn(el_id, self.parsed.by_id, f"Missing #{el_id} in index.html")
+
+        wrapper_attrs = self.parsed.by_id["tr-model-name-hint"]["attrs"]
+        self.assertNotIn("aria-live", wrapper_attrs)
+        self.assertNotIn("role", wrapper_attrs)
+
+        text_attrs = self.parsed.by_id["tr-model-name-hint-text"]["attrs"]
+        self.assertEqual(text_attrs.get("role"), "status")
+        self.assertEqual(text_attrs.get("aria-live"), "polite")
+        self.assertEqual(text_attrs.get("aria-atomic"), "true")
+
+        btn_attrs = self.parsed.by_id["btn-apply-tr-model-version"]["attrs"]
+        self.assertNotIn("aria-live", btn_attrs)
+
     def test_raw_log_boxes_do_not_use_live_regions(self) -> None:
         log_ids = (
             "encode-log-box",
@@ -117,12 +133,31 @@ class LiveRegionMarkupTests(unittest.TestCase):
             "search-log-box",
             "cluster-log-box",
             "egmof-gen-log-box",
+            "queue-inspect-log-box",
         )
         for el_id in log_ids:
             self.assertIn(el_id, self.parsed.by_id, f"Missing #{el_id}")
             attrs = self.parsed.by_id[el_id]["attrs"]
             self.assertNotEqual(attrs.get("role"), "log", f"#{el_id} must not use role='log'")
             self.assertNotIn("aria-live", attrs, f"#{el_id} must not use aria-live")
+
+    def test_queue_inspect_log_card_and_box_semantics(self) -> None:
+        self.assertIn("queue-inspect-log-card", self.parsed.by_id)
+        card_attrs = self.parsed.by_id["queue-inspect-log-card"]["attrs"]
+        self.assertEqual(card_attrs.get("role"), "region")
+        self.assertEqual(card_attrs.get("data-i18n-aria-label"), "queue.inspect_region_aria")
+        self.assertNotIn("aria-live", card_attrs, "#queue-inspect-log-card must not wrap raw logs in aria-live")
+
+        self.assertIn("queue-inspect-log-box", self.parsed.by_id)
+        box_attrs = self.parsed.by_id["queue-inspect-log-box"]["attrs"]
+        self.assertEqual(box_attrs.get("role"), "region")
+        self.assertEqual(box_attrs.get("aria-labelledby"), "queue-inspect-log-title")
+        self.assertEqual(box_attrs.get("tabindex"), "0")
+        self.assertNotIn("aria-live", box_attrs)
+
+        self.assertIn("queue-inspect-log-title", self.parsed.by_id)
+        title_attrs = self.parsed.by_id["queue-inspect-log-title"]["attrs"]
+        self.assertEqual(title_attrs.get("data-i18n"), "queue.inspect_region_aria")
 
     def test_predict_sort_header_and_scaffold_train_hint_markup(self) -> None:
         self.assertIn("pred-col-prediction", self.parsed.by_id)
@@ -255,6 +290,48 @@ class LiveRegionWiringTests(unittest.TestCase):
         cancel_match = re.search(r"function cancelSource\(\)\s*\{([\s\S]*?)\n  \}", studio_js)
         self.assertIsNotNone(cancel_match, "Missing cancelSource() in studio.js")
         self.assertIn("cancelSourceAnnouncement()", cancel_match.group(1))
+
+    def test_wavelens_calculate_announces_phase_only_job_status(self) -> None:
+        wl_calc = (STATIC / "wavelens" / "calculate.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function formatJobStatusText(", wl_calc)
+
+        render_match = re.search(
+            r"const renderJobStatusText\s*=\s*\([^)]*\)\s*=>\s*\{([\s\S]*?)\n    \};",
+            wl_calc,
+        )
+        self.assertIsNotNone(render_match, "Missing renderJobStatusText in wavelens/calculate.mjs")
+        render_body = render_match.group(1)
+        self.assertIn("formatJobStatusText(id, phaseKey, progressData)", render_body)
+        self.assertIn("stateText.textContent = formatted.visualText", render_body)
+
+        refresh_match = re.search(
+            r"const refreshLanguage\s*=\s*\(\)\s*=>\s*\{([\s\S]*?)\n    \};",
+            wl_calc,
+        )
+        self.assertIsNotNone(refresh_match, "Missing refreshLanguage in wavelens/calculate.mjs")
+        refresh_body = refresh_match.group(1)
+        self.assertIn("const { announcementText } = renderJobStatusText(", refresh_body)
+        self.assertIn("lastJobAnnouncement = announcementText", refresh_body)
+
+        poll_match = re.search(r"async function poll\(\)\s*\{([\s\S]*?)\n        \}", wl_calc)
+        self.assertIsNotNone(poll_match, "Missing poll() in wavelens/calculate.mjs")
+        poll_body = poll_match.group(1)
+        self.assertIn("const { announcementText } = renderJobStatusText(id, lastPhaseKey, lastProgress)", poll_body)
+        self.assertIn("if (announcementText !== lastJobAnnouncement)", poll_body)
+        self.assertIn("announceStatus(announcementText)", poll_body)
+        self.assertNotIn("announceStatus(nextText)", poll_body)
+
+    def test_history_and_queue_use_shared_status_announcer(self) -> None:
+        app_js = APP_JS.read_text(encoding="utf-8")
+        i18n_js = I18N_JS.read_text(encoding="utf-8")
+        for key in (
+            "queue.inspect_loaded_status",
+            "queue.inspect_empty_status",
+            "queue.inspect_closed_status",
+            "history.selection_cleared_status",
+        ):
+            self.assertIn(f'"{key}"', app_js, f"app.js missing {key}")
+            self.assertEqual(i18n_js.count(f'"{key}"'), 2, f"i18n.js must define zh and en for {key}")
 
 
 if __name__ == "__main__":

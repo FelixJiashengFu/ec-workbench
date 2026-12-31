@@ -91,6 +91,25 @@ class WaveLensHandoffStaticTests(unittest.TestCase):
 
         self.assertIn("restoreFromSnapshot", self.wl_start)
         self.assertIn('msg.kind === "wl-snapshot"', self.wl_start)
+        self.assertIn("deferRender", self.wl_start)
+        self.assertIn("schedule(!isoLocked)", self.wl_start)
+        self.assertIn('calc.open(null, { preferDataset: "ifUnset", viewerMode: mode })', self.wl_start)
+        for field in (
+            "iso",
+            "isoLocked",
+            "resolution",
+            "operation",
+            "align",
+            "interpolate",
+            "mapLimit",
+            "opacity",
+            "wire",
+            "style",
+            "slicePlane",
+            "sliceLayer",
+        ):
+            self.assertIn(field, self.wl_start)
+            self.assertIn(field, self.app)
         self.assertIn("trainHasData", self.wl_start)
         self.assertIn("restoreByJobId", self.wl_calc)
         self.assertIn("exportBatchState", self.wl_calc)
@@ -1275,11 +1294,12 @@ class WaveLensHandoffBrowserTests(BrowserCase):
 
         # Preflight table renders Open in Calculate on both skipped rows (ion + radical) and not on eligible rows
         expect(wl.locator("#dialog .pf-open-calc")).to_have_count(2)
-        expect(wl.locator('#dialog button[aria-label="Open Hydroxide in Calculate"]')).to_be_visible()
-        expect(wl.locator('#dialog button[aria-label="Open MethylRad in Calculate"]')).to_be_visible()
+        expect(wl.locator('#dialog button[aria-label="Open in Calculate · Hydroxide"]')).to_be_visible()
+        expect(wl.locator('#dialog button[aria-label="Open in Calculate · MethylRad"]')).to_be_visible()
+        self._assert_open_calc_label_in_name(wl.locator("#dialog .pf-open-calc"), "Open in Calculate")
 
         # Clicking Open in Calculate on the skipped ion prefills SMILES, formal charge (-1), and multiplicity (1)
-        wl.locator('#dialog button[aria-label="Open Hydroxide in Calculate"]').click()
+        wl.locator('#dialog button[aria-label="Open in Calculate · Hydroxide"]').click()
         expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("Hydroxide")
         expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("[OH-]")
         expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("-1")
@@ -1291,7 +1311,7 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(p.locator("#studio-shell")).to_be_visible()
         st.locator("#quantum-batch").click()
         expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
-        wl.locator('#dialog button[aria-label="Open MethylRad in Calculate"]').click()
+        wl.locator('#dialog button[aria-label="Open in Calculate · MethylRad"]').click()
         expect(wl.locator('#dialog input[aria-label="Name"]')).to_have_value("MethylRad")
         expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("[CH3]")
         expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("0")
@@ -1318,10 +1338,11 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(wl.locator("#batch-status .batch-retry")).to_have_count(1)
         # 1 retryable row + 2 skipped rows = 3 Open in Calculate buttons in #batch-status
         expect(wl.locator("#batch-status .batch-open-calc")).to_have_count(3)
+        self._assert_open_calc_label_in_name(wl.locator("#batch-status .batch-open-calc"), "Open in Calculate")
         self.assertEqual(self.conformer_requests, ["O", "C"])
 
         # Verify skipped row button in post-run drawer also prefills charge/multiplicity
-        wl.locator('#batch-status button[aria-label="Open MethylRad in Calculate"]').click()
+        wl.locator('#batch-status button[aria-label="Open in Calculate · MethylRad"]').click()
         expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("0")
         expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("2")
         wl.locator("#dismiss").click()
@@ -1383,15 +1404,685 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         expect(wl.locator("#batch-status .batch-retry")).to_have_count(1)
         expect(wl.locator('#batch-status button[aria-label="Retry Methane"]')).to_be_visible()
         expect(wl.locator("#batch-status .batch-open-calc")).to_have_count(3)
+        self._assert_open_calc_label_in_name(wl.locator("#batch-status .batch-open-calc"), "Open in Calculate")
         expect(wl.locator("#batch-retry-method")).to_have_value("B3LYP")
         expect(wl.locator("#batch-retry-basis")).to_have_value("sto-3g")
         expect(wl.locator("#batch-retry-esp")).to_be_checked()
         # Skipped ion button after reload still prefills formal charge -1
-        wl.locator('#batch-status button[aria-label="Open Hydroxide in Calculate"]').click()
+        wl.locator('#batch-status button[aria-label="Open in Calculate · Hydroxide"]').click()
         expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("-1")
         expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("1")
         wl.locator("#dismiss").click()
         self.issues = [issue for issue in self.issues if not issue.endswith("/api/jobs/qm-3")]
+
+    def _assert_open_calc_label_in_name(self, locator, expected_visible_label):
+        count = locator.count()
+        self.assertGreater(count, 0)
+        for i in range(count):
+            btn = locator.nth(i)
+            visible = (btn.inner_text() or "").strip()
+            aria_label = (btn.get_attribute("aria-label") or "").strip()
+            self.assertEqual(visible, expected_visible_label)
+            self.assertTrue(
+                aria_label.startswith(visible),
+                f"Expected aria-label {aria_label!r} to start with visible label {visible!r}",
+            )
+            self.assertTrue(
+                aria_label.startswith(f"{visible} · "),
+                f"Expected aria-label {aria_label!r} to include ' · <name>' context",
+            )
+
+    def test_batch_open_calc_buttons_prefix_visible_label_in_chinese(self):
+        p, st, wl = self.page, self.studio, self.lens
+        p.goto(self.base + "?lang=zh&theme=light")
+        expect(p.locator("#encode-smiles-input")).to_be_visible()
+
+        def mixed_preflight(body):
+            basis = body.get("basis", "6-31g*")
+            ao_map = {"sto-3g": 7, "6-31g*": 18, "def2-svp": 24}
+            rows = []
+            for idx, m in enumerate(body.get("molecules", [])):
+                smiles = m.get("smiles", "")
+                if smiles == "[OH-]":
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", "Hydroxide"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": False,
+                            "atoms": 2,
+                            "electrons": 10,
+                            "charge": -1,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": ["non_neutral"],
+                            "error": None,
+                        }
+                    )
+                elif smiles == "[CH3]":
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", "MethylRad"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": False,
+                            "atoms": 4,
+                            "electrons": 9,
+                            "charge": 0,
+                            "radical_electrons": 1,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": ["radical", "odd_electrons"],
+                            "error": None,
+                        }
+                    )
+                else:
+                    rows.append(
+                        {
+                            "index": idx,
+                            "name": m.get("name", f"Mol_{idx + 1}"),
+                            "smiles": smiles,
+                            "canonical": smiles,
+                            "eligible": True,
+                            "atoms": 3,
+                            "electrons": 10,
+                            "charge": 0,
+                            "radical_electrons": 0,
+                            "unspecified_stereo": 0,
+                            "unsupported_elements": [],
+                            "ao_count": ao_map.get(basis, 18),
+                            "ao_by_basis": ao_map,
+                            "reasons": [],
+                            "error": None,
+                        }
+                    )
+            return {"basis": basis, "rows": rows}
+
+        def fail_methane(path, _req):
+            if path == "/api/jobs/qm-2":
+                return {"json": {"status": "error", "error": "SCF did not converge"}}
+            return None
+
+        self.preflight_override = mixed_preflight
+        self.job_override = fail_methane
+
+        p.locator("#encode-smiles-input").fill("Water,O\nMethane,C\nHydroxide,[OH-]\nMethylRad,[CH3]")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(4)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+        expect(wl.locator("#dialog .pf-open-calc")).to_have_count(2)
+        expect(wl.locator('#dialog button[aria-label="在计算器打开 · Hydroxide"]')).to_be_visible()
+        expect(wl.locator('#dialog button[aria-label="在计算器打开 · MethylRad"]')).to_be_visible()
+        self._assert_open_calc_label_in_name(wl.locator("#dialog .pf-open-calc"), "在计算器打开")
+
+        wl.locator("#start-batch").click()
+        expect(wl.locator("#retry-batch")).to_be_visible(timeout=60000)
+        expect(wl.locator("#batch-status .batch-open-calc")).to_have_count(3)
+        expect(wl.locator('#batch-status button[aria-label="在计算器打开 · Methane"]')).to_be_visible()
+        expect(wl.locator('#batch-status button[aria-label="在计算器打开 · Hydroxide"]')).to_be_visible()
+        expect(wl.locator('#batch-status button[aria-label="在计算器打开 · MethylRad"]')).to_be_visible()
+        self._assert_open_calc_label_in_name(wl.locator("#batch-status .batch-open-calc"), "在计算器打开")
+
+    def test_batch_scf_telemetry_convergence_recovery_and_cached_handoff(self):
+        p, st, wl = self.page, self.studio, self.lens
+        import os
+
+        capture_dir = os.environ.get("WL_CAPTURE_DIR", "")
+        p.locator("#encode-smiles-input").fill("Water,O\nMethane,C")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        # 1. Select damped convergence in the batch review modal.
+        expect(wl.locator("#batch-convergence")).to_have_value("standard")
+        wl.locator("#batch-convergence").select_option("damped")
+        expect(wl.locator("#batch-convergence")).to_have_value("damped")
+        if capture_dir:
+            p.screenshot(path=os.path.join(capture_dir, "batch_review_convergence.png"))
+
+        # 2. Gate molecule 1 in SCF to verify live cycle count + streaming logs, then fail molecule 2 with SCF diagnostics.
+        state = {"qm1_release": False, "qm2_release": False}
+
+        def telemetry_override(path, _req):
+            if path == "/api/jobs/qm-1" and not state["qm1_release"]:
+                return {
+                    "json": {
+                        "status": "running",
+                        "progress": {"phase": "scf", "percent": 45, "current": 18, "total": 100},
+                        "logs": [
+                            "PySCF · starting · PBE0/6-31g* (damped)",
+                            "PySCF · scf · cycle 18/100 E=-75.12345678 Eh ΔE=-2.40e-05",
+                        ],
+                    }
+                }
+            if path == "/api/jobs/qm-2":
+                if not state["qm2_release"]:
+                    return {
+                        "json": {
+                            "status": "running",
+                            "progress": {"phase": "scf", "percent": 60, "current": 42, "total": 100},
+                            "logs": ["PySCF · methane · cycle 42/100 E=-40.12340000 Eh"],
+                        }
+                    }
+                return {
+                    "json": {
+                        "status": "error",
+                        "error": "SCF did not converge after 100/100 cycles",
+                        "diagnostics": {
+                            "reason": "scf_not_converged",
+                            "cycles": 100,
+                            "max_cycle": 100,
+                            "convergence": "damped",
+                            "energy": -40.123456,
+                            "delta_e": 1.2e-3,
+                        },
+                    }
+                }
+            return None
+
+        self.conformer_requests.clear()
+        self.submitted.clear()
+        self.job_override = telemetry_override
+        wl.locator("#start-batch").click()
+
+        # Verify live cycle count in #job-text and active row cell, plus live log toggle.
+        expect(wl.locator("#job-text")).to_contain_text("cycle 18/100", timeout=15000)
+        wl.locator("#batch-status details summary").click()
+        expect(wl.locator("#batch-status tbody tr").nth(0)).to_contain_text("cycle 18/100", timeout=15000)
+        expect(wl.locator("#toggle-job-logs")).to_be_visible()
+        wl.locator("#toggle-job-logs").click()
+        expect(wl.locator("#job-logs")).to_be_visible()
+        expect(wl.locator("#job-logs")).to_contain_text("cycle 18/100 E=-75.12345678 Eh")
+        if capture_dir:
+            p.screenshot(path=os.path.join(capture_dir, "batch_live_scf_logs.png"))
+
+        # Advance to molecule 2 -> log buffer resets cleanly and shows Methane logs instead of Water logs.
+        state["qm1_release"] = True
+        expect(wl.locator("#job-text")).to_contain_text("cycle 42/100", timeout=15000)
+        expect(wl.locator("#job-logs")).to_contain_text("PySCF · methane · cycle 42/100", timeout=15000)
+        expect(wl.locator("#job-logs")).not_to_contain_text("E=-75.12345678")
+
+        # Complete molecule 2 with scf_not_converged diagnostics.
+        state["qm2_release"] = True
+        expect(wl.locator("#retry-batch")).to_be_visible(timeout=30000)
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(self.submitted[0]["convergence"], "damped")
+        self.assertEqual(self.submitted[1]["convergence"], "damped")
+
+        # 3. Verify concise diagnostics, stabilized retry button, and cached-geometry Open in Calculate handoff.
+        expect(wl.locator("#batch-retry-convergence")).to_have_value("damped")
+        methane_row = wl.locator("#batch-status tbody tr").nth(1)
+        expect(methane_row).to_contain_text("SCF not converged")
+        expect(methane_row).to_contain_text("100/100")
+        expect(methane_row).to_contain_text("E = -40.123456 Eh")
+        expect(methane_row).to_contain_text("ΔE = +1.20e-3 Eh")
+        expect(methane_row.locator(".batch-retry-stabilized")).to_be_visible()
+        if capture_dir:
+            p.screenshot(path=os.path.join(capture_dir, "batch_scf_failure_recovery.png"))
+
+        self.conformer_requests.clear()
+        methane_row.locator(".batch-open-calc").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator('#dialog select[aria-label="SCF convergence"]')).to_have_value("second_order")
+        xyz_val = wl.locator("#dialog textarea").input_value()
+        self.assertTrue(xyz_val.strip(), "Expected cached XYZ coordinates to be pre-populated")
+        self.assertEqual(self.conformer_requests, [], "Should not re-embed via /api/studio/conformers")
+        if capture_dir:
+            p.screenshot(path=os.path.join(capture_dir, "batch_calc_handoff_cached_xyz.png"))
+        wl.locator("#dismiss").click()
+
+        # 4. Click stabilized retry (SOSCF) -> sends convergence="second_order" without re-embedding.
+        self.conformer_requests.clear()
+        self.job_override = None
+        methane_row.locator(".batch-retry-stabilized").click()
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(2, timeout=30000)
+        self.assertEqual(self.conformer_requests, [])
+        self.assertEqual(self.submitted[-1]["name"], "Methane")
+        self.assertEqual(self.submitted[-1]["convergence"], "second_order")
+
+        # 5. Verify Studio snapshot persists convergence="second_order" and hydrates it after reload.
+        p.wait_for_function(
+            """() => {
+                const raw = localStorage.getItem('zao-workbench-state');
+                if (!raw) return false;
+                const parsed = JSON.parse(raw);
+                return parsed?.wavelens?.batchRun?.convergence === 'second_order';
+            }""",
+            timeout=15000,
+        )
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator("#batch-status")).to_be_visible(timeout=30000)
+        # Re-open retry settings by verifying exported/hydrated convergence value in DOM
+        expect(wl.locator("#batch-retry-convergence")).to_have_value("second_order")
+
+    def test_wavelens_viewing_state_single_render_restore_slice_and_command_palette_calculate(self):
+        p, wl = self.page, self.lens
+
+        # 1. Open WaveLens and wait for default Butadiene sample to finish initial render
+        p.locator("#tab-btn-wavelens").click()
+        expect(wl.locator("#system option:checked")).to_have_text(re.compile("Butadiene", re.I), timeout=30000)
+        expect(wl.locator("#reads div").first).to_be_visible(timeout=30000)
+
+        # 2. Switch to Difference mode and tune viewing controls (including locked isovalue & map limit)
+        wl.locator('[data-mode="map"]').click()
+        expect(wl.locator("#map-limit")).to_be_visible(timeout=15000)
+        wl.locator("#map-limit").fill("0.12")
+        wl.locator("#map-limit").dispatch_event("input")
+
+        wl.locator('[data-mode="diff"]').click()
+        expect(wl.locator("#diff-options")).to_be_visible(timeout=15000)
+        wl.locator("#operation").select_option("raw")
+        wl.locator("#align").check()
+        wl.locator("#interpolate").check()
+        wl.locator("#resolution").select_option("40")
+        wl.locator("#style").select_option("stick")
+        wl.locator("#wire").check()
+        wl.locator("#opacity").evaluate(
+            """el => {
+                el.value = '55';
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+            }"""
+        )
+        wl.locator("#iso-value").fill("0.032")
+        wl.locator("#iso-value").dispatch_event("change")
+        expect(wl.locator("#iso-lock")).to_be_visible(timeout=15000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+
+        # Wait for debounced wl-snapshot persistence in localStorage
+        p.wait_for_function(
+            """() => {
+                const raw = localStorage.getItem('zao-workbench-state');
+                if (!raw) return false;
+                const wlState = JSON.parse(raw)?.wavelens;
+                return Boolean(
+                    wlState &&
+                    wlState.mode === 'diff' &&
+                    wlState.operation === 'raw' &&
+                    wlState.align === true &&
+                    wlState.interpolate === true &&
+                    wlState.resolution === 40 &&
+                    wlState.style === 'stick' &&
+                    wlState.wire === true &&
+                    wlState.opacity === 55 &&
+                    wlState.mapLimit === 0.12 &&
+                    wlState.isoLocked === true &&
+                    Math.abs(wlState.iso - 0.032) < 1e-9
+                );
+            }""",
+            timeout=15000,
+        )
+
+        # 3. Instrument Worker.prototype.postMessage before reload to count render RPCs
+        p.add_init_script(
+            """(() => {
+                const origPostMessage = Worker.prototype.postMessage;
+                window.__wlRenderRpcCount = 0;
+                Worker.prototype.postMessage = function(msg, ...rest) {
+                    if (msg && msg.op === 'render') {
+                        window.__wlRenderRpcCount += 1;
+                    }
+                    return origPostMessage.call(this, msg, ...rest);
+                };
+            })();"""
+        )
+
+        # Reload and verify all viewing controls survive with EXACTLY ONE worker render RPC
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator('[data-mode="diff"]')).to_have_attribute("aria-pressed", "true", timeout=30000)
+        expect(wl.locator("#reads div").first).to_be_visible(timeout=30000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+
+        render_count = wl.locator("body").evaluate("() => window.__wlRenderRpcCount")
+        self.assertEqual(render_count, 1)
+        expect(wl.locator("#operation")).to_have_value("raw")
+        expect(wl.locator("#align")).to_be_checked()
+        expect(wl.locator("#interpolate")).to_be_checked()
+        expect(wl.locator("#resolution")).to_have_value("40")
+        expect(wl.locator("#style")).to_have_value("stick")
+        expect(wl.locator("#wire")).to_be_checked()
+        expect(wl.locator("#opacity")).to_have_value("55")
+        expect(wl.locator("#opacity-value")).to_have_text("55%")
+        expect(wl.locator("#map-limit")).to_have_value("0.12")
+        expect(wl.locator("#iso-value")).to_have_value("0.032")
+        expect(wl.locator("#iso-lock")).to_be_visible()
+
+        # Resetting iso auto-fit clears lock and marks snapshot dirty
+        wl.locator("#iso-auto").click()
+        expect(wl.locator("#iso-lock")).to_be_hidden(timeout=15000)
+        p.wait_for_function(
+            """() => {
+                const wlState = JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')?.wavelens;
+                return wlState && wlState.isoLocked === false;
+            }""",
+            timeout=15000,
+        )
+
+        # 4. Switch to Slice mode, choose XZ plane and layer 7, reload, and verify preservation
+        wl.locator('[data-mode="slice"]').click()
+        expect(wl.locator("#slice-options")).to_be_visible(timeout=15000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+        wl.locator("#plane").select_option("XZ")
+        wl.locator("#layer").evaluate(
+            """el => {
+                el.value = '7';
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+            }"""
+        )
+        expect(wl.locator("#layer-value")).to_have_text(re.compile(r"^8/\d+$"))
+        p.wait_for_function(
+            """() => {
+                const wlState = JSON.parse(localStorage.getItem('zao-workbench-state') || '{}')?.wavelens;
+                return Boolean(
+                    wlState &&
+                    wlState.mode === 'slice' &&
+                    wlState.slicePlane === 'XZ' &&
+                    wlState.sliceLayer === 7
+                );
+            }""",
+            timeout=15000,
+        )
+
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true", timeout=30000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+        slice_render_count = wl.locator("body").evaluate("() => window.__wlRenderRpcCount")
+        self.assertEqual(slice_render_count, 1)
+        expect(wl.locator("#plane")).to_have_value("XZ")
+        expect(wl.locator("#layer")).to_have_value("7")
+        expect(wl.locator("#layer-value")).to_have_text(re.compile(r"^8/\d+$"))
+
+        # Clamping out-of-range sliceLayer in saved state to loaded grid max
+        p.evaluate(
+            """() => {
+                const state = JSON.parse(localStorage.getItem('zao-workbench-state'));
+                state.wavelens.sliceLayer = 9999;
+                localStorage.setItem('zao-workbench-state', JSON.stringify(state));
+            }"""
+        )
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator('[data-mode="slice"]')).to_have_attribute("aria-pressed", "true", timeout=30000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+        layer_max = wl.locator("#layer").get_attribute("max")
+        expect(wl.locator("#layer")).to_have_value(layer_max)
+
+        # 5. Command Palette Calculate pre-fills active dataset method and basis when prefs are unset
+        wl.locator("body").evaluate("() => localStorage.removeItem('wavelens.calc.prefs')")
+        wl.locator("#compute").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=15000)
+        toolbar_method = wl.locator('#dialog select[aria-label="Method"]').input_value()
+        toolbar_basis = wl.locator('#dialog select[aria-label="Basis"]').input_value()
+        self.assertEqual(toolbar_method, "PBE0")
+        self.assertEqual(toolbar_basis, "6-31g*")
+        wl.locator("#dismiss").click()
+        expect(wl.locator("#dialog")).to_be_hidden()
+
+        p.keyboard.press("Control+k")
+        palette = p.get_by_role("dialog", name="Command Palette")
+        expect(palette).to_be_visible(timeout=10000)
+        palette.get_by_role("option", name="WaveLens · New Calculation WaveLens").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=15000)
+        expect(wl.locator('#dialog select[aria-label="Method"]')).to_have_value(toolbar_method)
+        expect(wl.locator('#dialog select[aria-label="Basis"]')).to_have_value(toolbar_basis)
+        wl.locator("#dismiss").click()
+
+        # 6. Legacy snapshot without viewing fields falls back cleanly to HTML defaults
+        p.evaluate(
+            """() => {
+                const state = JSON.parse(localStorage.getItem('zao-workbench-state'));
+                state.wavelens = {
+                    datasets: [{ kind: 'sample', sample: 'butadiene' }],
+                    activeRef: { kind: 'sample', sample: 'butadiene' },
+                    otherRef: null,
+                    mode: 'single',
+                    fieldA: '',
+                    fieldB: '',
+                    spin: 'α',
+                    lastBatchResults: [],
+                    batchRun: null,
+                };
+                localStorage.setItem('zao-workbench-state', JSON.stringify(state));
+            }"""
+        )
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator('[data-mode="single"]')).to_have_attribute("aria-pressed", "true", timeout=30000)
+        expect(wl.locator("#stage-busy")).to_be_hidden(timeout=30000)
+        expect(wl.locator("#resolution")).to_have_value("64")
+        expect(wl.locator("#operation")).to_have_value("squared")
+        expect(wl.locator("#align")).not_to_be_checked()
+        expect(wl.locator("#interpolate")).not_to_be_checked()
+        expect(wl.locator("#map-limit")).to_have_value("0.04")
+        expect(wl.locator("#opacity")).to_have_value("78")
+        expect(wl.locator("#opacity-value")).to_have_text("78%")
+        expect(wl.locator("#wire")).not_to_be_checked()
+        expect(wl.locator("#style")).to_have_value("ball")
+        expect(wl.locator("#plane")).to_have_value("XY")
+        expect(wl.locator("#iso-lock")).to_be_hidden()
+
+    def test_single_molecule_quick_actions_from_smiles_cell_and_parity_bar(self):
+        p, st, wl = self.page, self.studio, self.lens
+        # 1. Encode two molecules and uncheck row 1 (Ethanol) so only row 0 (Water) is checked
+        p.locator("#encode-smiles-input").fill("Water,O\nEthanol,CCO")
+        p.locator("#btn-run-encode").click()
+        expect(p.locator("#encode-results")).to_be_visible()
+        row0 = p.locator("#encode-result-tbody tr").nth(0)
+        row1 = p.locator("#encode-result-tbody tr").nth(1)
+        row1.locator(".encode-row-check").uncheck()
+        expect(row0.locator(".encode-row-check")).to_be_checked()
+        expect(row1.locator(".encode-row-check")).not_to_be_checked()
+
+        # Click WaveLens icon inside row 1's SMILES cell -> launches WaveLens with single molecule CCO
+        row1.locator('.smiles-action-btn[data-card-action="wavelens"]').click()
+        expect(p.locator("#panel-wavelens")).to_be_visible()
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("CCO")
+        wl.locator("#dismiss").click()
+
+        # Verify Encode checkboxes were NOT altered by the single-molecule WaveLens handoff
+        p.locator("#tab-btn-encode").click()
+        expect(row0.locator(".encode-row-check")).to_be_checked()
+        expect(row1.locator(".encode-row-check")).not_to_be_checked()
+
+        # Click Studio icon inside row 1's SMILES cell -> launches Studio with single molecule Ethanol
+        row1.locator('.smiles-action-btn[data-card-action="studio"]').click()
+        expect(p.locator("#studio-shell")).to_be_visible()
+        expect(st.locator("#rows tr")).to_have_count(1, timeout=60000)
+        expect(st.locator("#rows tr").first).to_contain_text("Ethanol")
+        st.locator("#close").click()
+        expect(p.locator("#studio-shell")).to_be_hidden()
+        expect(row0.locator(".encode-row-check")).to_be_checked()
+        expect(row1.locator(".encode-row-check")).not_to_be_checked()
+
+        # 2. Train parity point action bar WaveLens handoff
+        p.route(
+            "**/api/parse-csv",
+            lambda r: r.fulfill(
+                json={
+                    "columns": ["name", "smiles", "logS"],
+                    "smiles_col": "smiles",
+                    "target_candidates": ["logS"],
+                    "row_count": 2,
+                    "rows": [
+                        {"name": "Ethanol", "smiles": "CCO", "logS": "-0.3"},
+                        {"name": "Water", "smiles": "O", "logS": "0.5"},
+                    ],
+                }
+            ),
+        )
+        p.route(
+            "**/api/train",
+            lambda r: r.fulfill(json={"job_id": "train-wl-1"}),
+        )
+        p.route(
+            "**/api/jobs/train-wl-1",
+            lambda r: r.fulfill(
+                json={
+                    "id": "train-wl-1",
+                    "status": "done",
+                    "logs": ["Done"],
+                    "result": {
+                        "ok": True,
+                        "engine": "windows",
+                        "task_type": "regression",
+                        "model_name": "parity_wl_model",
+                        "n_samples": 2,
+                        "cv_scores": {"kernel": 0.9},
+                        "blocks": {"kernel": ["zao"]},
+                        "metrics": {"r2": 0.9, "rmse": 0.1, "mae": 0.1},
+                        "parity": [
+                            {"smiles": "CCO", "actual": -0.3, "predicted": -0.2},
+                            {"smiles": "O", "actual": 0.5, "predicted": 0.4},
+                        ],
+                        "elapsed_sec": 0.3,
+                    },
+                }
+            ),
+        )
+        p.locator("#tab-btn-train").click()
+        p.locator("#train-file-input").set_input_files(
+            {
+                "name": "parity_demo.csv",
+                "mimeType": "text/csv",
+                "buffer": b"name,smiles,logS\nEthanol,CCO,-0.3\nWater,O,0.5\n",
+            }
+        )
+        p.locator("#btn-run-train").click()
+        first_dot = p.locator("#parity-svg-wrap svg circle").first
+        expect(first_dot).to_be_visible()
+        first_dot.click()
+        parity_wl_btn = p.locator('#parity-point-actions [data-parity-action="wavelens"]')
+        expect(parity_wl_btn).to_be_visible()
+        expect(parity_wl_btn).to_have_text("Open in WaveLens")
+        parity_wl_btn.click()
+        expect(p.locator("#panel-wavelens")).to_be_visible()
+        expect(wl.get_by_role("button", name="Run PySCF")).to_be_enabled(timeout=60000)
+        expect(wl.locator('#dialog input[aria-label="SMILES"]')).to_have_value("CCO")
+        wl.locator("#dismiss").click()
+
+    def test_batch_replay_preserves_settings_caps_at_16_and_queues_without_overwriting_prefs(self):
+        p = self.page
+        wl = p.frame_locator("#wavelens-frame")
+        # Seed local preferences that differ from historical batch settings (HF / sto-3g / esp: false)
+        p.evaluate(
+            """() => {
+                localStorage.setItem('wavelens-lang', 'en');
+                localStorage.setItem('wavelens-calc-prefs-v1', JSON.stringify({ method: 'HF', basis: 'sto-3g', esp: false }));
+            }"""
+        )
+        p.click("#tab-btn-wavelens")
+        expect(wl.locator("#system")).to_contain_text("1,3-Butadiene", timeout=30000)
+
+        # 1. Send a 16-molecule wl-geometry batch replay with B3LYP / def2-svp / esp: true,
+        #    truncation metadata, mixed settings, and a non-neutral cation row.
+        rows16 = [
+            {"name": "Water", "smiles": "O", "charge": 0, "multiplicity": 1},
+            {"name": "BenzeneCation", "smiles": "c1ccccc1", "charge": 1, "multiplicity": 2},
+            {"name": "Hydroxide", "smiles": "[OH-]", "charge": -1, "multiplicity": 1},
+        ] + [{"name": f"Alkane_{i}", "smiles": "C" * i, "charge": 0, "multiplicity": 1} for i in range(1, 14)]
+
+        p.evaluate(
+            """(rows) => {
+                const frame = document.getElementById('wavelens-frame');
+                frame.contentWindow.postMessage({
+                    kind: 'wl-geometry',
+                    requestId: 'replay-16-test',
+                    name: rows[0].name,
+                    smiles: rows[0].smiles,
+                    batch: rows,
+                    method: 'B3LYP',
+                    basis: 'def2-svp',
+                    esp: true,
+                    batchMeta: { totalUnique: 18, truncatedCount: 2, mixedSettings: true, nonNeutralCount: 2 },
+                }, location.origin);
+            }""",
+            rows16,
+        )
+
+        expect(wl.locator("#dialog")).to_be_visible(timeout=15000)
+        expect(wl.locator("#dialog strong")).to_contain_text("16 selected, 16 unique")
+        # Controls are pre-filled with historical B3LYP / def2-svp / esp: true
+        selects = wl.locator("#dialog select")
+        expect(selects.nth(0)).to_have_value("B3LYP")
+        expect(selects.nth(1)).to_have_value("def2-svp")
+        expect(wl.locator("#batch-esp")).to_be_checked()
+
+        # Saved local calc prefs MUST NOT be overwritten merely by opening historical replay modal
+        saved_prefs = p.evaluate("() => JSON.parse(localStorage.getItem('wavelens-calc-prefs-v1'))")
+        self.assertEqual(saved_prefs, {"method": "HF", "basis": "sto-3g", "esp": False})
+
+        # Replay notice shows truncation (2 omitted), mixed settings, and non-neutral warning
+        notice_box = wl.locator("#batch-replay-notice")
+        expect(notice_box).to_be_visible()
+        expect(notice_box).to_contain_text("omitted 2")
+        expect(notice_box).to_contain_text("mixed method, basis, or ESP")
+        expect(notice_box).to_contain_text("non-neutral or open-shell")
+
+        # Opening BenzeneCation (neutral SMILES with historical charge +1, multiplicity 2) in Calculate preserves charge/multiplicity
+        wl.locator('#dialog button[aria-label="Open BenzeneCation in Calculate"]').click()
+        expect(wl.locator('#dialog select[aria-label="Charge"]')).to_have_value("1")
+        expect(wl.locator('#dialog select[aria-label="Multiplicity"]')).to_have_value("2")
+        wl.locator("#dismiss").click()
+
+        # 2. Verify queued batch while WaveLens is busy preserves historical settings when resumed
+        def hold_job(path, _req):
+            if path.startswith("/api/jobs/"):
+                return {"status": 200, "json": {"status": "running", "progress": {"phase": "scf", "percent": 30}}}
+            return None
+
+        self.job_override = hold_job
+        wl.locator("#compute").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=10000)
+        wl.locator("#dialog button.primary").click()
+        expect(wl.locator("#cancel-job")).to_be_visible(timeout=15000)
+
+        # Dispatch a historical batch while busy -> queued
+        p.evaluate(
+            """() => {
+                const frame = document.getElementById('wavelens-frame');
+                frame.contentWindow.postMessage({
+                    kind: 'wl-geometry',
+                    requestId: 'replay-queued-test',
+                    name: 'Water',
+                    smiles: 'O',
+                    batch: [
+                        { name: 'Water', smiles: 'O', charge: 0, multiplicity: 1 },
+                        { name: 'Methane', smiles: 'C', charge: 0, multiplicity: 1 },
+                    ],
+                    method: 'B3LYP',
+                    basis: 'def2-svp',
+                    esp: true,
+                }, location.origin);
+            }"""
+        )
+        expect(wl.locator("#batch-pending")).to_be_visible(timeout=10000)
+
+        # Finish the active job -> Review queued batch button appears -> opens with B3LYP / def2-svp / esp: true
+        self.job_override = None
+        expect(wl.locator("#review-pending-batch")).to_be_visible(timeout=30000)
+        wl.locator("#review-pending-batch").click()
+        expect(wl.locator("#dialog")).to_be_visible(timeout=15000)
+        expect(wl.locator("#dialog select").nth(0)).to_have_value("B3LYP")
+        expect(wl.locator("#dialog select").nth(1)).to_have_value("def2-svp")
+        expect(wl.locator("#batch-esp")).to_be_checked()
+        # Local prefs still untouched
+        saved_prefs_after = p.evaluate("() => JSON.parse(localStorage.getItem('wavelens-calc-prefs-v1'))")
+        self.assertEqual(saved_prefs_after, {"method": "HF", "basis": "sto-3g", "esp": False})
+        wl.locator("#dismiss").click()
 
 
 

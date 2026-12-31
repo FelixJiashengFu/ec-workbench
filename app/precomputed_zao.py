@@ -33,10 +33,12 @@ class PrecomputedZAOTransformer:
         embeddings: dict[str, Any] | None = None,
         dim: int = 2048,
         fallback: Any = None,
+        cache_fallback: bool = False,
     ) -> None:
         self.embeddings: dict[str, Any] = embeddings if embeddings is not None else {}
         self.dim = int(dim)
         self.fallback = fallback
+        self.cache_fallback = bool(cache_fallback)
 
     def fit(self, X: Any, y: Any = None) -> PrecomputedZAOTransformer:
         return self
@@ -59,6 +61,7 @@ class PrecomputedZAOTransformer:
             "embeddings": self.embeddings,
             "dim": self.dim,
             "fallback": self.fallback,
+            "cache_fallback": self.cache_fallback,
         }
 
     def set_params(self, **params: Any) -> PrecomputedZAOTransformer:
@@ -102,10 +105,14 @@ class PrecomputedZAOTransformer:
             fb_mat = self.fallback.transform(missing_unique)
             for smi, row in zip(missing_unique, fb_mat, strict=True):
                 fallback_map[smi] = row
+                if self.cache_fallback:
+                    self.embeddings[smi] = row
                 if isinstance(smi, str):
                     stripped = smi.strip()
                     if stripped not in fallback_map:
                         fallback_map[stripped] = row
+                    if self.cache_fallback and stripped not in self.embeddings:
+                        self.embeddings[stripped] = row
 
         rows: list[Any] = []
         inferred_dim = self.dim

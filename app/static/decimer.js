@@ -22,6 +22,7 @@ window.ZAO_DECIMER = {
     const progressQueue = $("progress-queue");
     const progressCount = $("progress-count");
     const progressElapsed = $("progress-elapsed");
+    const stopRemainingBtn = $("stop-remaining");
     const stageItems = Array.from(document.querySelectorAll("#decimer-stages li[data-stage]"));
     const consent = $("consent");
     const start = $("start");
@@ -30,6 +31,7 @@ window.ZAO_DECIMER = {
     const studioBtn = $("studio");
     const toolbar = $("toolbar");
     const sortSelect = $("sort");
+    const sourceFilter = $("source-filter");
     const pageFilter = $("page-filter");
     const filterFlaggedBtn = $("filter-flagged");
     const nextFlaggedBtn = $("next-flagged");
@@ -37,18 +39,19 @@ window.ZAO_DECIMER = {
     const selectionSummary = $("selection-summary");
     const selectionCount = $("selection-count");
     const clearAllBtn = $("clear-all");
-    const runner = createLatestRunner("decimer");
+    const statusRunner = createLatestRunner("decimer");
     const CONSENT_STORAGE_KEY = "zao.decimer.consentEndpoint";
     const INSPECT_BATCH_SIZE = 36;
     const PIPELINE_STAGES = ["upload", "queued", "render", "segment", "recognise", "check", "crops"];
     const panelKeys = { encode: "history.kind_encode", pred: "history.kind_predict", scaffold: "history.kind_scaffold", search: "history.kind_search" };
     const supportedMimes = new Set(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"]);
     const rasterPreviewMimes = new Set(["image/png", "image/jpeg", "image/webp"]);
-    let target, config, timer;
+    let target, config;
     let queuedFiles = [];
     let previewObjectUrls = [];
     let uploading = false;
     let flaggedOnly = false;
+    let selectedSource = "all";
     let selectedPage = "all";
     let sortMode = "order";
     let rows = [];
@@ -58,14 +61,17 @@ window.ZAO_DECIMER = {
     let totalPages = 0;
     let totalPagesProcessed = 0;
     let accumulatedWarnings = [];
+    let usedDefaultNames = new Set();
     let panelCanonicalSet = new Set();
     let panelCanonicalLoaded = false;
+    let panelCanonicalPromise = null;
     let lastFlaggedRow = null;
     let jumpHighlightRow = null;
     let elapsedInterval = null;
     let progressStartedAt = 0;
-    let activeBatchCompleted = [];
-    let activeBatchWarnings = [];
+    let recognizeController = null;
+    let recognizeRunId = 0;
+    const batchValidateControllers = new Set();
     let checkSeq = 0;
 
     function status(message, error = false) {
@@ -134,7 +140,7 @@ window.ZAO_DECIMER = {
       return mime === "application/pdf" || (typeof picked.name === "string" && /\.pdf$/i.test(picked.name));
     }
 
-    function renderFileBadge(picked) {
+    function renderFileBadge(picked, index = -1) {
       const badge = document.createElement("span");
       badge.className = "decimer-file-badge";
       const typeTag = document.createElement("span");
@@ -145,15 +151,67 @@ window.ZAO_DECIMER = {
       const meta = document.createElement("span");
       meta.className = "decimer-file-badge-meta";
       const size = formatBytes(picked.size);
-      meta.textContent = picked.name ? `${picked.name} · ${size}` : `${pdf ? t("decimer.pdf_badge") : t("decimer.file_badge")} · ${size}`;
+      const displayName = picked.name || (pdf ? t("decimer.pdf_badge") : t("decimer.file_badge"));
+      meta.textContent = `${displayName} · ${size}`;
       badge.append(typeTag, meta);
+      if (index >= 0) {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "decimer-file-badge-remove";
+        removeBtn.textContent = "×";
+        removeBtn.setAttribute("aria-label", t("decimer.remove_file", { name: displayName }));
+        removeBtn.title = t("decimer.remove_file", { name: displayName });
+        removeBtn.disabled = uploading;
+        removeBtn.addEventListener("click", () => removeQueuedFile(index));
+        badge.append(removeBtn);
+      }
       return badge;
+    }
+
+    function syncQueueControls() {
+      if (!queuedFiles.length) {
+        consent.checked = false;
+        consent.disabled = true;
+        start.disabled = true;
+        return;
+      }
+      const preConsented = hasStoredConsent(config?.endpoint);
+      consent.checked = consent.checked || preConsented;
+      consent.disabled = uploading;
+      start.disabled = uploading || !consent.checked;
+    }
+
+    function removeQueuedFile(index) {
+      if (uploading || index < 0 || index >= queuedFiles.length) return;
+      queuedFiles.splice(index, 1);
+      updatePickedLabel();
+      clearFieldError(file);
+      if (!queuedFiles.length) status("");
+      syncQueueControls();
+      if (!queuedFiles.length) {
+        file.focus();
+      } else if (previewBox) {
+        const removeButtons = previewBox.querySelectorAll(".decimer-file-badge-remove");
+        const nextFocus = removeButtons[Math.min(index, removeButtons.length - 1)] || file;
+        nextFocus.focus();
+      }
+    }
+
+    function clearQueuedFiles() {
+      if (uploading || !queuedFiles.length) return;
+      queuedFiles = [];
+      file.value = "";
+      updatePickedLabel();
+      clearFieldError(file);
+      status("");
+      syncQueueControls();
+      file.focus();
     }
 
     function updatePickedLabel() {
       revokePreviewUrls();
       if (!queuedFiles.length) {
-        pickedInfo.textContent = "";
+        pickedInfo.replaceChildren();
         pickedInfo.classList.add("hidden");
         if (previewBox) {
           previewBox.replaceChildren();
@@ -161,14 +219,34 @@ window.ZAO_DECIMER = {
         }
         return;
       }
+      const summaryText = document.createElement("span");
+      summaryText.className = "decimer-picked-text";
       if (queuedFiles.length === 1) {
         const { file: activeFile, pasted: activeFilePasted } = queuedFiles[0];
         const size = formatBytes(activeFile.size);
-        pickedInfo.textContent = !activeFilePasted && activeFile.name
+        summaryText.textContent = !activeFilePasted && activeFile.name
           ? t("decimer.picked_file", { name: activeFile.name, size })
           : t("decimer.pasted_file", { size });
-        pickedInfo.classList.remove("hidden");
-        if (!previewBox) return;
+      } else {
+        const totalBytes = queuedFiles.reduce((sum, entry) => sum + entry.file.size, 0);
+        summaryText.textContent = t("decimer.picked_multiple", {
+          n: queuedFiles.length,
+          size: formatBytes(totalBytes),
+        });
+      }
+      const clearQueueBtn = document.createElement("button");
+      clearQueueBtn.type = "button";
+      clearQueueBtn.id = "decimer-clear-queue";
+      clearQueueBtn.className = "btn btn-secondary btn-sm decimer-clear-queue";
+      clearQueueBtn.textContent = t("decimer.clear_queue");
+      clearQueueBtn.disabled = uploading;
+      clearQueueBtn.addEventListener("click", clearQueuedFiles);
+      pickedInfo.replaceChildren(summaryText, clearQueueBtn);
+      pickedInfo.classList.remove("hidden");
+
+      if (!previewBox) return;
+      if (queuedFiles.length === 1) {
+        const { file: activeFile } = queuedFiles[0];
         if (isRasterPreviewFile(activeFile)) {
           const url = URL.createObjectURL(activeFile);
           previewObjectUrls.push(url);
@@ -179,29 +257,22 @@ window.ZAO_DECIMER = {
           img.onerror = () => {
             if (previewObjectUrls.includes(url) && queuedFiles.length === 1 && queuedFiles[0].file === currentFile) {
               revokePreviewUrls();
-              previewBox.replaceChildren(renderFileBadge(currentFile));
+              previewBox.replaceChildren(renderFileBadge(currentFile, 0));
             }
           };
           img.src = url;
-          previewBox.replaceChildren(img);
+          previewBox.replaceChildren(img, renderFileBadge(activeFile, 0));
         } else {
-          previewBox.replaceChildren(renderFileBadge(activeFile));
+          previewBox.replaceChildren(renderFileBadge(activeFile, 0));
         }
         previewBox.classList.remove("hidden");
         return;
       }
-      const totalBytes = queuedFiles.reduce((sum, entry) => sum + entry.file.size, 0);
-      pickedInfo.textContent = t("decimer.picked_multiple", {
-        n: queuedFiles.length,
-        size: formatBytes(totalBytes),
-      });
-      pickedInfo.classList.remove("hidden");
-      if (!previewBox) return;
       const list = document.createElement("div");
       list.className = "decimer-queue-list";
-      for (const entry of queuedFiles) {
-        list.append(renderFileBadge(entry.file));
-      }
+      queuedFiles.forEach((entry, idx) => {
+        list.append(renderFileBadge(entry.file, idx));
+      });
       previewBox.replaceChildren(list);
       previewBox.classList.remove("hidden");
     }
@@ -213,6 +284,7 @@ window.ZAO_DECIMER = {
       }
       const incoming = Array.from(fileList || []).filter(Boolean);
       if (!incoming.length) {
+        if (queuedFiles.length > 0) return false;
         queuedFiles = [];
         updatePickedLabel();
         status("");
@@ -229,22 +301,23 @@ window.ZAO_DECIMER = {
         else rejected.push(item);
       }
       if (!supported.length) {
-        queuedFiles = [];
-        updatePickedLabel();
         const message = t("decimer.bad_file");
         status(message, true);
-        setFieldError(file, message, {
-          errorEl: $("status"),
-          visualTarget: dropzone,
-          focus: false,
-          announce: false,
-        });
-        consent.checked = false;
-        consent.disabled = true;
-        start.disabled = true;
+        if (!queuedFiles.length) {
+          updatePickedLabel();
+          setFieldError(file, message, {
+            errorEl: $("status"),
+            visualTarget: dropzone,
+            focus: false,
+            announce: false,
+          });
+          consent.checked = false;
+          consent.disabled = true;
+          start.disabled = true;
+        }
         return false;
       }
-      queuedFiles = supported;
+      queuedFiles = queuedFiles.concat(supported);
       updatePickedLabel();
       clearFieldError(file);
       if (rejected.length) {
@@ -258,9 +331,9 @@ window.ZAO_DECIMER = {
         status("");
       }
       const preConsented = hasStoredConsent(config?.endpoint);
-      consent.checked = preConsented;
+      consent.checked = consent.checked || preConsented;
       consent.disabled = false;
-      start.disabled = !preConsented;
+      start.disabled = !consent.checked;
       return true;
     }
 
@@ -281,17 +354,25 @@ window.ZAO_DECIMER = {
       }
     }
 
-    function startProgress() {
+    function startProgress({ compact = false } = {}) {
       stopProgress();
       if (!progressBox) return;
       progressStartedAt = Date.now();
       if (progressElapsed) progressElapsed.textContent = "0:00";
+      progressBox.classList.toggle("is-compact", compact);
+      if (stopRemainingBtn) stopRemainingBtn.classList.toggle("hidden", !compact);
       progressBox.classList.remove("hidden");
       elapsedInterval = window.setInterval(() => {
         if (progressElapsed) {
           progressElapsed.textContent = formatElapsed(Date.now() - progressStartedAt);
         }
       }, 1000);
+    }
+
+    function setProgressCompact(compact) {
+      if (!progressBox) return;
+      progressBox.classList.toggle("is-compact", compact);
+      if (stopRemainingBtn) stopRemainingBtn.classList.toggle("hidden", !compact);
     }
 
     function setProgressFile(index, total, name) {
@@ -310,13 +391,48 @@ window.ZAO_DECIMER = {
         clearInterval(elapsedInterval);
         elapsedInterval = null;
       }
-      if (progressBox) progressBox.classList.add("hidden");
+      if (progressBox) {
+        progressBox.classList.add("hidden");
+        progressBox.classList.remove("is-compact");
+      }
+      if (stopRemainingBtn) stopRemainingBtn.classList.add("hidden");
       if (progressQueue) progressQueue.textContent = "";
       if (progressCount) progressCount.textContent = "";
       if (progressElapsed) progressElapsed.textContent = "0:00";
       for (const li of stageItems) {
         li.classList.remove("is-done", "is-active");
         li.removeAttribute("aria-current");
+      }
+    }
+
+    function abortRowEdit(row) {
+      if (!row) return;
+      if (row.editTimer !== null && row.editTimer !== undefined) {
+        clearTimeout(row.editTimer);
+        row.editTimer = null;
+      }
+      if (row.editController) {
+        row.editController.abort();
+        row.editController = null;
+      }
+      row.editInFlight = false;
+    }
+
+    function abortAllWork() {
+      statusRunner.abort();
+      recognizeRunId += 1;
+      if (recognizeController) {
+        recognizeController.abort();
+        recognizeController = null;
+      }
+      for (const ctrl of batchValidateControllers) {
+        ctrl.abort();
+      }
+      batchValidateControllers.clear();
+      panelCanonicalPromise = null;
+      for (const row of rows) {
+        abortRowEdit(row);
+        row.batchInFlight = false;
       }
     }
 
@@ -334,11 +450,11 @@ window.ZAO_DECIMER = {
     }
 
     function reset() {
-      runner.abort();
-      clearTimeout(timer);
+      abortAllWork();
       stopProgress();
       uploading = false;
       flaggedOnly = false;
+      selectedSource = "all";
       selectedPage = "all";
       sortMode = "order";
       queuedFiles = [];
@@ -353,10 +469,10 @@ window.ZAO_DECIMER = {
       totalPages = 0;
       totalPagesProcessed = 0;
       accumulatedWarnings = [];
+      usedDefaultNames = new Set();
       panelCanonicalSet = new Set();
       panelCanonicalLoaded = false;
-      activeBatchCompleted = [];
-      activeBatchWarnings = [];
+      panelCanonicalPromise = null;
       clearFieldError(file);
       file.value = "";
       file.disabled = !config?.available;
@@ -367,6 +483,7 @@ window.ZAO_DECIMER = {
       start.disabled = true;
       start.classList.remove("hidden");
       if (backToReviewBtn) backToReviewBtn.classList.add("hidden");
+      if (addFilesBtn) addFilesBtn.disabled = false;
       $("cancel").classList.add("hidden");
       $("apply").disabled = true;
       studioBtn.disabled = true;
@@ -375,6 +492,10 @@ window.ZAO_DECIMER = {
       if (clearAllBtn) clearAllBtn.disabled = true;
       toolbar.classList.add("hidden");
       if (sortSelect) sortSelect.value = "order";
+      if (sourceFilter) {
+        sourceFilter.replaceChildren();
+        sourceFilter.classList.add("hidden");
+      }
       if (pageFilter) {
         pageFilter.replaceChildren();
         pageFilter.classList.add("hidden");
@@ -395,7 +516,6 @@ window.ZAO_DECIMER = {
     }
 
     function openAddFilesView() {
-      clearTimeout(timer);
       stopProgress();
       queuedFiles = [];
       revokePreviewUrls();
@@ -419,8 +539,8 @@ window.ZAO_DECIMER = {
       file.focus();
     }
 
-    function showReviewView() {
-      stopProgress();
+    function showReviewView({ keepProgress = false, focusClose = true } = {}) {
+      if (!keepProgress) stopProgress();
       revokePreviewUrls();
       if (backToReviewBtn) backToReviewBtn.classList.add("hidden");
       $("upload").classList.add("hidden");
@@ -428,7 +548,7 @@ window.ZAO_DECIMER = {
       $("footer").classList.remove("hidden");
       dialog.classList.add("reviewing");
       updateApply();
-      $("close").focus();
+      if (focusClose) $("close").focus();
     }
 
     async function open(panel) {
@@ -439,7 +559,7 @@ window.ZAO_DECIMER = {
       status(t("common.loading"));
       dialog.showModal();
       try {
-        const outcome = await runner.run(({ signal }) => apiJson("/api/decimer/status", { signal }));
+        const outcome = await statusRunner.run(({ signal }) => apiJson("/api/decimer/status", { signal }));
         if (outcome.stale) return;
         config = outcome.result;
         status("");
@@ -504,7 +624,9 @@ window.ZAO_DECIMER = {
     }
 
     file.addEventListener("change", () => {
-      setQueuedFiles(file.files, { pasted: false });
+      const selectedFiles = Array.from(file.files || []);
+      file.value = "";
+      setQueuedFiles(selectedFiles, { pasted: false });
     });
 
     dropzone.addEventListener("dragenter", (e) => {
@@ -554,7 +676,7 @@ window.ZAO_DECIMER = {
       start.disabled = !consent.checked || !queuedFiles.length;
     });
 
-    async function recognizeFile(fileObj, { signal, isCurrent }) {
+    async function recognizeFile(fileObj, { signal, isCurrent, updateStatus = true }) {
       const response = await fetch("/api/decimer/recognize", {
         method: "POST",
         headers: { "Content-Type": "application/octet-stream", "X-ZAO-DECIMER-Consent": config.endpoint },
@@ -590,7 +712,7 @@ window.ZAO_DECIMER = {
           if (PIPELINE_STAGES.includes(stage)) {
             updateProgressStage(stage, event.count || 0);
           }
-          status(t("decimer." + stage) + count);
+          if (updateStatus) status(t("decimer." + stage) + count);
         }
         if (done) throw new Error(t("decimer.interrupted"));
         if (tail) fragments.push(tail);
@@ -606,23 +728,35 @@ window.ZAO_DECIMER = {
       start.disabled = !consent.checked || !queuedFiles.length;
       start.classList.remove("hidden");
       if (backToReviewBtn) backToReviewBtn.classList.toggle("hidden", rows.length === 0);
+      if (addFilesBtn) addFilesBtn.disabled = false;
       $("cancel").classList.add("hidden");
+      updatePickedLabel();
+    }
+
+    function stopRemainingRecognition() {
+      if (!uploading) return;
+      recognizeRunId += 1;
+      if (recognizeController) {
+        recognizeController.abort();
+        recognizeController = null;
+      }
+      uploading = false;
+      stopProgress();
+      if (addFilesBtn) addFilesBtn.disabled = false;
+      status(t("decimer.queue_cancelled_partial", { n: rows.length }));
+      const nextFocus = !$("apply").disabled ? $("apply") : $("close");
+      nextFocus.focus();
+    }
+
+    if (stopRemainingBtn) {
+      stopRemainingBtn.addEventListener("click", stopRemainingRecognition);
     }
 
     $("cancel").addEventListener("click", () => {
-      const completed = activeBatchCompleted.slice();
-      const batchWarnings = activeBatchWarnings.slice();
-      activeBatchCompleted = [];
-      activeBatchWarnings = [];
-      runner.abort();
-      if (completed.length > 0) {
-        endUpload();
-        review(completed, {
-          append: rows.length > 0,
-          extraWarnings: batchWarnings,
-          cancelledPartial: true,
-        });
-        return;
+      recognizeRunId += 1;
+      if (recognizeController) {
+        recognizeController.abort();
+        recognizeController = null;
       }
       endUpload();
       status(t("common.cancelled"));
@@ -633,59 +767,91 @@ window.ZAO_DECIMER = {
       if (!consent.checked || consent.disabled || !queuedFiles.length) return;
       const batch = queuedFiles.slice();
       const isAppending = rows.length > 0;
-      activeBatchCompleted = [];
-      activeBatchWarnings = [];
+      const runId = ++recognizeRunId;
+      const controller = new AbortController();
+      recognizeController = controller;
+      let reviewOpened = false;
+      const pendingWarnings = [];
       uploading = true;
       start.disabled = true;
       start.classList.add("hidden");
       if (backToReviewBtn) backToReviewBtn.classList.add("hidden");
+      if (addFilesBtn) addFilesBtn.disabled = true;
       file.disabled = consent.disabled = true;
+      updatePickedLabel();
       $("cancel").classList.remove("hidden");
       $("cancel").focus();
-      startProgress();
+      startProgress({ compact: false });
       try {
-        const outcome = await runner.run(async ({ signal, isCurrent }) => {
-          for (let i = 0; i < batch.length; i++) {
-            if (!isCurrent() || signal.aborted) return null;
-            const entry = batch[i];
-            const sourceId = ++sourceSeq;
-            const sourceName = entry.file.name || (
-              entry.pasted ? t("decimer.pasted_source", { n: sourceId }) : t("decimer.file_source", { n: sourceId })
-            );
-            setProgressFile(i, batch.length, sourceName);
-            status(t("decimer.upload"));
-            try {
-              const job = await recognizeFile(entry.file, { signal, isCurrent });
-              if (!isCurrent() || signal.aborted || !job) return null;
-              activeBatchCompleted.push({ job, sourceName, sourceId });
-            } catch (err) {
-              if (signal.aborted || err.name === "AbortError") throw err;
-              if (batch.length === 1) throw err;
-              activeBatchWarnings.push(t("decimer.file_failed", { name: sourceName, msg: tx(err.message) }));
+        for (let i = 0; i < batch.length; i++) {
+          if (runId !== recognizeRunId || controller.signal.aborted) return;
+          const entry = batch[i];
+          const hasMoreFiles = i + 1 < batch.length;
+          const sourceId = ++sourceSeq;
+          const sourceName = entry.file.name || (
+            entry.pasted ? t("decimer.pasted_source", { n: sourceId }) : t("decimer.file_source", { n: sourceId })
+          );
+          setProgressFile(i, batch.length, sourceName);
+          if (!reviewOpened) status(t("decimer.upload"));
+          try {
+            const job = await recognizeFile(entry.file, {
+              signal: controller.signal,
+              isCurrent: () => runId === recognizeRunId && !controller.signal.aborted,
+              updateStatus: !reviewOpened,
+            });
+            if (runId !== recognizeRunId || controller.signal.aborted || !job) return;
+            const extraWarnings = pendingWarnings.splice(0);
+            if (!reviewOpened) {
+              reviewOpened = true;
+              review([{ job, sourceName, sourceId }], {
+                append: isAppending,
+                extraWarnings,
+                keepProgress: hasMoreFiles,
+                focusClose: true,
+              });
+              if (hasMoreFiles) {
+                setProgressCompact(true);
+              }
+            } else {
+              review([{ job, sourceName, sourceId }], {
+                append: true,
+                extraWarnings,
+                keepProgress: hasMoreFiles,
+                focusClose: false,
+              });
+            }
+          } catch (err) {
+            if (controller.signal.aborted || err.name === "AbortError") return;
+            if (batch.length === 1) throw err;
+            const warningText = t("decimer.file_failed", { name: sourceName, msg: tx(err.message) });
+            if (reviewOpened) {
+              accumulatedWarnings.push(warningText);
+              $("warnings").textContent = accumulatedWarnings.join("\n");
+            } else {
+              pendingWarnings.push(warningText);
             }
           }
-          return {
-            completed: activeBatchCompleted.slice(),
-            warnings: activeBatchWarnings.slice(),
-          };
-        });
+        }
+        if (runId !== recognizeRunId || controller.signal.aborted) return;
+        recognizeController = null;
         uploading = false;
         stopProgress();
-        if (outcome.stale || !outcome.result) return;
-        const { completed, warnings } = outcome.result;
-        activeBatchCompleted = [];
-        activeBatchWarnings = [];
-        if (!completed.length) {
+        if (addFilesBtn) addFilesBtn.disabled = false;
+        if (!reviewOpened) {
           endUpload();
-          status(warnings.join(" ") || t("decimer.interrupted"), true);
+          status(pendingWarnings.join(" ") || t("decimer.interrupted"), true);
           start.disabled ? consent.focus() : start.focus();
           return;
         }
-        review(completed, { append: isAppending, extraWarnings: warnings });
+        if (pendingWarnings.length) {
+          accumulatedWarnings.push(...pendingWarnings);
+          $("warnings").textContent = accumulatedWarnings.join("\n");
+        }
+        updateReviewSummaryStatus();
       } catch (err) {
         if (err && err.name === "AbortError") return;
-        activeBatchCompleted = [];
-        activeBatchWarnings = [];
+        if (runId !== recognizeRunId) return;
+        recognizeController = null;
         endUpload();
         status(tx(err.message), true);
         start.disabled ? consent.focus() : start.focus();
@@ -736,14 +902,27 @@ window.ZAO_DECIMER = {
     function applySortOrder() {
       const container = $("results");
       if (!container) return;
-      for (const row of orderedRows()) {
+      const ordered = orderedRows();
+      // Avoid moving existing DOM nodes when already in order to preserve scroll & focus.
+      let alreadyOrdered = container.children.length === ordered.length;
+      if (alreadyOrdered) {
+        for (let i = 0; i < ordered.length; i++) {
+          if (container.children[i] !== ordered[i].el) {
+            alreadyOrdered = false;
+            break;
+          }
+        }
+      }
+      if (alreadyOrdered) return;
+      for (const row of ordered) {
         container.append(row.el);
       }
     }
 
     function isRowVisible(row) {
+      const matchesSource = selectedSource === "all" || String(row.sourceId) === selectedSource;
       const matchesPage = selectedPage === "all" || String(row.result.page) === selectedPage;
-      return matchesPage && (!flaggedOnly || isFlagged(row));
+      return matchesSource && matchesPage && (!flaggedOnly || isFlagged(row));
     }
 
     function visibleRows() {
@@ -799,10 +978,11 @@ window.ZAO_DECIMER = {
     }
 
     function updateToolbar() {
-      const pageRows = selectedPage === "all"
-        ? rows
-        : rows.filter((row) => String(row.result.page) === selectedPage);
-      const flaggedCount = pageRows.filter(isFlagged).length;
+      const scopedRows = rows.filter((row) =>
+        (selectedSource === "all" || String(row.sourceId) === selectedSource) &&
+        (selectedPage === "all" || String(row.result.page) === selectedPage),
+      );
+      const flaggedCount = scopedRows.filter(isFlagged).length;
       filterFlaggedBtn.textContent = t("decimer.flagged_only", { n: flaggedCount });
       filterFlaggedBtn.setAttribute("aria-pressed", String(flaggedOnly));
       const visible = visibleRows();
@@ -811,14 +991,23 @@ window.ZAO_DECIMER = {
         row.el.classList.toggle("hidden", !visibleSet.has(row));
       }
       const visibleCount = visible.length;
-      const isFiltered = flaggedOnly || selectedPage !== "all";
+      const isFiltered = flaggedOnly || selectedSource !== "all" || selectedPage !== "all";
       const showFilterEmpty = isFiltered && visibleCount === 0;
       const wasFilterEmptyHidden = filterEmpty.classList.contains("hidden");
       filterEmpty.classList.toggle("hidden", !showFilterEmpty);
       if (showFilterEmpty) {
-        const msg = selectedPage === "all"
-          ? t("decimer.flagged_empty")
-          : t("decimer.page_flagged_empty", { page: selectedPage });
+        let msg;
+        if (selectedSource !== "all") {
+          const sourceRow = rows.find((row) => String(row.sourceId) === selectedSource);
+          const sourceLabel = sourceRow ? sourceRow.sourceName : selectedSource;
+          msg = selectedPage === "all"
+            ? t("decimer.source_flagged_empty", { name: sourceLabel })
+            : t("decimer.source_page_flagged_empty", { name: sourceLabel, page: selectedPage });
+        } else {
+          msg = selectedPage === "all"
+            ? t("decimer.flagged_empty")
+            : t("decimer.page_flagged_empty", { page: selectedPage });
+        }
         if (wasFilterEmptyHidden || filterEmpty.textContent !== msg) {
           filterEmpty.textContent = "";
           filterEmpty.textContent = msg;
@@ -833,6 +1022,7 @@ window.ZAO_DECIMER = {
         selectValidBtn,
         selectHighBtn,
         filterFlaggedBtn,
+        sourceFilter,
         pageFilter,
         sortSelect,
         nextFlaggedBtn,
@@ -873,6 +1063,7 @@ window.ZAO_DECIMER = {
         $("select-valid"),
         $("select-high"),
         filterFlaggedBtn,
+        sourceFilter,
         pageFilter,
         $("close"),
       ];
@@ -960,6 +1151,13 @@ window.ZAO_DECIMER = {
         nextRow.input.focus();
       });
     }
+    if (sourceFilter) {
+      sourceFilter.addEventListener("change", () => {
+        selectedSource = sourceFilter.value || "all";
+        rebuildPageFilter();
+        updateApply();
+      });
+    }
     if (pageFilter) {
       pageFilter.addEventListener("change", () => {
         selectedPage = pageFilter.value || "all";
@@ -997,7 +1195,32 @@ window.ZAO_DECIMER = {
       row.revertBtn.classList.toggle("hidden", !modified);
     }
 
-    function makeRow(result, sourceName = "") {
+    function sanitizeSourceStem(sourceName) {
+      const raw = String(sourceName || "").trim();
+      if (!raw) return "DECIMER";
+      const withoutExt = raw.replace(/\.[a-z0-9]{1,8}$/i, "");
+      const cleaned = withoutExt
+        .replace(/[^\p{L}\p{N}_-]+/gu, "_")
+        .replace(/^[_-]+|[_-]+$/g, "")
+        .slice(0, 40);
+      return cleaned || "DECIMER";
+    }
+
+    function uniqueDefaultName(sourceName, page, index) {
+      const stem = sanitizeSourceStem(sourceName);
+      const base = `${stem}_p${page}_${index + 1}`;
+      if (!usedDefaultNames.has(base)) {
+        usedDefaultNames.add(base);
+        return base;
+      }
+      let suffix = 2;
+      while (usedDefaultNames.has(`${stem}_${suffix}_p${page}_${index + 1}`)) suffix += 1;
+      const unique = `${stem}_${suffix}_p${page}_${index + 1}`;
+      usedDefaultNames.add(unique);
+      return unique;
+    }
+
+    function makeRow(result, sourceName = "", sourceId = 0) {
       const el = $("row-template").content.firstElementChild.cloneNode(true);
       const box = el.querySelector('[type="checkbox"]');
       const sourceBadge = el.querySelector(".decimer-source-badge");
@@ -1017,7 +1240,7 @@ window.ZAO_DECIMER = {
           preview.setAttribute("aria-pressed", String(enlarged));
         });
       }
-      const defaultName = `DECIMER_p${result.page}_${result.index + 1}`;
+      const defaultName = uniqueDefaultName(sourceName, result.page, result.index);
       const label = t("decimer.molecule", { page: result.page, n: result.index + 1 });
       el.querySelector("strong").textContent = label;
       if (sourceBadge && sourceName) {
@@ -1058,6 +1281,7 @@ window.ZAO_DECIMER = {
       const row = {
         el,
         orderIndex: rowOrderSeq++,
+        sourceId,
         sourceName,
         crop,
         originalSmiles,
@@ -1080,12 +1304,19 @@ window.ZAO_DECIMER = {
         localStatus: "pending",
         initialValidated: false,
         autoCheckOnValid: false,
+        editTimer: null,
+        editController: null,
+        editSeq: 0,
+        editInFlight: false,
+        batchInFlight: false,
       };
       renderRowFlags(row);
       function markRowPendingForEdit({ autoCheck = true, initialValidated = true } = {}) {
+        abortRowEdit(row);
         clearFieldError(input);
         row.initialValidated = initialValidated;
         row.autoCheckOnValid = autoCheck;
+        row.editInFlight = true;
         box.checked = false;
         box.disabled = true;
         row.checkedValue = null;
@@ -1098,18 +1329,19 @@ window.ZAO_DECIMER = {
         updateRevertButton(row);
         updateDuplicates();
         updateApply();
-        runner.abort();
-        clearTimeout(timer);
       }
       input.addEventListener("input", () => {
         markRowPendingForEdit({ autoCheck: true, initialValidated: true });
-        timer = setTimeout(validate, 300);
+        row.editTimer = window.setTimeout(() => {
+          row.editTimer = null;
+          validateRow(row);
+        }, 300);
       });
       if (revertBtn) {
         revertBtn.addEventListener("click", () => {
           input.value = row.originalSmiles;
           markRowPendingForEdit({ autoCheck: false, initialValidated: false });
-          validate();
+          validateRow(row);
         });
       }
       if (edit2dBtn) {
@@ -1125,7 +1357,7 @@ window.ZAO_DECIMER = {
                   nameInput.value = String(newName || "").replace(/[\r\n]+/g, " ").trim() || defaultName;
                 }
                 markRowPendingForEdit({ autoCheck: true, initialValidated: true });
-                validate();
+                validateRow(row);
               },
             });
           });
@@ -1141,7 +1373,76 @@ window.ZAO_DECIMER = {
       return row;
     }
 
-    async function inspectSmilesBatched(smilesList, { signal }) {
+    function applyClientInvalidToRow(row) {
+      row.localStatus = "error";
+      row.canonicalSmiles = null;
+      row.initialValidated = true;
+      row.box.disabled = true;
+      row.box.checked = false;
+      const message = t("decimer.invalid");
+      row.check.textContent = message;
+      row.check.className = "decimer-check error";
+      setFieldError(row.input, message, {
+        errorEl: row.check,
+        focus: false,
+        announce: false,
+      });
+    }
+
+    function applyInspectItemToRow(row, expectedSmiles, item) {
+      const valid = Boolean(item?.canonical_smiles);
+      const incomplete = row.result.incomplete && expectedSmiles === row.result.smiles;
+      row.checkedValue = expectedSmiles;
+      row.canonicalSmiles = valid ? item.canonical_smiles : null;
+      row.box.disabled = !valid || incomplete;
+      if (row.box.disabled) {
+        row.localStatus = "error";
+        row.box.checked = false;
+        row.check.className = "decimer-check error";
+        const message = incomplete ? t("decimer.incomplete") : t("encode.invalid_smiles");
+        row.check.textContent = message;
+        setFieldError(row.input, message, {
+          errorEl: row.check,
+          focus: false,
+          announce: false,
+        });
+      } else {
+        row.localStatus = item.eligible ? "eligible" : "warning";
+        row.check.className = "decimer-check " + row.localStatus;
+        row.check.textContent = item.eligible ? t("decimer.eligible") : t("decimer.ineligible", { reason: tx(item.reason) });
+        clearFieldError(row.input);
+      }
+      // Display only the local drawing, in a non-interactive image context.
+      const svg = item?.svg ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(item.svg) : null;
+      picture(row.preview, svg, rowName(row) + " · RDKit", "drawing");
+    }
+
+    function finalizeRowAutoCheck(row) {
+      if (!row.initialValidated) {
+        row.initialValidated = true;
+        if (!row.box.disabled && isAutoSelectable(row)) {
+          row.box.checked = true;
+        }
+      } else if (row.autoCheckOnValid) {
+        if (!row.box.disabled && !row.duplicateOf && !row.panelDuplicate) row.box.checked = true;
+        row.autoCheckOnValid = false;
+      }
+    }
+
+    function applyCheckErrorToRow(row, err) {
+      row.localStatus = "error";
+      row.canonicalSmiles = null;
+      row.check.className = "decimer-check error";
+      const message = t("decimer.check_failed", { msg: tx(err.message) });
+      row.check.textContent = message;
+      setFieldError(row.input, message, {
+        errorEl: row.check,
+        focus: false,
+        announce: false,
+      });
+    }
+
+    async function inspectSmilesBatched(smilesList, { signal, onChunk } = {}) {
       const allItems = [];
       for (let offset = 0; offset < smilesList.length; offset += INSPECT_BATCH_SIZE) {
         const chunk = smilesList.slice(offset, offset + INSPECT_BATCH_SIZE);
@@ -1154,29 +1455,102 @@ window.ZAO_DECIMER = {
         const items = Array.isArray(result?.items) ? result.items : [];
         if (items.length !== chunk.length) throw new Error(t("decimer.interrupted"));
         allItems.push(...items);
+        if (typeof onChunk === "function") {
+          onChunk({ items, offset, chunk });
+        }
       }
       return allItems;
     }
 
-    async function validate() {
+    function getValidPanelSmiles() {
+      return Array.from(new Set(
+        (Array.isArray(getPanelSmiles(target)) ? getPanelSmiles(target) : [])
+          .map((s) => String(s || "").trim())
+          .filter((s) => s && s.length <= 2048 && !/[\s,\x00-\x1f\x7f]/.test(s)),
+      ));
+    }
+
+    async function ensurePanelCanonicalLoaded(signal) {
+      if (panelCanonicalLoaded) return;
+      if (panelCanonicalPromise) {
+        await panelCanonicalPromise;
+        return;
+      }
+      const validPanel = getValidPanelSmiles();
+      if (!validPanel.length) {
+        panelCanonicalLoaded = true;
+        return;
+      }
+      const loadPromise = inspectSmilesBatched(validPanel, { signal })
+        .then((panelItems) => {
+          for (const item of panelItems) {
+            if (item?.canonical_smiles) panelCanonicalSet.add(item.canonical_smiles);
+          }
+          panelCanonicalLoaded = true;
+        })
+        .finally(() => {
+          if (panelCanonicalPromise === loadPromise) panelCanonicalPromise = null;
+        });
+      panelCanonicalPromise = loadPromise;
+      await loadPromise;
+    }
+
+    async function validateRow(row) {
+      if (!rows.includes(row)) return;
+      const value = row.input.value;
+      if (!value || value.length > 2048 || /[\s,\x00-\x1f\x7f]/.test(value)) {
+        row.editInFlight = false;
+        applyClientInvalidToRow(row);
+        updateDuplicates();
+        updateApply();
+        return;
+      }
+      abortRowEdit(row);
+      clearFieldError(row.input);
+      row.localStatus = "pending";
+      row.check.textContent = t("decimer.local");
+      row.check.className = "decimer-check";
+      const controller = new AbortController();
+      row.editController = controller;
+      row.editInFlight = true;
+      const seq = ++row.editSeq;
+      try {
+        const result = await apiJson("/api/inspect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ smiles: [value] }),
+          signal: controller.signal,
+        });
+        if (seq !== row.editSeq || controller.signal.aborted || !rows.includes(row)) return;
+        const items = Array.isArray(result?.items) ? result.items : [];
+        if (items.length !== 1) throw new Error(t("decimer.interrupted"));
+        row.editController = null;
+        row.editInFlight = false;
+        applyInspectItemToRow(row, value, items[0]);
+        updateDuplicates();
+        finalizeRowAutoCheck(row);
+        updateApply();
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (seq !== row.editSeq || !rows.includes(row)) return;
+        row.editController = null;
+        row.editInFlight = false;
+        applyCheckErrorToRow(row, err);
+        updateDuplicates();
+        $("retry").classList.remove("hidden");
+        updateApply();
+      }
+    }
+
+    async function validate(targetRows = rows) {
       $("retry").classList.add("hidden");
-      const pending = rows.filter((row) => {
+      const candidateRows = Array.isArray(targetRows) ? targetRows : rows;
+      const pending = candidateRows.filter((row) => {
+        if (row.editInFlight || row.batchInFlight) return false;
         const value = row.input.value;
         if (row.checkedValue === value) return false;
         if (!value || value.length > 2048 || /[\s,\x00-\x1f\x7f]/.test(value)) {
-          row.localStatus = "error";
-          row.canonicalSmiles = null;
-          row.initialValidated = true;
-          row.box.disabled = true;
-          row.box.checked = false;
-          const message = t("decimer.invalid");
-          row.check.textContent = message;
-          row.check.className = "decimer-check error";
-          setFieldError(row.input, message, {
-            errorEl: row.check,
-            focus: false,
-            announce: false,
-          });
+          applyClientInvalidToRow(row);
           return false;
         }
         clearFieldError(row.input);
@@ -1191,85 +1565,91 @@ window.ZAO_DECIMER = {
         return;
       }
       const smiles = pending.map((row) => row.input.value);
-      const validPanel = !panelCanonicalLoaded
-        ? Array.from(new Set(
-            (Array.isArray(getPanelSmiles(target)) ? getPanelSmiles(target) : [])
-              .map((s) => String(s || "").trim())
-              .filter((s) => s && s.length <= 2048 && !/[\s,\x00-\x1f\x7f]/.test(s)),
-          ))
-        : [];
+      const validPanel = !panelCanonicalLoaded ? getValidPanelSmiles() : [];
+      const controller = new AbortController();
+      batchValidateControllers.add(controller);
+      for (const row of pending) row.batchInFlight = true;
+      let nextOffset = 0;
       try {
-        const outcome = await runner.run(({ signal }) =>
-          inspectSmilesBatched(smiles.concat(validPanel), { signal }),
-        );
-        if (outcome.stale) return;
-        const allItems = outcome.result;
-        if (allItems.length !== smiles.length + validPanel.length) throw new Error(t("decimer.interrupted"));
-        const items = allItems.slice(0, smiles.length);
-        if (!panelCanonicalLoaded) {
-          for (const item of allItems.slice(smiles.length)) {
-            if (item?.canonical_smiles) panelCanonicalSet.add(item.canonical_smiles);
-          }
-          panelCanonicalLoaded = true;
+        const inlinePanel = validPanel.length > 0 && smiles.length + validPanel.length <= INSPECT_BATCH_SIZE;
+        if (validPanel.length > 0 && !inlinePanel) {
+          await ensurePanelCanonicalLoaded(controller.signal);
+          if (controller.signal.aborted) return;
         }
-        pending.forEach((row, i) => {
-          const item = items[i];
-          const valid = Boolean(item.canonical_smiles);
-          const incomplete = row.result.incomplete && smiles[i] === row.result.smiles;
-          row.checkedValue = smiles[i];
-          row.canonicalSmiles = valid ? item.canonical_smiles : null;
-          row.box.disabled = !valid || incomplete;
-          if (row.box.disabled) {
-            row.localStatus = "error";
-            row.box.checked = false;
-            row.check.className = "decimer-check error";
-            const message = incomplete ? t("decimer.incomplete") : t("encode.invalid_smiles");
-            row.check.textContent = message;
-            setFieldError(row.input, message, {
-              errorEl: row.check,
-              focus: false,
-              announce: false,
-            });
-          } else {
-            row.localStatus = item.eligible ? "eligible" : "warning";
-            row.check.className = "decimer-check " + row.localStatus;
-            row.check.textContent = item.eligible ? t("decimer.eligible") : t("decimer.ineligible", { reason: tx(item.reason) });
-            clearFieldError(row.input);
-          }
-          // Display only the local drawing, in a non-interactive image context.
-          const svg = item.svg ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(item.svg) : null;
-          picture(row.preview, svg, rowName(row) + " · RDKit", "drawing");
-        });
-        updateDuplicates();
-        pending.forEach((row) => {
-          if (!row.initialValidated) {
-            row.initialValidated = true;
-            if (!row.box.disabled && isAutoSelectable(row)) {
-              row.box.checked = true;
+        const requestSmiles = inlinePanel ? smiles.concat(validPanel) : smiles;
+        await inspectSmilesBatched(requestSmiles, {
+          signal: controller.signal,
+          onChunk: ({ items, offset }) => {
+            if (controller.signal.aborted) return;
+            if (inlinePanel && !panelCanonicalLoaded) {
+              for (const item of items.slice(smiles.length)) {
+                if (item?.canonical_smiles) panelCanonicalSet.add(item.canonical_smiles);
+              }
+              panelCanonicalLoaded = true;
             }
-          } else if (row.autoCheckOnValid) {
-            if (!row.box.disabled && !row.duplicateOf && !row.panelDuplicate) row.box.checked = true;
-            row.autoCheckOnValid = false;
-          }
+            const rowCount = inlinePanel ? smiles.length : items.length;
+            const appliedRows = [];
+            for (let i = 0; i < rowCount; i++) {
+              const row = pending[offset + i];
+              const expected = smiles[offset + i];
+              if (!row || !rows.includes(row)) continue;
+              row.batchInFlight = false;
+              // Skip if user edited this row while the batch chunk was in flight.
+              if (row.editInFlight || row.input.value !== expected) continue;
+              applyInspectItemToRow(row, expected, items[i]);
+              appliedRows.push(row);
+            }
+            nextOffset = offset + rowCount;
+            updateDuplicates();
+            for (const row of appliedRows) {
+              finalizeRowAutoCheck(row);
+            }
+            updateApply();
+          },
         });
-        updateApply();
       } catch (err) {
         if (err && err.name === "AbortError") return;
-        for (const row of pending) {
-          row.localStatus = "error";
-          row.canonicalSmiles = null;
-          row.check.className = "decimer-check error";
-          const message = t("decimer.check_failed", { msg: tx(err.message) });
-          row.check.textContent = message;
-          setFieldError(row.input, message, {
-            errorEl: row.check,
-            focus: false,
-            announce: false,
-          });
+        for (let i = nextOffset; i < pending.length; i++) {
+          const row = pending[i];
+          if (!row || !rows.includes(row)) continue;
+          row.batchInFlight = false;
+          if (row.editInFlight || row.input.value !== smiles[i]) continue;
+          applyCheckErrorToRow(row, err);
         }
         updateDuplicates();
         $("retry").classList.remove("hidden");
         updateApply();
+      } finally {
+        for (const row of pending) row.batchInFlight = false;
+        batchValidateControllers.delete(controller);
+      }
+    }
+
+    function rebuildSourceFilter() {
+      if (!sourceFilter) return;
+      const prevSelected = selectedSource;
+      sourceFilter.replaceChildren();
+      const sourceEntries = new Map();
+      for (const row of rows) {
+        const key = String(row.sourceId);
+        const existing = sourceEntries.get(key);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          sourceEntries.set(key, { key, name: row.sourceName || key, count: 1 });
+        }
+      }
+      if (sourceEntries.size > 1) {
+        sourceFilter.add(new Option(t("decimer.source_all", { n: rows.length }), "all"));
+        for (const entry of sourceEntries.values()) {
+          sourceFilter.add(new Option(t("decimer.source_option", { name: entry.name, n: entry.count }), entry.key));
+        }
+        selectedSource = prevSelected !== "all" && sourceEntries.has(prevSelected) ? prevSelected : "all";
+        sourceFilter.value = selectedSource;
+        sourceFilter.classList.remove("hidden");
+      } else {
+        selectedSource = "all";
+        sourceFilter.classList.add("hidden");
       }
     }
 
@@ -1277,14 +1657,17 @@ window.ZAO_DECIMER = {
       if (!pageFilter) return;
       const prevSelected = selectedPage;
       pageFilter.replaceChildren();
+      const scopedRows = selectedSource === "all"
+        ? rows
+        : rows.filter((row) => String(row.sourceId) === selectedSource);
       const pageCounts = new Map();
-      for (const row of rows) {
+      for (const row of scopedRows) {
         const p = row.result.page;
         pageCounts.set(p, (pageCounts.get(p) || 0) + 1);
       }
       const pages = Array.from(pageCounts.keys()).sort((a, b) => a - b);
       if (pages.length > 1) {
-        pageFilter.add(new Option(t("decimer.page_all", { n: rows.length }), "all"));
+        pageFilter.add(new Option(t("decimer.page_all", { n: scopedRows.length }), "all"));
         for (const p of pages) {
           pageFilter.add(new Option(t("decimer.page_option", { page: p, n: pageCounts.get(p) }), String(p)));
         }
@@ -1297,41 +1680,7 @@ window.ZAO_DECIMER = {
       }
     }
 
-    function review(completedJobs, { append: appendMode = false, extraWarnings = [], cancelledPartial = false } = {}) {
-      stopProgress();
-      revokePreviewUrls();
-      queuedFiles = [];
-      file.value = "";
-      updatePickedLabel();
-      if (!appendMode) {
-        for (const row of rows) clearFieldError(row.input);
-        rows = [];
-        $("results").replaceChildren();
-        flaggedOnly = false;
-        selectedPage = "all";
-        sortMode = "order";
-        if (sortSelect) sortSelect.value = "order";
-        processedFilesCount = 0;
-        totalPages = 0;
-        totalPagesProcessed = 0;
-        accumulatedWarnings = [];
-        lastFlaggedRow = null;
-        clearJumpHighlight();
-      }
-      const newWarnings = extraWarnings.slice();
-      for (const { job, sourceName } of completedJobs) {
-        processedFilesCount += 1;
-        totalPages += job.pages || 0;
-        totalPagesProcessed += job.pages_processed || 0;
-        if (job.truncated) newWarnings.push(t("decimer.truncated", { n: job.structures_dropped }));
-        if (Array.isArray(job.warnings) && job.warnings.length) {
-          newWarnings.push(...job.warnings);
-        }
-        for (const result of (job.results || [])) {
-          rows.push(makeRow(result, sourceName));
-        }
-      }
-      accumulatedWarnings.push(...newWarnings);
+    function updateReviewSummaryStatus({ cancelledPartial = false } = {}) {
       const count = rows.length;
       if (cancelledPartial) {
         status(t("decimer.queue_cancelled_partial", { n: count }));
@@ -1351,16 +1700,78 @@ window.ZAO_DECIMER = {
           processed: totalPagesProcessed,
         }));
       }
+    }
+
+    function review(
+      completedJobs,
+      {
+        append: appendMode = false,
+        extraWarnings = [],
+        cancelledPartial = false,
+        keepProgress = false,
+        focusClose = true,
+      } = {},
+    ) {
+      const bodyEl = dialog.querySelector(".decimer-body");
+      const prevScrollTop = appendMode && bodyEl ? bodyEl.scrollTop : 0;
+      if (!keepProgress) stopProgress();
+      revokePreviewUrls();
+      queuedFiles = [];
+      file.value = "";
+      updatePickedLabel();
+      if (!appendMode) {
+        for (const row of rows) {
+          abortRowEdit(row);
+          clearFieldError(row.input);
+        }
+        rows = [];
+        usedDefaultNames = new Set();
+        $("results").replaceChildren();
+        flaggedOnly = false;
+        selectedSource = "all";
+        selectedPage = "all";
+        sortMode = "order";
+        if (sortSelect) sortSelect.value = "order";
+        processedFilesCount = 0;
+        totalPages = 0;
+        totalPagesProcessed = 0;
+        accumulatedWarnings = [];
+        lastFlaggedRow = null;
+        clearJumpHighlight();
+      }
+      const newWarnings = extraWarnings.slice();
+      const addedRows = [];
+      for (const { job, sourceName, sourceId } of completedJobs) {
+        processedFilesCount += 1;
+        totalPages += job.pages || 0;
+        totalPagesProcessed += job.pages_processed || 0;
+        if (job.truncated) newWarnings.push(t("decimer.truncated", { n: job.structures_dropped }));
+        if (Array.isArray(job.warnings) && job.warnings.length) {
+          newWarnings.push(...job.warnings);
+        }
+        for (const result of (job.results || [])) {
+          const row = makeRow(result, sourceName, sourceId);
+          rows.push(row);
+          addedRows.push(row);
+        }
+      }
+      accumulatedWarnings.push(...newWarnings);
+      const count = rows.length;
+      updateReviewSummaryStatus({ cancelledPartial });
       $("warnings").textContent = accumulatedWarnings.join("\n");
       $("hint").classList.toggle("hidden", !count);
       toolbar.classList.toggle("hidden", !count);
+      rebuildSourceFilter();
       rebuildPageFilter();
       applySortOrder();
-      showReviewView();
-      validate();
+      showReviewView({ keepProgress, focusClose });
+      if (appendMode && bodyEl) {
+        bodyEl.scrollTop = prevScrollTop;
+      }
+      validate(addedRows);
     }
 
-    $("retry").addEventListener("click", validate);
+    $("retry").addEventListener("click", () => validate(rows));
     studioBtn.addEventListener("click", () => {
       const molecules = selected().map((row) => ({ name: rowName(row), smiles: row.checkedValue }));
       if (!molecules.length || !openStudio) return;

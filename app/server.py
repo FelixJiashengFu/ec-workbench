@@ -57,13 +57,14 @@ from . import quantum
 from . import similarity as sim
 from .advisor import (
     _clean_target_value,
+    _compute_applicability_features,
     assess_predict_applicability,
     audit_dataset,
     build_hardware_profile,
     build_regression_quantile_bins,
     compute_scaffold_split_diagnostics,
-    infer_csv_target_profiles,
     infer_target_profile,
+    rank_models_for_query,
     stratified_scaffold_train_test_split,
 )
 from .csv_safety import sanitize_csv_cell, sanitize_csv_row, unsanitize_csv_cell
@@ -86,7 +87,8 @@ from .egmof_bridge import (
     validate_egmof_config,
 )
 from .hf_cache import check_weights, resolve_hf_hub_dir
-from .holdout import build_predict_outputs, compute_classification_summary
+from .holdout import build_multi_predict_outputs, build_predict_outputs, compute_classification_summary
+from .training_record import check_targets, runtime_versions, training_record
 from .validation import validate_holdout
 from .jobqueue import FifoJobLock, QueueFullError
 from .local_guard import (
@@ -97,6 +99,7 @@ from .local_guard import (
     is_host_control_allowed,
 )
 from .studio import router as studio_router
+from .table_import import parse_molecule_table
 from .train_cache import (
     fit_with_optional_groups,
     predict_with_cached_features,
@@ -137,7 +140,10 @@ from .schemas import (
     MAX_EGMOF_MOFS,
     MAX_EGMOF_NAME_LEN,
     MAX_EGMOF_SVG_RENDER,
+    MAX_SCREENING_MODELS,
     MAX_SMILES_PER_REQUEST,
+    ModelMatchRequest,
+    MultiPredictRequest,
     OpenFolderRequest,
     PredictRequest,
     PreflightRequest,
@@ -963,6 +969,18 @@ def summarize_result(kind: str, result: dict[str, Any] | None) -> tuple[dict[str
     return {k: v for k, v in summary.items() if v not in (None, "")}, outputs
 
 
+def _extract_provenance(req: Any) -> dict[str, Any]:
+    """Extract optional workflow-chain and session provenance fields from a request model."""
+    return {
+        "chain_id": getattr(req, "chain_id", None),
+        "recipe_id": getattr(req, "recipe_id", None),
+        "chain_step": getattr(req, "chain_step", None),
+        "parent_job_id": getattr(req, "parent_job_id", None),
+        "session_id": getattr(req, "session_id", None),
+        "session_name": getattr(req, "session_name", None),
+    }
+
+
 def record_history(
     job_id: str,
     kind: str,
@@ -974,6 +992,12 @@ def record_history(
     replay: dict[str, Any] | None = None,
     error: str | None = None,
     started_at: float | None = None,
+    chain_id: str | None = None,
+    recipe_id: str | None = None,
+    chain_step: int | None = None,
+    parent_job_id: str | None = None,
+    session_id: str | None = None,
+    session_name: str | None = None,
 ) -> None:
     """Persist one finished job. History is a convenience, so disk errors stay silent."""
     try:
@@ -981,6 +1005,19 @@ def record_history(
         with _jobs_lock:
             job = _jobs.get(job_id)
             log_snapshot = list(job.get("logs") or []) if job is not None else []
+            meta_prov = (_job_meta.get(job_id) or {}).get("provenance") or {}
+        if chain_id is None:
+            chain_id = meta_prov.get("chain_id")
+        if recipe_id is None:
+            recipe_id = meta_prov.get("recipe_id")
+        if chain_step is None:
+            chain_step = meta_prov.get("chain_step")
+        if parent_job_id is None:
+            parent_job_id = meta_prov.get("parent_job_id")
+        if session_id is None:
+            session_id = meta_prov.get("session_id")
+        if session_name is None:
+            session_name = meta_prov.get("session_name")
         has_logs = False
         log_lines = 0
         if status in _TERMINAL_JOB_STATUSES and log_snapshot:
@@ -1018,6 +1055,12 @@ def record_history(
                 has_logs=has_logs,
                 log_lines=log_lines,
                 started_at=started_at,
+                chain_id=chain_id,
+                recipe_id=recipe_id,
+                chain_step=chain_step,
+                parent_job_id=parent_job_id,
+                session_id=session_id,
+                session_name=session_name,
             ),
         )
         if status == "done" and isinstance(result, dict):
@@ -1942,58 +1985,10 @@ async def preflight_audit(req: PreflightRequest, request: Request = None):
 
 
 def _parse_csv_payload(raw_bytes: bytes, filename: str) -> dict[str, Any]:
-    text = raw_bytes.decode("utf-8-sig", errors="replace")
-    if not text.strip():
-        raise HTTPException(status_code=400, detail="上传文件为空")
-
-    fname = filename.lower()
-    if fname.endswith(".smi"):
-        rows = []
-        for idx, line in enumerate(text.splitlines()):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split(maxsplit=1)
-            smi = parts[0]
-            nm = parts[1] if len(parts) > 1 else f"Mol_{idx + 1}"
-            rows.append({"name": nm, "smiles": smi})
-        return {
-            "columns": ["name", "smiles"],
-            "row_count": len(rows),
-            "smiles_col": "smiles",
-            "target_candidates": [],
-            "target_profiles": {},
-            "rows": rows,
-        }
-
-    reader = csv.DictReader(io.StringIO(text.lstrip("\r\n"), newline=""), strict=True)
     try:
-        columns = [name.strip() for name in (reader.fieldnames or [])]
-        if not columns or not all(columns) or len(set(columns)) != len(columns):
-            raise HTTPException(status_code=400, detail="CSV 表头必须使用非空且互不重复的列名")
-        reader.fieldnames = columns
-        rows = []
-        for row in reader:
-            if None in row:
-                raise HTTPException(status_code=400, detail=f"CSV 第 {reader.line_num} 行的字段数超过表头列数")
-            rows.append(dict(row))
-    except csv.Error as exc:
-        raise HTTPException(status_code=400, detail=f"CSV 第 {reader.line_num} 行解析失败：{exc}") from exc
-
-    smiles_col = next(
-        (c for c in columns if c.lower() in ("smiles", "smi", "canonical_smiles", "mol")),
-        columns[0],
-    )
-    target_candidates = [c for c in columns if c != smiles_col]
-    target_profiles = infer_csv_target_profiles(rows, target_candidates)
-    return {
-        "columns": columns,
-        "row_count": len(rows),
-        "smiles_col": smiles_col,
-        "target_candidates": target_candidates,
-        "target_profiles": target_profiles,
-        "rows": rows,
-    }
+        return parse_molecule_table(raw_bytes, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/parse-csv")
@@ -2172,6 +2167,7 @@ def start_encode(req: EncodeRequest):
                     result=res,
                     replay={**replay, "source_csv": res.get("output_csv_name")},
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
@@ -2190,6 +2186,7 @@ def start_encode(req: EncodeRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 
@@ -2295,11 +2292,17 @@ def _resolve_train_model_stem_locked(requested_stem: str, on_conflict: str) -> s
 
 @app.post("/api/train")
 def start_train(req: TrainRequest):
+    if req.engine not in ("windows", "wsl2"):
+        raise HTTPException(status_code=400, detail="engine 必须为 windows 或 wsl2")
     if len(req.smiles) < req.cv or len(req.smiles) != len(req.y):
         raise HTTPException(status_code=400, detail="SMILES 与标签数量不匹配，或样本数少于交叉验证折数")
     if req.task_type not in ("regression", "classification"):
         raise HTTPException(status_code=400, detail="task_type 必须为 regression 或 classification")
     scoring_arg = req.validated_scoring()
+    try:
+        check_targets(req.y, req.task_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if req.engine == "wsl2" and not IS_WINDOWS:
         raise HTTPException(status_code=400, detail="WSL2 引擎仅支持 Windows 系统，请使用本机引擎")
 
@@ -2332,6 +2335,7 @@ def start_train(req: TrainRequest):
         "任务": req.task_type,
         "样本数": len(req.smiles),
         "n_trials": req.n_trials,
+        "seed": req.seed,
         "cv": req.cv,
     }
     if library_stem:
@@ -2345,6 +2349,7 @@ def start_train(req: TrainRequest):
         "task_type": req.task_type,
         "model_name": requested_stem,
         "n_trials": req.n_trials,
+        "seed": req.seed,
         "cv": req.cv,
         "scoring": scoring_arg,
         "search_blocks": req.search_blocks,
@@ -2416,6 +2421,7 @@ def start_train(req: TrainRequest):
                         "y": req.y,
                         "task_type": req.task_type,
                         "n_trials": req.n_trials,
+                        "seed": req.seed,
                         "cv": req.cv,
                         "scoring": scoring_arg,
                         "search_blocks": req.search_blocks,
@@ -2537,6 +2543,7 @@ def start_train(req: TrainRequest):
                     est = cls(
                         features=features,
                         n_trials=req.n_trials,
+                        random_state=req.seed,
                         cv=req.cv,
                         scoring=scoring_arg,
                         search_blocks=req.search_blocks,
@@ -2630,10 +2637,15 @@ def start_train(req: TrainRequest):
 
                 _check_cancelled(cancel_event)
                 domain_meta = _compute_training_domain_meta(req.smiles, groups_list, scoring=req.scoring)
+                versions = res.pop("_runtime_versions", None) if req.engine == "wsl2" else runtime_versions()
+                res["training_record"] = training_record(
+                    replay, groups_list, version=workbench_version, versions=versions,
+                )
                 meta = {
                     "engine": res["engine"],
                     "task_type": res["task_type"],
                     "n_samples": res["n_samples"],
+                    "training_record": res["training_record"],
                     "cv_scores": res["cv_scores"],
                     "blocks": res["blocks"],
                     "metrics": res["metrics"],
@@ -2659,6 +2671,7 @@ def start_train(req: TrainRequest):
                     result={**res, "model_filename": model_path.name},
                     replay=replay,
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
@@ -2675,6 +2688,7 @@ def start_train(req: TrainRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 
@@ -2691,10 +2705,14 @@ def start_train(req: TrainRequest):
 
 
 @app.post("/api/holdout/validate")
-def audit_holdout(req: HoldoutValidationRequest):
+async def audit_holdout(req: HoldoutValidationRequest, request: Request = None):
     """Audit user-provided tables locally, without reading models or writing data."""
     try:
-        return validate_holdout(**req.model_dump())
+        return await _run_with_disconnect_cancel(
+            request, lambda event: validate_holdout(**req.model_dump(), cancel_event=event),
+        )
+    except InterruptedError as exc:
+        raise HTTPException(status_code=499, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2893,6 +2911,7 @@ def start_predict(req: PredictRequest):
                     result={**res, "count": len(req.smiles), "model_name": model_stem},
                     replay={**replay, "source_csv": res.get("output_csv_name")},
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
@@ -2911,8 +2930,379 @@ def start_predict(req: PredictRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
+
+    _start_job_worker(job_id, worker)
+    return {"job_id": job_id}
+
+
+def _extract_chunk_probabilities(est: Any, chunk_smiles: list[str]) -> list[float | None] | None:
+    """Best-effort extraction of positive-class (binary) or max-class probabilities."""
+    predict_proba = getattr(est, "predict_proba", None)
+    if not callable(predict_proba):
+        return None
+    try:
+        proba = predict_proba(chunk_smiles)
+    except Exception:
+        return None
+    if proba is None:
+        return None
+    out: list[float | None] = []
+    try:
+        for row in proba:
+            vals = [float(v) for v in row]
+            if not vals:
+                out.append(None)
+            elif len(vals) == 2:
+                val = vals[1]
+                out.append(val if math.isfinite(val) else None)
+            else:
+                val = max(vals)
+                out.append(val if math.isfinite(val) else None)
+    except Exception:
+        return None
+    return out
+
+
+@app.post("/api/predict/batch")
+def start_multi_predict(req: MultiPredictRequest):
+    """Run multiple saved QSAR models in one cancellable screening job with shared embeddings."""
+    if not req.smiles:
+        raise HTTPException(status_code=400, detail="请至少输入一个 SMILES")
+
+    deduped_stems: list[str] = []
+    seen_stems: set[str] = set()
+    for raw_name in req.model_names:
+        stem = safe_filename(raw_name, "")
+        if stem and stem not in seen_stems:
+            seen_stems.add(stem)
+            deduped_stems.append(stem)
+
+    if not deduped_stems:
+        raise HTTPException(status_code=400, detail="请至少选择一个有效模型")
+    if len(deduped_stems) > MAX_SCREENING_MODELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"单次批量筛选最多支持 {MAX_SCREENING_MODELS} 个模型（当前选择 {len(deduped_stems)} 个）",
+        )
+
+    existing_count = sum(1 for stem in deduped_stems if (MODELS_DIR / f"{stem}.joblib").exists())
+    if existing_count == 0:
+        raise HTTPException(status_code=404, detail=f"未找到任何所选模型：{', '.join(deduped_stems)}")
+
+    library_stem = (req.library or "").strip() or None
+    library_paths: tuple[Path, Path] | None = None
+    if library_stem:
+        try:
+            library_paths = sim.resolve_library(OUTPUTS_DIR, library_stem)
+        except sim.LibraryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    names = req.names or [f"Mol_{i + 1}" for i in range(len(req.smiles))]
+    if len(names) != len(req.smiles):
+        names = [f"Mol_{i + 1}" for i in range(len(req.smiles))]
+
+    params: dict[str, Any] = {
+        "模型": ", ".join(deduped_stems),
+        "模型数": len(deduped_stems),
+        "分子数": len(req.smiles),
+    }
+    if library_stem:
+        params["表征库"] = library_stem
+    replay: dict[str, Any] = {
+        "mode": "multi",
+        "model_names": deduped_stems,
+        "smiles": req.smiles,
+        "names": names,
+        "library": library_stem,
+    }
+    job_id, cancel_event, ticket = _register_cancellable_job(
+        "predict",
+        label=f"多模型筛选 ({len(deduped_stems)} 模型 × {len(req.smiles)} 分子)",
+        engine="windows",
+        replay=replay,
+        params=params,
+        queue=True,
+    )
+
+    ts = _output_stamp(job_id)
+    out_csv = OUTPUTS_DIR / f"screen_{len(deduped_stems)}models_{ts}.csv"
+
+    def worker():
+        temp_wsl_csvs: list[Path] = []
+        with _job_lock(ticket):
+            if not _begin_running_job(job_id, cancel_event, ticket):
+                return
+            started = time.time()
+            try:
+                t_all = time.perf_counter()
+                total_mols = len(req.smiles)
+                n_models = len(deduped_stems)
+                step = LOCAL_PREDICT_CHUNK_SIZE
+                total_units = max(1, n_models * total_mols)
+
+                append_job_log(
+                    job_id,
+                    f"开始多模型批量筛选：{n_models} 个模型 × {total_mols} 个分子（{', '.join(deduped_stems)}）",
+                )
+                _check_cancelled(cancel_event)
+                _set_job_progress(job_id, "preparing", 0, total_units, 0.0)
+
+                shared_embeddings: dict[str, Any] = {}
+                shared_dim = 2048
+                library_matched: int | None = None
+                if library_stem:
+                    lib_meta = get_library_index(library_stem)
+                    lib_info = sim.load_raw_library_embeddings(
+                        OUTPUTS_DIR,
+                        library_stem,
+                        req.smiles,
+                        lib_smiles=lib_meta["smiles"],
+                        valid_mask=lib_meta.get("valid_mask"),
+                    )
+                    library_matched = int(lib_info["matched"])
+                    shared_dim = int(lib_info.get("dim") or 2048)
+                    if lib_info.get("embeddings"):
+                        shared_embeddings.update(lib_info["embeddings"])
+                    msg = f"已从表征库 {library_stem} 一次性加载 {lib_info['matched']}/{lib_info['total']} 个共享分子向量，将跨模型复用"
+                    if lib_info["invalid_hits"]:
+                        msg += f"（{lib_info['invalid_hits']} 条库内无效/NaN 向量将回退重新编码）"
+                    append_job_log(job_id, msg)
+
+                completed_results: list[dict[str, Any]] = []
+                failed_models: list[dict[str, str]] = []
+                engines_used: set[str] = set()
+
+                for model_idx, m_stem in enumerate(deduped_stems):
+                    _check_cancelled(cancel_event)
+                    base_units = model_idx * total_mols
+                    pct_start = round((base_units / total_units) * 95.0, 1)
+                    _set_job_progress(
+                        job_id,
+                        f"model {model_idx + 1}/{n_models}: {m_stem}",
+                        base_units,
+                        total_units,
+                        pct_start,
+                    )
+
+                    model_path = MODELS_DIR / f"{m_stem}.joblib"
+                    if not model_path.exists():
+                        err_msg = f"未找到模型文件：{m_stem}.joblib"
+                        append_job_log(job_id, f"[{model_idx + 1}/{n_models}] 跳过 {m_stem}：{err_msg}")
+                        failed_models.append({"name": m_stem, "error": err_msg})
+                        continue
+
+                    meta_path = model_path.with_suffix(".meta.json")
+                    m_engine = "windows"
+                    m_task_type: str | None = None
+                    domain_meta: dict[str, Any] | None = None
+                    if meta_path.exists():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                            m_engine = meta.get("engine", "windows")
+                            raw_task = meta.get("task_type")
+                            if raw_task in ("regression", "classification"):
+                                m_task_type = raw_task
+                            if isinstance(meta, dict):
+                                dm = {
+                                    k: meta[k]
+                                    for k in ("training_scaffolds", "mw_min", "mw_max")
+                                    if k in meta and meta[k] is not None
+                                }
+                                if dm:
+                                    domain_meta = dm
+                        except Exception:
+                            m_engine = "windows"
+
+                    t_model = time.perf_counter()
+                    try:
+                        if m_engine == "wsl2":
+                            engines_used.add("wsl2")
+                            tmp_csv = OUTPUTS_DIR / f".screen_tmp_{job_id}_{m_stem}.csv"
+                            temp_wsl_csvs.append(tmp_csv)
+                            append_job_log(job_id, f"[{model_idx + 1}/{n_models}] 使用 WSL2 引擎运行模型 {m_stem}")
+                            wsl_payload: dict[str, Any] = {
+                                "task": "predict",
+                                "smiles": req.smiles,
+                                "names": names,
+                                "model_path": to_wsl_path(model_path),
+                                "output_csv": to_wsl_path(tmp_csv),
+                            }
+                            if domain_meta is not None:
+                                wsl_payload["model_meta"] = domain_meta
+                            if library_stem and library_paths is not None:
+                                wsl_payload["library"] = library_stem
+                                wsl_payload["library_npy"] = to_wsl_path(library_paths[0])
+                                wsl_payload["library_csv"] = to_wsl_path(library_paths[1])
+                            wsl_res = run_wsl_job(job_id, wsl_payload, cancel_event=cancel_event)
+                            wsl_rows = wsl_res.get("rows") or []
+                            preds = [r.get("prediction") for r in wsl_rows]
+                            app_rows = (
+                                [
+                                    {
+                                        "applicability": r.get("applicability", "unknown"),
+                                        "novel_scaffold": bool(r.get("novel_scaffold", False)),
+                                    }
+                                    for r in wsl_rows
+                                ]
+                                if wsl_rows and any("applicability" in r for r in wsl_rows)
+                                else None
+                            )
+                            m_elapsed = time.perf_counter() - t_model
+                            completed_results.append(
+                                {
+                                    "name": m_stem,
+                                    "preds": preds,
+                                    "probabilities": None,
+                                    "task_type": m_task_type or "regression",
+                                    "engine": "wsl2",
+                                    "model_meta": domain_meta,
+                                    "applicability": app_rows,
+                                    "elapsed_sec": m_elapsed,
+                                }
+                            )
+                            append_job_log(job_id, f"[{model_idx + 1}/{n_models}] {m_stem} 完成（{m_elapsed:.2f}s）")
+                        else:
+                            engines_used.add("windows")
+                            append_job_log(job_id, f"[{model_idx + 1}/{n_models}] 本机引擎加载模型 {m_stem}")
+                            # Keep an isolated estimator instance per model (mutation guard).
+                            est = load_verified_model(model_path)
+                            replace_transformer_instances(
+                                est,
+                                lambda obj: isinstance(obj, ZAOTransformer)
+                                and not isinstance(obj, PrecomputedZAOTransformer),
+                                lambda orig: PrecomputedZAOTransformer(
+                                    embeddings=shared_embeddings,
+                                    dim=shared_dim,
+                                    fallback=orig,
+                                    cache_fallback=True,
+                                ),
+                            )
+                            preds: list[Any] = []
+                            probs: list[float | None] = []
+                            can_proba = m_task_type == "classification" or callable(getattr(est, "predict_proba", None))
+                            has_any_proba = False
+                            for start in range(0, total_mols, step):
+                                _check_cancelled(cancel_event)
+                                end = min(start + step, total_mols)
+                                chunk = req.smiles[start:end]
+                                chunk_pred = est.predict(chunk)
+                                preds.extend(list(chunk_pred))
+                                if can_proba:
+                                    chunk_probs = _extract_chunk_probabilities(est, chunk)
+                                    if chunk_probs is not None:
+                                        probs.extend(chunk_probs)
+                                        has_any_proba = True
+                                    else:
+                                        can_proba = False
+                                done_units = base_units + end
+                                pct = round((done_units / total_units) * 95.0, 1)
+                                _set_job_progress(
+                                    job_id,
+                                    f"model {model_idx + 1}/{n_models}: {m_stem}",
+                                    done_units,
+                                    total_units,
+                                    pct,
+                                )
+                                _check_cancelled(cancel_event)
+                            m_elapsed = time.perf_counter() - t_model
+                            completed_results.append(
+                                {
+                                    "name": m_stem,
+                                    "preds": preds,
+                                    "probabilities": probs if has_any_proba and len(probs) == total_mols else None,
+                                    "task_type": m_task_type or ("classification" if has_any_proba else "regression"),
+                                    "engine": "windows",
+                                    "model_meta": domain_meta,
+                                    "elapsed_sec": m_elapsed,
+                                }
+                            )
+                            append_job_log(job_id, f"[{model_idx + 1}/{n_models}] {m_stem} 完成（{m_elapsed:.2f}s）")
+                    except ProcessCancelled:
+                        raise
+                    except Exception as exc:
+                        err_msg = f"{type(exc).__name__}: {exc}"
+                        append_job_log(job_id, f"[{model_idx + 1}/{n_models}] {m_stem} 失败并已隔离：{err_msg}")
+                        failed_models.append({"name": m_stem, "error": err_msg})
+
+                _check_cancelled(cancel_event)
+                if not completed_results:
+                    summary_err = "; ".join(f"{f['name']}: {f['error']}" for f in failed_models) or "所有模型均执行失败"
+                    raise RuntimeError(f"批量筛选失败，没有任何模型成功完成：{summary_err}")
+
+                _set_job_progress(job_id, "saving", total_units, total_units, 98.0)
+                merged = build_multi_predict_outputs(names, req.smiles, completed_results, out_csv)
+                total_elapsed = time.perf_counter() - t_all
+                engine_label = "mixed" if len(engines_used) > 1 else (next(iter(engines_used)) if engines_used else "windows")
+
+                all_model_summaries = list(merged["models"]) + [
+                    {
+                        "name": f["name"],
+                        "status": "error",
+                        "error": f["error"],
+                    }
+                    for f in failed_models
+                ]
+                res: dict[str, Any] = {
+                    "ok": True,
+                    "mode": "multi",
+                    "engine": engine_label,
+                    "elapsed_sec": round(total_elapsed, 2),
+                    "output_csv_name": out_csv.name,
+                    "models": all_model_summaries,
+                    "completed_models": [m["name"] for m in merged["models"]],
+                    "failed_models": failed_models,
+                    "rows": merged["rows"],
+                    "headers": merged["headers"],
+                    **({"library": library_stem, "library_matched": library_matched} if library_stem else {}),
+                }
+                _set_job_progress(job_id, "done", total_units, total_units, 100.0)
+                append_job_log(
+                    job_id,
+                    f"批量筛选完成：{len(completed_results)}/{n_models} 个模型成功，耗时 {total_elapsed:.2f}s，已导出 {out_csv.name}",
+                )
+                record_history(
+                    job_id,
+                    "predict",
+                    "done",
+                    engine=engine_label,
+                    params=params,
+                    result={
+                        **res,
+                        "count": len(req.smiles),
+                        "model_name": ", ".join(res["completed_models"]),
+                    },
+                    replay={**replay, "source_csv": out_csv.name},
+                    started_at=started,
+                    **_extract_provenance(req),
+                )
+                _finish_job(job_id, "done", result=res)
+            except ProcessCancelled as exc:
+                _discard_job_outputs(job_id, out_csv, *temp_wsl_csvs)
+                append_job_log(job_id, str(exc))
+                _finish_cancelled_job(job_id, str(exc), started_at=started)
+            except Exception as exc:
+                _discard_job_outputs(job_id, out_csv, *temp_wsl_csvs)
+                append_job_log(job_id, f"批量筛选失败：{exc}")
+                record_history(
+                    job_id,
+                    "predict",
+                    "error",
+                    engine="windows",
+                    params=params,
+                    replay=replay,
+                    error=str(exc),
+                    started_at=started,
+                    **_extract_provenance(req),
+                )
+                _finish_job(job_id, "error", error=str(exc))
+            finally:
+                for tmp in temp_wsl_csvs:
+                    with contextlib.suppress(OSError):
+                        if tmp.exists():
+                            tmp.unlink()
 
     _start_job_worker(job_id, worker)
     return {"job_id": job_id}
@@ -3242,6 +3632,7 @@ def split_scaffolds(req: ScaffoldRequest):
             "source_csv": out_csv.name,
         },
         started_at=started,
+        **_extract_provenance(req),
     )
     return res
 
@@ -3434,6 +3825,121 @@ async def best_match_library(req: LibraryMatchRequest, request: Request = None):
     return await _run_with_disconnect_cancel(
         request,
         lambda cancel_event: _best_match_library_sync(req, cancel_event),
+    )
+
+
+def _best_match_models_sync(
+    req: ModelMatchRequest,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Rank all saved QSAR models against query SMILES using cached ``.meta.json`` only."""
+    saved = list_saved_models()
+    if not saved or not req.smiles:
+        return {
+            "best": None,
+            "models": [],
+            "recommended_models": [],
+            "has_better_recommendation": False,
+            "current_model": req.current_model,
+            "total_models": len(saved),
+            "ranked_count": 0,
+            "unranked_count": len(saved),
+            "evaluated_rows": 0,
+            "truncated": False,
+        }
+
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "best": None,
+            "models": [],
+            "recommended_models": [],
+            "has_better_recommendation": False,
+            "current_model": req.current_model,
+            "total_models": len(saved),
+            "ranked_count": 0,
+            "unranked_count": len(saved),
+            "evaluated_rows": 0,
+            "truncated": True,
+        }
+
+    preflight = audit_dataset(
+        req.smiles,
+        mode="zao",
+        max_rows=req.max_rows,
+        max_seconds=min(3.0, BEST_MATCH_BUDGET_SEC * 2.0),
+        include_groups=True,
+        include_indices=False,
+        scaffolds=("generic",),
+        cancel_event=cancel_event,
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "best": None,
+            "models": [],
+            "recommended_models": [],
+            "has_better_recommendation": False,
+            "current_model": req.current_model,
+            "total_models": len(saved),
+            "ranked_count": 0,
+            "unranked_count": len(saved),
+            "evaluated_rows": int(preflight.get("evaluated_rows") or 0),
+            "truncated": True,
+        }
+
+    eval_smiles = req.smiles[: int(preflight.get("evaluated_rows") or len(req.smiles))]
+    cleaned = [(s or "").strip() if isinstance(s, str) else "" for s in eval_smiles]
+    unique_smiles = list(dict.fromkeys(s for s in cleaned if s))
+    mw_by_smiles, _ = _compute_applicability_features(
+        unique_smiles,
+        need_mw=True,
+        need_scaffold=False,
+    )
+    query_mws = [mw_by_smiles.get(s) if s else None for s in cleaned] if mw_by_smiles else None
+
+    models_with_meta: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    for item in saved:
+        stem = str(item.get("name") or "")
+        meta: dict[str, Any] | None = None
+        if stem:
+            meta_path = MODELS_DIR / f"{stem}.meta.json"
+            try:
+                meta_st = meta_path.stat()
+            except OSError:
+                meta_st = None
+            if meta_st is not None:
+                meta = _read_model_meta_cached(meta_path, meta_st)
+        models_with_meta.append((item, meta))
+
+    ranked = rank_models_for_query(
+        preflight,
+        models_with_meta,
+        query_scaffolds=preflight.get("gen_groups"),
+        query_mws=query_mws,
+        current_model=req.current_model,
+    )
+    ranked["truncated"] = bool(preflight.get("sampled"))
+    return ranked
+
+
+@app.post("/api/models/best-match")
+async def best_match_models(req: ModelMatchRequest, request: Request = None):
+    """Score and rank all saved QSAR models against query SMILES using cached ``.meta.json`` only."""
+    if not req.smiles:
+        return {
+            "best": None,
+            "models": [],
+            "recommended_models": [],
+            "has_better_recommendation": False,
+            "current_model": req.current_model,
+            "total_models": 0,
+            "ranked_count": 0,
+            "unranked_count": 0,
+            "evaluated_rows": 0,
+            "truncated": False,
+        }
+    return await _run_with_disconnect_cancel(
+        request,
+        lambda cancel_event: _best_match_models_sync(req, cancel_event),
     )
 
 
@@ -3979,14 +4485,14 @@ def start_search(req: SearchRequest):
                     return
                 started = time.time()
                 res = run()
-            record_history(job_id, "search", "done", params=params, result=res, replay=replay, started_at=started)
+            record_history(job_id, "search", "done", params=params, result=res, replay=replay, started_at=started, **_extract_provenance(req))
             _finish_job(job_id, "done", result=res)
         except ProcessCancelled as exc:
             append_job_log(job_id, str(exc))
             _finish_cancelled_job(job_id, str(exc), started_at=started)
         except Exception as exc:
             append_job_log(job_id, f"检索失败：{exc}")
-            record_history(job_id, "search", "error", params=params, replay=replay, error=str(exc), started_at=started)
+            record_history(job_id, "search", "error", params=params, replay=replay, error=str(exc), started_at=started, **_extract_provenance(req))
             _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
@@ -4162,14 +4668,14 @@ def start_cluster(req: ClusterRequest):
             sil_text = "不适用" if silhouette is None else f"{silhouette:.3f}"
             _set_job_progress(job_id, "done", 4, 4, 100.0)
             append_job_log(job_id, f"聚类完成：{len(clusters)} 个非空簇，轮廓系数 {sil_text}")
-            record_history(job_id, "cluster", "done", params=params, result=res, replay=replay, started_at=started)
+            record_history(job_id, "cluster", "done", params=params, result=res, replay=replay, started_at=started, **_extract_provenance(req))
             _finish_job(job_id, "done", result=res)
         except ProcessCancelled as exc:
             append_job_log(job_id, str(exc))
             _finish_cancelled_job(job_id, str(exc), started_at=started)
         except Exception as exc:
             append_job_log(job_id, f"聚类失败：{exc}")
-            record_history(job_id, "cluster", "error", params=params, replay=replay, error=str(exc), started_at=started)
+            record_history(job_id, "cluster", "error", params=params, replay=replay, error=str(exc), started_at=started, **_extract_provenance(req))
             _finish_job(job_id, "error", error=str(exc))
 
     _start_job_worker(job_id, worker)
@@ -4556,23 +5062,34 @@ def get_history(
     kind: str | None = None,
     status: str | None = None,
     q: str | None = None,
+    batch_id: str | None = None,
+    chain_id: str | None = None,
+    session_id: str | None = None,
     include_replay: bool = True,
 ):
     limit = max(1, min(int(limit), job_history.DEFAULT_KEEP))
     offset = max(0, int(offset))
     query = q.strip() if isinstance(q, str) and q.strip() else None
-    records, summary, total = job_history.query_records_with_stats(
+    batch_filter = batch_id.strip() if isinstance(batch_id, str) and batch_id.strip() else None
+    chain_filter = chain_id.strip() if isinstance(chain_id, str) and chain_id.strip() else None
+    session_filter = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+    records, summary, total, batch_counts = job_history.query_records_with_stats(
         JOBS_DIR,
         limit=limit,
         offset=offset,
         kind=kind,
         status=status,
         q=query,
+        batch_id=batch_filter,
+        chain_id=chain_filter,
+        session_id=session_filter,
         include_replay=include_replay,
+        include_batch_counts=True,
     )
     return {
         "records": records,
         "stats": summary,
+        "batch_counts": batch_counts,
         "total": total,
         "offset": offset,
         "limit": limit,
@@ -5075,6 +5592,7 @@ def list_models_with_health():
         "models": list_saved_models(),
         "orphaned_files": list_orphaned_model_files(),
         "models_dir": str(MODELS_DIR),
+        "max_screening_models": MAX_SCREENING_MODELS,
     }
 
 
@@ -5395,7 +5913,7 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                         raise quantum.Cancelled
                     # Commit point. No cancellation can race the history write.
                     _cancel_events.pop(job_id, None)
-                record_history(job_id, "quantum", "done", engine="PySCF", params=params, result=result, replay=replay, started_at=started)
+                record_history(job_id, "quantum", "done", engine="PySCF", params=params, result=result, replay=replay, started_at=started, **_extract_provenance(req))
                 _set_job_progress(job_id, "done", percent=100)
                 _finish_job(job_id, "done", result=result)
             except quantum.Cancelled:
@@ -5406,7 +5924,7 @@ def quantum_calculate(req: QuantumRequest, request: Request):
                     return
                 error = str(exc) if isinstance(exc, quantum.QuantumError) else "Could not run the PySCF worker."
                 diagnostics = exc.diagnostics if isinstance(exc, quantum.QuantumError) else None
-                record_history(job_id, "quantum", "error", engine="PySCF", params=params, replay=replay, error=error, started_at=started)
+                record_history(job_id, "quantum", "error", engine="PySCF", params=params, replay=replay, error=error, started_at=started, **_extract_provenance(req))
                 _finish_job(job_id, "error", error=error, diagnostics=diagnostics)
 
     _start_job_worker(job_id, worker)
@@ -5668,6 +6186,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     result=full_result,
                     replay=replay,
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(
                     job_id,
@@ -5690,6 +6209,7 @@ def egmof_start_generate(req: EgmofGenerateRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 
@@ -5771,6 +6291,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     result=res,
                     replay=replay,
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "done", result=res)
             except ProcessCancelled as exc:
@@ -5789,6 +6310,7 @@ def egmof_build_cif(req: EgmofBuildCifRequest):
                     replay=replay,
                     error=str(exc),
                     started_at=started,
+                    **_extract_provenance(req),
                 )
                 _finish_job(job_id, "error", error=str(exc))
 

@@ -7,10 +7,10 @@
 ## 从一份结果开始
 
 1. [启动工作台](../README.md#本机启动)，在「分子性质预测建模」展开 **留出集验证与模型比较**。点击 **试用 ESOL 回归** 或 **试用 BBB 分类** 即可查看示例。两组数据均为教学用途，A、B 分别是使用 8 个 RDKit 描述符和 Morgan 指纹的随机森林，无需下载 ZAO 权重。
-2. 在自己的带标签预测结果中点击 **用完整留出集验证**。工作台把整份结果带入 A，忽略当前排序、筛选和勾选。也可直接载入 A 表，添加 B 表后进行配对比较。只给 A 表时能查看单个模型的表现。
-3. 如有共同训练集，载入实际参与拟合的分子清单。若 A、B 用了不同训练集，分别核查每份训练清单，并记录差异。面板无法从预测表推断训练成员。
+2. 在自己的带标签预测结果中点击 **用完整留出集验证**。工作台把整份结果带入 A，忽略当前排序、筛选和勾选。也可直接载入 A 表，添加 B 表或选择 **载入最近预测为 B**。只给 A 表时能查看单个模型的表现。
+3. 如有共同训练集，载入实际参与拟合的分子清单。**复制当前训练表** 只取当前表的 SMILES，之后改列或清洗不会同步到副本，请自行核对训练来源。若 A、B 用了不同训练集，分别核查每份训练清单，并记录差异。面板无法从预测表推断训练成员。
 4. 选择重采样单位，填写终点与单位，点击 **验证留出集**。先看纳入数、排除数和训练集重叠，再看指标与区间。点击损失分段筛选分子，或将当前页送到分子工作室复核结构。
-5. 下载逐分子 CSV 与验证记录 JSON。筛选和翻页只改变预览，导出保留所有记录。另存输入文件和划分依据，导出物含分子结构、名称与标签，分享前请检查保密要求。
+5. **导出筛选结果** 包含当前排序下全部匹配行，跨越所有页。**下载逐分子 CSV** 与验证记录 JSON 保留所有源记录。**下载离线报告** 包含两份模型的诊断图表、方法、摘要和完整行表，双击 HTML 可查看或打印。示例和直接载入的工作台副本可在每个来源下点 **保存输入 CSV**，文件保留实际提交的 UTF-8 字节。请另存自己的输入和划分依据。导出物含结构、名称与标签，分享前请检查保密要求。
 
 ![ESOL 教学示例中的配对区间、重叠核查和逐分子损失](screenshots/holdout-validation-zh.png)
 
@@ -43,6 +43,20 @@ sample_2,C1CC1,-2.0,-1.7,batch_02
 
 母体核查不合并互变异构体，也不改变 A、B 的配对身份。骨架核查使用 [RDKit Murcko](https://www.rdkit.org/docs/source/rdkit.Chem.Scaffolds.MurckoScaffold.html)，保留杂原子与键型。无环结构统一记为 `[acyclic]`，同属该组不能证明两者具有相同环系。新骨架也不能排除近似物、实验批次或数据预处理导致的信息泄漏。
 
+## 从总分定位到分子
+
+**回归**　残差等于预测值减实验值。上方的 A/B 菜单切换模型，右侧可切换残差图和预测对照图。点击图上的点，或用滑块及方向键按来源顺序逐条查看，再点 **查看这条记录**。重叠的点也可用键盘区分。中位数和 P90 按绝对误差计算，在排序后第 `(n−1)p` 个位置线性插值，位置从 0 开始。
+
+![ESOL 七个留出分子的有符号残差、误差分位数与单行定位](screenshots/holdout-residuals-zh.png)
+
+**分类**　混淆矩阵的行表示实际类别，列表示预测类别。在 BBB 示例的 A 表，点击右上角的 `1`，可定位到实际为 `0`、预测为 `1` 的一条记录。精确率分母为预测该类的次数，召回率分母为实际该类的次数。分母为零时显示破折号。逐类 F1 为两倍命中数除以两种次数之和。超过 10 个类别时只列出有记录的组合。
+
+![BBB 留出集的实际与预测类别组合及逐类精确率、召回率和 F1](screenshots/holdout-confusion-zh.png)
+
+**分组**　展开 **分组误差与训练集重叠的影响**，比较全体可评估样本、未见母体和新骨架子集。未见母体包含共享骨架与新骨架两类。各组等权时，每组先求平均损失，再给每组相同权重。例如有 3 行的一组 MAE 为 1，只有 1 行的另一组 MAE 为 5，按行平均为 2，各组等权为 3。分组表按 A 的平均损失降序排列，每页 10 组，另可导出所有组。切片和等权结果只用于描述，不重新估计区间。
+
+**筛选**　图表选择、文字搜索和行筛选可组合使用。可按 A 或 B 的损失、绝对损失差排序，或返回 A 表的原始顺序。筛选只影响下方分子表和筛选导出。停止验证后输入仍在，修改设置会使旧结果失效。
+
 ## 如何选择重采样单位
 
 | 选择 | 何时使用 |
@@ -67,6 +81,22 @@ sample_2,C1CC1,-2.0,-1.7,batch_02
 逐分子损失使用绝对误差或误分类标记（正确为 0，错误为 1），两者均为越小越好。损失比较按相对容差 `1e-12` 判定并列。少数大误差可能主导 RMSE，即使多数分子的损失都较小，也应检查异常行。
 
 ## 复算同一次实验
+
+在仓库根目录打开 PowerShell 或 Bash，用安装了 RDKit 的 Python 执行下列命令，无需启动服务器、加载模型或联网。`--output` 必须指向新目录。
+
+```bash
+python scripts/holdout_audit.py --demo esol --output outputs/esol-check
+python scripts/holdout_audit.py --demo esol --verify outputs/esol-check/report.json
+```
+
+示例输出 `7/7 complete rows in 6 units.`。将 `esol` 换成 `bbb` 并更换目录即可复算分类。也可提供自己的文件，`--reference` 和 `--training` 可选。
+
+```bash
+python scripts/holdout_audit.py --current a.csv --reference b.csv --training train.csv --task-type regression --target logS --seed 42 --resamples 1000 --output outputs/trial
+python scripts/holdout_audit.py --current a.csv --reference b.csv --training train.csv --verify outputs/trial/report.json
+```
+
+输出包含 `report.json`、全部 `rows.csv`，分组时另有 `units.csv`。验证网页导出的 `holdout-validation.json` 时，向 `--verify` 传入它和同一组输入。验证会读取报告中的设置并复算，核对输入摘要、方法、包含 RDKit 版本的审计信息、训练重叠、指标、诊断和逐行结果。只改显示文件名不影响核对。返回码 0 表示成功，1 表示可复算但结果不同，2 表示参数、文件或计算错误。核对结果用于检查一致性，无法证明报告来源。
 
 [示例脚本](../examples/README.md#配对验证与消融实验)说明如何再生成教学数据或运行带权重的 ZAO 消融。消融使用 `--ablation --audit-dir` 输出两份预测表、训练结构表与 `report.json`。程序把外层划分使用的通用骨架或 `--group-col` 编为组号。复算时选择 `provided` 并沿用 `--random-state`。按时间列分组只约束同组样本，不保证训练时间早于测试时间。
 
@@ -109,3 +139,12 @@ Load one or two UTF-8 CSVs with `smiles,actual,prediction`. Use class labels for
 Choose non-stereo Murcko scaffolds (default), matching `group` IDs in both files, or independent rows. Reuse the **CSV group column** for the [ablation CLI](../examples/rigorous_benchmark_ablation.py) output. Check whether A actually selected ZAO in `benchmark.models.A.used_zao`. The Python snippet above replays either task from its audit directory.
 
 A and B share each bootstrap draw. Lower MAE and RMSE favor A when A − B is negative. Higher accuracy favors A when the difference is positive. The 95% percentile intervals apply to MAE, RMSE, mean signed bias and accuracy, conditional on the fitted models. Fewer than five units yield point estimates only. Small samples give unstable intervals. Export JSON and the full row CSV, then retain the original inputs separately.
+
+Use the residual chart or confusion cells to locate individual records. The signed residual is prediction minus observation. Equal-unit loss averages the mean loss of each group. The main scores still weight rows equally. Selecting a chart item changes the row preview and filtered CSV. The full CSV, JSON and standalone HTML report keep all records, including exclusions.
+
+From the repository root in Bash or PowerShell, run the following commands with Python and RDKit. Supply a fresh output directory. Use **Save input CSV** for snapshots and demos to retain their exact bytes. To verify a report downloaded from the UI, pass its JSON file with the original demo or CSV inputs. Replay checks the hashes, method, RDKit audit, overlap, scores, diagnostics and rows.
+
+```bash
+python scripts/holdout_audit.py --demo bbb --output outputs/bbb-check
+python scripts/holdout_audit.py --demo bbb --verify outputs/bbb-check/report.json
+```

@@ -71,6 +71,12 @@ class _PreflightData(_BatchData):
     basis: str = "6-31g*"
 
 
+@dataclass(frozen=True)
+class _StandardizeData(_BatchData):
+    strip_salts: bool = True
+    neutralize: bool = True
+
+
 def _read_exact(stream: Any, size: int) -> bytes | None:
     if size == 0:
         return b""
@@ -206,6 +212,20 @@ def _parse_preflight(data: bytes) -> _PreflightData:
     if not isinstance(basis, str) or basis not in quantum.BASES:
         raise InputError("Unsupported basis for preflight.")
     return _PreflightData(molecules=molecules, basis=basis)
+
+
+def _parse_standardize(data: bytes) -> _StandardizeData:
+    obj = _load_json_object(data)
+    molecules = _parse_molecules(obj.get("molecules"))
+    strip_salts = obj.get("strip_salts", True)
+    neutralize = obj.get("neutralize", True)
+    if not isinstance(strip_salts, bool) or not isinstance(neutralize, bool):
+        raise InputError("Invalid standardization flags.")
+    return _StandardizeData(
+        molecules=molecules,
+        strip_salts=strip_salts,
+        neutralize=neutralize,
+    )
 
 
 def _check_mol(mol: Any) -> Any:
@@ -545,6 +565,62 @@ def _largest_fragment(request: Any) -> dict:
     return {"rows": rows}
 
 
+def _standardize(request: Any) -> dict:
+    from rdkit import Chem
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+
+    strip_salts = bool(getattr(request, "strip_salts", True))
+    neutralize = bool(getattr(request, "neutralize", True))
+    chooser = rdMolStandardize.LargestFragmentChooser(preferOrganic=True) if strip_salts else None
+    uncharger = rdMolStandardize.Uncharger() if neutralize else None
+    rows = []
+    for index, item in enumerate(request.molecules):
+        row: dict[str, Any] = {
+            "index": index,
+            "name": item.name,
+            "smiles": item.smiles,
+            "valid": False,
+            "changed": False,
+            "charge_before": None,
+            "charge_after": None,
+            "neutralized": False,
+            "permanently_charged": False,
+        }
+        try:
+            source = _parse(item.smiles)
+            original = Chem.MolToSmiles(source, isomericSmiles=True)
+            charge_before = int(Chem.GetFormalCharge(source))
+            mol = source
+            if chooser is not None and len(Chem.GetMolFrags(mol)) > 1:
+                mol = _check_mol(chooser.choose(mol))
+            fragment_charge = int(Chem.GetFormalCharge(mol))
+            if uncharger is not None:
+                mol = _check_mol(uncharger.uncharge(mol))
+            canonical = Chem.MolToSmiles(mol, isomericSmiles=True)
+            if len(canonical) > MAX_SMILES:
+                raise InputError("SMILES too long.")
+            charge_after = int(Chem.GetFormalCharge(mol))
+            changed = canonical != original
+            neutralized = bool(neutralize and fragment_charge != 0 and charge_after == 0)
+            permanently_charged = bool(neutralize and charge_after != 0)
+            row.update(
+                valid=True,
+                smiles=canonical,
+                canonical=canonical,
+                changed=changed,
+                charge_before=charge_before,
+                charge_after=charge_after,
+                neutralized=neutralized,
+                permanently_charged=permanently_charged,
+            )
+        except InputError as exc:
+            row["error"] = str(exc)
+        except (ValueError, RuntimeError, OverflowError):
+            row["error"] = "RDKit could not process this molecule."
+        rows.append(row)
+    return {"rows": rows}
+
+
 def _export(request: Any) -> str:
     from rdkit import Chem
     from rdkit.Chem import rdDepictor
@@ -571,7 +647,7 @@ def _export(request: Any) -> str:
     return "".join(records)
 
 
-def _import(data: bytes, suffix: str) -> dict:
+def _import(data: bytes, suffix: str, *, truncate: bool = False) -> dict:
     from rdkit import Chem
     from rdkit.Chem import inchi
 
@@ -584,20 +660,37 @@ def _import(data: bytes, suffix: str) -> dict:
     lines = suffix in {".selfies", ".inchi"}
     if lines:
         records = []
+        total_records = 0
         for line in io.StringIO(text):
-            if line.strip() and not line.lstrip().startswith("#"):
-                records.append(line.strip())
-                if len(records) > MAX_ROWS:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                total_records += 1
+                if len(records) < MAX_ROWS:
+                    records.append(stripped)
+                elif not truncate:
                     break
     else:
         # Keep the title line even when empty. Splitting records before RDKit
         # parsing lets the next valid record survive a malformed mol block.
-        records = re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text, maxsplit=MAX_ROWS + 1)
-        if records and not records[-1].strip():
-            records.pop()
-        if suffix == ".mol" and len(records) > 1:
-            raise InputError("A MOL file must contain only one record. Use SDF for multiple records.")
-    if len(records) > MAX_ROWS:
+        if suffix == ".mol":
+            records = re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text, maxsplit=2)
+            if records and not records[-1].strip():
+                records.pop()
+            if len(records) > 1:
+                raise InputError("A MOL file must contain only one record. Use SDF for multiple records.")
+            total_records = len(records)
+        else:
+            all_records = (
+                re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text)
+                if truncate
+                else re.split(r"(?m)^\$\$\$\$[ \t]*(?:\n|$)", text, maxsplit=MAX_ROWS + 1)
+            )
+            if all_records and not all_records[-1].strip():
+                all_records.pop()
+            total_records = len(all_records)
+            records = all_records[:MAX_ROWS] if truncate else all_records
+    truncated = total_records > MAX_ROWS
+    if truncated and not truncate:
         raise InputError(f"Import up to {MAX_ROWS} records at a time.")
     if suffix == ".inchi" and not inchi.INCHI_AVAILABLE:
         raise InputError("This RDKit build lacks InChI support.")
@@ -638,7 +731,11 @@ def _import(data: bytes, suffix: str) -> dict:
             warnings.append(f"Record {n} could not be read as a small molecule.")
     if not molecules:
         raise InputError("No valid molecules were found in the file.")
-    return {"molecules": molecules, "warnings": warnings}
+    result: dict[str, Any] = {"molecules": molecules, "warnings": warnings}
+    if truncate:
+        result["total_records"] = total_records
+        result["truncated"] = truncated
+    return result
 
 
 def _inspect_chemistry(obj: dict[str, Any]) -> dict:
@@ -720,10 +817,14 @@ def _worker(operation: str, data: bytes) -> bytes:
         result = _preflight(_parse_preflight(data))
     elif operation == "largest_fragment":
         result = _largest_fragment(_parse_batch(data))
+    elif operation == "standardize":
+        result = _standardize(_parse_standardize(data))
     elif operation == "export":
         return _export(_parse_batch(data)).encode("utf-8")
     elif operation in FORMATS:
         result = _import(data, operation)
+    elif operation.endswith(":truncate") and operation.removesuffix(":truncate") in FORMATS:
+        result = _import(data, operation.removesuffix(":truncate"), truncate=True)
     else:
         raise InputError("Unknown structure operation.")
     return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")

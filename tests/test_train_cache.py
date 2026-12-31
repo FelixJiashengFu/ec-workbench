@@ -297,6 +297,7 @@ class WslWorkerTrainCacheTests(unittest.TestCase):
                 "y": y_vals,
                 "task_type": task_type,
                 "n_trials": 5,
+                "seed": 0,
                 "cv": 2,
                 "use_zao": False,
                 "use_mordred": False,
@@ -327,6 +328,8 @@ class WslWorkerTrainCacheTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(len(records), 1)
         est = records[0]["estimator"]
+        self.assertEqual(est.init_kwargs["random_state"], 0)
+        self.assertIn("python", res["_runtime_versions"])
         return est, saved_cache_dirs, res
 
     def test_wsl_worker_regressor_uses_temp_cache_dir_forwards_groups_and_clears_before_save(self):
@@ -472,6 +475,7 @@ class ServerTrainCacheTests(unittest.TestCase):
                         task_type=task_type,
                         model_name=f"local_{task_type}",
                         n_trials=5,
+                        seed=37,
                         cv=2,
                         use_zao=True,
                         use_mordred=False,
@@ -483,6 +487,8 @@ class ServerTrainCacheTests(unittest.TestCase):
                 self.assertEqual(len(scaffold_calls), 1, "scaffold_groups must be called only once")
                 self.assertEqual(len(records), 1)
                 est = records[0]["estimator"]
+                self.assertEqual(est.init_kwargs["random_state"], 37)
+                self.assertEqual(job["result"]["training_record"]["settings"]["seed"], 37)
                 passed_cache_dir = Path(est.init_kwargs["cache_dir"])
                 expected_staging = models_dir / ".pending" / job_id
                 self.assertEqual(passed_cache_dir, expected_staging / "feature_cache")
@@ -573,6 +579,7 @@ class ServerTrainCacheTests(unittest.TestCase):
                     task_type="regression",
                     model_name="wsl_dispatch",
                     n_trials=5,
+                    seed=123,
                     cv=2,
                     use_zao=False,
                     use_mordred=False,
@@ -582,6 +589,7 @@ class ServerTrainCacheTests(unittest.TestCase):
 
             self.assertEqual(job["status"], "done", job)
             self.assertEqual(len(captured_payloads), 1)
+            self.assertEqual(captured_payloads[0]["seed"], 123)
             self.assertEqual(captured_payloads[0]["groups"], ["", "c1ccccc1", "C1CCCCC1"])
             self.assertIsInstance(captured_payloads[0]["groups"], list)
 

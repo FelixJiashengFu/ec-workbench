@@ -66,6 +66,26 @@ function formatFailureNotice(errorText, diagnostics) {
     return errorText || t("计算失败。", "Calculation failed.");
 }
 
+export function formatJobStatusText(id, phaseKey, progressData = null, lang) {
+    const useEn =
+        lang != null
+            ? lang === "en"
+            : typeof document !== "undefined" && document.documentElement?.lang === "en";
+    const pick = (zh, eng) => (useEn ? eng : zh);
+    const phaseLabel = batchPhaseLabel(phaseKey, lang);
+    const announcementText = "PySCF · " + id + "   /   " + phaseLabel;
+    let visualStage = phaseLabel;
+    if (String(phaseKey || "").toLowerCase() === "scf" && progressData?.current > 0) {
+        const totalPart = progressData.total > 0 ? `/${progressData.total}` : "";
+        visualStage += pick(
+            ` · 第 ${progressData.current}${totalPart} 步`,
+            ` · cycle ${progressData.current}${totalPart}`,
+        );
+    }
+    const visualText = "PySCF · " + id + "   /   " + visualStage;
+    return { visualText, announcementText };
+}
+
 export function formatReplayXyz(atoms, name = "Molecule") {
     if (!Array.isArray(atoms) || !atoms.length) return "";
     const lines = atoms.map((row) => {
@@ -192,21 +212,13 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         }
     };
     const renderJobStatusText = (id, phaseKey, progressData = null) => {
-        let stageText = batchPhaseLabel(phaseKey);
-        if (String(phaseKey || "").toLowerCase() === "scf" && progressData?.current > 0) {
-            const totalPart = progressData.total > 0 ? `/${progressData.total}` : "";
-            stageText += t(
-                ` · 第 ${progressData.current}${totalPart} 步`,
-                ` · cycle ${progressData.current}${totalPart}`,
-            );
-        }
-        const nextText = "PySCF · " + id + "   /   " + stageText;
-        stateText.textContent = nextText;
-        return nextText;
+        const formatted = formatJobStatusText(id, phaseKey, progressData);
+        stateText.textContent = formatted.visualText;
+        return formatted;
     };
     if (toggleLogsBtn) {
         toggleLogsBtn.onclick = () => {
-            if (!jobID || jobID === "browser" || jobID === "batch") return;
+            if (!jobID || jobID === "browser") return;
             setJobLogsOpen(!logsOpen);
             if (logsOpen) renderJobLogs(lastLogLines);
         };
@@ -214,21 +226,28 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
     const setJob = (job) => {
         const wasBusy = Boolean(jobID);
         jobID = job;
-        const isPyscfJob = Boolean(job) && job !== "browser" && job !== "batch";
+        const hasPyscfLogs = Boolean(job) && job !== "browser";
+        const isSinglePyscf = Boolean(job) && job !== "browser" && job !== "batch";
         setBusy($("cancel-job"), false);
         disableWithFallback($("cancel-job"), !job, $("compute"));
         hideWithFallback($("job"), !job, $("compute"));
-        if (toggleLogsBtn) hideWithFallback(toggleLogsBtn, !isPyscfJob, [$("cancel-job"), $("compute")]);
-        if (elapsedEl) elapsedEl.hidden = !isPyscfJob;
-        if (!isPyscfJob) {
+        if (toggleLogsBtn) hideWithFallback(toggleLogsBtn, !hasPyscfLogs, [$("cancel-job"), $("compute")]);
+        if (elapsedEl) elapsedEl.hidden = !isSinglePyscf;
+        if (!isSinglePyscf) {
             stopElapsedTimer();
             jobStartedAt = null;
             lastPhaseKey = "";
             lastProgress = null;
+            if (elapsedEl) elapsedEl.textContent = "0:00";
+        }
+        if (!hasPyscfLogs) {
             lastLogLines = [];
             setJobLogsOpen(false);
             if (logsEl) logsEl.textContent = "";
-            if (elapsedEl) elapsedEl.textContent = "0:00";
+        } else if (job === "batch") {
+            lastLogLines = [];
+            setJobLogsOpen(false);
+            renderJobLogs([]);
         }
         if (!job) {
             stateText.textContent = t("计算进度", "Calculation progress");
@@ -239,8 +258,11 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
     };
     const refreshLanguage = () => {
         if (jobID && jobID !== "browser" && jobID !== "batch") {
-            renderJobStatusText(jobID, lastPhaseKey || "running", lastProgress);
+            const { announcementText } = renderJobStatusText(jobID, lastPhaseKey || "running", lastProgress);
+            lastJobAnnouncement = announcementText;
             if (logsOpen) renderJobLogs(lastLogLines);
+        } else if (jobID === "batch" && logsOpen) {
+            renderJobLogs(lastLogLines);
         }
     };
     function buildRecoveryActions(reqPayload, { isBrowser = false } = {}) {
@@ -260,28 +282,30 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                 const label = isBrowser
                     ? t("用本机阻尼 SCF 重试", "Retry with Desktop Damped SCF")
                     : t("阻尼 SCF 重试", "Retry with Damped SCF");
-                actions.push(button(label, () => launchPreset("damped"), "notice-action primary"));
+                const dampedBtn = button(label, () => launchPreset("damped"), "notice-action primary");
+                dampedBtn.dataset.focusKey = "recovery-damped";
+                actions.push(dampedBtn);
             }
             if (!isBrowser && currentProfile !== "second_order") {
-                actions.push(
-                    button(
-                        t("二阶 SOSCF 重试", "Retry with Second-Order SCF"),
-                        () => launchPreset("second_order"),
-                        "notice-action",
-                    ),
+                const soscfBtn = button(
+                    t("二阶 SOSCF 重试", "Retry with Second-Order SCF"),
+                    () => launchPreset("second_order"),
+                    "notice-action",
                 );
+                soscfBtn.dataset.focusKey = "recovery-second-order";
+                actions.push(soscfBtn);
             }
         }
-        actions.push(
-            button(
-                t("编辑参数重试", "Reopen dialog"),
-                () => {
-                    notice();
-                    open(null, { replay: reqPayload });
-                },
-                "notice-action",
-            ),
+        const reopenBtn = button(
+            t("编辑参数重试", "Reopen dialog"),
+            () => {
+                notice();
+                open(null, { replay: reqPayload });
+            },
+            "notice-action",
         );
+        reopenBtn.dataset.focusKey = "recovery-reopen";
+        actions.push(reopenBtn);
         return actions;
     }
     async function restore(result, job, { select = true } = {}) {
@@ -330,6 +354,12 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         restore,
         fromMolblock,
         setJob,
+        onJobLogs: (logs) => {
+            if (jobID === "batch") renderJobLogs(logs);
+        },
+        resetJobLogs: () => {
+            if (jobID === "batch") renderJobLogs([]);
+        },
         busy: () => Boolean(jobID),
         clearInactive,
         onBatchResults,
@@ -377,7 +407,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                 updateElapsed();
                 lastPhaseKey = status.progress?.phase || status.status || "running";
                 lastProgress = status.progress || null;
-                const nextText = renderJobStatusText(id, lastPhaseKey, lastProgress);
+                const { announcementText } = renderJobStatusText(id, lastPhaseKey, lastProgress);
                 progress.value = status.progress?.percent || 0;
                 renderJobLogs(status.logs);
                 if (["done", "cancelled", "error"].includes(status.status)) {
@@ -407,9 +437,9 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                     }
                     return;
                 }
-                if (nextText !== lastJobAnnouncement) {
-                    lastJobAnnouncement = nextText;
-                    announceStatus(nextText);
+                if (announcementText !== lastJobAnnouncement) {
+                    lastJobAnnouncement = announcementText;
+                    announceStatus(announcementText);
                 }
             } catch (e) {
                 if (!jobID || ++failures >= 4) {
@@ -500,23 +530,48 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         }
     };
     async function open(source = null, options = null) {
-        if (source?.batch) return batch.review(source.batch);
+        if (source?.batch) {
+            return batch.review(source.batch, {
+                method: source.method,
+                basis: source.basis,
+                esp: source.esp,
+                batchMeta: source.batchMeta,
+            });
+        }
         const replaySource = options?.replay && typeof options.replay === "object" ? options.replay : null;
         const fromHandoff = Boolean(source && (source.smiles != null || source.conformers != null));
         if (fromHandoff && jobID) {
             return batch.queueSingle(source);
         }
-        const forceEsp = Boolean(source?.esp || options?.esp);
+        const m = options?.dataset || active();
+        const viewerMode = typeof options?.viewerMode === "string" ? options.viewerMode : "single";
+        const mapNeedsEsp = viewerMode === "map" && !replaySource && !fromHandoff && Boolean(m && !m.hasEsp);
+        const forceEsp = Boolean(source?.esp || options?.esp || mapNeedsEsp);
         const prefs = loadCalcPrefs({ local });
-        const initialEsp = typeof source?.esp === "boolean" ? source.esp : typeof options?.esp === "boolean" ? options.esp : forceEsp ? true : prefs.esp;
+        const initialEsp =
+            typeof source?.esp === "boolean"
+                ? source.esp
+                : typeof options?.esp === "boolean"
+                  ? options.esp
+                  : forceEsp
+                    ? true
+                    : prefs.esp;
         const preferLocal = Boolean(
             forceEsp ||
+                ALLOWED_CONVERGENCE.has(options?.convergence) ||
                 ["HF", "PBE0", "B3LYP"].includes(source?.method) ||
                 ["sto-3g", "6-31g*", "def2-svp"].includes(source?.basis) ||
+                (ALLOWED_CONVERGENCE.has(source?.convergence) && source.convergence !== "standard") ||
                 ["HF", "PBE0", "B3LYP"].includes(options?.method) ||
                 ["sto-3g", "6-31g*", "def2-svp"].includes(options?.basis),
         );
-        const m = options?.dataset || active();
+        const cachedHandoffGeometry =
+            source?.cachedGeometry &&
+            typeof source.cachedGeometry === "object" &&
+            Array.isArray(source.cachedGeometry.atoms) &&
+            source.cachedGeometry.atoms.length > 0
+                ? source.cachedGeometry
+                : null;
         const body = modal(t("分子单点计算", "Molecular single point"));
         const name = control("input", null, replaySource?.name || source?.name || title(m) || "Molecule");
         name.type = "text";
@@ -527,11 +582,13 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         };
         const initialXyz = replaySource
             ? formatReplayXyz(replaySource.atoms, replaySource.name || "Molecule")
-            : fromHandoff
-              ? ""
-              : m?.atoms.length
-                ? xyz(m.atoms, title(m))
-                : "";
+            : cachedHandoffGeometry
+              ? formatReplayXyz(cachedHandoffGeometry.atoms, source?.name || "Molecule")
+              : fromHandoff
+                ? ""
+                : m?.atoms.length
+                  ? xyz(m.atoms, title(m))
+                  : "";
         const xyzField = control("textarea", null, initialXyz);
         xyzField.rows = 5;
         xyzField.spellcheck = false;
@@ -609,16 +666,24 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         smiles.type = "text";
         smiles.placeholder = "SMILES";
         smiles.maxLength = 2048;
-        let associated = replaySource ? (replaySource.smiles || "") : fromHandoff ? "" : m?.meta.smiles || "",
+        let associated = replaySource
+                ? (replaySource.smiles || "")
+                : cachedHandoffGeometry
+                  ? (source?.smiles || "")
+                  : fromHandoff
+                    ? ""
+                    : m?.meta.smiles || "",
             geometry = replaySource
                 ? (replaySource.geometry || "Cartesian · Å")
-                : fromHandoff
-                  ? ""
-                  : m?.meta.geometry || "Cartesian · Å";
+                : cachedHandoffGeometry
+                  ? (cachedHandoffGeometry.geometry || "Cartesian · Å")
+                  : fromHandoff
+                    ? ""
+                    : m?.meta.geometry || "Cartesian · Å";
         let curConformers = null;
         const conformer = control("select", [], 0);
         const conformerField = field(t("构象", "Conformer"), conformer);
-        const details = node("p", replaySource ? geometry : ""),
+        const details = node("p", replaySource || cachedHandoffGeometry ? geometry : ""),
             status = node("p"),
             error = node("div", null, "error");
         error.setAttribute("role", "alert");
@@ -643,6 +708,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         let lastAdvisorAnnouncement = "";
         const initialConvergence =
             (replaySource && ALLOWED_CONVERGENCE.has(replaySource.convergence) ? replaySource.convergence : null) ||
+            (ALLOWED_CONVERGENCE.has(source?.convergence) ? source.convergence : null) ||
             (ALLOWED_CONVERGENCE.has(options?.convergence) ? options.convergence : null) ||
             "standard";
         const convergence = control("select", convergenceOptions(), initialConvergence);
@@ -650,7 +716,24 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
         const esp = node("input");
         esp.type = "checkbox";
         esp.checked = replaySource ? Boolean(replaySource.esp) : initialEsp;
-        esp.onchange = () => saveCalcPrefs({ esp: esp.checked });
+        const mapEspNote = node(
+            "p",
+            t(
+                "因当前处于表面映射模式且该体系缺少静电势，已自动勾选 ESP。",
+                "ESP is pre-selected because Surface Map mode is active and this dataset lacks ESP data.",
+            ),
+            "fine map-esp-note",
+        );
+        mapEspNote.id = "map-esp-preselect-note";
+        const updateMapEspNote = () => {
+            mapEspNote.hidden = !(mapNeedsEsp && engine.value === "local" && esp.checked);
+        };
+        convergence.onchange = () => preview();
+        esp.onchange = () => {
+            saveCalcPrefs({ esp: esp.checked });
+            updateMapEspNote();
+            preview();
+        };
         const espChoice = add(
             node("label"),
             esp,
@@ -807,18 +890,35 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                             if (targetEngine !== "browser") {
                                 method.value = lastLocalMethod = preset.method;
                                 basis.value = lastLocalBasis = preset.basis;
-                                saveCalcPrefs({ method: preset.method, basis: preset.basis });
+                                const prefPatch = { method: preset.method, basis: preset.basis };
+                                if (ALLOWED_CONVERGENCE.has(preset.convergence)) {
+                                    convergence.value = preset.convergence;
+                                }
+                                if (typeof preset.esp === "boolean") {
+                                    esp.checked = preset.esp;
+                                    prefPatch.esp = preset.esp;
+                                }
+                                saveCalcPrefs(prefPatch);
                             } else {
                                 method.value = "HF";
                                 basis.value = "sto-3g";
                             }
+                            updateMapEspNote();
                             focusControl(engineChanged ? engine : method) || focusControl(basis) || focusControl(engine);
                             if (engineChanged) configure();
                             else preview();
+                            const extras = [];
+                            if (targetEngine === "local" && ALLOWED_CONVERGENCE.has(preset.convergence) && preset.convergence !== "standard") {
+                                extras.push(preset.convergence);
+                            }
+                            if (targetEngine === "local" && preset.esp) {
+                                extras.push("ESP");
+                            }
+                            const extraText = extras.length ? ` (${extras.join(", ")})` : "";
                             announceStatus(
                                 t(
-                                    `已应用预设：${preset.method} / ${preset.basis}。`,
-                                    `Applied preset: ${preset.method} / ${preset.basis}.`,
+                                    `已应用预设：${preset.method} / ${preset.basis}${extraText}。`,
+                                    `Applied preset: ${preset.method} / ${preset.basis}${extraText}.`,
                                 ),
                             );
                         },
@@ -855,6 +955,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             run.hidden = !native && !browser;
             convergenceField.hidden = !native;
             espChoice.hidden = !native;
+            updateMapEspNote();
             run.textContent = native ? t("提交 PySCF", "Run PySCF") : t("在浏览器计算", "Run in browser");
             status.textContent = browser
                 ? t(
@@ -911,6 +1012,10 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                 method: method.value,
                 basis: basis.value,
                 engine: engine.value,
+                convergence: convergence.value,
+                esp: esp.checked,
+                viewerMode,
+                hasEsp: m ? Boolean(m.hasEsp) : null,
                 localAvailable: local,
                 pyscfState,
             });
@@ -938,15 +1043,32 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             }
             preview();
         };
-        charge.onchange = mult.onchange = preview;
+        let preserveHandoffCharge = handoffCharge !== null;
+        let preserveHandoffMult = handoffMult !== null;
+        charge.onchange = () => {
+            preserveHandoffCharge = false;
+            preview();
+        };
+        mult.onchange = () => {
+            preserveHandoffMult = false;
+            preview();
+        };
+        smiles.addEventListener("input", () => {
+            preserveHandoffCharge = false;
+            preserveHandoffMult = false;
+        });
         function selectConformer() {
             const index = Number(conformer.value),
                 data = curConformers;
             const conf = data.conformers[index];
             xyzField.value = fromMolblock(conf.molblock, name.value);
             associated = data.canonical;
-            charge.value = String(Math.max(-5, Math.min(5, Math.trunc(Number(data.charge ?? 0)))));
-            mult.value = String(Math.max(1, Math.min(7, 1 + Math.max(0, Math.trunc(Number(data.radical_electrons ?? 0))))));
+            if (!preserveHandoffCharge) {
+                charge.value = String(Math.max(-5, Math.min(5, Math.trunc(Number(data.charge ?? 0)))));
+            }
+            if (!preserveHandoffMult) {
+                mult.value = String(Math.max(1, Math.min(7, 1 + Math.max(0, Math.trunc(Number(data.radical_electrons ?? 0))))));
+            }
             geometry =
                 "ETKDGv3 · " +
                 data.method +
@@ -1077,6 +1199,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                 }
                 setBusy(run, true);
                 const reqPayload = {
+                    ...(window.__zaoGetJobProvenance?.() || {}),
                     ...p,
                     esp: esp.checked,
                     convergence: ALLOWED_CONVERGENCE.has(convergence.value) ? convergence.value : "standard",
@@ -1113,6 +1236,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             opts,
             convergenceField,
             espChoice,
+            mapEspNote,
             node(
                 "p",
                 t(
@@ -1149,7 +1273,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
                     });
             }
             if (source?.conformers) populate(source, source.selected);
-            else if (source?.smiles) embed.click();
+            else if (source?.smiles && !cachedHandoffGeometry) embed.click();
         }
         return { status: "opened", replaced: false };
     }
@@ -1175,6 +1299,7 @@ export function calculation({ active, load, entries, onResult, onBatchResults, o
             return [sym.trim(), ...coords];
         });
         const reqPayload = {
+            ...(window.__zaoGetJobProvenance?.() || {}),
             name: String(payload.name || "Molecule").trim().slice(0, 128) || "Molecule",
             smiles: typeof payload.smiles === "string" ? payload.smiles.slice(0, 2048) : "",
             geometry: typeof payload.geometry === "string" && payload.geometry ? payload.geometry.slice(0, 200) : "Cartesian · Å",

@@ -154,6 +154,24 @@ class ReportTests(unittest.TestCase):
         for key in ("python", "platform", "packages", "weights", "runtime_dirs", "static_assets", "port", "status", "hints"):
             self.assertIn(key, report)
 
+    def test_offline_training_probe_is_opt_in_and_isolates_native_loader_errors(self):
+        with mock.patch.object(doctor.subprocess, "run") as run:
+            baseline = self.report()
+            run.assert_not_called()
+            self.assertNotIn("training_runtime", baseline)
+            run.return_value = mock.Mock(returncode=1, stderr="Library not loaded: @rpath/libomp.dylib")
+            failed = self.report(check_training=True)
+            self.assertEqual(failed["status"], "incomplete")
+            self.assertIn("libomp.dylib", failed["training_runtime"]["detail"])
+            self.assertEqual(run.call_args.kwargs["env"]["HF_HUB_OFFLINE"], "1")
+            self.assertEqual(run.call_args.args[0][0], sys.executable)
+            run.return_value = mock.Mock(returncode=0)
+            passed = self.report(check_training=True)
+            self.assertTrue(passed["training_runtime"]["ok"])
+            self.assertEqual(passed["status"], baseline["status"])
+            run.side_effect = doctor.subprocess.TimeoutExpired("python", 45)
+            self.assertIn("timed out", self.report(check_training=True)["training_runtime"]["detail"])
+
     def test_missing_packages_mark_report_incomplete(self):
         report = self.report(finder=always_absent)
         self.assertEqual(report["status"], "incomplete")

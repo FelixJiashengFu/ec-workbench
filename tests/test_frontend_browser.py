@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 import shutil
@@ -332,7 +334,7 @@ class FrontendBrowserTests(unittest.TestCase):
         expect(editor).not_to_have_attribute("aria-invalid", "true")
         expect(editor).not_to_have_attribute("aria-describedby", re.compile(r".+"))
         self.page.locator("#decimer-apply").click()
-        expect(draft).to_have_value("Existing,CCO\nDECIMER_p1_1,CC(=O)Oc1ccccc1C(=O)O")
+        expect(draft).to_have_value("Existing,CCO\npaper_p1_1,CC(=O)Oc1ccccc1C(=O)O")
         self.assertEqual(len(self.uploads), 1)  # All edits are local.
 
     def test_decimer_file_and_row_validation_exposes_aria_errors_and_clears(self):
@@ -508,7 +510,7 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertEqual(self.uploads, [])
 
         # Check consent, then paste a PNG screenshot: consent persists for the same endpoint
-        # in the current session, while upload still waits for an explicit Start click.
+        # in the current session, the pasted file appends to the queue, and upload still waits for Start.
         self.page.locator("#decimer-consent").check()
         expect(self.page.locator("#decimer-start")).to_be_enabled()
         self.page.evaluate("""() => {
@@ -518,12 +520,15 @@ class FrontendBrowserTests(unittest.TestCase):
             const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
             document.dispatchEvent(ev);
         }""")
-        expect(self.page.locator("#decimer-picked")).to_contain_text("8 B")
+        expect(self.page.locator("#decimer-picked")).to_contain_text("Queued 2 files")
+        expect(self.page.locator("#decimer-preview .decimer-file-badge")).to_have_count(2)
         expect(self.page.locator("#decimer-consent")).to_be_checked()
         expect(self.page.locator("#decimer-start")).to_be_enabled()
         self.assertEqual(self.uploads, [])
 
-        # Upload the pasted PNG bytes only when clicking Send & Recognize.
+        # Remove the first queued PDF badge so only the pasted PNG remains, then start.
+        self.page.locator("#decimer-preview .decimer-file-badge-remove").first.click()
+        expect(self.page.locator("#decimer-picked")).to_contain_text("8 B")
         self.page.locator("#decimer-start").click()
         expect(self.page.locator("#decimer-results .decimer-row")).to_have_count(2)
         self.assertEqual(len(self.uploads), 1)
@@ -669,21 +674,22 @@ class FrontendBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("window.__createdUrls.length"), 1)
         self.assertEqual(self.page.evaluate("window.__revokedUrls.length"), 0)
 
-        # Replacing with a PDF revokes the image object URL and renders a compact PDF badge.
+        # Appending a PDF switches from single-image thumbnail to compact queue badges and revokes the object URL.
         self.page.locator("#decimer-file").set_input_files({
             "name": "patent.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n%%EOF",
         })
         expect(thumb).to_have_count(0)
-        badge = self.page.locator("#decimer-preview .decimer-file-badge")
-        expect(badge).to_be_visible()
-        expect(badge).to_contain_text("PDF")
-        expect(badge).to_contain_text("patent.pdf")
+        badges = self.page.locator("#decimer-preview .decimer-file-badge")
+        expect(badges).to_have_count(2)
+        expect(badges.nth(1)).to_contain_text("PDF")
+        expect(badges.nth(1)).to_contain_text("patent.pdf")
         self.assertEqual(
             self.page.evaluate("window.__revokedUrls"),
             self.page.evaluate("window.__createdUrls"),
         )
 
-        # Dropping another PNG and closing the dialog revokes the new object URL.
+        # Clearing queue, dropping another PNG, and closing the dialog revokes the new object URL.
+        self.page.locator("#decimer-clear-queue").click()
         self.page.evaluate("""(b64) => {
             const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
             const dt = new DataTransfer();
@@ -834,7 +840,7 @@ class FrontendBrowserTests(unittest.TestCase):
         rows.nth(0).locator(".decimer-name-input").fill("Ethanol")
         rows.nth(3).locator(".decimer-name-input").fill("   ")
         self.page.locator("#decimer-apply").click()
-        expect(draft).to_have_value("Ethanol,CO\nEthanol_2,CCO\nDECIMER_p2_1,CCC\nDECIMER_p2_2,c1ccccc1")
+        expect(draft).to_have_value("Ethanol,CO\nEthanol_2,CCO\npaper_p2_1,CCC\npaper_p2_2,c1ccccc1")
 
     def test_decimer_scoped_visible_batch_selection_and_hidden_selection_summary(self):
         self._mock_decimer()
@@ -1031,7 +1037,7 @@ class FrontendBrowserTests(unittest.TestCase):
         name_input = sv_dialog.get_by_role("textbox", name="Molecule name")
         expect(smiles_input).to_be_enabled(timeout=15000)
         expect(smiles_input).to_have_value("OC(=O)c1ccccc1")
-        expect(name_input).to_have_value("DECIMER_p1_1")
+        expect(name_input).to_have_value("paper_p1_1")
 
         name_input.fill("RepairedAcid")
         smiles_input.fill("CCN")
@@ -1170,16 +1176,21 @@ class FrontendBrowserTests(unittest.TestCase):
         self.page.locator("#decimer-consent").check()
         self.page.locator("#decimer-start").click()
 
-        # Wait until file 2 is in flight, then cancel: file 3 must never be sent and file 1 result is kept.
+        # Review opens as soon as file 1 completes while file 2 is in flight with compact progress banner.
+        rows = self.page.locator("#decimer-results .decimer-row")
+        expect(rows).to_have_count(1)
+        expect(self.page.locator("#decimer-progress")).to_have_class(re.compile(r"\bis-compact\b"))
         expect(self.page.locator("#decimer-progress-queue")).to_contain_text("File 2 / 3")
+        stop_btn = self.page.locator("#decimer-stop-remaining")
+        expect(stop_btn).to_be_visible()
         with self.page.expect_event("requestfailed", predicate=lambda r: r.url.endswith("/api/decimer/recognize")):
-            self.page.locator("#decimer-cancel").click()
+            stop_btn.click()
         held[0].abort()
         self.assertEqual(calls[0], 2)
-        rows = self.page.locator("#decimer-results .decimer-row")
         expect(rows).to_have_count(1)
         expect(rows.first.locator(".decimer-source-badge")).to_have_text("first.png")
         expect(self.page.locator("#decimer-status")).to_contain_text("Cancelled remaining queue")
+        expect(self.page.locator("#decimer-progress")).to_be_hidden()
 
     def test_decimer_chunks_local_inspect_requests_at_36_smiles(self):
         self._mock_decimer()
@@ -1224,18 +1235,48 @@ class FrontendBrowserTests(unittest.TestCase):
         sv_dialog = self.page.locator("#sv-draw")
         expect(sv_dialog).to_be_visible()
         expect(sv_dialog).to_have_class(re.compile(r"\bsv-dialog-wide\b"))
+        expect(sv_dialog.locator("input[aria-label='SMILES']")).to_be_enabled()
         ref_pane = sv_dialog.locator(".sv-reference-pane")
+        ref_viewport = sv_dialog.locator(".sv-reference-viewport")
         ref_img = sv_dialog.locator("img.sv-reference-img")
         zoom_btn = sv_dialog.locator(".sv-reference-zoom")
         expect(ref_pane).to_be_visible()
+        expect(ref_viewport).to_be_visible()
+        expect(ref_viewport).to_have_attribute("tabindex", "0")
+        expect(ref_viewport).to_have_attribute("role", "region")
+        expect(ref_viewport).to_have_attribute("aria-labelledby", "sv-reference-title")
+        expect(sv_dialog.locator("#sv-reference-title")).to_be_visible()
         expect(ref_img).to_be_visible()
         expect(zoom_btn).to_have_attribute("aria-pressed", "false")
+        initial_zoom_label = zoom_btn.text_content()
 
         zoom_btn.click()
         expect(zoom_btn).to_have_attribute("aria-pressed", "true")
+        expect(zoom_btn).to_have_text(initial_zoom_label)
         expect(ref_pane).to_have_class(re.compile(r"\bis-zoomed\b"))
+
+        self.page.wait_for_function(
+            "() => { const el = document.querySelector('#sv-draw .sv-reference-viewport');"
+            " return !!el && el.scrollWidth > el.clientWidth && el.scrollHeight > el.clientHeight; }",
+            timeout=3000,
+        )
+        self.page.keyboard.press("Tab")
+        expect(ref_viewport).to_be_focused()
+        for key, prop in (("ArrowRight", "scrollLeft"), ("ArrowDown", "scrollTop")):
+            for _ in range(5):
+                self.page.keyboard.press(key)
+                self.page.wait_for_timeout(120)
+                if ref_viewport.evaluate(f"el => el.{prop}") > 0:
+                    break
+        scrolled = ref_viewport.evaluate("el => ({ left: el.scrollLeft, top: el.scrollTop })")
+        self.assertGreater(scrolled["left"], 0)
+        self.assertGreater(scrolled["top"], 0)
+
         zoom_btn.click()
         expect(zoom_btn).to_have_attribute("aria-pressed", "false")
+        expect(zoom_btn).to_have_text(initial_zoom_label)
+        reset_scroll = ref_viewport.evaluate("el => ({ left: el.scrollLeft, top: el.scrollTop })")
+        self.assertEqual(reset_scroll, {"left": 0, "top": 0})
 
         self.page.keyboard.press("Escape")
         expect(sv_dialog).to_have_count(0)
@@ -1353,6 +1394,303 @@ class FrontendBrowserTests(unittest.TestCase):
         held[0].fulfill(content_type="application/x-ndjson", body=body)
         expect(self.page.locator("#decimer-results .decimer-row")).to_have_count(2)
         expect(progress).to_be_hidden()
+
+    def test_decimer_progressive_queue_append_remove_and_clear(self):
+        self._mock_decimer()
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+
+        # 1) Drop a PDF
+        self.page.evaluate("""() => {
+            const dt = new DataTransfer();
+            dt.items.add(new File(["%PDF-1.4\\n%%EOF"], "doc1.pdf", { type: "application/pdf" }));
+            document.getElementById("decimer-dropzone").dispatchEvent(
+                new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt })
+            );
+        }""")
+        expect(self.page.locator("#decimer-picked")).to_contain_text("doc1.pdf")
+        expect(self.page.locator("#decimer-preview .decimer-file-badge")).to_have_count(1)
+
+        # 2) Pick a PNG -> appends to 2
+        self.page.locator("#decimer-file").set_input_files({
+            "name": "fig2.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n2",
+        })
+        expect(self.page.locator("#decimer-picked")).to_contain_text("Queued 2 files")
+        expect(self.page.locator("#decimer-preview .decimer-file-badge")).to_have_count(2)
+
+        # 3) Paste a screenshot -> appends to 3
+        self.page.evaluate("""() => {
+            const dt = new DataTransfer();
+            const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+            dt.items.add(new File([png], "clip3.png", { type: "image/png" }));
+            document.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+        }""")
+        expect(self.page.locator("#decimer-picked")).to_contain_text("Queued 3 files")
+        badges = self.page.locator("#decimer-preview .decimer-file-badge")
+        expect(badges).to_have_count(3)
+
+        self.page.locator("#decimer-consent").check()
+        expect(self.page.locator("#decimer-start")).to_be_enabled()
+
+        # Remove middle badge (fig2.png) -> drops to 2 and keeps consent/start enabled.
+        badges.nth(1).locator(".decimer-file-badge-remove").click()
+        expect(self.page.locator("#decimer-picked")).to_contain_text("Queued 2 files")
+        expect(badges).to_have_count(2)
+        expect(badges.nth(0)).to_contain_text("doc1.pdf")
+        expect(badges.nth(1)).to_contain_text("clip3.png")
+        expect(self.page.locator("#decimer-start")).to_be_enabled()
+
+        # Clear queue -> empties queue and disables start & consent.
+        self.page.locator("#decimer-clear-queue").click()
+        expect(self.page.locator("#decimer-picked")).to_be_hidden()
+        expect(badges).to_have_count(0)
+        expect(self.page.locator("#decimer-start")).to_be_disabled()
+        expect(self.page.locator("#decimer-consent")).to_be_disabled()
+
+    def test_decimer_multifile_unique_source_prefixed_names_in_panel_and_studio(self):
+        self._mock_decimer()
+        calls = [0]
+        smiles_by_call = ["CCO", "CCC", "CCCC"]
+
+        def multi_recognize(route):
+            idx = calls[0]
+            calls[0] += 1
+            event = {
+                "type": "done", "pages": 1, "pages_processed": 1, "truncated": False, "structures_dropped": 0,
+                "warnings": [],
+                "results": [
+                    {"index": 0, "page": 1, "smiles": smiles_by_call[idx], "confidence": 0.96,
+                     "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                ],
+            }
+            route.fulfill(content_type="application/x-ndjson", body=json.dumps(event) + "\n")
+
+        self.page.route("**/api/decimer/recognize", multi_recognize)
+        self.page.route("**/static/studio.html*", lambda route: route.fulfill(
+            content_type="text/html",
+            body="""<!doctype html><html><body><script>
+                window.addEventListener("message", (ev) => {
+                    if (ev.data && ev.data.kind === "studio-start") {
+                        parent.postMessage({
+                            kind: "studio-import",
+                            target: ev.data.target,
+                            molecules: ev.data.molecules,
+                        }, location.origin);
+                    }
+                });
+                parent.postMessage({ kind: "studio-ready" }, location.origin);
+            </script></body></html>""",
+        ))
+
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files([
+            {"name": "alpha.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n1"},
+            {"name": "beta (final).png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n2"},
+            {"name": "alpha.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n3"},
+        ])
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+
+        rows = self.page.locator("#decimer-results .decimer-row")
+        expect(rows).to_have_count(3)
+        expect(rows.nth(0).locator(".decimer-name-input")).to_have_value("alpha_p1_1")
+        expect(rows.nth(1).locator(".decimer-name-input")).to_have_value("beta_final_p1_1")
+        expect(rows.nth(2).locator(".decimer-name-input")).to_have_value("alpha_2_p1_1")
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(3)")
+
+        # Send to Studio and verify distinct names arrive without collisions.
+        self.page.locator("#decimer-studio").click()
+        expect(self.page.locator("#decimer-dialog")).to_be_hidden()
+        expect(self.page.locator("#encode-smiles-input")).to_have_value(
+            "alpha_p1_1,CCO\nbeta_final_p1_1,CCC\nalpha_2_p1_1,CCCC"
+        )
+
+    def test_decimer_source_filter_multi_image_and_source_scoped_page_filter_multi_pdf(self):
+        self._mock_decimer()
+        events = [
+            {
+                "type": "done", "pages": 2, "pages_processed": 2, "truncated": False, "structures_dropped": 0,
+                "warnings": [],
+                "results": [
+                    {"index": 0, "page": 1, "smiles": "CCO", "confidence": 0.96, "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                    {"index": 0, "page": 2, "smiles": "CCC", "confidence": 0.62, "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                ],
+            },
+            {
+                "type": "done", "pages": 3, "pages_processed": 3, "truncated": False, "structures_dropped": 0,
+                "warnings": [],
+                "results": [
+                    {"index": 0, "page": 1, "smiles": "CCCC", "confidence": 0.95, "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                    {"index": 0, "page": 3, "smiles": "CCCCC", "confidence": 0.95, "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                ],
+            },
+            {
+                "type": "done", "pages": 1, "pages_processed": 1, "truncated": False, "structures_dropped": 0,
+                "warnings": [],
+                "results": [
+                    {"index": 0, "page": 1, "smiles": "c1ccccc1", "confidence": 0.95, "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+                ],
+            },
+        ]
+        call_idx = [0]
+
+        def recognize(route):
+            ev = events[call_idx[0]]
+            call_idx[0] += 1
+            route.fulfill(content_type="application/x-ndjson", body=json.dumps(ev) + "\n")
+
+        self.page.route("**/api/decimer/recognize", recognize)
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files([
+            {"name": "docA.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\nA"},
+            {"name": "docB.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\nB"},
+            {"name": "imgC.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\nC"},
+        ])
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+
+        rows = self.page.locator("#decimer-results .decimer-row")
+        expect(rows).to_have_count(5)
+        source_filter = self.page.locator("#decimer-source-filter")
+        page_filter = self.page.locator("#decimer-page-filter")
+        expect(source_filter).to_be_visible()
+        expect(page_filter).to_be_visible()
+
+        # Select docB.pdf -> page options scope strictly to pages 1 and 3 (no page 2).
+        source_options = source_filter.locator("option").evaluate_all("opts => opts.map(o => ({ value: o.value, text: o.textContent }))")
+        doc_b_val = next(o["value"] for o in source_options if "docB.pdf" in o["text"])
+        img_c_val = next(o["value"] for o in source_options if "imgC.png" in o["text"])
+
+        source_filter.select_option(doc_b_val)
+        expect(rows.nth(0)).to_be_hidden()
+        expect(rows.nth(1)).to_be_hidden()
+        expect(rows.nth(2)).to_be_visible()
+        expect(rows.nth(3)).to_be_visible()
+        expect(rows.nth(4)).to_be_hidden()
+        page_vals = page_filter.locator("option").evaluate_all("opts => opts.map(o => o.value)")
+        self.assertEqual(page_vals, ["all", "1", "3"])
+
+        page_filter.select_option("3")
+        expect(rows.nth(2)).to_be_hidden()
+        expect(rows.nth(3)).to_be_visible()
+
+        # Select single-page imgC.png -> page filter hides automatically and only imgC row is visible.
+        source_filter.select_option(img_c_val)
+        expect(page_filter).to_be_hidden()
+        expect(rows.nth(4)).to_be_visible()
+        expect(rows.nth(3)).to_be_hidden()
+
+    def test_decimer_streaming_inspect_chunks_and_isolated_row_edit_validation(self):
+        self._mock_decimer()
+        static_dir = Path(__file__).resolve().parents[1] / "app" / "static"
+        self.context.route(
+            "**/static/vendor/openchemlib-9.26.0.js",
+            lambda route: route.fulfill(path=static_dir / "vendor" / "openchemlib-9.26.0.js"),
+        )
+        svg_markup = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40"/></svg>'
+        held_inspect_chunks = []
+        held_recognize_routes = []
+        aborted_urls = []
+        self.page.on("requestfailed", lambda req: aborted_urls.append(req.url))
+
+        def streaming_inspect(route, payload):
+            smiles = payload["smiles"]
+            if len(smiles) == 4:
+                held_inspect_chunks.append((route, payload))
+                return
+            route.fulfill(json={
+                "inspected": len(smiles), "total_received": len(smiles),
+                "items": [
+                    {"smiles": smi, "canonical_smiles": smi, "eligible": True, "reason": "OK", "svg": svg_markup}
+                    for smi in smiles
+                ],
+            })
+
+        self.inspect_handler = streaming_inspect
+        rec_calls = [0]
+
+        def streaming_recognize(route):
+            rec_calls[0] += 1
+            if rec_calls[0] == 1:
+                event = {
+                    "type": "done", "pages": 2, "pages_processed": 2, "truncated": False, "structures_dropped": 0,
+                    "warnings": [],
+                    "results": [
+                        {"index": i, "page": 1 if i < 20 else 2, "smiles": "C" * (i + 1), "confidence": 0.95,
+                         "valid": True, "incomplete": False, "is_structure": True, "crop": None}
+                        for i in range(40)
+                    ],
+                }
+                route.fulfill(content_type="application/x-ndjson", body=json.dumps(event) + "\n")
+            else:
+                held_recognize_routes.append(route)
+
+        self.page.route("**/api/decimer/recognize", streaming_recognize)
+        self.page.locator("#btn-decimer-encode").click()
+        expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
+        self.page.locator("#decimer-file").set_input_files([
+            {"name": "batch1.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n1"},
+            {"name": "batch2.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4\n2"},
+        ])
+        self.page.locator("#decimer-consent").check()
+        self.page.locator("#decimer-start").click()
+
+        rows = self.page.locator("#decimer-results .decimer-row")
+        expect(rows).to_have_count(40)
+
+        # Chunk 1 (36 items) renders statuses + SVG previews immediately while chunk 2 (4 items) and file 2 are still held.
+        expect(rows.nth(0).locator(".decimer-check")).to_have_class(re.compile(r"\beligible\b"))
+        expect(rows.nth(0).locator("img.drawing")).to_be_visible()
+        expect(rows.nth(35).locator(".decimer-check")).to_have_class(re.compile(r"\beligible\b"))
+        expect(rows.nth(36).locator(".decimer-check")).to_contain_text("Checking locally")
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(36)")
+        expect(self.page.locator("#decimer-progress")).to_be_visible()
+        self.assertEqual(len(held_inspect_chunks), 1)
+        self.assertEqual(len(held_recognize_routes), 1)
+
+        # Edit row 0 SMILES while chunk 2 and file 2 are in flight: neither chunk 2 nor file 2 may abort.
+        with self.page.expect_response(
+            lambda r: r.url.endswith("/api/inspect") and r.request.post_data_json["smiles"] == ["CCN"]
+        ):
+            rows.nth(0).locator(".decimer-smiles-input").fill("CCN")
+        expect(rows.nth(0).locator(".decimer-check")).to_have_class(re.compile(r"\beligible\b"))
+        expect(rows.nth(0).get_by_role("checkbox")).to_be_checked()
+
+        # Revert row 0 to OCR: re-validates only row 0 without aborting chunk 2 or file 2.
+        with self.page.expect_response(
+            lambda r: r.url.endswith("/api/inspect") and r.request.post_data_json["smiles"] == ["C"]
+        ):
+            rows.nth(0).locator(".decimer-revert").click()
+        expect(rows.nth(0).locator(".decimer-smiles-input")).to_have_value("C")
+        self.assertEqual(aborted_urls, [])
+
+        # Fulfill chunk 2 and file 2: remaining 4 rows + file 2 row render cleanly.
+        chunk2_route, chunk2_payload = held_inspect_chunks[0]
+        chunk2_route.fulfill(json={
+            "inspected": len(chunk2_payload["smiles"]), "total_received": len(chunk2_payload["smiles"]),
+            "items": [
+                {"smiles": smi, "canonical_smiles": smi, "eligible": True, "reason": "OK", "svg": svg_markup}
+                for smi in chunk2_payload["smiles"]
+            ],
+        })
+        expect(rows.nth(39).locator(".decimer-check")).to_have_class(re.compile(r"\beligible\b"))
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(40)")
+
+        file2_event = {
+            "type": "done", "pages": 1, "pages_processed": 1, "truncated": False, "structures_dropped": 0,
+            "warnings": [],
+            "results": [
+                {"index": 0, "page": 1, "smiles": "c1ccccc1", "confidence": 0.96,
+                 "valid": True, "incomplete": False, "is_structure": True, "crop": None},
+            ],
+        }
+        held_recognize_routes[0].fulfill(content_type="application/x-ndjson", body=json.dumps(file2_event) + "\n")
+        expect(rows).to_have_count(41)
+        expect(self.page.locator("#decimer-progress")).to_be_hidden()
+        expect(self.page.locator("#decimer-source-filter")).to_be_visible()
+        expect(self.page.locator("#decimer-apply")).to_contain_text("(41)")
 
     def test_library_switch_blocks_a_stale_query_and_replay_loads_exact_page(self):
         self.page.locator("#tab-btn-search").click()
@@ -1720,6 +2058,75 @@ class FrontendBrowserTests(unittest.TestCase):
             res["gen_groups"] = [f"G{i}" for i in range(len(dedup))] if "generic" in scaffolds else []
             res["mur_groups"] = [f"M{i}" for i in range(len(dedup))] if "murcko" in scaffolds else []
         return res
+
+    def test_training_table_review_and_frozen_validation_copy(self):
+        from app.table_import import parse_molecule_table
+
+        raw = ("name\tsmiles\tlogS\tid\nFirst\tO\t-1.3\tA\n=bad\tN\tNA\tB\n"
+               "\tCC\t-2.4\tC\nLast\t\t-5.3\tD\n").encode("utf-16")
+        data = parse_molecule_table(raw, "lab.tsv")
+        self.parse_csv_handler = lambda route: route.fulfill(json=data)
+        self.preflight_handler = lambda route, payload: route.fulfill(json=self._mock_preflight_eval(payload))
+        loc = self.page.locator
+        loc("#tab-btn-train").click()
+        with self.page.expect_response("**/api/preflight"):
+            loc("#train-file-input").set_input_files({"name": "lab.tsv", "mimeType": "text/plain", "buffer": raw})
+        expect(loc("#train-name-col")).to_have_value("name")
+        expect(loc("#train-target-col")).to_have_value("logS")
+        expect(loc("#train-mapping-status")).to_contain_text("Skipped 2")
+        self.assertEqual(self.preflight_inputs[-1]["names"], ["First", "Row_3"])
+        self.assertEqual(self.preflight_inputs[-1]["smiles"], ["O", "CC"])
+        loc("#train-import-details > summary").click()
+        loc("#train-skips-only").check()
+        expect(loc("#train-import-preview tbody tr")).to_have_count(2)
+        expect(loc("#train-import-preview")).to_contain_text("Missing label")
+        with self.page.expect_download() as download:
+            loc("#train-skips-export").click()
+        rows = list(csv.DictReader(io.StringIO(download.value.path().read_text(encoding="utf-8-sig"))))
+        self.assertEqual([r["source_row"] for r in rows], ["2", "4"])
+        self.assertEqual(rows[0]["name"], "'=bad")
+        loc("#holdout-validation > summary").click()
+        loc("#va-training-copy").click()
+        expect(loc("#va-copy-note")).to_be_visible()
+        with self.page.expect_response("**/api/preflight"):
+            loc("#train-name-col").select_option("id")
+        self.assertEqual(self.preflight_inputs[-1]["names"], ["A", "C"])
+        loc("#train-target-col").select_option("smiles")
+        expect(loc("#train-target-col")).to_have_attribute("aria-invalid", "true")
+        expect(loc("#va-training-copy")).to_be_hidden()
+        loc("#va-current").set_input_files({
+            "name": "test.csv", "mimeType": "text/csv", "buffer": b"smiles,actual,prediction\nC,0,1",
+        })
+        with self.page.expect_request("**/api/holdout/validate") as request:
+            loc("#va-run").click()
+        snapshot = request.value.post_data_json["training_csv"]
+        self.assertEqual(snapshot.lstrip("\ufeff").strip().splitlines(), ["smiles", "O", "CC"])
+        loc("#va-training-clear").click()
+        expect(loc("#va-copy-note")).to_be_hidden()
+
+    def test_classic_preset_is_reversible_and_keeps_other_parameters(self):
+        loc = self.page.locator
+        loc("#tab-btn-train").click()
+        loc("#tr-use-zao").check()
+        loc("#tr-search-blocks").uncheck()
+        loc("#tr-use-mordred").check()
+        loc("#tr-cv").fill("3")
+        loc("#tr-model-name").fill("local_trial")
+        loc("#btn-train-classic").click()
+        for option in ("tr-use-zao", "tr-search-blocks", "tr-use-mordred"):
+            expect(loc("#" + option)).not_to_be_checked()
+        expect(loc("#tr-library-select")).to_be_disabled()
+        expect(loc("#tr-cv")).to_have_value("3")
+        expect(loc("#tr-model-name")).to_have_value("local_trial")
+        loc("#btn-train-restore-features").click()
+        expect(loc("#tr-use-zao")).to_be_checked()
+        expect(loc("#tr-search-blocks")).not_to_be_checked()
+        expect(loc("#tr-use-mordred")).to_be_checked()
+        expect(loc("#tr-library-select")).to_be_enabled()
+        loc("#btn-train-classic").click()
+        loc("#tr-use-zao").check()
+        expect(loc("#btn-train-restore-features")).to_be_hidden()
+        self.assertNotIn("/api/train", self.requested_paths)
 
     def test_train_clean_deduplicate_and_undo(self):
         self.parse_csv_handler = lambda route: route.fulfill(json={
@@ -4036,6 +4443,189 @@ class FrontendBrowserTests(unittest.TestCase):
                     if info is not None:
                         self.assertEqual(info["alpha"], 1.0, f"{theme} {key} background not opaque: {info}")
                         self.assertGreaterEqual(info["zIndex"], 1, f"{theme} {key} missing z-index: {info}")
+
+    def test_wavelens_sticky_table_scroll_padding_prevents_reverse_tab_obscuration(self):
+        # Stub start.mjs so WaveLens loads its real HTML + theme.css + wavelens/workbench.css
+        # without launching WebGL/3Dmol workers in the lightweight frontend test harness.
+        self.page.route(
+            "http://workbench.test/static/wavelens/start.mjs",
+            lambda route: route.fulfill(body="export {};", content_type="text/javascript"),
+        )
+        self.page.goto("http://workbench.test/static/wavelens.html?lang=en&theme=light")
+        expect(self.page.locator("#ledger")).to_be_attached()
+
+        setup = self.page.evaluate("""() => {
+            const ledger = document.getElementById('ledger');
+            ledger.innerHTML = `
+                <thead>
+                    <tr><th>System</th><th>Method</th><th>Gap (eV)</th><th>Action</th></tr>
+                </thead>
+                <tbody>
+                    ${Array.from({ length: 30 }, (_, i) => `
+                        <tr>
+                            <td>Mol-${i}</td>
+                            <td>B3LYP/6-31G*</td>
+                            <td>${(3.5 + i * 0.05).toFixed(2)}</td>
+                            <td><button type="button" id="wl-ledger-btn-${i}">Inspect ${i}</button></td>
+                        </tr>
+                    `).join('')}
+                </tbody>
+            `;
+
+            let batchStatus = document.getElementById('batch-status');
+            if (!batchStatus) {
+                batchStatus = document.createElement('section');
+                batchStatus.id = 'batch-status';
+                batchStatus.className = 'pane';
+                document.querySelector('main').prepend(batchStatus);
+            }
+            batchStatus.hidden = false;
+            batchStatus.innerHTML = `
+                <div class="scroll" tabindex="0" role="region" aria-label="Batch status">
+                    <table>
+                        <thead>
+                            <tr><th>#</th><th>Molecule</th><th>Status</th><th>Action</th></tr>
+                        </thead>
+                        <tbody>
+                            ${Array.from({ length: 30 }, (_, i) => `
+                                <tr>
+                                    <td>${i + 1}</td>
+                                    <td>BatchMol-${i}</td>
+                                    <td>Done</td>
+                                    <td><button type="button" id="wl-batch-btn-${i}">Open ${i}</button></td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+
+            const dialog = document.getElementById('dialog');
+            const dialogBody = document.getElementById('dialog-body');
+            dialogBody.innerHTML = `
+                <div class="scroll" tabindex="0" role="region" aria-label="Preflight">
+                    <table>
+                        <thead>
+                            <tr><th>Include</th><th>Molecule</th><th>Atoms</th></tr>
+                        </thead>
+                        <tbody>
+                            ${Array.from({ length: 30 }, (_, i) => `
+                                <tr>
+                                    <td><input type="checkbox" class="pf-check" id="wl-pf-chk-${i}" aria-label="Include Mol ${i}" checked></td>
+                                    <td>PreflightMol-${i}</td>
+                                    <td>${12 + (i % 10)}</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+                <div class="actions end"><button type="button" id="wl-pf-start">Start</button></div>
+            `;
+
+            const ledgerScroll = ledger.closest('.scroll');
+            const batchScroll = batchStatus.querySelector('.scroll');
+            const dialogScroll = dialogBody.querySelector('.scroll');
+            const ledgerTh = ledger.querySelector('thead th');
+            const batchTh = batchScroll.querySelector('thead th');
+            dialog.showModal();
+            const dialogMetrics = {
+                scrollPaddingTop: parseFloat(getComputedStyle(dialogScroll).scrollPaddingTop),
+                thHeight: dialogScroll.querySelector('thead th').getBoundingClientRect().height,
+            };
+            dialog.close();
+
+            return {
+                ledgerScrollPaddingTop: parseFloat(getComputedStyle(ledgerScroll).scrollPaddingTop),
+                ledgerThHeight: ledgerTh.getBoundingClientRect().height,
+                batchScrollPaddingTop: parseFloat(getComputedStyle(batchScroll).scrollPaddingTop),
+                batchThHeight: batchTh.getBoundingClientRect().height,
+                dialogScrollPaddingTop: dialogMetrics.scrollPaddingTop,
+                dialogThHeight: dialogMetrics.thHeight,
+            };
+        }""")
+
+        for prefix in ("ledger", "batch", "dialog"):
+            self.assertGreaterEqual(setup[f"{prefix}ScrollPaddingTop"], 44.0)
+            self.assertGreaterEqual(setup[f"{prefix}ScrollPaddingTop"], setup[f"{prefix}ThHeight"])
+
+        def assert_reverse_tab_clear(scroll_selector: str, id_prefix: str) -> None:
+            self.page.locator(f"#{id_prefix}-29").focus()
+            obscured = []
+            for expected_idx in range(29, -1, -1):
+                metrics = self.page.evaluate(
+                    """(scrollSel) => {
+                        const active = document.activeElement;
+                        const wrap = document.querySelector(scrollSel);
+                        const th = wrap.querySelector('thead th');
+                        const aRect = active.getBoundingClientRect();
+                        const thRect = th.getBoundingClientRect();
+                        const wRect = wrap.getBoundingClientRect();
+                        return {
+                            id: active.id,
+                            top: aRect.top,
+                            bottom: aRect.bottom,
+                            thBottom: thRect.bottom,
+                            wrapBottom: wRect.bottom,
+                        };
+                    }""",
+                    scroll_selector,
+                )
+                self.assertEqual(metrics["id"], f"{id_prefix}-{expected_idx}")
+                if metrics["top"] < metrics["thBottom"]:
+                    obscured.append(metrics)
+                self.assertLessEqual(metrics["bottom"], metrics["wrapBottom"] + 1)
+                if expected_idx > 0:
+                    self.page.keyboard.press("Shift+Tab")
+            self.assertEqual(obscured, [], f"Controls obscured behind sticky thead in {scroll_selector}: {obscured}")
+
+        assert_reverse_tab_clear(".ledger .scroll", "wl-ledger-btn")
+        assert_reverse_tab_clear("#batch-status .scroll", "wl-batch-btn")
+
+        self.page.evaluate("() => document.getElementById('dialog').showModal()")
+        try:
+            assert_reverse_tab_clear("#dialog-body .scroll", "wl-pf-chk")
+        finally:
+            self.page.evaluate("() => document.getElementById('dialog').close()")
+
+        # Verify opaque sticky header background and explicit z-index in both light and dark themes
+        for theme in ("light", "dark"):
+            with self.subTest(theme=theme):
+                header_styles = self.page.evaluate("""(theme) => {
+                    if (theme === 'dark') {
+                        document.documentElement.setAttribute('data-theme', 'dark');
+                    } else {
+                        document.documentElement.removeAttribute('data-theme');
+                    }
+                    const parseAlpha = (bg) => {
+                        const m = bg.match(/rgba?\\([^,]+,[^,]+,[^,]+(?:,\\s*([\\d.]+))?\\)/);
+                        if (!m) return 0;
+                        return m[1] === undefined ? 1 : parseFloat(m[1]);
+                    };
+                    const dialog = document.getElementById('dialog');
+                    dialog.showModal();
+                    const read = (sel) => {
+                        const el = document.querySelector(sel);
+                        if (!el) return null;
+                        const cs = getComputedStyle(el);
+                        return {
+                            bg: cs.backgroundColor,
+                            alpha: parseAlpha(cs.backgroundColor),
+                            zIndex: Number(cs.zIndex),
+                        };
+                    };
+                    const result = {
+                        ledgerTh: read('#ledger thead th'),
+                        batchTh: read('#batch-status .scroll thead th'),
+                        dialogTh: read('#dialog-body .scroll thead th'),
+                    };
+                    dialog.close();
+                    return result;
+                }""", theme)
+                for key in ("ledgerTh", "batchTh", "dialogTh"):
+                    info = header_styles[key]
+                    self.assertIsNotNone(info, f"{theme} {key} missing")
+                    self.assertEqual(info["alpha"], 1.0, f"{theme} {key} background not opaque: {info}")
+                    self.assertGreaterEqual(info["zIndex"], 1, f"{theme} {key} missing z-index: {info}")
 
     def test_pagination_focus_boundaries_and_background_refresh_guard(self):
         p = self.page

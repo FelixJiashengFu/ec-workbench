@@ -250,17 +250,22 @@ export function preserveFocus(container, fn, fallback = null) {
                     }
                 }
             }
-            if (!target && fallback) {
-                target =
-                    typeof fallback === "function"
-                        ? fallback()
-                        : typeof fallback === "string"
-                          ? container.querySelector(fallback)
-                          : fallback;
+            if (!focusControl(target) && fallback) {
+                focusFallback(fallback, null, container);
             }
-            focusControl(target);
         }
     }
+}
+export function replaceChildrenPreservingFocus(container, children, fallback = null) {
+    if (!container) return;
+    const nodes = Array.isArray(children)
+        ? children
+        : children == null
+          ? []
+          : typeof children !== "string" && typeof children[Symbol.iterator] === "function"
+            ? [...children]
+            : [children];
+    preserveFocus(container, () => container.replaceChildren(...nodes), fallback);
 }
 export function isBusy(el) {
     return el?.getAttribute?.("aria-disabled") === "true";
@@ -270,12 +275,17 @@ export function setBusy(el, busy) {
     if (busy) el.setAttribute("aria-disabled", "true");
     else el.removeAttribute("aria-disabled");
 }
-function resolveFallback(fallback, excluded = null) {
+function resolveFallback(fallback, excluded = null, container = null) {
     const items = Array.isArray(fallback) ? fallback : [fallback];
     const candidates = [];
     for (const item of items) {
         if (!item) continue;
-        const resolved = typeof item === "function" ? item() : item;
+        const resolved =
+            typeof item === "function"
+                ? item()
+                : typeof item === "string"
+                  ? (container?.querySelector?.(item) ?? null)
+                  : item;
         if (Array.isArray(resolved)) {
             for (const sub of resolved) if (sub) candidates.push(sub);
         } else if (resolved) {
@@ -284,8 +294,8 @@ function resolveFallback(fallback, excluded = null) {
     }
     return candidates.filter((el) => !excluded || (el !== excluded && !excluded.contains?.(el)));
 }
-function focusFallback(fallback, excluded = null) {
-    for (const candidate of resolveFallback(fallback, excluded)) {
+function focusFallback(fallback, excluded = null, container = null) {
+    for (const candidate of resolveFallback(fallback, excluded, container)) {
         if (focusControl(candidate)) return true;
     }
     return false;
@@ -384,9 +394,20 @@ export function announceStatus(text) {
 export function announceAlert(text) {
     announceTo(announcerId("alert"), text);
 }
-export function button(text, fn, cls = "") {
+export function composeAccessibleLabel(visibleLabel, context = "") {
+    const label = visibleLabel == null ? "" : String(visibleLabel).trim();
+    const extra = context == null ? "" : String(context).trim();
+    if (label && extra) return `${label} · ${extra}`;
+    return label || extra;
+}
+export function button(text, fn, cls = "", options = null) {
     const btn = node("button", text, cls);
     btn.type = "button";
+    const extra = options?.context == null ? "" : String(options.context).trim();
+    if (extra) {
+        const ariaLabel = composeAccessibleLabel(text, extra);
+        if (ariaLabel) btn.setAttribute("aria-label", ariaLabel);
+    }
     btn.onclick = (e) => {
         if (isBusy(btn)) {
             e?.preventDefault?.();
@@ -422,9 +443,15 @@ export function notice(text = "", { actions = [] } = {}) {
             }
         }
         box.firstElementChild.textContent = text;
-        wrap.replaceChildren(...actions);
-        wrap.hidden = !actions.length;
         box.hidden = false;
+        preserveFocus(
+            wrap,
+            () => {
+                wrap.replaceChildren(...actions);
+                wrap.hidden = !actions.length;
+            },
+            [() => focusableIn(wrap)[0], box.lastElementChild],
+        );
         announceAlert(text);
         return;
     }
@@ -435,12 +462,30 @@ export function notice(text = "", { actions = [] } = {}) {
     wrap.hidden = true;
     box.firstElementChild.textContent = "";
 }
+let modalTransitionSeq = 0;
 export function modal(title) {
     clearDialogAnnouncers();
+    const dialog = $("dialog");
+    const body = $("dialog-body");
+    const dismiss = $("dismiss");
+    const wasOpen = Boolean(dialog?.open);
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const focusInBody = Boolean(wasOpen && body && active && body.contains(active));
+    if (focusInBody) focusControl(dismiss);
     $("dialog-title").textContent = title;
-    $("dialog-body").replaceChildren();
-    if (!$("dialog").open) $("dialog").showModal();
-    return $("dialog-body");
+    body.replaceChildren();
+    if (dialog && !wasOpen) dialog.showModal();
+    const seq = ++modalTransitionSeq;
+    if (wasOpen && focusInBody) {
+        const schedule = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => Promise.resolve().then(fn);
+        schedule(() => {
+            if (seq !== modalTransitionSeq || !dialog?.open) return;
+            if (document.activeElement !== dismiss) return;
+            const first = focusableIn(body)[0];
+            if (first) focusControl(first);
+        });
+    }
+    return body;
 }
 export function download(name, content, type = "text/plain;charset=utf-8") {
     const a = node("a");

@@ -38,6 +38,7 @@ summary:focus-visible,
 .log-box:focus-visible,
 .qn-log-box:focus-visible,
 .job-recovery-error-snippet:focus-visible,
+.recipe-review-steps:focus-visible,
 .file-label:has(input:focus-visible),
 .viz-wrap svg rect:focus-visible,
 .viz-wrap svg circle:focus-visible {
@@ -60,6 +61,7 @@ summary:focus-visible,
   .log-box:focus-visible,
   .qn-log-box:focus-visible,
   .job-recovery-error-snippet:focus-visible,
+  .recipe-review-steps:focus-visible,
   .file-label:focus-within,
   .viz-wrap svg rect:focus-visible,
   .viz-wrap svg circle:focus-visible {
@@ -1126,7 +1128,7 @@ body:has(dialog.compare-drawer-dialog[open]) #global-toast {
 
 @media (max-width: 1080px) {
   .two-col-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .param-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2323,6 +2325,188 @@ math {
   flex-shrink: 0;
 }
 
+.rec-model-bar {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.rec-model-summary {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--text-primary);
+  flex: 1 1 220px;
+}
+
+.multi-model-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.multi-model-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+
+.multi-model-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.multi-model-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.multi-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+#pred-model-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.multi-model-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.multi-model-item:hover {
+  border-color: var(--accent);
+}
+
+.multi-model-item.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.multi-model-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.multi-model-item-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.multi-model-item-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.multi-model-item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.compat-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.compat-badge.compat-high {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.compat-badge.compat-medium {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.compat-badge.compat-low {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.compat-badge.compat-unranked {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-muted);
+}
+
+.pred-multi-summary {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pred-multi-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  font-size: 12.5px;
+}
+
+.pred-multi-summary-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pred-multi-cell-prob {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .model-name-hint {
   grid-column: 1 / -1;
   margin-top: 0;
@@ -2572,6 +2756,7 @@ math {
   .log-box:focus-visible,
   .qn-log-box:focus-visible,
   .job-recovery-error-snippet:focus-visible,
+  .recipe-review-steps:focus-visible,
   .input-text:focus-visible,
   .input-select:focus-visible,
   .code-textarea:focus-visible,
@@ -2595,6 +2780,7 @@ math {
     .log-box:focus-visible,
     .qn-log-box:focus-visible,
     .job-recovery-error-snippet:focus-visible,
+    .recipe-review-steps:focus-visible,
     .input-text:focus-visible,
     .input-select:focus-visible,
     .code-textarea:focus-visible,
@@ -2696,6 +2882,19 @@ math {
   font-variant-numeric: tabular-nums;
 }
 
+.decimer-progress.is-compact {
+  padding: 8px 12px;
+  gap: 6px;
+}
+
+.decimer-progress.is-compact .decimer-stages li {
+  padding: 3px 6px;
+}
+
+.decimer-stop-remaining {
+  flex-shrink: 0;
+}
+
 .decimer-stages {
   list-style: none;
   margin: 0;
@@ -2758,6 +2957,15 @@ math {
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--accent);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.decimer-clear-queue {
+  flex-shrink: 0;
 }
 
 .decimer-preview {
@@ -2820,6 +3028,34 @@ math {
   white-space: nowrap;
 }
 
+.decimer-file-badge-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.decimer-file-badge-remove:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.decimer-file-badge-remove:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 #decimer-file {
   width: 100%;
   padding: 8px 10px;
@@ -2872,11 +3108,16 @@ math {
   font-variant-numeric: tabular-nums;
 }
 
+#decimer-source-filter,
 #decimer-page-filter,
 #decimer-sort {
   width: auto;
   min-width: 0;
   max-width: 100%;
+}
+
+#decimer-source-filter {
+  max-width: 220px;
 }
 
 .decimer-btn-high {
@@ -3030,9 +3271,9 @@ math {
 }
 #studio-frame { display: block; width: 100%; height: 100%; border: 0; }
 #panel-wavelens { height: 100%; max-width: 1700px; }
-#wavelens-frame { display: block; border: 0; width: 100%; height: 100%; min-height: 500px; border-radius: var(--radius-lg); }
+#wavelens-frame { display: block; border: 0; width: 100%; height: 100%; min-height: 500px; max-height: max(500px, calc(100dvh - 156px)); border-radius: var(--radius-lg); }
 @media (max-width: 900px) {
-  #wavelens-frame { height: 88dvh; }
+  #wavelens-frame { height: 88dvh; max-height: none; }
 }
 @media (max-width: 680px) {
   #studio-shell { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
@@ -4431,4 +4672,161 @@ math {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* Named Workspace Sessions */
+.session-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+.session-manager-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.session-manager-label {
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.session-select {
+  width: 100%;
+  min-width: 0;
+}
+.session-manager-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.btn-xs {
+  padding: 4px 8px;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+/* History Workflow Chain Cards */
+.history-chain-card {
+  border: 1px solid var(--border-strong, var(--border-default));
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface, var(--bg-subtle));
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+.history-chain-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  cursor: pointer;
+  list-style: none;
+  background: var(--bg-subtle);
+}
+.history-chain-summary::-webkit-details-marker {
+  display: none;
+}
+.history-chain-summary-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.history-chain-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.history-chain-flow {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+}
+.history-chain-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface, transparent);
+}
+.history-chain-summary-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+.history-chain-steps {
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border-default);
+}
+.history-chain-step-row {
+  position: relative;
+  padding-left: 12px;
+  border-left: 2px solid var(--accent);
+}
+.history-chain-step-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+/* Custom Workflow Recipes */
+.custom-recipes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.custom-recipe-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-subtle);
+}
+.custom-recipe-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.custom-recipe-name {
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.custom-recipe-flow {
+  font-size: var(--text-xs, 12px);
+  color: var(--text-secondary);
+}
+.custom-recipe-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 

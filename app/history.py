@@ -316,6 +316,25 @@ def _unlink_log_sidecar(hist: Path, job_id: str) -> None:
         pass
 
 
+def _clean_provenance_str(value: Any, max_len: int = 160) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
+def _clean_chain_step(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        step = int(value)
+    except (TypeError, ValueError):
+        return None
+    return step if step >= 0 else None
+
+
 def build_record(
     job_id: str,
     kind: str,
@@ -331,6 +350,12 @@ def build_record(
     log_lines: int = 0,
     started_at: float | None = None,
     finished_at: float | None = None,
+    chain_id: str | None = None,
+    recipe_id: str | None = None,
+    chain_step: int | None = None,
+    parent_job_id: str | None = None,
+    session_id: str | None = None,
+    session_name: str | None = None,
 ) -> dict[str, Any]:
     """Assemble one history record. ``params`` and ``summary`` stay small and JSON-safe."""
     finished = finished_at if finished_at is not None else time.time()
@@ -354,6 +379,24 @@ def build_record(
         "finished_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(finished)),
         "duration_sec": duration,
     }
+    clean_chain_id = _clean_provenance_str(chain_id, 128)
+    clean_recipe_id = _clean_provenance_str(recipe_id, 128)
+    clean_chain_step = _clean_chain_step(chain_step)
+    clean_parent_job_id = _clean_provenance_str(parent_job_id, 64)
+    clean_session_id = _clean_provenance_str(session_id, 128)
+    clean_session_name = _clean_provenance_str(session_name, 160)
+    if clean_chain_id is not None:
+        rec["chain_id"] = clean_chain_id
+    if clean_recipe_id is not None:
+        rec["recipe_id"] = clean_recipe_id
+    if clean_chain_step is not None:
+        rec["chain_step"] = clean_chain_step
+    if clean_parent_job_id is not None:
+        rec["parent_job_id"] = clean_parent_job_id
+    if clean_session_id is not None:
+        rec["session_id"] = clean_session_id
+    if clean_session_name is not None:
+        rec["session_name"] = clean_session_name
     if replay is not None:
         rec["replay"] = compact_replay(replay)
     return rec
@@ -419,6 +462,11 @@ def _matches_query(rec: dict[str, Any], query: str | None) -> bool:
         rec.get("engine"),
         rec.get("error"),
         rec.get("finished_text"),
+        rec.get("chain_id"),
+        rec.get("recipe_id"),
+        rec.get("parent_job_id"),
+        rec.get("session_id"),
+        rec.get("session_name"),
         rec.get("params"),
         rec.get("summary"),
         rec.get("outputs"),
@@ -539,13 +587,17 @@ def list_records(
     *,
     offset: int = 0,
     q: str | None = None,
+    chain_id: str | None = None,
+    session_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Records newest first, optionally filtered by kind, status, and keyword query."""
+    """Records newest first, optionally filtered by kind, status, provenance, and keyword query."""
     hist = history_dir(jobs_dir)
     cap = max(int(limit), 0)
     skip = max(int(offset), 0)
     if cap == 0:
         return []
+    chain_filter = _clean_provenance_str(chain_id, 128)
+    session_filter = _clean_provenance_str(session_id, 128)
     resolved_prefix = _resolved_dir_prefix(hist)
     out: list[dict[str, Any]] = []
     matched = 0
@@ -562,6 +614,10 @@ def list_records(
         if kind and data.get("kind") != kind:
             continue
         if status and data.get("status") != status:
+            continue
+        if chain_filter and data.get("chain_id") != chain_filter:
+            continue
+        if session_filter and data.get("session_id") != session_filter:
             continue
         if q and not _matches_query(data, q):
             continue
@@ -716,6 +772,27 @@ def _project_record(record: dict[str, Any], *, include_replay: bool = True) -> d
     return projected
 
 
+def _record_batch_id(rec: dict[str, Any]) -> str:
+    params = rec.get("params")
+    if isinstance(params, dict):
+        bid = params.get("batch_id")
+        if bid is not None:
+            text = str(bid).strip()
+            if text:
+                return text
+    return ""
+
+
+def compute_batch_counts(records: list[dict[str, Any]]) -> dict[str, int]:
+    """Count retained history records per non-empty ``params.batch_id``."""
+    counts: dict[str, int] = {}
+    for rec in records:
+        bid = _record_batch_id(rec)
+        if bid:
+            counts[bid] = counts.get(bid, 0) + 1
+    return counts
+
+
 def query_records_with_stats(
     jobs_dir: Path,
     limit: int = 50,
@@ -724,31 +801,56 @@ def query_records_with_stats(
     *,
     offset: int = 0,
     q: str | None = None,
+    batch_id: str | None = None,
+    chain_id: str | None = None,
+    session_id: str | None = None,
     include_replay: bool = True,
-) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
-    """Scan history once to return paginated filtered records, overall stats, and matched count."""
+    include_batch_counts: bool = False,
+) -> (
+    tuple[list[dict[str, Any]], dict[str, Any], int]
+    | tuple[list[dict[str, Any]], dict[str, Any], int, dict[str, int]]
+):
+    """Scan history once to return paginated filtered records, overall stats, and matched count.
+
+    When ``include_batch_counts=True``, also returns a 4th item mapping each
+    retained ``params.batch_id`` (up to ``DEFAULT_KEEP``) to its global count.
+    """
     hist = history_dir(jobs_dir)
     resolved_prefix = _resolved_dir_prefix(hist)
     cap = max(int(limit), 0)
     skip = max(int(offset), 0)
+    target_batch = batch_id.strip() if isinstance(batch_id, str) and batch_id.strip() else None
+    chain_filter = _clean_provenance_str(chain_id, 128)
+    session_filter = _clean_provenance_str(session_id, 128)
     all_records = _iter_valid_records(hist, resolved_prefix, max(DEFAULT_KEEP, skip + cap))
-    summary = compute_stats(all_records[:DEFAULT_KEEP])
+    retained = all_records[:DEFAULT_KEEP]
+    summary = compute_stats(retained)
+    batch_counts = compute_batch_counts(retained) if include_batch_counts else None
     matched: list[dict[str, Any]] = []
     for rec in all_records:
         if kind and rec.get("kind") != kind:
             continue
         if status and rec.get("status") != status:
             continue
+        if target_batch and _record_batch_id(rec) != target_batch:
+            continue
+        if chain_filter and rec.get("chain_id") != chain_filter:
+            continue
+        if session_filter and rec.get("session_id") != session_filter:
+            continue
         if q and not _matches_query(rec, q):
             continue
         matched.append(rec)
     total_matched = len(matched)
     if cap == 0 or skip >= total_matched:
-        return [], summary, total_matched
-    page = [
-        _project_record(rec, include_replay=include_replay)
-        for rec in matched[skip : skip + cap]
-    ]
+        page: list[dict[str, Any]] = []
+    else:
+        page = [
+            _project_record(rec, include_replay=include_replay)
+            for rec in matched[skip : skip + cap]
+        ]
+    if include_batch_counts:
+        return page, summary, total_matched, batch_counts or {}
     return page, summary, total_matched
 
 
@@ -760,6 +862,8 @@ def list_records_with_stats(
     *,
     offset: int = 0,
     q: str | None = None,
+    chain_id: str | None = None,
+    session_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Scan history once to return both filtered records and overall stats."""
     records, summary, _total_matched = query_records_with_stats(
@@ -769,6 +873,8 @@ def list_records_with_stats(
         status=status,
         offset=offset,
         q=q,
+        chain_id=chain_id,
+        session_id=session_id,
     )
     return records, summary
 

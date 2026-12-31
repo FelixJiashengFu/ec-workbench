@@ -76,6 +76,40 @@ class HistorySearchPaginationSidecarTests(unittest.TestCase):
         self.assertEqual(id_total, 1)
         self.assertEqual(by_id[0]["job_id"], "run_007")
 
+    def test_query_records_with_stats_global_batch_counts_and_batch_id_filter(self):
+        # Create 70 records where batch_a spans page 1 (newest) and page 2 (older)
+        for i in range(70):
+            if i in (0, 1, 2, 65, 66, 67):
+                params = {"batch_id": "wl-batch-span", "name": f"Mol_{i}", "smiles": "C" * (i % 5 + 1)}
+                kind = "quantum"
+            elif i in (10, 11):
+                params = {"batch_id": "wl-batch-other", "name": f"Other_{i}", "smiles": "O"}
+                kind = "quantum"
+            else:
+                params = {"模型": f"model_{i}"}
+                kind = "train"
+            self._save(f"rec_{i:03d}", i, kind=kind, params=params)
+
+        page1, stats, total, batch_counts = history.query_records_with_stats(
+            self.jobs, limit=50, offset=0, include_batch_counts=True
+        )
+        self.assertEqual(len(page1), 50)
+        self.assertEqual(total, 70)
+        self.assertEqual(stats["total"], 70)
+        self.assertEqual(batch_counts, {"wl-batch-span": 6, "wl-batch-other": 2})
+
+        # Filtering by batch_id returns all 6 members across page boundaries while preserving global batch_counts
+        batch_recs, _b_stats, batch_total, b_counts = history.query_records_with_stats(
+            self.jobs, limit=300, offset=0, batch_id="wl-batch-span", include_batch_counts=True
+        )
+        self.assertEqual(batch_total, 6)
+        self.assertEqual(len(batch_recs), 6)
+        self.assertEqual(
+            [r["job_id"] for r in batch_recs],
+            ["rec_067", "rec_066", "rec_065", "rec_002", "rec_001", "rec_000"],
+        )
+        self.assertEqual(b_counts, {"wl-batch-span": 6, "wl-batch-other": 2})
+
     def test_result_sidecar_lifecycle_and_exclusion_from_records(self):
         self._save("job_a", 1, params={"模型": "m1"})
         self._save("job_b", 2, params={"模型": "m2"})
@@ -403,6 +437,58 @@ class BackendHistoryAndModelEndpointTests(unittest.TestCase):
         filtered = self.server.get_history(limit=20, offset=0, q="model_55")
         self.assertEqual(filtered["total"], 1)
         self.assertEqual(filtered["records"][0]["job_id"], "h_055")
+
+    def test_get_history_endpoint_batch_counts_and_batch_id_filter(self):
+        for i in range(60):
+            if i in (0, 1, 58, 59):
+                rec = history.build_record(
+                    f"qm_{i:03d}",
+                    "quantum",
+                    "done",
+                    params={
+                        "name": f"Mol_{i}",
+                        "smiles": "C" * ((i % 4) + 1),
+                        "batch_id": "wl-batch-split",
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                    },
+                    replay={
+                        "name": f"Mol_{i}",
+                        "smiles": "C" * ((i % 4) + 1),
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "esp": True,
+                        "charge": 0,
+                        "multiplicity": 1,
+                    },
+                )
+            else:
+                rec = history.build_record(
+                    f"tr_{i:03d}",
+                    "train",
+                    "done",
+                    params={"模型": f"model_{i}"},
+                )
+            history.save_record(self.server.JOBS_DIR, rec)
+            p = history.history_dir(self.server.JOBS_DIR) / f"{rec['job_id']}.json"
+            os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+
+        page1 = self.server.get_history(limit=50, offset=0, include_replay=False)
+        self.assertEqual(page1["batch_counts"], {"wl-batch-split": 4})
+
+        # Search filter still returns global batch_counts
+        searched = self.server.get_history(limit=50, offset=0, q="Mol_59", include_replay=False)
+        self.assertEqual(searched["total"], 1)
+        self.assertEqual(searched["batch_counts"], {"wl-batch-split": 4})
+
+        # batch_id filter retrieves all 4 members with replay payloads
+        batch_full = self.server.get_history(
+            limit=300, offset=0, batch_id="wl-batch-split", include_replay=True
+        )
+        self.assertEqual(batch_full["total"], 4)
+        self.assertEqual(len(batch_full["records"]), 4)
+        self.assertEqual(batch_full["records"][0]["replay"]["method"], "B3LYP")
+        self.assertIs(batch_full["records"][0]["replay"]["esp"], True)
 
     def test_get_history_include_replay_flag_and_detail_record(self):
         rec_with = history.build_record(
@@ -1123,6 +1209,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
             offset = int(qs.get("offset", ["0"])[0])
             kind = qs.get("kind", [""])[0]
             status = qs.get("status", [""])[0]
+            batch_id = qs.get("batch_id", [""])[0].strip()
             q = qs.get("q", [""])[0].strip().lower()
             matched = []
             for r in self.records:
@@ -1130,14 +1217,20 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                     continue
                 if status and r["status"] != status:
                     continue
+                if batch_id and str((r.get("params") or {}).get("batch_id") or "").strip() != batch_id:
+                    continue
                 if q and q not in json.dumps(r, ensure_ascii=False).lower():
                     continue
                 matched.append(r)
             by_kind = {}
             by_status = {}
+            batch_counts = {}
             for r in self.records:
                 by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
                 by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+                bid = str((r.get("params") or {}).get("batch_id") or "").strip()
+                if bid:
+                    batch_counts[bid] = batch_counts.get(bid, 0) + 1
             page_recs = matched[offset : offset + limit]
             return route.fulfill(
                 status=200,
@@ -1151,6 +1244,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                             "by_status": by_status,
                             "total_runtime_sec": 1200.0,
                         },
+                        "batch_counts": batch_counts,
                         "total": len(matched),
                         "offset": offset,
                         "limit": limit,
@@ -1343,6 +1437,20 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.page.select_option("#pred-model-select", "bbbp_clf")
         expect(self.page.locator("#pred-model-summary")).to_contain_text("800 samples")
         expect(self.page.locator("#pred-model-summary")).to_contain_text("ACCURACY")
+
+    def test_long_model_feature_summary_fits_a_narrow_screen(self):
+        blocks = ["ecfp", "fcfp", "atom_pair", "topological_torsion", "maccs", "rdkit", "descriptors"]
+        self.models[0]["blocks"] = {"kernel": blocks, "trees": list(reversed(blocks))}
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.page.reload()
+        self.page.click("#tab-btn-train")
+        summary = self.page.locator("#pred-model-summary")
+        expect(summary).to_contain_text("topological_torsion")
+        for width in (390, 360, 680, 768, 1080):
+            self.page.set_viewport_size({"width": width, "height": 844})
+            with self.subTest(width=width):
+                self.assertTrue(summary.evaluate("node => node.scrollWidth <= node.clientWidth + 1"))
+                self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
 
     def test_tab_badges_document_title_and_visibility_throttling(self):
         self.job_responses["job_new_1"] = [
@@ -2247,6 +2355,7 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
                     "task_type": "classification",
                     "scoring": "f1_macro",
                     "n_trials": 25,
+                    "seed": 0,
                     "cv": 3,
                     "smiles": ["CCO", "CCC", "CCN"],
                     "y": ["0", "1", "1"],
@@ -2311,6 +2420,8 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator("#tr-model-name").input_value(), "bbbp_replay")
         self.assertEqual(self.page.locator("#tr-task-type").input_value(), "classification")
         self.assertEqual(self.page.locator("#tr-scoring").input_value(), "f1_macro")
+        self.assertEqual(self.train_payloads[-1]["seed"], 0)
+        self.assertEqual(self.page.locator("#tr-seed").input_value(), "0")
         self.assertEqual(self.page.locator("#tr-trials").input_value(), "25")
         self.assertEqual(self.page.locator("#tr-cv").input_value(), "3")
 
@@ -2944,6 +3055,381 @@ class HistoryFeaturesBrowserTests(unittest.TestCase):
         expect(self.page.locator("#queue-inspect-log-card")).to_be_hidden()
         self.page.click("#btn-queue-jump-panel")
         expect(self.page.locator("#panel-encode")).to_have_class("tab-panel active")
+
+    def test_global_batch_counts_cross_page_select_export_and_lossless_replay(self):
+        # Build 65 records: 15-molecule batch split across page 1 (top 2) and page 2 (bottom 13)
+        batch15_smiles = [
+            "C", "CC", "CCC", "CCCC", "CCCCC",
+            "O", "CO", "CCO", "CCCO", "CCCCO",
+            "N", "CN", "CCN", "CCCN", "c1ccccc1",
+        ]
+        records = []
+        for idx in range(2):
+            records.append(
+                {
+                    "job_id": f"qm_b15_{idx:02d}",
+                    "kind": "quantum",
+                    "kind_label": "波函数",
+                    "status": "done",
+                    "engine": "PySCF",
+                    "params": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "smiles": batch15_smiles[idx],
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "batch_id": "wl-batch-15",
+                        "batch_label": "B3LYP/def2-svp · 15",
+                    },
+                    "summary": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "energy": -40.5 - idx,
+                        "gap_ev": 6.2 + idx * 0.1,
+                    },
+                    "replay": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "smiles": batch15_smiles[idx],
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "esp": True,
+                        "charge": 0,
+                        "multiplicity": 1,
+                    },
+                    "outputs": [],
+                    "has_replay": True,
+                    "finished_text": f"2026-12-22 10:{idx:02d}:00",
+                    "duration_sec": 3.0,
+                }
+            )
+        for filler in range(50):
+            records.append(
+                {
+                    "job_id": f"tr_fill_{filler:02d}",
+                    "kind": "train",
+                    "kind_label": "模型训练",
+                    "status": "done",
+                    "engine": "windows",
+                    "params": {"model_name": f"filler_{filler}"},
+                    "summary": {"r2": 0.8},
+                    "outputs": [],
+                    "finished_text": "2026-12-22 09:00:00",
+                    "duration_sec": 1.0,
+                }
+            )
+        for idx in range(2, 15):
+            records.append(
+                {
+                    "job_id": f"qm_b15_{idx:02d}",
+                    "kind": "quantum",
+                    "kind_label": "波函数",
+                    "status": "done",
+                    "engine": "PySCF",
+                    "params": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "smiles": batch15_smiles[idx],
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "batch_id": "wl-batch-15",
+                        "batch_label": "B3LYP/def2-svp · 15",
+                    },
+                    "summary": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "energy": -40.5 - idx,
+                        "gap_ev": 6.2 + idx * 0.1,
+                    },
+                    "replay": {
+                        "name": f"B15_Mol_{idx + 1}",
+                        "smiles": batch15_smiles[idx],
+                        "method": "B3LYP",
+                        "basis": "def2-svp",
+                        "esp": True,
+                        "charge": 0,
+                        "multiplicity": 1,
+                    },
+                    "outputs": [],
+                    "has_replay": True,
+                    "finished_text": f"2026-12-22 08:{idx:02d}:00",
+                    "duration_sec": 3.0,
+                }
+            )
+        self.records = records
+
+        self.page.click("#tab-btn-history")
+        # Page 1 only has 2 records of wl-batch-15, yet badge and buttons must show full global count (15)
+        card = self.page.locator('.history-item[data-id="qm_b15_00"]')
+        expect(card.locator(".badge-batch")).to_contain_text("(15)")
+        card.locator("summary").click()
+        expect(card.locator('[data-select-batch="wl-batch-15"]')).to_contain_text("(15)")
+        expect(card.locator('[data-replay-batch="qm_b15_00"]')).to_contain_text("(15)")
+
+        # Search filter q narrows visible list to 1 item, yet global count (15) remains accurate
+        self.page.fill("#history-search", "B15_Mol_1")
+        self.page.locator("#history-search").press("Enter")
+        expect(self.page.locator('.history-item[data-id="qm_b15_00"] .badge-batch')).to_contain_text("(15)")
+
+        # Clicking Select batch under active search filter fetches all 15 members for compare & export
+        self.page.click('.history-item[data-id="qm_b15_00"] summary')
+        self.page.click('.history-item[data-id="qm_b15_00"] [data-select-batch="wl-batch-15"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+        expect(self.page.locator("#history-compare-count")).to_contain_text("15")
+
+        with self.page.expect_download() as dl_json:
+            self.page.click("#btn-history-export-json")
+        exported_json = json.loads(Path(dl_json.value.path()).read_text(encoding="utf-8"))
+        self.assertEqual(len(exported_json), 15)
+        self.assertIn("qm_b15_14", [r["job_id"] for r in exported_json])
+
+        # Replay 15-molecule batch -> all 15 molecules loaded with B3LYP, def2-svp, esp: true
+        stub_html = """<!doctype html><html><body><script>
+            window.__received = [];
+            window.addEventListener('message', (e) => {
+                window.__received.push(e.data);
+                if (e.data && e.data.kind === 'wl-geometry' && e.data.requestId) {
+                    window.parent.postMessage({
+                        kind: 'wl-geometry-ack',
+                        requestId: e.data.requestId,
+                        status: 'opened',
+                        count: Array.isArray(e.data.batch) ? e.data.batch.length : 0,
+                    }, location.origin);
+                }
+            });
+            window.parent.postMessage({ kind: 'wl-ready' }, location.origin);
+        </script></body></html>"""
+        self.page.route(
+            "**/wavelens.html*",
+            lambda route: route.fulfill(status=200, content_type="text/html", body=stub_html),
+        )
+        self.page.click('.history-item[data-id="qm_b15_00"] [data-replay-batch="qm_b15_00"]')
+        expect(self.page.locator("#panel-wavelens")).to_have_class("tab-panel active")
+        expect(self.page.locator("#global-toast")).to_contain_text("15 molecule(s)")
+        received = self.page.frame_locator("#wavelens-frame").locator("body").evaluate("() => window.__received")
+        geo_msgs = [m for m in received if isinstance(m, dict) and m.get("kind") == "wl-geometry"]
+        self.assertEqual(len(geo_msgs[-1]["batch"]), 15)
+        self.assertEqual(geo_msgs[-1]["method"], "B3LYP")
+        self.assertEqual(geo_msgs[-1]["basis"], "def2-svp")
+        self.assertIs(geo_msgs[-1]["esp"], True)
+        self.assertNotIn("batchMeta", geo_msgs[-1])
+
+        # Now test an 18-molecule batch with mixed settings and a non-neutral row
+        self.records = [
+            {
+                "job_id": f"qm_b18_{i:02d}",
+                "kind": "quantum",
+                "kind_label": "波函数",
+                "status": "done",
+                "engine": "PySCF",
+                "params": {
+                    "name": f"B18_Mol_{i + 1}",
+                    "smiles": "[OH-]" if i == 1 else "C" * (i + 1),
+                    "method": "PBE0" if i == 2 else "B3LYP",
+                    "basis": "def2-svp",
+                    "batch_id": "wl-batch-18",
+                    "batch_label": "B3LYP/def2-svp · 18",
+                },
+                "summary": {"name": f"B18_Mol_{i + 1}", "energy": -50.0 - i},
+                "replay": {
+                    "name": f"B18_Mol_{i + 1}",
+                    "smiles": "[OH-]" if i == 1 else "C" * (i + 1),
+                    "method": "PBE0" if i == 2 else "B3LYP",
+                    "basis": "def2-svp",
+                    "esp": True,
+                    "charge": -1 if i == 1 else 0,
+                    "multiplicity": 1,
+                },
+                "outputs": [],
+                "has_replay": True,
+                "finished_text": f"2026-12-22 11:{i:02d}:00",
+                "duration_sec": 2.0,
+            }
+            for i in range(18)
+        ]
+        self.page.click("#tab-btn-history")
+        self.page.fill("#history-search", "")
+        self.page.locator("#history-search").press("Enter")
+        expect(self.page.locator('.history-item[data-id="qm_b18_00"] .badge-batch')).to_contain_text("(18)")
+        self.page.click('.history-item[data-id="qm_b18_00"] summary')
+        self.page.click('.history-item[data-id="qm_b18_00"] [data-replay-batch="qm_b18_00"]')
+        expect(self.page.locator("#panel-wavelens")).to_have_class("tab-panel active")
+        expect(self.page.locator("#global-toast")).to_contain_text("16 of 18")
+        expect(self.page.locator("#global-toast")).to_contain_text("2 omitted")
+        received2 = self.page.frame_locator("#wavelens-frame").locator("body").evaluate("() => window.__received")
+        geo_msgs2 = [m for m in received2 if isinstance(m, dict) and m.get("kind") == "wl-geometry"]
+        last_msg = geo_msgs2[-1]
+        self.assertEqual(len(last_msg["batch"]), 16)
+        self.assertEqual(last_msg["batch"][1]["charge"], -1)
+        self.assertEqual(last_msg["batch"][1]["multiplicity"], 1)
+        self.assertEqual(last_msg["method"], "B3LYP")
+        self.assertEqual(last_msg["basis"], "def2-svp")
+        self.assertIs(last_msg["esp"], True)
+        self.assertEqual(
+            last_msg["batchMeta"],
+            {"totalUnique": 18, "truncatedCount": 2, "mixedSettings": True, "nonNeutralCount": 1},
+        )
+
+    def test_queue_inspect_log_focus_and_concise_status_announcements(self):
+        self.queue = {
+            "running": {
+                "job_id": "enc_active_1",
+                "kind": "encode",
+                "label": "Encode 10 molecules",
+                "job_status": "running",
+                "running_sec": 4.0,
+                "cancellable": True,
+                "progress": {"phase": "encoding", "current": 3, "total": 10, "percent": 30},
+            },
+            "queued": [
+                {
+                    "job_id": "enc_queued_2",
+                    "kind": "encode",
+                    "label": "Encode 8 molecules",
+                    "position": 1,
+                    "waiting_sec": 12.0,
+                    "cancellable": True,
+                }
+            ],
+            "background": [],
+            "total": 2,
+            "active_total": 2,
+        }
+        self.page.route(
+            "**/api/jobs/enc_active_1",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "enc_active_1",
+                    "kind": "encode",
+                    "status": "running",
+                    "progress": {"phase": "encoding", "current": 3, "total": 10, "percent": 30},
+                    "logs": ["[10:00:01] Active encode job running"],
+                }),
+            ),
+        )
+        self.page.route(
+            "**/api/jobs/enc_queued_2",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "job_id": "enc_queued_2",
+                    "kind": "encode",
+                    "status": "queued",
+                    "logs": [
+                        "[10:00:05] RAW_LOG_LINE_ONE_SHOULD_NOT_BE_SPOKEN",
+                        "[10:00:06] RAW_LOG_LINE_TWO_SHOULD_NOT_BE_SPOKEN",
+                    ],
+                }),
+            ),
+        )
+        self.page.evaluate(
+            """() => {
+                sessionStorage.setItem('zao_active_jobs_v1', JSON.stringify({ encode: 'enc_active_1' }));
+            }"""
+        )
+        self.page.reload()
+        self.page.click("#tab-btn-history")
+
+        trigger = self.page.locator('[data-queue-inspect="enc_queued_2"]')
+        expect(trigger).to_be_visible()
+        trigger.focus()
+        trigger.press("Enter")
+
+        card = self.page.locator("#queue-inspect-log-card")
+        box = self.page.locator("#queue-inspect-log-box")
+        announcer = self.page.locator("#a11y-status-announcer")
+        expect(card).to_be_visible()
+        expect(box).to_contain_text("RAW_LOG_LINE_ONE_SHOULD_NOT_BE_SPOKEN")
+
+        # Card has no aria-live; box exposes role="region" + aria-labelledby="queue-inspect-log-title".
+        self.assertIsNone(card.get_attribute("aria-live"))
+        self.assertEqual(box.get_attribute("role"), "region")
+        self.assertEqual(box.get_attribute("aria-labelledby"), "queue-inspect-log-title")
+        expect(announcer).to_contain_text("enc_queued_2")
+        expect(announcer).not_to_contain_text("RAW_LOG_LINE_ONE_SHOULD_NOT_BE_SPOKEN")
+
+        # Simulate a queue polling DOM re-render (replaces #queue-list via innerHTML) before closing.
+        self.queue["queued"][0]["waiting_sec"] = 18.0
+        self.page.locator("#btn-refresh-history").click()
+        expect(announcer).to_contain_text("Refresh finished")
+        expect(self.page.locator('[data-queue-inspect="enc_queued_2"]')).to_be_visible()
+
+        # Activate close button via keyboard -> focus returns to live [data-queue-inspect="enc_queued_2"], never BODY.
+        close_btn = self.page.locator("#btn-queue-inspect-close")
+        close_btn.focus()
+        expect(close_btn).to_be_focused()
+        close_btn.press("Enter")
+
+        expect(card).to_be_hidden()
+        expect(self.page.locator('[data-queue-inspect="enc_queued_2"]')).to_be_focused()
+        active_tag = self.page.evaluate("document.activeElement?.tagName || ''")
+        self.assertNotEqual(active_tag, "BODY")
+        expect(announcer).to_contain_text("Closed read-only job log")
+
+    def test_history_compare_bar_clear_and_delete_preserve_keyboard_focus(self):
+        self.records = [
+            {
+                "job_id": "tr_1",
+                "kind": "train",
+                "status": "done",
+                "engine": "windows",
+                "params": {"model": "m1"},
+                "summary": {"r2": 0.9},
+                "outputs": [],
+                "finished_text": "2026-12-21 10:00:00",
+                "duration_sec": 3.0,
+            },
+            {
+                "job_id": "tr_2",
+                "kind": "train",
+                "status": "done",
+                "engine": "windows",
+                "params": {"model": "m2"},
+                "summary": {"r2": 0.92},
+                "outputs": [],
+                "finished_text": "2026-12-21 10:01:00",
+                "duration_sec": 2.5,
+            },
+        ]
+        self.page.click("#tab-btn-history")
+        self.page.check('.history-select-cb[data-select-id="tr_1"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+
+        # 1. Clear selection via keyboard -> focus moves to first visible .history-select-cb and announces status.
+        clear_btn = self.page.locator("#btn-history-clear-selection")
+        clear_btn.focus()
+        expect(clear_btn).to_be_focused()
+        clear_btn.press("Enter")
+
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+        expect(self.page.locator('.history-select-cb[data-select-id="tr_1"]')).to_be_focused()
+        expect(self.page.locator("#a11y-status-announcer")).to_contain_text("Cleared history selection")
+
+        # 2. Delete one of two records via keyboard -> after loadHistory() re-renders #history-list,
+        #    focus lands on the remaining visible .history-select-cb instead of document.body.
+        self.page.check('.history-select-cb[data-select-id="tr_1"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+        self.page.on("dialog", lambda d: d.accept())
+        del_btn = self.page.locator("#btn-history-delete-selected")
+        del_btn.focus()
+        expect(del_btn).to_be_focused()
+        del_btn.press("Enter")
+
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+        expect(self.page.locator('.history-item[data-id="tr_1"]')).to_have_count(0)
+        expect(self.page.locator('.history-select-cb[data-select-id="tr_2"]')).to_be_focused()
+
+        # 3. Delete the final remaining record via keyboard -> #history-list becomes empty,
+        #    so focus falls back to #history-search instead of document.body.
+        self.page.check('.history-select-cb[data-select-id="tr_2"]')
+        expect(self.page.locator("#history-compare-bar")).to_be_visible()
+        del_btn.focus()
+        expect(del_btn).to_be_focused()
+        del_btn.press("Enter")
+
+        expect(self.page.locator("#history-compare-bar")).to_be_hidden()
+        expect(self.page.locator('.history-item[data-id="tr_2"]')).to_have_count(0)
+        expect(self.page.locator("#history-search")).to_be_focused()
+        active_tag = self.page.evaluate("document.activeElement?.tagName || ''")
+        self.assertNotEqual(active_tag, "BODY")
 
 
 if __name__ == "__main__":

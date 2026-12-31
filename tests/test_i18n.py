@@ -77,13 +77,25 @@ def _normalize_accessible_name(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
+_VOID_HTML_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
+
+
+def _has_text_label(text: str) -> bool:
+    return any(ch.isalnum() for ch in text)
+
+
 class _LabelAriaParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.labels: dict[str, dict[str, str | None]] = {}
         self.controls: dict[str, dict[str, str | None]] = {}
+        self.interactive_controls: list[dict[str, object]] = []
         self._active_label: dict[str, object] | None = None
         self._hidden_depth = 0
+        self._active_interactive: list[dict[str, object]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
@@ -100,6 +112,34 @@ class _LabelAriaParser(HTMLParser):
             }
             self._hidden_depth = 0
 
+        if self._active_interactive:
+            top = self._active_interactive[-1]
+            if tag not in _VOID_HTML_TAGS:
+                top["depth"] = int(top["depth"]) + 1
+            classes = set((attr_map.get("class") or "").split())
+            if top["hidden_depth"] or attr_map.get("aria-hidden") == "true" or "sr-only" in classes:
+                if tag not in _VOID_HTML_TAGS:
+                    top["hidden_depth"] = int(top["hidden_depth"]) + 1
+            elif attr_map.get("data-i18n"):
+                top["child_i18n_keys"].append(attr_map["data-i18n"])
+        elif (tag in ("button", "a") or attr_map.get("role") == "button") and (
+            "aria-label" in attr_map or "data-i18n-aria-label" in attr_map
+        ):
+            self._active_interactive.append(
+                {
+                    "tag": tag,
+                    "id": attr_map.get("id"),
+                    "role": attr_map.get("role"),
+                    "i18n_key": attr_map.get("data-i18n"),
+                    "child_i18n_keys": [],
+                    "aria_label": attr_map.get("aria-label"),
+                    "aria_i18n_key": attr_map.get("data-i18n-aria-label"),
+                    "text_parts": [],
+                    "depth": 1,
+                    "hidden_depth": 0,
+                }
+            )
+
         control_id = attr_map.get("id")
         if control_id and ("aria-label" in attr_map or "data-i18n-aria-label" in attr_map):
             self.controls[control_id] = {
@@ -110,20 +150,41 @@ class _LabelAriaParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._active_label is not None and self._hidden_depth == 0:
             self._active_label["text_parts"].append(data)
+        if self._active_interactive and self._active_interactive[-1]["hidden_depth"] == 0:
+            self._active_interactive[-1]["text_parts"].append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if self._active_label is None:
-            return
-        if tag == "label":
-            target_id = str(self._active_label["for"])
-            self.labels[target_id] = {
-                "text": "".join(self._active_label["text_parts"]).strip(),
-                "i18n_key": self._active_label["i18n_key"],
-            }
-            self._active_label = None
-            self._hidden_depth = 0
-        elif self._hidden_depth > 0:
-            self._hidden_depth -= 1
+        if self._active_label is not None:
+            if tag == "label":
+                target_id = str(self._active_label["for"])
+                self.labels[target_id] = {
+                    "text": "".join(self._active_label["text_parts"]).strip(),
+                    "i18n_key": self._active_label["i18n_key"],
+                }
+                self._active_label = None
+                self._hidden_depth = 0
+            elif self._hidden_depth > 0:
+                self._hidden_depth -= 1
+
+        if self._active_interactive:
+            top = self._active_interactive[-1]
+            if top["hidden_depth"]:
+                top["hidden_depth"] = int(top["hidden_depth"]) - 1
+            top["depth"] = int(top["depth"]) - 1
+            if top["depth"] == 0:
+                entry = self._active_interactive.pop()
+                self.interactive_controls.append(
+                    {
+                        "tag": entry["tag"],
+                        "id": entry["id"],
+                        "role": entry["role"],
+                        "text": "".join(entry["text_parts"]).strip(),
+                        "i18n_key": entry["i18n_key"],
+                        "child_i18n_keys": list(entry["child_i18n_keys"]),
+                        "aria_label": entry["aria_label"],
+                        "aria_i18n_key": entry["aria_i18n_key"],
+                    }
+                )
 
 
 class I18nStaticWiringTests(unittest.TestCase):
@@ -360,6 +421,72 @@ class I18nDictionaryTests(unittest.TestCase):
                         _normalize_accessible_name(aria_text),
                         f"#{cid} ({lang}): aria-label {aria_text!r} must include visible label {visible_text!r}",
                     )
+
+        audited_interactive = [
+            ctrl
+            for ctrl in parser.interactive_controls
+            if ctrl["i18n_key"] or ctrl["child_i18n_keys"] or _has_text_label(str(ctrl["text"] or ""))
+        ]
+        audited_ids = {ctrl["id"] for ctrl in audited_interactive}
+        self.assertIn(
+            "btn-pred-clear-holdout",
+            audited_ids,
+            "Expected #btn-pred-clear-holdout to be audited as a self-labeled interactive control",
+        )
+
+        for ctrl in audited_interactive:
+            ident = f"#{ctrl['id']}" if ctrl["id"] else f"<{ctrl['tag']}>"
+            static_text = str(ctrl["text"] or "")
+            static_aria = str(ctrl["aria_label"] or "")
+            if _has_text_label(static_text) and ctrl["aria_label"] is not None:
+                self.assertIn(
+                    _normalize_accessible_name(static_text),
+                    _normalize_accessible_name(static_aria),
+                    f"{ident}: static aria-label {static_aria!r} must include visible label {static_text!r}",
+                )
+
+            i18n_key = ctrl["i18n_key"]
+            child_keys = ctrl["child_i18n_keys"]
+            aria_key = ctrl["aria_i18n_key"]
+            for lang in ("zh", "en"):
+                if i18n_key:
+                    visible_text = self.dicts[lang][str(i18n_key)]
+                elif child_keys:
+                    visible_text = " ".join(self.dicts[lang][str(k)] for k in child_keys)
+                else:
+                    visible_text = static_text
+                aria_text = self.dicts[lang][str(aria_key)] if aria_key else static_aria
+                if _has_text_label(visible_text):
+                    norm_visible = _normalize_accessible_name(visible_text)
+                    norm_aria = _normalize_accessible_name(aria_text)
+                    self.assertIn(
+                        norm_visible,
+                        norm_aria,
+                        f"{ident} ({lang}): aria-label {aria_text!r} must include visible label {visible_text!r}",
+                    )
+                    if ctrl["id"] == "btn-pred-clear-holdout":
+                        self.assertTrue(
+                            norm_aria.startswith(norm_visible),
+                            f"{ident} ({lang}): aria-label {aria_text!r} must start with visible label {visible_text!r}",
+                        )
+
+    def test_label_aria_parser_captures_self_labeled_interactive_elements(self):
+        sample = """
+        <button id="b1" data-i18n="predict.holdout_clear" aria-label="清除验证标签" data-i18n-aria-label="predict.holdout_clear_aria">清除</button>
+        <a id="a1" href="#x" aria-label="Docs · Reference"><span aria-hidden="true">★</span><span>Docs</span></a>
+        <div id="r1" role="button" aria-label="Launch batch">Launch</div>
+        <button id="icon-only" aria-label="Close">&times;</button>
+        """
+        parser = _LabelAriaParser()
+        parser.feed(sample)
+        by_id = {ctrl["id"]: ctrl for ctrl in parser.interactive_controls}
+        self.assertEqual(set(by_id.keys()), {"b1", "a1", "r1", "icon-only"})
+        self.assertEqual(by_id["b1"]["text"], "清除")
+        self.assertEqual(by_id["b1"]["i18n_key"], "predict.holdout_clear")
+        self.assertEqual(by_id["b1"]["aria_i18n_key"], "predict.holdout_clear_aria")
+        self.assertEqual(by_id["a1"]["text"], "Docs")
+        self.assertEqual(by_id["r1"]["text"], "Launch")
+        self.assertFalse(_has_text_label(str(by_id["icon-only"]["text"])))
 
     def test_status_pills_and_badges_bind_default_i18n_keys(self):
         expected_keys = {

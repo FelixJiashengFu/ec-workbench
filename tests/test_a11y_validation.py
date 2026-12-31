@@ -54,6 +54,14 @@ class HintLinkingMarkupTests(unittest.TestCase):
     def test_asset_action_dialog_linked_to_description(self) -> None:
         self._assert_described_by("asset-action-dialog", "asset-action-desc")
 
+    def test_train_overwrite_guard_buttons_linked_to_guard_text(self) -> None:
+        for btn_id in (
+            "btn-train-guard-version",
+            "btn-train-guard-overwrite",
+            "btn-train-guard-cancel",
+        ):
+            self._assert_described_by(btn_id, "train-overwrite-guard-text")
+
 
 class InlineFieldValidationWiringTests(unittest.TestCase):
     @classmethod
@@ -175,6 +183,18 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
             self.studio_css,
             r'#chem-inspector input\[aria-invalid="true"\]\s*\{[^}]*border-color:\s*var\(--danger\)',
         )
+
+    def test_train_overwrite_guard_announces_and_links_collision_hint(self) -> None:
+        start = self.app.index("function showTrainOverwriteGuard(")
+        end = self.app.index("function applySuggestedTrainModelName(", start)
+        block = self.app[start:end]
+        self.assertIn("function showTrainOverwriteGuard(collision, { focus = true, announce = focus } = {})", block)
+        self.assertIn("ZAO_ANNOUNCE.alert(guardText)", block)
+        self.assertIn(
+            'updateDescribedByToken($("tr-model-name"), "tr-model-name-hint-text", Boolean(collision))',
+            block,
+        )
+        self.assertIn("showTrainOverwriteGuard(collision, { focus: false })", block)
 
 
 if __name__ == "__main__":
