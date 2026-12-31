@@ -133,12 +133,31 @@ class LiveRegionMarkupTests(unittest.TestCase):
             "search-log-box",
             "cluster-log-box",
             "egmof-gen-log-box",
+            "queue-inspect-log-box",
         )
         for el_id in log_ids:
             self.assertIn(el_id, self.parsed.by_id, f"Missing #{el_id}")
             attrs = self.parsed.by_id[el_id]["attrs"]
             self.assertNotEqual(attrs.get("role"), "log", f"#{el_id} must not use role='log'")
             self.assertNotIn("aria-live", attrs, f"#{el_id} must not use aria-live")
+
+    def test_queue_inspect_log_card_and_box_semantics(self) -> None:
+        self.assertIn("queue-inspect-log-card", self.parsed.by_id)
+        card_attrs = self.parsed.by_id["queue-inspect-log-card"]["attrs"]
+        self.assertEqual(card_attrs.get("role"), "region")
+        self.assertEqual(card_attrs.get("data-i18n-aria-label"), "queue.inspect_region_aria")
+        self.assertNotIn("aria-live", card_attrs, "#queue-inspect-log-card must not wrap raw logs in aria-live")
+
+        self.assertIn("queue-inspect-log-box", self.parsed.by_id)
+        box_attrs = self.parsed.by_id["queue-inspect-log-box"]["attrs"]
+        self.assertEqual(box_attrs.get("role"), "region")
+        self.assertEqual(box_attrs.get("aria-labelledby"), "queue-inspect-log-title")
+        self.assertEqual(box_attrs.get("tabindex"), "0")
+        self.assertNotIn("aria-live", box_attrs)
+
+        self.assertIn("queue-inspect-log-title", self.parsed.by_id)
+        title_attrs = self.parsed.by_id["queue-inspect-log-title"]["attrs"]
+        self.assertEqual(title_attrs.get("data-i18n"), "queue.inspect_region_aria")
 
     def test_predict_sort_header_and_scaffold_train_hint_markup(self) -> None:
         self.assertIn("pred-col-prediction", self.parsed.by_id)
@@ -301,6 +320,18 @@ class LiveRegionWiringTests(unittest.TestCase):
         self.assertIn("if (announcementText !== lastJobAnnouncement)", poll_body)
         self.assertIn("announceStatus(announcementText)", poll_body)
         self.assertNotIn("announceStatus(nextText)", poll_body)
+
+    def test_history_and_queue_use_shared_status_announcer(self) -> None:
+        app_js = APP_JS.read_text(encoding="utf-8")
+        i18n_js = I18N_JS.read_text(encoding="utf-8")
+        for key in (
+            "queue.inspect_loaded_status",
+            "queue.inspect_empty_status",
+            "queue.inspect_closed_status",
+            "history.selection_cleared_status",
+        ):
+            self.assertIn(f'"{key}"', app_js, f"app.js missing {key}")
+            self.assertEqual(i18n_js.count(f'"{key}"'), 2, f"i18n.js must define zh and en for {key}")
 
 
 if __name__ == "__main__":
