@@ -952,6 +952,7 @@ label > span {
 .scroll {
   overflow: auto;
   max-height: 340px;
+  scroll-padding-top: var(--table-sticky-clear);
   scrollbar-width: thin;
 }
 .scroll:focus-visible {
@@ -977,6 +978,7 @@ th {
   font: 600 12px var(--font-sans);
   position: sticky;
   top: 0;
+  z-index: 1;
   background: var(--surface-solid);
 }
 th button.sort-btn {

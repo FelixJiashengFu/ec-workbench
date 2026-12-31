@@ -22,6 +22,7 @@ INDEX_HTML = STATIC / "index.html"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
 STUDIO_CSS = STATIC / "studio.css"
+WAVELENS_WORKBENCH_CSS = STATIC / "wavelens" / "workbench.css"
 
 
 class _FileLabelParser(HTMLParser):
@@ -99,6 +100,7 @@ class FocusTokenAndRuleTests(unittest.TestCase):
         self.styles = STYLES_CSS.read_text(encoding="utf-8")
         self.glass = GLASS_CSS.read_text(encoding="utf-8")
         self.studio = STUDIO_CSS.read_text(encoding="utf-8")
+        self.wavelens_workbench = WAVELENS_WORKBENCH_CSS.read_text(encoding="utf-8")
 
     def test_no_outline_none_on_focused_form_inputs(self) -> None:
         for name, css in (("styles.css", self.styles), ("glass.css", self.glass)):
@@ -209,6 +211,7 @@ class FocusTokenAndRuleTests(unittest.TestCase):
             ("styles.css .clean-preview-scroll", self.styles, r"(?m)^\.clean-preview-scroll\s*\{([^}]*)\}"),
             ("glass.css .compare-drawer-body", self.glass, r"(?m)^\.compare-drawer-body\s*\{([^}]*)\}"),
             ("studio.css #studio .grid-scroll", self.studio, r"#studio\s+\.grid-scroll\s*\{([^}]*)\}"),
+            ("wavelens/workbench.css .scroll", self.wavelens_workbench, r"(?m)^\.scroll\s*\{([^}]*)\}"),
         ):
             body = rule_body(css, pattern, label)
             self.assertRegex(
@@ -221,6 +224,7 @@ class FocusTokenAndRuleTests(unittest.TestCase):
             ("styles.css .data-table th", self.styles, r"(?m)^\.data-table\s+th\s*\{([^}]*)\}"),
             ("glass.css .data-table th", self.glass, r"(?m)^\.data-table\s+th\s*\{([^}]*)\}"),
             ("glass.css .compare-table thead th", self.glass, r"(?m)^\.compare-table\s+thead\s+th\s*\{([^}]*)\}"),
+            ("wavelens/workbench.css th", self.wavelens_workbench, r"(?m)^th\s*\{([^}]*)\}"),
         ):
             body = rule_body(css, pattern, label)
             self.assertRegex(
