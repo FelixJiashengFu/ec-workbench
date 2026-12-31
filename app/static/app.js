@@ -18050,6 +18050,7 @@
   }
 
   function renderRecipeReviewDialog(model) {
+    const dialogEl = $("recipe-review-dialog");
     const titleEl = $("recipe-review-title");
     const summaryEl = $("recipe-review-summary");
     const warningsEl = $("recipe-review-warnings");
@@ -18059,9 +18060,10 @@
     if (titleEl) titleEl.textContent = model.title;
     if (summaryEl) summaryEl.textContent = model.summary;
 
+    const hasWarnings = Boolean(warningsEl && model.warnings && model.warnings.length);
     if (warningsEl) {
       warningsEl.innerHTML = "";
-      if (model.warnings.length) {
+      if (hasWarnings) {
         model.warnings.forEach((w) => {
           const item = document.createElement("div");
           item.className = `recipe-review-warning${w.level === "info" ? " is-info" : ""}`;
@@ -18072,6 +18074,12 @@
       } else {
         warningsEl.classList.add("hidden");
       }
+    }
+    if (dialogEl) {
+      dialogEl.setAttribute(
+        "aria-describedby",
+        hasWarnings ? "recipe-review-summary recipe-review-warnings" : "recipe-review-summary"
+      );
     }
 
     stepsEl.innerHTML = "";
@@ -18428,8 +18436,11 @@
       } else {
         dialog.setAttribute("open", "");
       }
-      if (confirmBtn) {
-        ZaoFocus.focusProgrammatic(confirmBtn);
+      if (!(closeBtn && ZaoFocus.focusProgrammatic(closeBtn))) {
+        const fallbackFocus = ZaoFocus.getVisibleFocusables(dialog)[0] || $("recipe-review-title");
+        if (fallbackFocus) {
+          ZaoFocus.focusProgrammatic(fallbackFocus);
+        }
       }
     });
   }
