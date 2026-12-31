@@ -2745,6 +2745,148 @@ class WorkflowChainingBrowserTests(unittest.TestCase):
         expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
         self.assertEqual(len(self.predict_payloads), 1)
 
+    def test_scaffold_train_holdout_review_model_name_and_effective_scoring_chips(self):
+        # Configure Train panel with regression + r2 before running a classification scaffold split
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#tr-task-type").select_option("regression")
+        self.page.locator("#tr-scoring").select_option("r2")
+
+        self.csv_fixture = {
+            "columns": ["name", "smiles", "active"],
+            "smiles_col": "smiles",
+            "target_candidates": ["active"],
+            "row_count": 4,
+            "rows": [
+                {"name": "M1", "smiles": "c1ccccc1", "active": "1"},
+                {"name": "M2", "smiles": "c1ccncc1", "active": "0"},
+                {"name": "M3", "smiles": "CCO", "active": "1"},
+                {"name": "M4", "smiles": "CCCO", "active": "0"},
+            ],
+        }
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-file-input").set_input_files({
+            "name": "bbb.csv", "mimeType": "text/csv", "buffer": b"name,smiles,active\n",
+        })
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+
+        # 1. Confirm without editing tr-model-name -> chips reflect classification + auto, contextual name applies
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        dlg = self.page.locator("#recipe-review-dialog")
+        expect(dlg).to_be_visible()
+        train_chips = self.page.locator('[data-review-step-target="train"] .recipe-review-params')
+        expect(train_chips).to_contain_text("Task classification")
+        expect(train_chips).to_contain_text("Scoring auto")
+        expect(train_chips).not_to_contain_text("r2")
+        self.page.locator("#recipe-review-confirm").click()
+        expect(dlg).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.assertEqual(self.train_payloads[-1]["task_type"], "classification")
+        self.assertIsNone(self.train_payloads[-1]["scoring"])
+        self.assertEqual(self.train_payloads[-1]["model_name"], "Scaffold_Split_active")
+        self.page.locator("#btn-dismiss-chain").click()
+
+        # 2. Edit tr-model-name in review to a colliding name -> exact name submitted and collision hint synced
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#btn-scaffold-train-holdout").click()
+        expect(dlg).to_be_visible()
+        self.page.locator("#recipe-review-field-tr-model-name").fill("demo_esol")
+        self.page.locator("#recipe-review-confirm").click()
+        expect(dlg).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+        self.assertEqual(self.train_payloads[-1]["model_name"], "demo_esol")
+        expect(self.page.locator("#tr-model-name")).to_have_value("demo_esol")
+        expect(self.page.locator("#tr-model-name-hint")).to_be_visible()
+        expect(self.page.locator("#tr-model-name-hint-text")).to_contain_text("demo_esol")
+
+    def test_train_to_predict_preserves_csv_state_task_type_scoring_and_review_edits(self):
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#train-file-input").set_input_files({
+            "name": "esol.csv", "mimeType": "text/csv", "buffer": b"name,smiles,logS\n",
+        })
+        expect(self.page.locator("#train-dataset-status")).to_contain_text("4")
+        expect(self.page.locator("#train-csv-mapper")).to_be_visible()
+
+        # Manually override task type and scoring on Train panel
+        self.page.locator("#tr-task-type").select_option("classification")
+        self.page.locator("#tr-scoring").select_option("f1_macro")
+        self.page.locator("#pred-smiles-input").fill("Q1,CCO")
+
+        # Launch train_to_predict, edit model name & CV in review dialog, confirm
+        self.page.locator("#btn-train-chain-predict").click()
+        dlg = self.page.locator("#recipe-review-dialog")
+        expect(dlg).to_be_visible()
+        train_chips = self.page.locator('[data-review-step-target="train"] .recipe-review-params')
+        expect(train_chips).to_contain_text("Task classification")
+        expect(train_chips).to_contain_text("Scoring f1_macro")
+        self.page.locator("#recipe-review-field-tr-model-name").fill("custom_csv_clf")
+        self.page.locator("#recipe-review-field-tr-cv").fill("3")
+        self.page.locator("#recipe-review-confirm").click()
+        expect(dlg).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+
+        # Submitted train payload reflects manual task type, scoring, and review edits
+        self.assertEqual(self.train_payloads[-1]["model_name"], "custom_csv_clf")
+        self.assertEqual(self.train_payloads[-1]["cv"], 3)
+        self.assertEqual(self.train_payloads[-1]["task_type"], "classification")
+        self.assertEqual(self.train_payloads[-1]["scoring"], "f1_macro")
+
+        # Loaded CSV mapper, task type, and scoring remain intact after train_to_predict
+        self.page.locator("#tab-btn-train").click()
+        expect(self.page.locator("#train-csv-mapper")).to_be_visible()
+        expect(self.page.locator("#tr-task-type")).to_have_value("classification")
+        expect(self.page.locator("#tr-scoring")).to_have_value("f1_macro")
+        expect(self.page.locator("#tr-model-name")).to_have_value("custom_csv_clf")
+        expect(self.page.locator("#tr-cv")).to_have_value("3")
+
+    def test_review_numeric_clamping_dirty_protection_and_search_min_score_sync(self):
+        # 1. encode_to_search: clamp out-of-range numbers, sync #search-min-score-val & aria-valuetext, protect from recs
+        self.page.locator("#tab-btn-encode").click()
+        self.page.locator("#encode-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-encode-chain-search").click()
+        dlg = self.page.locator("#recipe-review-dialog")
+        expect(dlg).to_be_visible()
+        self.page.locator("#recipe-review-field-enc-batch").fill("999")
+        self.page.locator("#recipe-review-field-search-topk").fill("500")
+        self.page.locator("#recipe-review-field-search-min-score").fill("1.5")
+        self.page.locator("#recipe-review-confirm").click()
+        expect(dlg).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+
+        self.assertEqual(self.encode_payloads[-1]["batch_size"], 256)
+        self.assertEqual(self.search_payloads[-1]["top_k"], 200)
+        self.assertAlmostEqual(self.search_payloads[-1]["min_score"], 1.0)
+        expect(self.page.locator("#enc-batch")).to_have_value("256")
+        expect(self.page.locator("#search-topk")).to_have_value("200")
+        expect(self.page.locator("#search-min-score")).to_have_value("1")
+        expect(self.page.locator("#search-min-score-val")).to_have_text("≥ 1.00")
+        expect(self.page.locator("#search-min-score")).to_have_attribute("aria-valuetext", "≥ 1.00")
+        self.page.locator("#btn-dismiss-chain").click()
+
+        # 2. predict_encode_cluster: clamp cluster-k / cluster-pick and protect them from panel recommendations
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("M1,CCO\nM2,CCC\nM3,CCCC")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        self.page.locator("#btn-pred-to-cluster").click()
+        expect(dlg).to_be_visible()
+        self.page.locator("#recipe-review-field-cluster-k").fill("0")
+        self.page.locator("#recipe-review-field-cluster-pick").fill("999")
+        self.page.locator("#recipe-review-confirm").click()
+        expect(dlg).to_be_hidden()
+        expect(self.page.locator("#workflow-chain-banner")).to_have_class("workflow-chain-banner is-completed")
+
+        self.assertEqual(self.cluster_payloads[-1]["k"], 2)
+        self.assertEqual(self.cluster_payloads[-1]["pick_count"], 500)
+        expect(self.page.locator("#cluster-k")).to_have_value("2")
+        expect(self.page.locator("#cluster-pick")).to_have_value("500")
+
+        # Applying Cluster recommendations must skip dirty cluster-k & cluster-pick while updating clean cluster-max
+        if self.page.locator("#btn-apply-cluster-rec").is_visible():
+            self.page.locator("#btn-apply-cluster-rec").click()
+            expect(self.page.locator("#cluster-k")).to_have_value("2")
+            expect(self.page.locator("#cluster-pick")).to_have_value("500")
+
 
 if __name__ == "__main__":
     unittest.main()
