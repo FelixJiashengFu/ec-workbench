@@ -582,7 +582,7 @@ function setControls() {
     lastKindA = fieldKind(m, $("field-a").value);
     lastKindB = b ? fieldKind(b, $("field-b").value) : null;
     syncIsoLock();
-    inspect(m, selectOrbital);
+    inspect(m, selectOrbital, false, followupDataset);
     syncStudioPlot();
 }
 
@@ -737,7 +737,7 @@ function activate(m, spin = null, keepMode = true, { silent = false } = {}) {
     if (m.grid) $("operation").value = "raw";
     syncFieldsForSwitch(m, prev, spin);
     currentMolecule = m;
-    inspect(m, selectOrbital, true);
+    inspect(m, selectOrbital, true, followupDataset);
     const effectiveSpin = m.unrestricted ? spin || (m.mos?.[+$("field-a").value]?.spin ?? "α") : "α";
     if (m.unrestricted && effectiveSpin !== "α") {
         $("spin").value = effectiveSpin;
@@ -1292,7 +1292,7 @@ function bind() {
         choose($("field-a"), fieldOptions(b), kb);
         choose($("field-b"), fieldOptions(a), ka);
         currentMolecule = b;
-        inspect(b, selectOrbital, true);
+        inspect(b, selectOrbital, true, followupDataset);
         if (b.unrestricted && b.mos?.[+kb]?.spin) $("spin").value = b.mos[+kb].spin;
         refreshLedger(b);
         markSnapshotDirty();
@@ -1377,7 +1377,7 @@ function bind() {
     };
     for (const id of ["operation", "interpolate", "align", "resolution"])
         $(id).onchange = () => schedule(id !== "resolution");
-    for (const id of ["assign", "sigma"]) $(id).onchange = () => inspect(active(), selectOrbital);
+    for (const id of ["assign", "sigma"]) $(id).onchange = () => inspect(active(), selectOrbital, false, followupDataset);
     $("spin").onchange = () => {
         const m = active(),
             spin = $("spin").value,
@@ -1566,7 +1566,7 @@ function bind() {
             syncStudioPlot();
         }
     }
-    $("compute").onclick = () => calc.open(null, { preferDataset: "ifUnset" });
+    $("compute").onclick = () => calc.open(null, { preferDataset: "ifUnset", viewerMode: mode });
     $("map-compute-esp").onclick = () => calc.open(null, { esp: true, preferDataset: true });
     if (embedded && local) {
         $("back-studio").onclick = () => emit({ kind: "wl-back" });
@@ -1627,7 +1627,7 @@ function bind() {
                     } else if (msg.kind === "wl-command") {
                         if (msg.command === "calculate") {
                             if ($("dialog").open) $("dialog").close();
-                            await calc.open();
+                            await calc.open(null, { viewerMode: mode });
                         } else if (msg.command === "mode" && VALID_MODES.has(msg.mode)) {
                             if (!active() && defaultSamplePromise) {
                                 await defaultSamplePromise;

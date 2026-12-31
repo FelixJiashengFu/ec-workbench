@@ -595,3 +595,81 @@ test("evaluateCapability accepts method and returns structured presets for large
     });
     assert.deepEqual(waterOnline.presets, []);
 });
+
+test("evaluateCapability emits convergence and esp flags for open-shell, charged, and map-mode contexts", () => {
+    // Open-shell triplet O2 presets include damped convergence
+    const openShell = evaluateCapability({
+        atoms: makeAtoms([8, 8]),
+        charge: 0,
+        multiplicity: 3,
+        method: "HF",
+        basis: "sto-3g",
+        engine: "local",
+        convergence: "standard",
+        esp: false,
+        viewerMode: "single",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    const pbe0Preset = openShell.presets.find((p) => p.id === "open_shell_pbe0");
+    assert.ok(pbe0Preset);
+    assert.equal(pbe0Preset.convergence, "damped");
+    assert.equal(pbe0Preset.esp, false);
+
+    // Charged system (NH4+ : N + 4H, charge +1 -> 10 e-, M=1) gets charged warning + damped/SOSCF presets
+    const ammonium = evaluateCapability({
+        atoms: makeAtoms([7, 1, 1, 1, 1]),
+        charge: 1,
+        multiplicity: 1,
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "local",
+        convergence: "standard",
+        esp: false,
+        viewerMode: "single",
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.ok(ammonium.warnings.some((w) => w.code === "charged_system"));
+    assert.ok(ammonium.presets.some((p) => p.id === "charged_damped" && p.convergence === "damped"));
+    assert.ok(ammonium.presets.some((p) => p.id === "charged_soscf" && p.convergence === "second_order"));
+
+    // Active map mode without ESP warns and emits map_with_esp preset with esp: true
+    const mapMode = evaluateCapability({
+        atoms: makeAtoms([8, 1, 1]),
+        charge: 0,
+        multiplicity: 1,
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "local",
+        convergence: "standard",
+        esp: false,
+        viewerMode: "map",
+        hasEsp: false,
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.ok(mapMode.warnings.some((w) => w.code === "map_needs_esp"));
+    const mapPreset = mapMode.presets.find((p) => p.id === "map_with_esp");
+    assert.ok(mapPreset);
+    assert.equal(mapPreset.esp, true);
+    assert.equal(mapPreset.convergence, "standard");
+
+    // Once user enables esp: true in map mode, map_needs_esp warning and map_with_esp preset disappear
+    const mapModeWithEsp = evaluateCapability({
+        atoms: makeAtoms([8, 1, 1]),
+        charge: 0,
+        multiplicity: 1,
+        method: "PBE0",
+        basis: "6-31g*",
+        engine: "local",
+        convergence: "standard",
+        esp: true,
+        viewerMode: "map",
+        hasEsp: false,
+        localAvailable: true,
+        pyscfState: "ready",
+    });
+    assert.ok(!mapModeWithEsp.warnings.some((w) => w.code === "map_needs_esp"));
+    assert.ok(!mapModeWithEsp.presets.some((p) => p.id === "map_with_esp"));
+});
