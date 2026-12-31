@@ -256,6 +256,36 @@ class LiveRegionWiringTests(unittest.TestCase):
         self.assertIsNotNone(cancel_match, "Missing cancelSource() in studio.js")
         self.assertIn("cancelSourceAnnouncement()", cancel_match.group(1))
 
+    def test_wavelens_calculate_announces_phase_only_job_status(self) -> None:
+        wl_calc = (STATIC / "wavelens" / "calculate.mjs").read_text(encoding="utf-8")
+        self.assertIn("export function formatJobStatusText(", wl_calc)
+
+        render_match = re.search(
+            r"const renderJobStatusText\s*=\s*\([^)]*\)\s*=>\s*\{([\s\S]*?)\n    \};",
+            wl_calc,
+        )
+        self.assertIsNotNone(render_match, "Missing renderJobStatusText in wavelens/calculate.mjs")
+        render_body = render_match.group(1)
+        self.assertIn("formatJobStatusText(id, phaseKey, progressData)", render_body)
+        self.assertIn("stateText.textContent = formatted.visualText", render_body)
+
+        refresh_match = re.search(
+            r"const refreshLanguage\s*=\s*\(\)\s*=>\s*\{([\s\S]*?)\n    \};",
+            wl_calc,
+        )
+        self.assertIsNotNone(refresh_match, "Missing refreshLanguage in wavelens/calculate.mjs")
+        refresh_body = refresh_match.group(1)
+        self.assertIn("const { announcementText } = renderJobStatusText(", refresh_body)
+        self.assertIn("lastJobAnnouncement = announcementText", refresh_body)
+
+        poll_match = re.search(r"async function poll\(\)\s*\{([\s\S]*?)\n        \}", wl_calc)
+        self.assertIsNotNone(poll_match, "Missing poll() in wavelens/calculate.mjs")
+        poll_body = poll_match.group(1)
+        self.assertIn("const { announcementText } = renderJobStatusText(id, lastPhaseKey, lastProgress)", poll_body)
+        self.assertIn("if (announcementText !== lastJobAnnouncement)", poll_body)
+        self.assertIn("announceStatus(announcementText)", poll_body)
+        self.assertNotIn("announceStatus(nextText)", poll_body)
+
 
 if __name__ == "__main__":
     unittest.main()
