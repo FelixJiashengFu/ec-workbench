@@ -218,6 +218,72 @@ class HistoryLineageBackendTests(unittest.TestCase):
         finally:
             srv.JOBS_DIR = orig_jobs_dir
 
+    def test_combined_batch_chain_session_filters_preserve_global_batch_counts(self):
+        self._save(
+            "mix_b1",
+            1,
+            kind="quantum",
+            params={"batch_id": "batch_shared"},
+            chain_id="chain_shared",
+            session_id="sess_a",
+        )
+        self._save(
+            "mix_b2",
+            2,
+            kind="quantum",
+            params={"batch_id": "batch_shared"},
+            chain_id="chain_shared",
+            session_id="sess_b",
+        )
+        self._save(
+            "mix_b3",
+            3,
+            kind="quantum",
+            params={"batch_id": "batch_shared"},
+            chain_id="chain_other",
+            session_id="sess_a",
+        )
+        records, _stats, total, batch_counts = history.query_records_with_stats(
+            self.jobs,
+            batch_id="batch_shared",
+            chain_id="chain_shared",
+            session_id="sess_a",
+            include_batch_counts=True,
+        )
+        self.assertEqual(total, 1)
+        self.assertEqual([r["job_id"] for r in records], ["mix_b1"])
+        self.assertEqual(batch_counts, {"batch_shared": 3})
+
+    @unittest.skipUnless(HAS_FASTAPI, "fastapi / pydantic not installed")
+    def test_multi_predict_schema_accepts_provenance_and_api_returns_batch_counts(self):
+        from app import schemas
+
+        req = schemas.MultiPredictRequest(
+            model_names=["m1", "m2"],
+            smiles=["CCO"],
+            chain_id="chain_multi",
+            recipe_id="custom_screen",
+            chain_step=1,
+            parent_job_id="job_enc",
+            session_id="sess_multi",
+            session_name="Multi Screening",
+        )
+        self.assertEqual(req.chain_id, "chain_multi")
+        self.assertEqual(req.session_id, "sess_multi")
+
+        srv, _saved = _import_server_with_stubs()
+        orig_jobs_dir = srv.JOBS_DIR
+        srv.JOBS_DIR = self.jobs
+        try:
+            self._save("mb1", 1, kind="quantum", params={"batch_id": "b_x"}, chain_id="c_x", session_id="s_1")
+            self._save("mb2", 2, kind="quantum", params={"batch_id": "b_x"}, chain_id="c_y", session_id="s_2")
+            body = srv.get_history(batch_id="b_x", chain_id="c_x", session_id="s_1")
+            self.assertEqual(body["total"], 1)
+            self.assertEqual(body["records"][0]["job_id"], "mb1")
+            self.assertEqual(body["batch_counts"], {"b_x": 2})
+        finally:
+            srv.JOBS_DIR = orig_jobs_dir
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright not installed")
 class HistoryLineageSessionsRecipesBrowserTests(unittest.TestCase):
@@ -225,18 +291,13 @@ class HistoryLineageSessionsRecipesBrowserTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls._pw = sync_playwright().start()
+        cls.addClassCleanup(cls._pw.stop)
         try:
-            cls._pw = sync_playwright().start()
             cls._browser = cls._pw.chromium.launch(headless=True)
         except PlaywrightError as exc:
             raise unittest.SkipTest(f"Chromium unavailable: {exc}")
-
-    @classmethod
-    def tearDownClass(cls):
-        if getattr(cls, "_browser", None) is not None:
-            cls._browser.close()
-        if getattr(cls, "_pw", None) is not None:
-            cls._pw.stop()
+        cls.addClassCleanup(cls._browser.close)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

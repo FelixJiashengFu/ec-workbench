@@ -93,7 +93,7 @@ class WaveLensHandoffStaticTests(unittest.TestCase):
         self.assertIn('msg.kind === "wl-snapshot"', self.wl_start)
         self.assertIn("deferRender", self.wl_start)
         self.assertIn("schedule(!isoLocked)", self.wl_start)
-        self.assertIn('calc.open(null, { preferDataset: "ifUnset" })', self.wl_start)
+        self.assertIn('calc.open(null, { preferDataset: "ifUnset", viewerMode: mode })', self.wl_start)
         for field in (
             "iso",
             "isoLocked",

@@ -495,19 +495,19 @@ class TrainModelNamingBrowserTests(unittest.TestCase):
             allow_reuse_address = True
 
         cls.server = ThreadedTCPServer(("127.0.0.1", 0), Handler)
+        cls.addClassCleanup(cls.server.server_close)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
+        cls.addClassCleanup(cls.server.shutdown)
 
         cls.pw = sync_playwright().start()
-        cls.browser = cls.pw.chromium.launch(headless=True, args=["--no-sandbox"])
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.browser.close()
-        cls.pw.stop()
-        cls.server.shutdown()
-        cls.server.server_close()
+        cls.addClassCleanup(cls.pw.stop)
+        try:
+            cls.browser = cls.pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        except Exception as exc:
+            raise unittest.SkipTest(f"Chromium unavailable: {exc}") from exc
+        cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
         self.state["models"] = [

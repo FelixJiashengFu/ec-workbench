@@ -7437,8 +7437,16 @@
 
     for (const importer of [encodeImporter, predictImporter, scaffoldImporter]) importer.reset();
     renderPredictHoldoutBadge();
+    state.predictSelectedModels?.clear();
+    state.predictMultiPanelOpen = false;
+    $("pred-multi-model-panel")?.classList.add("hidden");
+    $("btn-toggle-multi-model")?.setAttribute("aria-expanded", "false");
+    renderMultiModelPicker();
     state.trainCsvData = null;
+    trainReview.render();
+    clearFeatureUndo();
     state.trainDataset = null;
+    validationPanel?.syncTraining();
     state.trainDatasetCleaned = false;
     state.wavelensSnapshot = null;
     state.trainCsvFileName = null;
@@ -7929,7 +7937,14 @@
     // clearing the session can silently reattach its previous holdout label.
     for (const importer of [encodeImporter, predictImporter, scaffoldImporter]) importer.reset();
     renderPredictHoldoutBadge();
+    state.predictSelectedModels?.clear();
+    state.predictMultiPanelOpen = false;
+    $("pred-multi-model-panel")?.classList.add("hidden");
+    $("btn-toggle-multi-model")?.setAttribute("aria-expanded", "false");
+    renderMultiModelPicker();
     state.trainCsvData = null;
+    trainReview.render();
+    clearFeatureUndo();
     state.trainDataset = null;
     validationPanel?.syncTraining();
     state.trainDatasetCleaned = false;
