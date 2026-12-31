@@ -1035,6 +1035,7 @@ export function batches({
             };
         }
         const payload = {
+            ...(window.__zaoGetJobProvenance?.() || {}),
             name: row.name.slice(0, 128),
             smiles: row.smiles,
             charge: 0,
