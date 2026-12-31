@@ -4556,23 +4556,28 @@ def get_history(
     kind: str | None = None,
     status: str | None = None,
     q: str | None = None,
+    batch_id: str | None = None,
     include_replay: bool = True,
 ):
     limit = max(1, min(int(limit), job_history.DEFAULT_KEEP))
     offset = max(0, int(offset))
     query = q.strip() if isinstance(q, str) and q.strip() else None
-    records, summary, total = job_history.query_records_with_stats(
+    batch_filter = batch_id.strip() if isinstance(batch_id, str) and batch_id.strip() else None
+    records, summary, total, batch_counts = job_history.query_records_with_stats(
         JOBS_DIR,
         limit=limit,
         offset=offset,
         kind=kind,
         status=status,
         q=query,
+        batch_id=batch_filter,
         include_replay=include_replay,
+        include_batch_counts=True,
     )
     return {
         "records": records,
         "stats": summary,
+        "batch_counts": batch_counts,
         "total": total,
         "offset": offset,
         "limit": limit,

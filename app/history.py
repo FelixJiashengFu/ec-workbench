@@ -716,6 +716,27 @@ def _project_record(record: dict[str, Any], *, include_replay: bool = True) -> d
     return projected
 
 
+def _record_batch_id(rec: dict[str, Any]) -> str:
+    params = rec.get("params")
+    if isinstance(params, dict):
+        bid = params.get("batch_id")
+        if bid is not None:
+            text = str(bid).strip()
+            if text:
+                return text
+    return ""
+
+
+def compute_batch_counts(records: list[dict[str, Any]]) -> dict[str, int]:
+    """Count retained history records per non-empty ``params.batch_id``."""
+    counts: dict[str, int] = {}
+    for rec in records:
+        bid = _record_batch_id(rec)
+        if bid:
+            counts[bid] = counts.get(bid, 0) + 1
+    return counts
+
+
 def query_records_with_stats(
     jobs_dir: Path,
     limit: int = 50,
@@ -724,31 +745,48 @@ def query_records_with_stats(
     *,
     offset: int = 0,
     q: str | None = None,
+    batch_id: str | None = None,
     include_replay: bool = True,
-) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
-    """Scan history once to return paginated filtered records, overall stats, and matched count."""
+    include_batch_counts: bool = False,
+) -> (
+    tuple[list[dict[str, Any]], dict[str, Any], int]
+    | tuple[list[dict[str, Any]], dict[str, Any], int, dict[str, int]]
+):
+    """Scan history once to return paginated filtered records, overall stats, and matched count.
+
+    When ``include_batch_counts=True``, also returns a 4th item mapping each
+    retained ``params.batch_id`` (up to ``DEFAULT_KEEP``) to its global count.
+    """
     hist = history_dir(jobs_dir)
     resolved_prefix = _resolved_dir_prefix(hist)
     cap = max(int(limit), 0)
     skip = max(int(offset), 0)
+    target_batch = batch_id.strip() if isinstance(batch_id, str) and batch_id.strip() else None
     all_records = _iter_valid_records(hist, resolved_prefix, max(DEFAULT_KEEP, skip + cap))
-    summary = compute_stats(all_records[:DEFAULT_KEEP])
+    retained = all_records[:DEFAULT_KEEP]
+    summary = compute_stats(retained)
+    batch_counts = compute_batch_counts(retained) if include_batch_counts else None
     matched: list[dict[str, Any]] = []
     for rec in all_records:
         if kind and rec.get("kind") != kind:
             continue
         if status and rec.get("status") != status:
             continue
+        if target_batch and _record_batch_id(rec) != target_batch:
+            continue
         if q and not _matches_query(rec, q):
             continue
         matched.append(rec)
     total_matched = len(matched)
     if cap == 0 or skip >= total_matched:
-        return [], summary, total_matched
-    page = [
-        _project_record(rec, include_replay=include_replay)
-        for rec in matched[skip : skip + cap]
-    ]
+        page: list[dict[str, Any]] = []
+    else:
+        page = [
+            _project_record(rec, include_replay=include_replay)
+            for rec in matched[skip : skip + cap]
+        ]
+    if include_batch_counts:
+        return page, summary, total_matched, batch_counts or {}
     return page, summary, total_matched
 
 

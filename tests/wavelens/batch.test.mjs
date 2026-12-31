@@ -21,7 +21,9 @@ import {
     suggestStabilizedConvergence,
     formatBatchFailureStatus,
     clampHandoffCharge,
+    clampHandoffMultiplicity,
     inferMultiplicity,
+    extractBatchReviewOptions,
     buildCalcHandoff,
     createOpenInCalcButton,
     getCachedRowGeometry,
@@ -628,4 +630,71 @@ test("createOpenInCalcButton prefixes aria-label with exact visible label in Eng
             assert.equal(received[1].multiplicity, 1);
         });
     }
+});
+
+test("extractBatchReviewOptions sanitizes allowed settings and batchMeta", () => {
+    assert.equal(extractBatchReviewOptions(null), null);
+    assert.equal(extractBatchReviewOptions({ method: "INVALID", basis: "bad", esp: "yes" }), null);
+    assert.deepEqual(
+        extractBatchReviewOptions({
+            method: "B3LYP",
+            basis: "def2-svp",
+            esp: true,
+            batchMeta: { totalUnique: 18, truncatedCount: 2, mixedSettings: true, nonNeutralCount: 1 },
+        }),
+        {
+            method: "B3LYP",
+            basis: "def2-svp",
+            esp: true,
+            batchMeta: { totalUnique: 18, truncatedCount: 2, mixedSettings: true, nonNeutralCount: 1 },
+        },
+    );
+});
+
+test("queuePendingHandoff preserves historical batch review options when busy", () => {
+    const queued = queuePendingHandoff(null, {
+        kind: "batch",
+        rows: [{ name: "Water", smiles: "O" }],
+        options: {
+            method: "B3LYP",
+            basis: "def2-svp",
+            esp: true,
+            batchMeta: { totalUnique: 18, truncatedCount: 2, mixedSettings: false, nonNeutralCount: 0 },
+        },
+    });
+    assert.equal(queued.replaced, false);
+    assert.equal(queued.pending.kind, "batch");
+    assert.deepEqual(queued.pending.options, {
+        method: "B3LYP",
+        basis: "def2-svp",
+        esp: true,
+        batchMeta: { totalUnique: 18, truncatedCount: 2, mixedSettings: false, nonNeutralCount: 0 },
+    });
+});
+
+test("buildCalcHandoff preserves explicit historical charge and multiplicity", () => {
+    assert.equal(clampHandoffMultiplicity(3), 3);
+    assert.equal(clampHandoffMultiplicity(99), 7);
+    assert.equal(clampHandoffMultiplicity(0), 1);
+
+    const triplet = buildCalcHandoff(
+        { name: "TripletO2", smiles: "O=O", charge: 0, multiplicity: 3 },
+        { method: "B3LYP", basis: "def2-svp", esp: true, charge: 0, multiplicity: 3, radicalElectrons: 0 },
+    );
+    assert.deepEqual(triplet, {
+        name: "TripletO2",
+        smiles: "O=O",
+        method: "B3LYP",
+        basis: "def2-svp",
+        esp: true,
+        charge: 0,
+        multiplicity: 3,
+    });
+
+    const cation = buildCalcHandoff(
+        { name: "BenzeneCation", smiles: "c1ccccc1", charge: 1, multiplicity: 2 },
+        { method: "PBE0", basis: "6-31g*", esp: false },
+    );
+    assert.equal(cation.charge, 1);
+    assert.equal(cation.multiplicity, 2);
 });
