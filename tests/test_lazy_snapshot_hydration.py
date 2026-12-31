@@ -238,7 +238,10 @@ class LazySnapshotHydrationBrowserTests(unittest.TestCase):
         kwargs = {"headless": True, "args": ["--no-sandbox"]}
         if exe:
             kwargs["executable_path"] = exe
-        cls._browser = cls._pw.chromium.launch(**kwargs)
+        try:
+            cls._browser = cls._pw.chromium.launch(**kwargs)
+        except Exception as exc:
+            raise unittest.SkipTest(f"a Playwright-compatible Chromium is needed: {exc}") from exc
         cls.addClassCleanup(cls._browser.close)
 
     @classmethod
