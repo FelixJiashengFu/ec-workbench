@@ -106,6 +106,32 @@ export function batchPhaseLabel(phase, lang) {
     }
 }
 
+export function formatBatchPhaseText(phase, current = null, total = null, lang = null) {
+    let text = batchPhaseLabel(phase, lang);
+    const cur = Number(current);
+    const tot = Number(total);
+    if (String(phase || "").toLowerCase() === "scf" && Number.isInteger(cur) && cur > 0) {
+        const useEn =
+            lang != null
+                ? lang === "en"
+                : typeof document !== "undefined" && document.documentElement?.lang === "en";
+        const totalPart = Number.isInteger(tot) && tot > 0 ? `/${tot}` : "";
+        text += useEn ? ` · cycle ${cur}${totalPart}` : ` · 第 ${cur}${totalPart} 步`;
+    }
+    return text;
+}
+
+export function extractPollProgress(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return null;
+    const progress = snapshot.progress && typeof snapshot.progress === "object" ? snapshot.progress : null;
+    const stage = progress?.phase || snapshot.status || "running";
+    const percent = progress?.percent ?? 0;
+    const current = Number.isInteger(progress?.current) ? progress.current : null;
+    const total = Number.isInteger(progress?.total) ? progress.total : null;
+    const logs = Array.isArray(snapshot.logs) ? snapshot.logs : null;
+    return { stage, percent, current, total, logs };
+}
+
 export function moleculeSubFraction(stage, backendPercent = 0) {
     const key = String(stage || "").toLowerCase();
     if (key === "conformers") return 0.05;
@@ -206,6 +232,14 @@ export function queuePendingHandoff(currentPending, incoming) {
     if (Array.isArray(rawPayload.conformers)) {
         payload.conformers = rawPayload.conformers.map((c) => ({ ...c }));
     }
+    if (rawPayload.cachedGeometry && typeof rawPayload.cachedGeometry === "object") {
+        payload.cachedGeometry = {
+            ...rawPayload.cachedGeometry,
+            atoms: Array.isArray(rawPayload.cachedGeometry.atoms)
+                ? rawPayload.cachedGeometry.atoms.map((a) => (Array.isArray(a) ? [...a] : a))
+                : [],
+        };
+    }
     const label = String(payload.name || payload.smiles || "Molecule").trim() || "Molecule";
     return {
         pending: { kind: "single", payload, name: label },
@@ -215,7 +249,77 @@ export function queuePendingHandoff(currentPending, incoming) {
 
 const ALLOWED_METHODS = ["HF", "PBE0", "B3LYP"];
 const ALLOWED_BASES = ["sto-3g", "6-31g*", "def2-svp"];
+export const ALLOWED_CONVERGENCE = ["standard", "damped", "second_order"];
 const MAX_BATCH_ROWS = 12;
+
+export function normalizeConvergence(value) {
+    return ALLOWED_CONVERGENCE.includes(value) ? value : "standard";
+}
+
+function convergenceOptions() {
+    return [
+        ["standard", t("标准 DIIS", "Standard DIIS")],
+        ["damped", t("阻尼 + 能级移动", "Damped + level shift")],
+        ["second_order", t("二阶牛顿 (SOSCF)", "Second-order (SOSCF)")],
+    ];
+}
+
+export function normalizeRowDiagnostics(diag) {
+    if (!diag || typeof diag !== "object" || Array.isArray(diag)) return null;
+    const reason = typeof diag.reason === "string" ? diag.reason.trim().slice(0, 64) : "";
+    if (!reason) return null;
+    const cycles = Number.isInteger(diag.cycles) ? diag.cycles : null;
+    const maxCycle = Number.isInteger(diag.max_cycle) ? diag.max_cycle : null;
+    const energy = Number.isFinite(diag.energy) ? diag.energy : null;
+    const deltaE = Number.isFinite(diag.delta_e) ? diag.delta_e : null;
+    const convergence = ALLOWED_CONVERGENCE.includes(diag.convergence) ? diag.convergence : null;
+    return {
+        reason,
+        cycles,
+        max_cycle: maxCycle,
+        convergence,
+        energy,
+        delta_e: deltaE,
+    };
+}
+
+export function createBatchJobError(snapshot) {
+    const message = snapshot?.error || snapshot?.status || "Calculation failed";
+    const err = new Error(message);
+    const diagnostics = normalizeRowDiagnostics(snapshot?.diagnostics);
+    if (diagnostics) err.diagnostics = diagnostics;
+    return err;
+}
+
+export function suggestStabilizedConvergence(currentConvergence = "standard", diagnostics = null) {
+    if (diagnostics?.reason === "scf_not_converged") {
+        const failedWith = ALLOWED_CONVERGENCE.includes(diagnostics.convergence)
+            ? diagnostics.convergence
+            : normalizeConvergence(currentConvergence);
+        return failedWith === "damped" ? "second_order" : "damped";
+    }
+    return normalizeConvergence(currentConvergence);
+}
+
+export function formatBatchFailureStatus(errorText, diagnostics = null, lang = null) {
+    const useEn =
+        lang != null
+            ? lang === "en"
+            : typeof document !== "undefined" && document.documentElement?.lang === "en";
+    if (diagnostics && diagnostics.reason === "scf_not_converged") {
+        const cycles = Number.isInteger(diagnostics.cycles) ? diagnostics.cycles : null;
+        const maxCycle = Number.isInteger(diagnostics.max_cycle) ? diagnostics.max_cycle : null;
+        const energy = Number.isFinite(diagnostics.energy) ? diagnostics.energy : null;
+        const deltaE = Number.isFinite(diagnostics.delta_e) ? diagnostics.delta_e : null;
+        const parts = [];
+        if (cycles != null) parts.push(maxCycle ? `${cycles}/${maxCycle}` : String(cycles));
+        if (energy != null) parts.push(`E = ${energy.toFixed(6)} Eh`);
+        if (deltaE != null) parts.push(`ΔE = ${deltaE >= 0 ? "+" : ""}${deltaE.toExponential(2)} Eh`);
+        const suffix = parts.length ? ` (${parts.join(", ")})` : "";
+        return useEn ? `SCF not converged${suffix}` : `SCF 未收敛${suffix}`;
+    }
+    return errorText || (useEn ? "Calculation failed" : "计算失败");
+}
 
 export function clampHandoffCharge(charge) {
     const n = Number(charge);
@@ -229,13 +333,13 @@ export function inferMultiplicity(radicalElectrons) {
     return Math.max(1, Math.min(7, rad + 1));
 }
 
-export function buildCalcHandoff(row, { method, basis, esp = false, charge, radicalElectrons } = {}) {
+export function buildCalcHandoff(row, { method, basis, esp = false, convergence, charge, radicalElectrons } = {}) {
     const rawCharge = charge !== undefined ? charge : row?.charge;
     const rawRadicals =
         radicalElectrons !== undefined
             ? radicalElectrons
             : (row?.radicalElectrons ?? row?.radical_electrons ?? 0);
-    return {
+    const handoff = {
         name: row?.name || "",
         smiles: row?.smiles || "",
         method,
@@ -244,6 +348,17 @@ export function buildCalcHandoff(row, { method, basis, esp = false, charge, radi
         charge: clampHandoffCharge(rawCharge),
         multiplicity: inferMultiplicity(rawRadicals),
     };
+    const hasScfFailure = row?.diagnostics?.reason === "scf_not_converged";
+    if (convergence !== undefined || hasScfFailure) {
+        handoff.convergence = hasScfFailure
+            ? suggestStabilizedConvergence(convergence, row.diagnostics)
+            : normalizeConvergence(convergence);
+    }
+    const cached = getCachedRowGeometry(row);
+    if (cached) {
+        handoff.cachedGeometry = cached;
+    }
+    return handoff;
 }
 
 export function getCachedRowGeometry(row) {
@@ -289,6 +404,7 @@ export function normalizeBatchTriage(raw) {
     const method = ALLOWED_METHODS.includes(raw.method) ? raw.method : "HF";
     const basis = ALLOWED_BASES.includes(raw.basis) ? raw.basis : "6-31g*";
     const esp = Boolean(raw.esp);
+    const convergence = normalizeConvergence(raw.convergence);
     const rows = [];
     for (let i = 0; i < Math.min(raw.rows.length, MAX_BATCH_ROWS); i++) {
         const r = raw.rows[i];
@@ -320,7 +436,7 @@ export function normalizeBatchTriage(raw) {
         });
     }
     if (!rows.length) return null;
-    return { method, basis, esp, rows };
+    return { method, basis, esp, convergence, rows };
 }
 
 export function batches({
@@ -329,6 +445,8 @@ export function batches({
     restore,
     fromMolblock,
     setJob,
+    onJobLogs,
+    resetJobLogs,
     busy,
     clearInactive,
     onBatchResults,
@@ -604,6 +722,10 @@ export function batches({
                 ALLOWED_BASES.map((s) => [s, s]),
                 run.basis,
             );
+            const retryConvergence = node("select");
+            retryConvergence.id = "batch-retry-convergence";
+            retryConvergence.setAttribute("aria-label", t("重试 SCF 收敛预设", "Retry SCF convergence"));
+            choose(retryConvergence, convergenceOptions(), normalizeConvergence(run.convergence));
             const retryEsp = node("input");
             retryEsp.type = "checkbox";
             retryEsp.id = "batch-retry-esp";
@@ -612,17 +734,20 @@ export function batches({
             const syncRetrySettings = () => {
                 run.method = retryMethod.value;
                 run.basis = retryBasis.value;
+                run.convergence = normalizeConvergence(retryConvergence.value);
                 run.esp = retryEsp.checked;
                 summaryText.textContent = formatSummary();
                 onBatchStateChange?.();
             };
             retryMethod.onchange = syncRetrySettings;
             retryBasis.onchange = syncRetrySettings;
+            retryConvergence.onchange = syncRetrySettings;
             retryEsp.onchange = syncRetrySettings;
             const retrySettings = add(
                 node("div", null, "inline batch-retry-settings"),
                 add(node("label", null, "batch-retry-field"), node("span", t("重试方法", "Retry method")), retryMethod),
                 add(node("label", null, "batch-retry-field"), node("span", t("基组", "Basis")), retryBasis),
+                add(node("label", null, "batch-retry-field"), node("span", t("SCF 收敛", "SCF")), retryConvergence),
                 add(node("label", null, "batch-retry-esp"), retryEsp, document.createTextNode("ESP")),
             );
             retrySettings.id = "batch-retry-settings";
@@ -647,6 +772,7 @@ export function batches({
                 retrySettings,
                 retryMethod,
                 retryBasis,
+                retryConvergence,
                 retryEsp,
                 detail,
                 statusCells,
@@ -659,6 +785,8 @@ export function batches({
             statusView.summaryText.textContent = summaryStr;
             if (statusView.retryMethod.value !== run.method) statusView.retryMethod.value = run.method;
             if (statusView.retryBasis.value !== run.basis) statusView.retryBasis.value = run.basis;
+            const normalizedConv = normalizeConvergence(run.convergence);
+            if (statusView.retryConvergence.value !== normalizedConv) statusView.retryConvergence.value = normalizedConv;
             if (statusView.retryEsp.checked !== Boolean(run.esp)) statusView.retryEsp.checked = Boolean(run.esp);
             for (let i = 0; i < run.rows.length; i++) {
                 statusView.statusCells[i].textContent = run.rows[i].status || "—";
@@ -692,7 +820,12 @@ export function batches({
                 inspectBtn.setAttribute("aria-label", t("查看 ", "Inspect ") + r.name);
                 cell.replaceChildren(inspectBtn);
             } else if (canRetry) {
-                if (cell.querySelector(".batch-retry")) return;
+                const stabilizedPreset =
+                    r.diagnostics?.reason === "scf_not_converged"
+                        ? suggestStabilizedConvergence(run.convergence, r.diagnostics)
+                        : null;
+                const actionKey = `retry:${stabilizedPreset || ""}:${openCalc ? 1 : 0}:${t("zh", "en")}`;
+                if (cell.dataset.actionKey === actionKey && cell.querySelector(".batch-retry")) return;
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl(summaryEl) || focusControl($("system"));
                 }
@@ -704,6 +837,24 @@ export function batches({
                 retryBtn.setAttribute("aria-label", t("重试 ", "Retry ") + r.name);
                 const rowActions = node("div", null, "batch-row-actions");
                 rowActions.append(retryBtn);
+                if (stabilizedPreset) {
+                    const stabLabel =
+                        stabilizedPreset === "damped"
+                            ? t("阻尼 SCF 重试", "Retry damped SCF")
+                            : t("二阶 SOSCF 重试", "Retry SOSCF");
+                    const stabBtn = button(
+                        stabLabel,
+                        () => retry(run, [r], { convergence: stabilizedPreset }),
+                        "batch-retry-stabilized",
+                    );
+                    stabBtn.setAttribute(
+                        "aria-label",
+                        stabilizedPreset === "damped"
+                            ? t("使用阻尼 SCF 重试 ", "Retry ") + r.name + t("", " with damped SCF")
+                            : t("使用二阶 SOSCF 重试 ", "Retry ") + r.name + t("", " with second-order SCF"),
+                    );
+                    rowActions.append(stabBtn);
+                }
                 if (openCalc) {
                     const calcBtn = button(
                         t("在计算器打开", "Open in Calculate"),
@@ -718,6 +869,7 @@ export function batches({
                     );
                     rowActions.append(calcBtn);
                 }
+                cell.dataset.actionKey = actionKey;
                 cell.replaceChildren(rowActions);
             } else if (canOpenSkippedCalc) {
                 if (cell.querySelector(".batch-open-calc") && !cell.querySelector(".batch-retry")) return;
@@ -735,11 +887,13 @@ export function batches({
                     "aria-label",
                     t("在计算器中打开 ", "Open ") + r.name + t("", " in Calculate"),
                 );
+                delete cell.dataset.actionKey;
                 cell.replaceChildren(calcBtn);
             } else if (cell.childElementCount) {
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl($("cancel-job")) || focusControl(summaryEl) || focusControl($("system"));
                 }
+                delete cell.dataset.actionKey;
                 cell.replaceChildren();
             }
         });
@@ -860,6 +1014,7 @@ export function batches({
             method: run.method,
             basis: run.basis,
             esp: Boolean(run.esp),
+            convergence: normalizeConvergence(run.convergence),
             geometry,
             atoms,
             ...(run.batchId ? { batch_id: run.batchId } : {}),
@@ -884,12 +1039,19 @@ export function batches({
                     }
                 }
                 if (snapshot?.status === "done") {
-                    onProgress?.({ stage: "done", percent: 100 });
+                    onProgress?.({
+                        stage: "done",
+                        percent: 100,
+                        current: null,
+                        total: null,
+                        logs: Array.isArray(snapshot.logs) ? snapshot.logs : null,
+                    });
                     const m = await restore(snapshot.result, job_id, { select: false });
                     const { h, l, gap } = frontier(m.mos);
                     check(h && l && gap != null, "No frontier pair");
                     row.datasetId = m.id;
                     row.jobId = job_id;
+                    row.diagnostics = null;
                     row.status = fmt(gap, 5) + " eV";
                     row.result = {
                         name: row.name,
@@ -902,11 +1064,14 @@ export function batches({
                     run.results = run.rows.filter((r) => r.result).map((r) => r.result);
                     return;
                 }
-                if (["error", "cancelled"].includes(snapshot?.status)) throw Error(snapshot.error || snapshot.status);
+                if (["error", "cancelled"].includes(snapshot?.status)) {
+                    if (Array.isArray(snapshot.logs)) {
+                        onProgress?.(extractPollProgress(snapshot));
+                    }
+                    throw createBatchJobError(snapshot);
+                }
                 if (snapshot) {
-                    const phase = snapshot.progress?.phase || snapshot.status || "running";
-                    const pct = snapshot.progress?.percent ?? 0;
-                    onProgress?.({ stage: phase, percent: pct });
+                    onProgress?.(extractPollProgress(snapshot));
                 }
                 await new Promise((resolve) => setTimeout(resolve, 550));
             }
@@ -939,6 +1104,8 @@ export function batches({
         let activeRowIndex = -1;
         let activeTargetIndex = 0;
         let activePhase = "conformers";
+        let activeCurrent = null;
+        let activeTotal = null;
         let molStartMs = batchStartMs;
         let maxSubFraction = 0;
         let lastPhaseAnnouncement = "";
@@ -948,7 +1115,16 @@ export function batches({
             const now = Date.now();
             const molElapsed = formatElapsed(now - molStartMs);
             const batchElapsed = formatElapsed(now - batchStartMs);
-            const phaseText = batchPhaseLabel(activePhase);
+            const phaseText = formatBatchPhaseText(activePhase, activeCurrent, activeTotal);
+            const announceBaseText =
+                "PySCF · " +
+                activeTargetIndex +
+                " / " +
+                targets.length +
+                " · " +
+                activeRow.name +
+                " · " +
+                batchPhaseLabel(activePhase);
             const baseText =
                 "PySCF · " +
                 activeTargetIndex +
@@ -967,9 +1143,9 @@ export function batches({
             if (statusView?.run === run && activeRowIndex >= 0 && statusView.statusCells[activeRowIndex]) {
                 statusView.statusCells[activeRowIndex].textContent = activeRow.status;
             }
-            if (announce && baseText !== lastPhaseAnnouncement) {
-                lastPhaseAnnouncement = baseText;
-                announceStatus(baseText);
+            if (announce && announceBaseText !== lastPhaseAnnouncement) {
+                lastPhaseAnnouncement = announceBaseText;
+                announceStatus(announceBaseText);
             }
         };
 
@@ -987,15 +1163,27 @@ export function batches({
                 activeRowIndex = run.rows.indexOf(row);
                 activeTargetIndex = doneCount + 1;
                 activePhase = getCachedRowGeometry(row) ? "queued" : "conformers";
+                activeCurrent = null;
+                activeTotal = null;
                 molStartMs = Date.now();
                 maxSubFraction = 0;
+                row.diagnostics = null;
                 row.status = `${batchPhaseLabel(activePhase)} · 0:00`;
+                resetJobLogs?.();
                 describe(run, true);
                 renderLiveStatus({ announce: true });
                 try {
-                    await single(run, row, ({ stage, percent }) => {
+                    await single(run, row, ({ stage, percent, current = null, total = null, logs = null }) => {
                         const prevPhase = activePhase;
                         activePhase = stage || "running";
+                        if (String(activePhase).toLowerCase() === "scf") {
+                            if (Number.isInteger(current)) activeCurrent = current;
+                            if (Number.isInteger(total)) activeTotal = total;
+                        } else {
+                            activeCurrent = null;
+                            activeTotal = null;
+                        }
+                        if (Array.isArray(logs)) onJobLogs?.(logs);
                         const nextSub = moleculeSubFraction(activePhase, percent);
                         if (nextSub > maxSubFraction) maxSubFraction = nextSub;
                         if (progressEl) {
@@ -1007,7 +1195,8 @@ export function batches({
                         firstCompletedDatasetId = row.datasetId;
                     }
                 } catch (e) {
-                    row.status = e.message;
+                    row.diagnostics = normalizeRowDiagnostics(e?.diagnostics);
+                    row.status = formatBatchFailureStatus(e?.message, row.diagnostics);
                 }
                 if (run.stop && !row.datasetId) row.status = t("已停止", "Stopped");
                 activeRow = null;
@@ -1040,7 +1229,7 @@ export function batches({
         }
     }
 
-    async function start(rows, method, basis, esp = false) {
+    async function start(rows, method, basis, esp = false, convergence = "standard") {
         if (busy()) return;
         const filteredRows = rows.filter((r) => r.included !== false);
         const runnable = filteredRows.filter((r) => !r.skipped);
@@ -1053,6 +1242,7 @@ export function batches({
             method,
             basis,
             esp: Boolean(esp),
+            convergence: normalizeConvergence(convergence),
             batchId,
             batchLabel,
             results: [],
@@ -1067,6 +1257,7 @@ export function batches({
         if (overrides) {
             if (ALLOWED_METHODS.includes(overrides.method)) run.method = overrides.method;
             if (ALLOWED_BASES.includes(overrides.basis)) run.basis = overrides.basis;
+            if (ALLOWED_CONVERGENCE.includes(overrides.convergence)) run.convergence = overrides.convergence;
             if (typeof overrides.esp === "boolean") run.esp = overrides.esp;
         }
         const retryTargets = getRetryableRows(targets);
@@ -1116,7 +1307,10 @@ export function batches({
         const body = modal(t("批量单点计算", "Batch single points"));
         const prefs = loadCalcPrefs({ local: true });
         const method = node("select"),
-            basis = node("select");
+            basis = node("select"),
+            convergence = node("select");
+        convergence.id = "batch-convergence";
+        convergence.setAttribute("aria-label", t("SCF 收敛预设", "SCF convergence"));
         choose(
             method,
             ALLOWED_METHODS.map((s) => [s, s]),
@@ -1127,6 +1321,7 @@ export function batches({
             ALLOWED_BASES.map((s) => [s, s]),
             prefs.basis,
         );
+        choose(convergence, convergenceOptions(), "standard");
         const esp = node("input");
         esp.type = "checkbox";
         esp.id = "batch-esp";
@@ -1196,7 +1391,7 @@ export function batches({
                     status: t("预检跳过 · ", "Skipped · ") + reason,
                 });
             });
-            start(prepared, method.value, basis.value, esp.checked);
+            start(prepared, method.value, basis.value, esp.checked, convergence.value);
         }, "primary");
         launch.id = "start-batch";
         launch.disabled = true;
@@ -1293,6 +1488,7 @@ export function batches({
                                                     method: method.value,
                                                     basis: basis.value,
                                                     esp: Boolean(esp.checked),
+                                                    convergence: convergence.value,
                                                     charge: info?.charge,
                                                     radicalElectrons: info?.radical_electrons,
                                                 }),
@@ -1505,6 +1701,7 @@ export function batches({
                 node("div", null, "inline"),
                 add(node("label", t("方法", "Method")), method),
                 add(node("label", t("基组", "Basis")), basis),
+                add(node("label", t("SCF 收敛预设", "SCF convergence")), convergence),
             ),
             espChoice,
             node(
@@ -1607,6 +1804,7 @@ export function batches({
             method: normalized.method,
             basis: normalized.basis,
             esp: normalized.esp,
+            convergence: normalized.convergence,
             results: rows.filter((r) => r.result).map((r) => r.result),
             stop: false,
             job: null,

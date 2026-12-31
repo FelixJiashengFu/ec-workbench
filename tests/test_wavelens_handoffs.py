@@ -1393,5 +1393,141 @@ class WaveLensHandoffBrowserTests(BrowserCase):
         wl.locator("#dismiss").click()
         self.issues = [issue for issue in self.issues if not issue.endswith("/api/jobs/qm-3")]
 
+    def test_batch_scf_telemetry_convergence_recovery_and_cached_handoff(self):
+        p, st, wl = self.page, self.studio, self.lens
+        import os
+
+        capture_dir = os.environ.get("WL_CAPTURE_DIR", "")
+        p.locator("#encode-smiles-input").fill("Water,O\nMethane,C")
+        p.locator("#btn-studio-encode").click()
+        expect(st.locator("#rows tr")).to_have_count(2)
+        st.locator("#all").check()
+        st.locator("#quantum-batch").click()
+        expect(wl.locator("#start-batch")).to_be_enabled(timeout=60000)
+
+        # 1. Select damped convergence in the batch review modal.
+        expect(wl.locator("#batch-convergence")).to_have_value("standard")
+        wl.locator("#batch-convergence").select_option("damped")
+        expect(wl.locator("#batch-convergence")).to_have_value("damped")
+        if capture_dir:
+            p.screenshot(path=os.path.join(capture_dir, "batch_review_convergence.png"))
+
+        # 2. Gate molecule 1 in SCF to verify live cycle count + streaming logs, then fail molecule 2 with SCF diagnostics.
+        state = {"qm1_release": False, "qm2_release": False}
+
+        def telemetry_override(path, _req):
+            if path == "/api/jobs/qm-1" and not state["qm1_release"]:
+                return {
+                    "json": {
+                        "status": "running",
+                        "progress": {"phase": "scf", "percent": 45, "current": 18, "total": 100},
+                        "logs": [
+                            "PySCF · starting · PBE0/6-31g* (damped)",
+                            "PySCF · scf · cycle 18/100 E=-75.12345678 Eh ΔE=-2.40e-05",
+                        ],
+                    }
+                }
+            if path == "/api/jobs/qm-2":
+                if not state["qm2_release"]:
+                    return {
+                        "json": {
+                            "status": "running",
+                            "progress": {"phase": "scf", "percent": 60, "current": 42, "total": 100},
+                            "logs": ["PySCF · methane · cycle 42/100 E=-40.12340000 Eh"],
+                        }
+                    }
+                return {
+                    "json": {
+                        "status": "error",
+                        "error": "SCF did not converge after 100/100 cycles",
+                        "diagnostics": {
+                            "reason": "scf_not_converged",
+                            "cycles": 100,
+                            "max_cycle": 100,
+                            "convergence": "damped",
+                            "energy": -40.123456,
+                            "delta_e": 1.2e-3,
+                        },
+                    }
+                }
+            return None
+
+        self.conformer_requests.clear()
+        self.submitted.clear()
+        self.job_override = telemetry_override
+        wl.locator("#start-batch").click()
+
+        # Verify live cycle count in #job-text and active row cell, plus live log toggle.
+        expect(wl.locator("#job-text")).to_contain_text("cycle 18/100", timeout=15000)
+        wl.locator("#batch-status details summary").click()
+        expect(wl.locator("#batch-status tbody tr").nth(0)).to_contain_text("cycle 18/100", timeout=15000)
+        expect(wl.locator("#toggle-job-logs")).to_be_visible()
+        wl.locator("#toggle-job-logs").click()
+        expect(wl.locator("#job-logs")).to_be_visible()
+        expect(wl.locator("#job-logs")).to_contain_text("cycle 18/100 E=-75.12345678 Eh")
+        if capture_dir:
+            p.screenshot(path=os.path.join(capture_dir, "batch_live_scf_logs.png"))
+
+        # Advance to molecule 2 -> log buffer resets cleanly and shows Methane logs instead of Water logs.
+        state["qm1_release"] = True
+        expect(wl.locator("#job-text")).to_contain_text("cycle 42/100", timeout=15000)
+        expect(wl.locator("#job-logs")).to_contain_text("PySCF · methane · cycle 42/100", timeout=15000)
+        expect(wl.locator("#job-logs")).not_to_contain_text("E=-75.12345678")
+
+        # Complete molecule 2 with scf_not_converged diagnostics.
+        state["qm2_release"] = True
+        expect(wl.locator("#retry-batch")).to_be_visible(timeout=30000)
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(self.submitted[0]["convergence"], "damped")
+        self.assertEqual(self.submitted[1]["convergence"], "damped")
+
+        # 3. Verify concise diagnostics, stabilized retry button, and cached-geometry Open in Calculate handoff.
+        expect(wl.locator("#batch-retry-convergence")).to_have_value("damped")
+        methane_row = wl.locator("#batch-status tbody tr").nth(1)
+        expect(methane_row).to_contain_text("SCF not converged")
+        expect(methane_row).to_contain_text("100/100")
+        expect(methane_row).to_contain_text("E = -40.123456 Eh")
+        expect(methane_row).to_contain_text("ΔE = +1.20e-3 Eh")
+        expect(methane_row.locator(".batch-retry-stabilized")).to_be_visible()
+        if capture_dir:
+            p.screenshot(path=os.path.join(capture_dir, "batch_scf_failure_recovery.png"))
+
+        self.conformer_requests.clear()
+        methane_row.locator(".batch-open-calc").click()
+        expect(wl.locator("#dialog")).to_be_visible()
+        expect(wl.locator('#dialog select[aria-label="SCF convergence"]')).to_have_value("second_order")
+        xyz_val = wl.locator("#dialog textarea").input_value()
+        self.assertTrue(xyz_val.strip(), "Expected cached XYZ coordinates to be pre-populated")
+        self.assertEqual(self.conformer_requests, [], "Should not re-embed via /api/studio/conformers")
+        if capture_dir:
+            p.screenshot(path=os.path.join(capture_dir, "batch_calc_handoff_cached_xyz.png"))
+        wl.locator("#dismiss").click()
+
+        # 4. Click stabilized retry (SOSCF) -> sends convergence="second_order" without re-embedding.
+        self.conformer_requests.clear()
+        self.job_override = None
+        methane_row.locator(".batch-retry-stabilized").click()
+        expect(wl.locator("#batch-status .batch-inspect")).to_have_count(2, timeout=30000)
+        self.assertEqual(self.conformer_requests, [])
+        self.assertEqual(self.submitted[-1]["name"], "Methane")
+        self.assertEqual(self.submitted[-1]["convergence"], "second_order")
+
+        # 5. Verify Studio snapshot persists convergence="second_order" and hydrates it after reload.
+        p.wait_for_function(
+            """() => {
+                const raw = localStorage.getItem('zao-workbench-state');
+                if (!raw) return false;
+                const parsed = JSON.parse(raw);
+                return parsed?.wavelens?.batchRun?.convergence === 'second_order';
+            }""",
+            timeout=15000,
+        )
+        p.reload()
+        expect(p.locator("#panel-wavelens")).to_be_visible(timeout=30000)
+        expect(wl.locator("#batch-status")).to_be_visible(timeout=30000)
+        # Re-open retry settings by verifying exported/hydrated convergence value in DOM
+        expect(wl.locator("#batch-retry-convergence")).to_have_value("second_order")
+
+
 
 
