@@ -110,6 +110,22 @@ class LiveRegionMarkupTests(unittest.TestCase):
         self.assertNotIn("role", time_attrs)
         self.assertNotIn("aria-live", time_attrs)
 
+    def test_train_model_name_hint_scopes_live_region_to_text_span(self) -> None:
+        for el_id in ("tr-model-name-hint", "tr-model-name-hint-text", "btn-apply-tr-model-version"):
+            self.assertIn(el_id, self.parsed.by_id, f"Missing #{el_id} in index.html")
+
+        wrapper_attrs = self.parsed.by_id["tr-model-name-hint"]["attrs"]
+        self.assertNotIn("aria-live", wrapper_attrs)
+        self.assertNotIn("role", wrapper_attrs)
+
+        text_attrs = self.parsed.by_id["tr-model-name-hint-text"]["attrs"]
+        self.assertEqual(text_attrs.get("role"), "status")
+        self.assertEqual(text_attrs.get("aria-live"), "polite")
+        self.assertEqual(text_attrs.get("aria-atomic"), "true")
+
+        btn_attrs = self.parsed.by_id["btn-apply-tr-model-version"]["attrs"]
+        self.assertNotIn("aria-live", btn_attrs)
+
     def test_raw_log_boxes_do_not_use_live_regions(self) -> None:
         log_ids = (
             "encode-log-box",
