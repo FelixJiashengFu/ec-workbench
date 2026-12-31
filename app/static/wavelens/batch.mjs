@@ -19,7 +19,9 @@ import {
     disableWithFallback,
     hideWithFallback,
     focusControl,
+    focusableIn,
     preserveFocus,
+    replaceChildrenPreservingFocus,
     announceStatus,
     announceAlert,
     loadCalcPrefs,
@@ -577,6 +579,7 @@ export function batches({
                     "primary",
                 );
                 reviewBtn.id = "review-pending-batch";
+                reviewBtn.dataset.focusKey = "pending-review";
                 actions.append(reviewBtn);
             } else {
                 const openBtn = button(
@@ -589,6 +592,7 @@ export function batches({
                     "primary",
                 );
                 openBtn.id = "open-pending-handoff";
+                openBtn.dataset.focusKey = "pending-open";
                 actions.append(openBtn);
             }
         }
@@ -602,9 +606,10 @@ export function batches({
             );
         });
         clearBtn.id = "clear-pending-batch";
+        clearBtn.dataset.focusKey = "pending-clear";
         actions.append(clearBtn);
-        pendingArea.replaceChildren(text, actions);
         pendingArea.hidden = false;
+        replaceChildrenPreservingFocus(pendingArea, [text, actions], [() => focusableIn(pendingArea)[0], $("system")]);
         if (announce) announceStatus(msg);
     }
 
