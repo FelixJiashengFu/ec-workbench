@@ -126,6 +126,35 @@ class PanelBridgeStaticTests(unittest.TestCase):
         self.assertIn("target_col: str | None", schemas_src)
         self.assertIn("csv_header = sanitize_csv_row(fields)", self.server)
 
+    def test_single_molecule_quick_actions_wiring_and_i18n(self):
+        i18n_src = (STATIC / "i18n.js").read_text(encoding="utf-8")
+        css_src = (STATIC / "glass.css").read_text(encoding="utf-8")
+        for token in (
+            "function renderMoleculeCardActions(",
+            'action === "studio"',
+            'action === "wavelens"',
+            'data-parity-action="wavelens"',
+            "STUDIO_ICON_SVG",
+            "WAVELENS_ICON_SVG",
+            'renderSmilesCell(r.smiles, { name: r.name, returnTarget: "encode" })',
+            'renderSmilesCell(r.smiles, { name: r.name, returnTarget: "pred" })',
+            'renderSmilesCell(r.smiles, { name: r.name, returnTarget: "scaffold" })',
+            'renderSmilesCell(item.capped_smiles, { name: item.linker_id, returnTarget: "egmof" })',
+        ):
+            self.assertIn(token, self.app)
+        for key in (
+            "handoff.card_studio",
+            "handoff.card_wavelens",
+            "handoff.card_studio_title",
+            "handoff.card_wavelens_title",
+            "handoff.cell_studio_aria",
+            "handoff.cell_wavelens_aria",
+            "train.parity_action_wavelens",
+        ):
+            self.assertEqual(i18n_src.count(f'"{key}"'), 2, f"expected bilingual i18n key {key}")
+        self.assertIn(".smiles-action-btn", css_src)
+        self.assertIn("flex-wrap: wrap;", css_src)
+
 
 class ScaffoldTargetApiTests(unittest.TestCase):
     @classmethod
@@ -2717,6 +2746,182 @@ class PanelBridgeBrowserTests(unittest.TestCase):
         self.page.keyboard.press("Escape")
         expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
         expect(trigger).to_be_focused()
+
+    def test_single_molecule_smiles_cell_and_card_quick_actions(self):
+        # Capture Studio/WaveLens iframe postMessages and keep frames lightweight
+        self.page.route(
+            "http://workbench.test/static/studio.html*",
+            lambda r: r.fulfill(
+                content_type="text/html",
+                body=(
+                    "<!doctype html><html><body><script>"
+                    "window.__studioMsgs=[];"
+                    "window.addEventListener('message',e=>{window.__studioMsgs.push(e.data);});"
+                    "window.parent.postMessage({kind:'studio-ready'},'*');"
+                    "</script></body></html>"
+                ),
+            ),
+        )
+        self.page.route(
+            "http://workbench.test/static/wavelens.html*",
+            lambda r: r.fulfill(
+                content_type="text/html",
+                body=(
+                    "<!doctype html><html><body><script>"
+                    "window.__wlMsgs=[];"
+                    "window.addEventListener('message',e=>{"
+                    "window.__wlMsgs.push(e.data);"
+                    "if(e.data&&e.data.kind==='wl-geometry'){"
+                    "window.parent.postMessage({kind:'wl-geometry-ack',requestId:e.data.requestId,status:'ok'},'*');"
+                    "}"
+                    "});"
+                    "window.parent.postMessage({kind:'wl-ready'},'*');"
+                    "</script></body></html>"
+                ),
+            ),
+        )
+
+        # 1. Encode table: SMILES cell quick actions + empty SMILES omits buttons + checkboxes untouched
+        self.encode_job_result = {
+            "valid_count": 1,
+            "total_count": 2,
+            "dim": 2048,
+            "elapsed_sec": 0.2,
+            "peak_vram_mib": 64,
+            "engine": "windows",
+            "conformer_backend": "rdkit",
+            "output_npy_name": "enc_out.npy",
+            "output_csv_name": "enc_out.csv",
+            "cosine": {"names": [], "matrix": []},
+            "pca": {"points": [], "explained_ratio": [0.5, 0.5]},
+            "rows": [
+                {"index": 0, "name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "ok": True, "norm": 10.1, "preview": [0.1, 0.2]},
+                {"index": 1, "name": "BlankRow", "smiles": "", "ok": False, "norm": None, "preview": []},
+            ],
+        }
+        self.page.locator("#encode-smiles-input").fill("Aspirin,CC(=O)Oc1ccccc1C(=O)O\nBlankRow,")
+        self.page.locator("#btn-run-encode").click()
+        expect(self.page.locator("#encode-results")).to_be_visible()
+        # Column count preserved (7 columns)
+        expect(self.page.locator("#encode-result-tbody tr").first.locator("td")).to_have_count(7)
+        row0 = self.page.locator("#encode-result-tbody tr").nth(0)
+        row1 = self.page.locator("#encode-result-tbody tr").nth(1)
+        enc_studio_btn = row0.locator('.smiles-action-btn[data-card-action="studio"]')
+        enc_wl_btn = row0.locator('.smiles-action-btn[data-card-action="wavelens"]')
+        expect(enc_studio_btn).to_be_visible()
+        expect(enc_wl_btn).to_be_visible()
+        self.assertEqual(enc_studio_btn.get_attribute("aria-label"), "Open Aspirin in Molecular Studio")
+        self.assertEqual(enc_wl_btn.get_attribute("aria-label"), "Send Aspirin to WaveLens")
+        self.assertEqual(enc_studio_btn.get_attribute("title"), "Open this molecule in Molecular Studio")
+        self.assertEqual(enc_wl_btn.get_attribute("title"), "Send this molecule to WaveLens")
+        expect(row1.locator(".smiles-action-btn")).to_have_count(0)
+
+        # Uncheck row 0, click WaveLens icon -> opens WaveLens without re-checking row 0
+        row0.locator(".encode-row-check").uncheck()
+        expect(row0.locator(".encode-row-check")).not_to_be_checked()
+        enc_wl_btn.click()
+        expect(self.page.locator("#panel-wavelens")).to_be_visible()
+        self.page.locator("#tab-btn-encode").click()
+        expect(row0.locator(".encode-row-check")).not_to_be_checked()
+
+        # Click Studio icon -> opens Studio shell with single molecule, checkbox still untouched
+        enc_studio_btn.click()
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+        self.page.evaluate("() => document.getElementById('studio-shell').close()")
+        expect(row0.locator(".encode-row-check")).not_to_be_checked()
+
+        # 2. Predict table SMILES cell quick actions preserve checkboxes
+        self.page.locator("#tab-btn-train").click()
+        self.page.locator("#pred-smiles-input").fill("MolA,CC(=O)Oc1ccccc1C(=O)O\nMolTop,COc1ccc2cc(C(C)C(=O)O)ccc2c1")
+        self.page.locator("#btn-run-predict").click()
+        expect(self.page.locator("#pred-results")).to_be_visible()
+        pred_row0 = self.page.locator("#pred-result-tbody tr").nth(0)
+        pred_row0.locator(".pred-row-check").uncheck()
+        pred_row0.locator('.smiles-action-btn[data-card-action="wavelens"]').click()
+        expect(self.page.locator("#panel-wavelens")).to_be_visible()
+        self.page.locator("#tab-btn-train").click()
+        expect(pred_row0.locator(".pred-row-check")).not_to_be_checked()
+
+        # 3. Scaffold table SMILES cell quick actions
+        self.page.locator("#tab-btn-scaffold").click()
+        self.page.locator("#scaffold-smiles-input").fill("Benzene,c1ccccc1\nEthanol,CCO")
+        self.page.locator("#btn-run-scaffold").click()
+        expect(self.page.locator("#scaffold-results")).to_be_visible()
+        scaf_row0 = self.page.locator("#scaffold-result-tbody tr").nth(0)
+        expect(scaf_row0.locator('.smiles-action-btn[data-card-action="studio"]')).to_have_attribute("data-return-target", "scaffold")
+        expect(scaf_row0.locator('.smiles-action-btn[data-card-action="wavelens"]')).to_have_attribute("data-return-target", "scaffold")
+
+        # 4. EGMOF linker cards & table SMILES cell quick actions
+        self.page.locator("#tab-btn-egmof").click()
+        self.page.locator("#egmof-mof-input").fill("pcu+N1+E1")
+        self.page.locator("#btn-extract-linkers").click()
+        expect(self.page.locator("#egmof-linker-grid .mol-card")).to_have_count(2)
+        first_linker_card = self.page.locator("#egmof-linker-grid .mol-card").first
+        expect(first_linker_card.locator('[data-card-action="studio"]')).to_have_text("Studio")
+        expect(first_linker_card.locator('[data-card-action="wavelens"]')).to_have_text("WaveLens")
+        expect(self.page.locator("#egmof-linker-tbody tr").first.locator('.smiles-action-btn[data-card-action="wavelens"]')).to_be_visible()
+        first_linker_card.locator('[data-card-action="wavelens"]').click()
+        expect(self.page.locator("#panel-wavelens")).to_be_visible()
+
+        # 5. Search hit cards: Studio & WaveLens actions + narrow-viewport no horizontal overflow
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator("#search-hit-grid .hit-card")).to_have_count(3)
+        first_hit = self.page.locator("#search-hit-grid .hit-card").first
+        expect(first_hit.locator('[data-card-action="studio"]')).to_have_text("Studio")
+        expect(first_hit.locator('[data-card-action="wavelens"]')).to_have_text("WaveLens")
+        overflow = first_hit.locator(".hit-card-actions").evaluate("el => el.scrollWidth > el.clientWidth + 1")
+        self.assertFalse(overflow, "hit-card-actions should wrap without horizontal overflow")
+
+        # 6. Cluster: MaxMin pick card, representative row, scatter point detail, and member drawer
+        self.page.route(
+            "http://workbench.test/api/cluster/members*",
+            lambda r: r.fulfill(
+                json={
+                    "library": "demo_lib",
+                    "cluster_id": 0,
+                    "offset": 0,
+                    "limit": 24,
+                    "total": 1,
+                    "items": [
+                        {"index": 0, "name": "Rep0", "smiles": "c1ccccc1", "is_representative": True, "is_picked": False}
+                    ],
+                }
+            ),
+        )
+        self.page.locator("#tab-btn-cluster").click()
+        self.page.locator("#btn-run-cluster").click()
+        expect(self.page.locator("#cluster-results")).to_be_visible()
+        expect(self.page.locator('#cluster-pick-grid .hit-card [data-card-action="studio"]').first).to_be_visible()
+        expect(self.page.locator('#cluster-pick-grid .hit-card [data-card-action="wavelens"]').first).to_be_visible()
+        expect(self.page.locator('#cluster-list .cluster-row [data-card-action="studio"]').first).to_be_visible()
+        expect(self.page.locator('#cluster-list .cluster-row [data-card-action="wavelens"]').first).to_be_visible()
+
+        # Scatter point detail card has Studio & WaveLens
+        self.page.locator("#cluster-svg-wrap .scatter-mark").first.click()
+        expect(self.page.locator("#cluster-point-detail")).to_be_visible()
+        expect(self.page.locator('#cluster-point-detail [data-card-action="studio"]')).to_be_visible()
+        expect(self.page.locator('#cluster-point-detail [data-card-action="wavelens"]')).to_be_visible()
+
+        # Cluster member drawer: clicking WaveLens closes drawer before opening WaveLens
+        self.page.locator('#cluster-list .cluster-inspect-btn[data-inspect-cluster="0"]').click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_visible()
+        drawer_wl_btn = self.page.locator('#cluster-member-drawer-body [data-card-action="wavelens"]').first
+        expect(drawer_wl_btn).to_be_visible()
+        drawer_wl_btn.click()
+        expect(self.page.locator("#cluster-member-drawer")).to_be_hidden()
+        expect(self.page.locator("#panel-wavelens")).to_be_visible()
+
+        # 7. Chinese (zh) localization check
+        self.page.evaluate("() => window.ZAO_I18N.setLang('zh')")
+        self.page.locator("#tab-btn-search").click()
+        self.page.locator("#btn-run-search").click()
+        expect(self.page.locator('#search-hit-grid .hit-card [data-card-action="studio"]').first).to_have_text("工作室")
+        expect(self.page.locator('#search-hit-grid .hit-card [data-card-action="wavelens"]').first).to_have_text("WaveLens")
+        self.assertEqual(
+            self.page.locator('#search-hit-grid .hit-card [data-card-action="studio"]').first.get_attribute("title"),
+            "在分子工作室打开该分子",
+        )
 
 
 if __name__ == "__main__":

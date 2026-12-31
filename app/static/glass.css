@@ -1455,6 +1455,7 @@ input[type="range"].slider::-moz-range-thumb {
 
 .hit-card-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin-top: auto;
@@ -1463,7 +1464,8 @@ input[type="range"].slider::-moz-range-thumb {
 }
 
 .hit-card-action {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   appearance: none;
   border: 1px solid transparent;
   background: transparent;
@@ -1476,13 +1478,26 @@ input[type="range"].slider::-moz-range-thumb {
   border-radius: 8px;
   cursor: pointer;
   text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background 0.15s var(--ease), color 0.15s var(--ease), border-color 0.15s var(--ease);
+}
+
+.hit-card-actions .hit-card-action {
+  flex: 1 1 calc(50% - 4px);
 }
 
 .hit-card-action:hover {
   background: var(--glass-hover);
   border-color: var(--glass-border);
   color: var(--text-primary);
+}
+
+.hit-card-action:focus-visible {
+  outline: 2px solid var(--focus-color);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--focus-halo);
 }
 
 .hit-card-action:active {
@@ -3392,7 +3407,7 @@ input[type="range"].slider::-moz-range-thumb {
 .smiles-cell-inner {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   max-width: 100%;
 }
@@ -3405,7 +3420,8 @@ input[type="range"].slider::-moz-range-thumb {
   white-space: nowrap;
 }
 
-.smiles-copy-btn {
+.smiles-copy-btn,
+.smiles-action-btn {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
@@ -3421,13 +3437,15 @@ input[type="range"].slider::-moz-range-thumb {
   transition: color 0.15s var(--ease), background 0.15s var(--ease), border-color 0.15s var(--ease);
 }
 
-.smiles-copy-btn:hover {
+.smiles-copy-btn:hover,
+.smiles-action-btn:hover {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 42%, var(--glass-border));
   background: var(--accent-soft);
 }
 
-.smiles-copy-btn:focus-visible {
+.smiles-copy-btn:focus-visible,
+.smiles-action-btn:focus-visible {
   outline: 2px solid var(--focus-color);
   outline-offset: 2px;
   box-shadow: 0 0 0 2px var(--focus-halo);
