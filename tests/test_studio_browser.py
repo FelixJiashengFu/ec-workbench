@@ -107,6 +107,8 @@ class StudioBrowserTests(unittest.TestCase):
         self.matches = []
         self.largest_fragments = []
         self.lookups = []
+        self.import_calls = []
+        self.parse_csv_calls = []
         self.neighbors_calls = []
         self.library_mol_calls = []
         self.lookup_hits = [{
@@ -121,6 +123,8 @@ class StudioBrowserTests(unittest.TestCase):
         self.match_hook = None
         self.largest_fragment_hook = None
         self.lookup_hook = None
+        self.import_hook = None
+        self.parse_csv_hook = None
         self.presets_hook = None
         self.neighbors_override = None
         self.libraries_override = None
@@ -445,6 +449,9 @@ class StudioBrowserTests(unittest.TestCase):
         if path == "/api/parse-csv":
             import io
             raw = req.post_data_buffer or b""
+            self.parse_csv_calls.append(raw)
+            if self.parse_csv_hook is not None:
+                return self.parse_csv_hook(route, raw)
             text = raw.decode("utf-8", errors="replace")
             # Extract multipart file body between blank line and closing boundary.
             parts = text.split("\r\n\r\n", 1)
@@ -463,6 +470,19 @@ class StudioBrowserTests(unittest.TestCase):
                 "target_candidates": [c for c in columns if c != smiles_col],
                 "target_profiles": {},
                 "rows": rows,
+            })
+        if path == "/api/studio/import":
+            qs = parse_qs(url.query)
+            truncate = qs.get("truncate", ["false"])[0].lower() in ("1", "true", "yes")
+            raw = req.post_data_buffer or b""
+            self.import_calls.append({"truncate": truncate, "size": len(raw)})
+            if self.import_hook is not None:
+                return self.import_hook(route, truncate, raw)
+            return route.fulfill(json={
+                "molecules": [{"name": "Mol_1", "smiles": "CC(=O)C"}],
+                "warnings": [],
+                "total_records": 1,
+                "truncated": False,
             })
         if path == "/api/presets":
             if self.presets_hook is not None:
@@ -4210,24 +4230,24 @@ class StudioBrowserTests(unittest.TestCase):
              "smiles": "CC(=O)Nc1ccc(O)cc1", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/1983"},
         ]
 
-        # Enforce strict concurrency <= 1 on /api/studio/draw.
+        # Enforce concurrency <= 2 on /api/studio/draw (matching _MAX_WORKERS = 2).
         in_flight = 0
         max_in_flight = 0
         draw_429s = 0
 
-        def strict_draw(route, payload):
+        def bounded_draw(route, payload):
             nonlocal in_flight, max_in_flight, draw_429s
             in_flight += 1
             max_in_flight = max(max_in_flight, in_flight)
             try:
-                if in_flight > 1:
+                if in_flight > 2:
                     draw_429s += 1
                     return route.fulfill(status=429, json={"detail": "Molecular studio is busy."})
                 return route.fulfill(json=draw_fixture(payload))
             finally:
                 in_flight -= 1
 
-        self.draw_hook = strict_draw
+        self.draw_hook = bounded_draw
         st = self.studio
         st.locator("#catalog").click()
         st.locator("#keyword").fill("common")
@@ -4242,11 +4262,11 @@ class StudioBrowserTests(unittest.TestCase):
         expect(hits.nth(1).locator(".hit-badge-dup")).to_contain_text("Duplicate #4")
         expect(hits.nth(2).locator(".hit-badge-dup")).to_be_hidden()
 
-        # Preview all 6 hits sequentially without triggering HTTP 429.
+        # Preview all 6 hits with bounded concurrency <= 2 and zero HTTP 429s.
         st.locator("#catalog-preview-all").click()
         expect(st.locator("#hits .hit-preview-box img")).to_have_count(6)
         self.assertEqual(draw_429s, 0)
-        self.assertEqual(max_in_flight, 1)
+        self.assertLessEqual(max_in_flight, 2)
 
         # Select 3 hits and click Add selected -> sends exactly ONE POST /api/studio/analyze request.
         batches_before = len(self.batches)
@@ -4417,3 +4437,301 @@ class StudioBrowserTests(unittest.TestCase):
         expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(1)).to_have_text("-5.65")
         expect(self.rows.filter(has_text="Near").locator("td.qcol").nth(2)).to_have_text("-1.55")
         expect(self.rows.filter(has_text="Ring").locator("td.qcol").nth(0)).to_have_text("6.25")
+
+    def test_chemistry_file_import_preview_truncate_dedupe_and_submit_gating(self):
+        st = self.studio
+        st.locator("#input").click()
+        expect(st.locator("#source")).to_be_visible()
+        # Empty input gates #load-input disabled.
+        expect(st.locator("#load-input")).to_be_disabled()
+
+        # 250-record SDF upload returns first 200 molecules with total_records=250, truncated=True.
+        sdf_mols = [{"name": f"Dup_{i}", "smiles": "CCO"} for i in range(10)] + [
+            {"name": f"SdfNew_{i}", "smiles": f"C{'C' * (i % 4)}({i})O"} for i in range(190)
+        ]
+
+        def handle_sdf(route, truncate, _raw):
+            self.assertTrue(truncate)
+            return route.fulfill(json={
+                "molecules": sdf_mols,
+                "warnings": [],
+                "total_records": 250,
+                "truncated": True,
+            })
+
+        self.import_hook = handle_sdf
+        st.locator("#file").set_input_files({
+            "name": "batch250.sdf",
+            "mimeType": "chemical/x-mdl-sdfile",
+            "buffer": b"placeholder sdf content\n$$$$\n",
+        })
+        expect(st.locator("#import-preview")).to_be_visible()
+        expect(st.locator("#import-preview")).to_have_class(re.compile(r"\bis-over\b"))
+        expect(st.locator("#import-summary")).to_contain_text("250 parsed")
+        expect(st.locator("#import-summary")).to_contain_text("10 duplicate")
+        expect(st.locator("#import-summary")).to_contain_text("195 / 200 remaining capacity")
+        expect(st.locator("#load-input")).to_be_disabled()
+
+        # Enabling dedupe reduces effective count from 200 to 190 <= 195 and enables submit.
+        st.locator("#import-dedupe").check()
+        expect(st.locator("#import-preview")).not_to_have_class(re.compile(r"\bis-over\b"))
+        expect(st.locator("#import-summary")).to_contain_text("will load 190")
+        expect(st.locator("#load-input")).to_be_enabled()
+
+        # Unchecking dedupe and checking truncate allows loading up to remaining capacity (195).
+        st.locator("#import-dedupe").uncheck()
+        expect(st.locator("#load-input")).to_be_disabled()
+        st.locator("#import-truncate").check()
+        expect(st.locator("#import-summary")).to_contain_text("will load 195")
+        expect(st.locator("#load-input")).to_be_enabled()
+
+        import_count_before = len(self.import_calls)
+        st.locator("#load-input").click()
+        expect(st.locator("#source")).to_be_hidden()
+        # Reused cached parse result without issuing a duplicate /api/studio/import call.
+        self.assertEqual(len(self.import_calls), import_count_before)
+        expect(self.rows).to_have_count(200)
+        self.assertEqual(len(self.batches[-1]["molecules"]), 195)
+
+        # Parse error on chemistry file keeps #load-input disabled.
+        self.import_hook = lambda route, _tr, _raw: route.fulfill(
+            status=422, json={"detail": "A MOL file must contain only one record."}
+        )
+        st.locator("#input").click()
+        st.locator("#file").set_input_files({
+            "name": "bad.mol",
+            "mimeType": "chemical/x-mdl-molfile",
+            "buffer": b"bad\n$$$$\nbad\n",
+        })
+        expect(st.locator("#import-preview")).to_be_visible()
+        expect(st.locator("#import-summary")).to_contain_text("only one record")
+        expect(st.locator("#load-input")).to_be_disabled()
+
+    def test_csv_parse_in_flight_gates_submit_and_prevents_duplicate_requests(self):
+        st = self.studio
+        st.locator("#input").click()
+        held = []
+
+        def hold_csv(route, _raw):
+            held.append(route)
+
+        self.parse_csv_hook = hold_csv
+        csv_bytes = b"smiles,name\r\nCC(=O)C,Acetone\r\nCC(=O)O,AceticAcid\r\n"
+        st.locator("#file").set_input_files({"name": "delayed.csv", "mimeType": "text/csv", "buffer": csv_bytes})
+
+        # While parsing, preview shows parsing status and #load-input is disabled.
+        expect(st.locator("#import-preview")).to_be_visible()
+        expect(st.locator("#import-summary")).to_contain_text("Parsing file")
+        expect(st.locator("#load-input")).to_be_disabled()
+        self.assertEqual(len(self.parse_csv_calls), 1)
+
+        # Release the in-flight parse and submit once.
+        route = held.pop()
+        self.parse_csv_hook = None
+        route.fulfill(json={
+            "columns": ["smiles", "name"],
+            "row_count": 2,
+            "smiles_col": "smiles",
+            "target_candidates": ["name"],
+            "target_profiles": {},
+            "rows": [
+                {"smiles": "CC(=O)C", "name": "Acetone"},
+                {"smiles": "CC(=O)O", "name": "AceticAcid"},
+            ],
+        })
+        expect(st.locator("#import-summary")).to_contain_text("2 parsed")
+        expect(st.locator("#load-input")).to_be_enabled()
+        st.locator("#load-input").click()
+        expect(st.locator("#source")).to_be_hidden()
+        self.assertEqual(len(self.parse_csv_calls), 1)
+        expect(self.rows).to_have_count(7)
+
+    def test_catalog_select_all_skips_duplicates_and_allows_manual_override(self):
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "702", "name": "Ethanol", "inchikey": "",
+             "smiles": "CCO", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/702"},
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+        ]
+        st = self.studio
+        st.locator("#catalog").click()
+        st.locator("#keyword").fill("mixed")
+        st.locator("#lookup-form button").click()
+        hits = st.locator("#hits .hit")
+        expect(hits).to_have_count(3)
+        expect(hits.nth(0).locator(".hit-badge-dup")).to_be_visible()
+
+        # Select all checks only non-duplicate hits (Aspirin + Caffeine = 2).
+        st.locator("#catalog-select-all").check()
+        expect(hits.nth(0).locator(".hit-check")).not_to_be_checked()
+        expect(hits.nth(1).locator(".hit-check")).to_be_checked()
+        expect(hits.nth(2).locator(".hit-check")).to_be_checked()
+        expect(st.locator("#catalog-add-selected")).to_have_text("Add selected (2)")
+
+        # Individual duplicate checkbox remains manually selectable as an override.
+        hits.nth(0).locator(".hit-check").check()
+        expect(hits.nth(0).locator(".hit-check")).to_be_checked()
+        expect(st.locator("#catalog-add-selected")).to_have_text("Add selected (3)")
+
+    def test_catalog_preview_concurrency_retry_backoff_and_retry_button(self):
+        self.lookup_hits = [
+            {"source": "pubchem", "id": "2244", "name": "Aspirin", "inchikey": "",
+             "smiles": "CC(=O)Oc1ccccc1C(=O)O", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244"},
+            {"source": "pubchem", "id": "2519", "name": "Caffeine", "inchikey": "",
+             "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519"},
+            {"source": "pubchem", "id": "3672", "name": "Ibuprofen", "inchikey": "",
+             "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "url": "https://pubchem.ncbi.nlm.nih.gov/compound/3672"},
+        ]
+        held = []
+        attempts = {}
+
+        def draw_with_concurrency_and_retries(route, payload):
+            smi = payload["smiles"]
+            attempts[smi] = attempts.get(smi, 0) + 1
+            # First two distinct requests are held simultaneously to prove concurrency == 2.
+            if len(held) < 2 and attempts[smi] == 1 and smi in ("CC(=O)Oc1ccccc1C(=O)O", "Cn1cnc2c1c(=O)n(C)c(=O)n2C"):
+                held.append((route, payload))
+                return
+            # Aspirin gets one 429 and one 503 before succeeding via automatic backoff.
+            if smi == "CC(=O)Oc1ccccc1C(=O)O" and attempts[smi] == 2:
+                return route.fulfill(status=503, json={"detail": "Temporary unavailable"})
+            # Ibuprofen fails with 500 on first run so the Retry button is rendered, then succeeds on manual Retry.
+            if smi == "CC(C)Cc1ccc(C(C)C(=O)O)cc1" and attempts[smi] == 1:
+                return route.fulfill(status=500, json={"detail": "Render failed"})
+            return route.fulfill(json=draw_fixture(payload))
+
+        self.draw_hook = draw_with_concurrency_and_retries
+        st = self.studio
+        st.locator("#catalog").click()
+        st.locator("#keyword").fill("three")
+        st.locator("#lookup-form button").click()
+        expect(st.locator("#hits .hit")).to_have_count(3)
+
+        st.locator("#catalog-preview-all").click()
+        # Exactly 2 concurrent requests are in flight; the 3rd waits in queue.
+        for _ in range(100):
+            if len(held) == 2:
+                break
+            self.page.wait_for_timeout(15)
+        self.assertEqual(len(held), 2)
+        self.assertEqual(attempts.get("CC(C)Cc1ccc(C(C)C(=O)O)cc1", 0), 0)
+
+        # Fulfill Aspirin with 429 (triggers retry -> 503 -> retry -> 200) and Caffeine with 200.
+        r0, p0 = held.pop(0)
+        r1, p1 = held.pop(0)
+        if p0["smiles"] == "CC(=O)Oc1ccccc1C(=O)O":
+            r0.fulfill(status=429, json={"detail": "Busy"})
+            r1.fulfill(json=draw_fixture(p1))
+        else:
+            r1.fulfill(status=429, json={"detail": "Busy"})
+            r0.fulfill(json=draw_fixture(p0))
+
+        # Aspirin and Caffeine render imgs; Ibuprofen shows Retry button.
+        expect(st.locator("#hits .hit").nth(0).locator(".hit-preview-box img")).to_have_count(1)
+        expect(st.locator("#hits .hit").nth(1).locator(".hit-preview-box img")).to_have_count(1)
+        retry_btn = st.locator("#hits .hit").nth(2).locator(".hit-preview-retry")
+        expect(retry_btn).to_be_visible()
+        self.assertGreaterEqual(attempts["CC(=O)Oc1ccccc1C(=O)O"], 3)
+
+        # Clicking Retry recovers the failed 2D preview.
+        retry_btn.click()
+        expect(st.locator("#hits .hit").nth(2).locator(".hit-preview-box img")).to_have_count(1)
+
+    def test_catalog_multi_query_paced_lookup_cache_merge_limit_and_cancel(self):
+        import time
+
+        timestamps = []
+        catalog_db = {
+            ("chembl", "CHEMBL25"): [{
+                "source": "chembl", "id": "CHEMBL25", "name": "Aspirin",
+                "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+                "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                "url": "https://www.ebi.ac.uk/chembl/explore/compound/CHEMBL25",
+            }],
+            ("pubchem", "2244"): [{
+                "source": "pubchem", "id": "2244", "name": "Aspirin",
+                "inchikey": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N",
+                "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244",
+            }],
+            ("pubchem", "ibuprofen"): [{
+                "source": "pubchem", "id": "3672", "name": "Ibuprofen",
+                "inchikey": "HEFNNWSXXWATRW-UHFFFAOYSA-N",
+                "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/3672",
+            }],
+            ("pubchem", "caffeine"): [{
+                "source": "pubchem", "id": "2519", "name": "Caffeine",
+                "inchikey": "RYYVLZVUVIJVGH-UHFFFAOYSA-N",
+                "smiles": "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2519",
+            }],
+            ("pubchem", "naproxen"): [{
+                "source": "pubchem", "id": "156391", "name": "Naproxen",
+                "inchikey": "CMWTZPSULFXXJA-VIFPVBQESA-N",
+                "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/156391",
+            }],
+        }
+
+        def multi_lookup(route, payload):
+            timestamps.append(time.monotonic())
+            hits = catalog_db.get((payload["source"], payload["query"]), [])
+            return route.fulfill(json={"molecules": hits})
+
+        self.lookup_hook = multi_lookup
+        st = self.studio
+        st.locator("#catalog").click()
+
+        # Pre-warm cache with CHEMBL25.
+        st.locator("#keyword").fill("CHEMBL25")
+        st.locator("#lookup-form button").click()
+        expect(st.locator("#hits .hit")).to_have_count(1)
+        self.assertEqual(len(self.lookups), 1)
+
+        # Submit >10 queries -> rejected immediately without network requests.
+        st.locator("#keyword").fill(", ".join(f"q{i}" for i in range(11)))
+        st.locator("#lookup-form button").click()
+        expect(st.locator("#source-status")).to_contain_text("10")
+        self.assertEqual(len(self.lookups), 1)
+
+        # Multi-query list: cached CHEMBL25 + uncached 2244 + uncached ibuprofen (mixed newline & comma).
+        timestamps.clear()
+        st.locator("#provider").select_option("pubchem")
+        st.locator("#keyword").fill("CHEMBL25\n2244, ibuprofen")
+        st.locator("#lookup-form button").click()
+        expect(st.locator("#hits .hit")).to_have_count(3)
+        expect(st.locator("#source-status")).to_contain_text("1 cached")
+        # Only 2 new network requests (2244 and ibuprofen), paced >= 550 ms apart.
+        self.assertEqual(len(timestamps), 2)
+        self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.55)
+        self.assertEqual(self.lookups[-2][2], {"source": "pubchem", "query": "2244"})
+        self.assertEqual(self.lookups[-1][2], {"source": "pubchem", "query": "ibuprofen"})
+
+        # Cancel mid-batch stops cleanly and keeps hits already fetched.
+        held_cancel = []
+
+        def hold_second_lookup(route, payload):
+            if payload["query"] == "naproxen":
+                held_cancel.append((route, payload))
+                return
+            hits = catalog_db.get((payload["source"], payload["query"]), [])
+            return route.fulfill(json={"molecules": hits})
+
+        self.lookup_hook = hold_second_lookup
+        lookups_before_cancel = len(self.lookups)
+        st.locator("#keyword").fill("caffeine\nnaproxen\nunused_third")
+        st.locator("#lookup-form button").click()
+        expect(st.locator("#catalog-batch-bar")).to_be_visible()
+        expect(st.locator("#hits .hit")).to_have_count(1)
+        st.locator("#catalog-batch-cancel").click()
+        expect(st.locator("#catalog-batch-bar")).to_be_hidden()
+        expect(st.locator("#source-status")).to_contain_text("cancelled")
+        expect(st.locator("#hits .hit")).to_have_count(1)
+        expect(st.locator("#hits")).to_contain_text("Caffeine")
+        # Never issued a request for unused_third.
+        queried = [item[2]["query"] for item in self.lookups[lookups_before_cancel:]]
+        self.assertNotIn("unused_third", queried)
+

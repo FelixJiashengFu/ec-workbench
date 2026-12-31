@@ -356,7 +356,7 @@ def export_sdf(request: Batch) -> Response:
 
 
 @router.post("/import")
-def import_file(file: UploadFile) -> Response:
+def import_file(file: UploadFile, truncate: bool = False) -> Response:
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in FORMATS:
         raise HTTPException(415, "Choose a MOL, SDF, SD, InChI or SELFIES file.")
@@ -367,4 +367,4 @@ def import_file(file: UploadFile) -> Response:
         raise HTTPException(413, "The structure file exceeds 5 MiB.")
     if not data.strip():
         raise HTTPException(400, "The structure file is empty.")
-    return _run(suffix, data)
+    return _run(f"{suffix}:truncate" if truncate else suffix, data)

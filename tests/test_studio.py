@@ -340,6 +340,43 @@ class StudioChemistryTests(unittest.TestCase):
         with self.assertRaises(self.studio.InputError):
             self.studio._import(data * 201, ".inchi")
 
+    def test_import_truncate_returns_metadata_and_keeps_mol_single_record_rule(self):
+        inchi_line = b"InChI=1S/C2H6O/c1-2-3/h3H,2H2,1H3\tEthanol\n"
+        single_truncated = self.studio._import(inchi_line, ".inchi", truncate=True)
+        self.assertEqual(single_truncated["total_records"], 1)
+        self.assertFalse(single_truncated["truncated"])
+        truncated_inchi = self.studio._import(inchi_line * 250, ".inchi", truncate=True)
+        self.assertEqual(len(truncated_inchi["molecules"]), self.studio.MAX_ROWS)
+        self.assertEqual(truncated_inchi["total_records"], 250)
+        self.assertTrue(truncated_inchi["truncated"])
+
+        batch = self.studio.Batch(molecules=[{"name": "Ethanol", "smiles": "CCO"}])
+        sdf_one = self.studio._export(batch).encode()
+        with self.assertRaises(self.studio.InputError):
+            self.studio._import(sdf_one * 205, ".sdf")
+        truncated_sdf = self.studio._import(sdf_one * 205, ".sdf", truncate=True)
+        self.assertEqual(len(truncated_sdf["molecules"]), self.studio.MAX_ROWS)
+        self.assertEqual(truncated_sdf["total_records"], 205)
+        self.assertTrue(truncated_sdf["truncated"])
+
+        # Worker protocol :truncate suffix matches _import(..., truncate=True).
+        worker_payload = json.loads(self.studio._worker(".sdf:truncate", sdf_one * 205))
+        self.assertEqual(len(worker_payload["molecules"]), self.studio.MAX_ROWS)
+        self.assertEqual(worker_payload["total_records"], 205)
+        self.assertTrue(worker_payload["truncated"])
+
+        # Single-record .mol validation stays enforced even when truncate=True.
+        mol_block = self.chem.MolToMolBlock(self.chem.MolFromSmiles("CCO")).encode()
+        with self.assertRaises(self.studio.InputError):
+            self.studio._import(mol_block + b"$$$$\n" + mol_block, ".mol", truncate=True)
+
+        if importlib.util.find_spec("selfies"):
+            selfies_line = b"[C][C][O] ethanol\n"
+            truncated_selfies = self.studio._import(selfies_line * 210, ".selfies", truncate=True)
+            self.assertEqual(len(truncated_selfies["molecules"]), self.studio.MAX_ROWS)
+            self.assertEqual(truncated_selfies["total_records"], 210)
+            self.assertTrue(truncated_selfies["truncated"])
+
     @unittest.skipUnless(importlib.util.find_spec("selfies"), "needs SELFIES")
     def test_bad_selfies_does_not_hide_other_rows(self):
         data = b"[NotAnAtom] wrong\n[C][C][O] ethanol\n"
