@@ -6,6 +6,8 @@
 [![Release](https://img.shields.io/github/v/release/FelixJiashengFu/ec-workbench)](https://github.com/FelixJiashengFu/ec-workbench/releases)
 [![MIT](https://img.shields.io/badge/workbench-MIT-green.svg)](LICENSE)
 
+<a href="https://github.com/FelixJiashengFu/ec-workbench#start-of-content" title="打开仓库后，点击右上角的 Star"><img src=".github/star-zh.svg" width="182" height="36" alt="在 GitHub 点星 · ec-workbench"></a>
+
 把一份分子清单带进工作台，可以沿两条路径研究它。选中一个分子，检查结构、同位素峰、质子化状态和三维构象，再用 WaveLens 看轨道。选中一批分子，比较结构指纹与 ZAO 多构象表征的近邻排名，按骨架划分数据，训练模型并在留出集上评估。
 
 ![工作台中的丁二烯 HOMO 与轨道能级](docs/screenshots/wavelens-zh.png)

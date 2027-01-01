@@ -6,6 +6,8 @@
 [![Release](https://img.shields.io/github/v/release/FelixJiashengFu/ec-workbench)](https://github.com/FelixJiashengFu/ec-workbench/releases)
 [![MIT](https://img.shields.io/badge/workbench-MIT-green.svg)](LICENSE)
 
+<a href="https://github.com/FelixJiashengFu/ec-workbench#start-of-content" title="Open the repository and select Star at the top right"><img src=".github/star.svg" width="192" height="36" alt="Star on GitHub · ec-workbench"></a>
+
 Explore one molecule or compare a library. In Molecular Studio, inspect a structure, its isotope pattern and possible protonation states, then choose a 3D conformer for orbital analysis in WaveLens. For a dataset, compare fingerprint neighbors with ZAO multi-conformer embeddings, split the rows by scaffold, train a property model and evaluate it on held-out molecules.
 
 ![Side-by-side orbital views in WaveLens](docs/screenshots/wavelens-split-en.png)

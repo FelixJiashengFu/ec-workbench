@@ -1741,3 +1741,25 @@ td button.row-remove:hover:not(:disabled) {
     transition: none !important;
   }
 }
+
+.top .repo-star {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  min-height: 34px;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-primary);
+  text-decoration: none;
+  background: var(--glass-strong);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--control-shadow);
+}
+.top .repo-star:hover, .top .repo-star:focus-visible {
+  border-color: currentColor;
+}
+@media (max-width: 720px) {
+  .top .repo-star { font-size: 12px; }
+}
