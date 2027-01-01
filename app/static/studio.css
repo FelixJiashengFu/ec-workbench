@@ -120,7 +120,7 @@ body { background: var(--app-background); background-attachment: fixed; }
 #plot rect.brush { fill:var(--accent-soft);stroke:var(--accent); }
 #plot rect.brush.subtract { fill:var(--danger-soft);stroke:var(--danger); }
 #plot-hover-card {
-  position:absolute; top:0; left:0; z-index:4; pointer-events:none;
+  position:absolute; top:0; left:0; z-index:4; pointer-events:auto;
   display:flex; align-items:flex-start; gap:9px;
   max-width:min(276px, calc(100% - 12px)); padding:8px 10px;
   border-radius:var(--radius-control); border:1px solid var(--glass-border);

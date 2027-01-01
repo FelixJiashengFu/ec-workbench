@@ -569,6 +569,10 @@
   let hoverDrawTimer = null;
   let hoverDrawSeq = 0;
   let hoverActiveIndex = null;
+  let hoverHideTimer = null;
+  let hoverCardHovered = false;
+  let hoverEscapeController = null;
+  let hoverDescribedMarker = null;
   let currentColorScale = null;
   let prefetchTimer = null;
   let prefetchController = null;
@@ -1336,8 +1340,14 @@
       const desiredShape = isRef ? "diamond" : isChosen ? "square" : "circle";
       if (entry.el.getAttribute("data-shape") !== desiredShape) {
         const wasFocused = document.activeElement === entry.el;
+        const wasDescribed = entry.el.getAttribute("aria-describedby") === "plot-hover-card"
+          || (hoverActiveIndex === i && !$("plot-hover-card")?.hidden);
         const nextEl = createPlotMarker(svgNode, entry.cx, entry.cy, { active: isActive, isRef, isChosen });
         configurePlotMarker(nextEl, i, { x, y, isChosen, isRef, isActive, isTabTarget });
+        if (wasDescribed) {
+          nextEl.setAttribute("aria-describedby", "plot-hover-card");
+          hoverDescribedMarker = nextEl;
+        }
         entry.el.replaceWith(nextEl);
         entry.el = nextEl;
         if (wasFocused) nextEl.focus({ preventScroll: true });
@@ -3077,6 +3087,35 @@
     hoverDrawController = null;
     hoverDrawSeq += 1;
   }
+  function cancelHoverHide() {
+    if (hoverHideTimer != null) {
+      clearTimeout(hoverHideTimer);
+      hoverHideTimer = null;
+    }
+  }
+  function removeHoverEscapeListener() {
+    if (hoverEscapeController) {
+      hoverEscapeController.abort();
+      hoverEscapeController = null;
+    }
+  }
+  function clearHoverDescribedBy() {
+    if (hoverDescribedMarker) {
+      hoverDescribedMarker.removeAttribute("aria-describedby");
+      hoverDescribedMarker = null;
+    }
+  }
+  function hasFocusedPlotMarker() {
+    const active = document.activeElement;
+    return Boolean(active && $("plot")?.contains(active) && active.closest?.(".plot-point[data-index]"));
+  }
+  function scheduleHoverHide() {
+    cancelHoverHide();
+    hoverHideTimer = setTimeout(() => {
+      hoverHideTimer = null;
+      if (!hoverCardHovered && !hasFocusedPlotMarker()) hideHoverCard();
+    }, 150);
+  }
   function ensureHoverCard() {
     let card = $("plot-hover-card");
     if (!card) {
@@ -3084,11 +3123,23 @@
       card.id = "plot-hover-card";
       card.setAttribute("role", "tooltip");
       card.hidden = true;
+      card.addEventListener("pointerenter", () => {
+        hoverCardHovered = true;
+        cancelHoverHide();
+      });
+      card.addEventListener("pointerleave", () => {
+        hoverCardHovered = false;
+        if (!hasFocusedPlotMarker()) scheduleHoverHide();
+      });
     }
     return card;
   }
   function hideHoverCard() {
+    cancelHoverHide();
+    removeHoverEscapeListener();
+    hoverCardHovered = false;
     abortHoverDraw();
+    clearHoverDescribedBy();
     hoverActiveIndex = null;
     const card = $("plot-hover-card");
     if (card) card.hidden = true;
@@ -3101,8 +3152,17 @@
       hideHoverCard();
       return;
     }
-    if (hoverActiveIndex === index && !$("plot-hover-card")?.hidden) return;
+    cancelHoverHide();
+    if (hoverActiveIndex === index && !$("plot-hover-card")?.hidden) {
+      if (hoverDescribedMarker !== entry.el) {
+        clearHoverDescribedBy();
+        entry.el.setAttribute("aria-describedby", "plot-hover-card");
+        hoverDescribedMarker = entry.el;
+      }
+      return;
+    }
     abortHoverDraw();
+    clearHoverDescribedBy();
     hoverActiveIndex = index;
     const card = ensureHoverCard();
     if (card.parentElement !== host) host.append(card);
@@ -3115,7 +3175,7 @@
     if (cachedSvg) {
       const img = node("img");
       img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(cachedSvg);
-      img.alt = r.name;
+      img.alt = "";
       thumb.append(img);
     } else if (state.busy) {
       thumb.textContent = t("任务进行中…", "Busy…");
@@ -3144,7 +3204,7 @@
             setCachedSvg(cacheKey, svg);
             const img = node("img");
             img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
-            img.alt = r.name;
+            img.alt = "";
             thumb.replaceChildren(img);
           } else {
             thumb.textContent = t("无结构图", "No preview");
@@ -3181,6 +3241,19 @@
     }
     card.replaceChildren(thumb, meta);
     card.hidden = false;
+    entry.el.setAttribute("aria-describedby", "plot-hover-card");
+    hoverDescribedMarker = entry.el;
+    if (!hoverEscapeController) {
+      hoverEscapeController = new AbortController();
+      document.addEventListener("keydown", e => {
+        if (e.defaultPrevented || e.key !== "Escape") return;
+        if (document.querySelector("dialog[open]")) return;
+        if ($("plot-hover-card")?.hidden) return;
+        e.preventDefault();
+        e.stopPropagation();
+        hideHoverCard();
+      }, { signal: hoverEscapeController.signal });
+    }
     const w = host.clientWidth;
     const h = host.clientHeight;
     const cardW = card.offsetWidth;
@@ -3358,16 +3431,16 @@
       const from = e.target.closest?.(".plot-point[data-index]");
       if (!from) return;
       const to = e.relatedTarget?.closest?.(".plot-point[data-index]");
-      if (!to) hideHoverCard();
+      if (!to) scheduleHoverHide();
     });
-    svg.addEventListener("pointerleave", hideHoverCard);
+    svg.addEventListener("pointerleave", scheduleHoverHide);
     svg.addEventListener("focusin", e => {
       const m = e.target.closest?.(".plot-point[data-index]");
       if (m) showHoverCard(Number(m.dataset.index));
     });
     svg.addEventListener("focusout", e => {
       const to = e.relatedTarget?.closest?.(".plot-point[data-index]");
-      if (!to) hideHoverCard();
+      if (!to && !hoverCardHovered) hideHoverCard();
     });
     svg.addEventListener("keydown", e => {
       const current = e.target.closest?.("[data-index]");
@@ -5773,7 +5846,7 @@
   });
   if (embedded) {
     window.addEventListener("keydown", e => {
-      if (e.key !== "Escape") return;
+      if (e.defaultPrevented || e.key !== "Escape") return;
       if (document.querySelector("dialog[open]")) return;
       const renameForm = $("rename-form");
       if (renameForm && !renameForm.hidden) return;

@@ -3580,6 +3580,62 @@ class StudioBrowserTests(unittest.TestCase):
         self.assertEqual(len(self.draws), draws_before + 1)
         self.assertEqual(self.draws[-1]["smiles"], "CCN")
 
+    def test_hover_card_hoverable_escape_dismissible_and_aria_linked(self):
+        st = self.studio
+        card = st.locator("#plot-hover-card")
+        seed_marker = st.locator('#plot .plot-point[data-index="0"]')
+        near_marker = st.locator('#plot .plot-point[data-index="2"]')
+
+        # 1. Pointer hover opens card with pointer-events: auto, empty thumbnail alt, and aria-describedby on active marker.
+        st.locator("#draw").focus()
+        seed_marker.hover()
+        expect(card).to_be_visible()
+        expect(card).to_have_attribute("role", "tooltip")
+        self.assertEqual(card.evaluate("el => getComputedStyle(el).pointerEvents"), "auto")
+        expect(card.locator(".hover-thumb img")).to_have_attribute("alt", "")
+        expect(seed_marker).to_have_attribute("aria-describedby", "plot-hover-card")
+
+        # Moving pointer from marker onto the card keeps it open past the 150ms bridge timer.
+        card.hover()
+        self.page.wait_for_timeout(240)
+        expect(card).to_be_visible()
+        expect(seed_marker).to_have_attribute("aria-describedby", "plot-hover-card")
+
+        # 2. Pressing Escape while focus is outside #plot dismisses the pointer-triggered card without closing embedded Studio.
+        self.page.keyboard.press("Escape")
+        expect(card).to_be_hidden()
+        expect(seed_marker).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # 3. Hovering another marker moves aria-describedby; leaving the card hides it when no marker is focused.
+        near_marker.hover()
+        expect(card).to_be_visible()
+        expect(near_marker).to_have_attribute("aria-describedby", "plot-hover-card")
+        expect(seed_marker).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+        card.hover()
+        st.locator("#draw").hover()
+        expect(card).to_be_hidden()
+        expect(near_marker).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+
+        # 4. Focused marker + hover onto card + leave card keeps the card open while marker stays focused.
+        near_marker.focus()
+        expect(card).to_be_visible()
+        expect(near_marker).to_have_attribute("aria-describedby", "plot-hover-card")
+        card.hover()
+        st.locator("#draw").hover()
+        self.page.wait_for_timeout(240)
+        expect(card).to_be_visible()
+
+        # 5. Marker shape swap in syncPlotState preserves aria-describedby="plot-hover-card" until dismissed.
+        self.page.keyboard.press("Space")
+        chosen_near = st.locator('#plot rect.plot-point.chosen[data-index="2"][data-shape="square"]')
+        expect(chosen_near).to_have_count(1)
+        expect(chosen_near).to_have_attribute("aria-describedby", "plot-hover-card")
+        expect(card).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(card).to_be_hidden()
+        expect(chosen_near).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+
     def test_multi_property_range_filters_undo_redo_and_reset(self):
         self._load_triage_batch()
         st = self.studio
