@@ -334,7 +334,11 @@
     select.value = state.activeSessionId;
     const deleteBtn = $("btn-session-delete");
     if (deleteBtn) {
-      deleteBtn.disabled = (state.sessions || []).length <= 1;
+      ZaoFocus.setControlDisabled(deleteBtn, (state.sessions || []).length <= 1, {
+        fallbacks: [select, $("btn-session-new")],
+        container: $("session-manager"),
+        focusOptions: { preventScroll: true },
+      });
     }
   }
 
@@ -5591,30 +5595,37 @@
     }
     const ordered = getOrderedSavedModels();
     const matchMap = getPredictModelMatchMap();
-    if (!ordered.length) {
-      listEl.innerHTML = `<div class="muted-text">${escapeHtml(t("predict.no_models"))}</div>`;
-      updatePredictRunButtonLabel();
-      return;
-    }
-    listEl.innerHTML = ordered
-      .map((m) => {
-        const checked = state.predictSelectedModels.has(m.name);
-        const matchInfo = matchMap ? matchMap[m.name] : null;
-        const compat = matchInfo ? matchInfo.compatibility : "unranked";
-        const compatLabel = matchInfo ? formatModelCompatLabel(matchInfo) : null;
-        const metaParts = [m.task_type, engineLabel(m.engine)];
-        const score = formatModelPrimaryScore(m);
-        if (score) metaParts.push(score);
-        if (matchInfo && matchInfo.novel_scaffold_molecules > 0) {
-          metaParts.push(t("predict.compat_novel_meta", { n: matchInfo.novel_scaffold_molecules }));
+    const activeEl = document.activeElement;
+    const focusWasInList = Boolean(activeEl && listEl.contains(activeEl));
+    const focusedModelName =
+      focusWasInList && activeEl.classList?.contains("pred-multi-model-check")
+        ? activeEl.value
+        : null;
+    ZaoFocus.preserveFocusAcrossUpdate(
+      () => {
+        if (!ordered.length) {
+          listEl.innerHTML = `<div class="muted-text">${escapeHtml(t("predict.no_models"))}</div>`;
+          return;
         }
-        if (matchInfo && matchInfo.mw_out_of_range_molecules > 0) {
-          metaParts.push(t("predict.compat_mw_meta", { n: matchInfo.mw_out_of_range_molecules }));
-        }
-        const badgeHtml = compatLabel
-          ? `<span class="compat-badge compat-${escapeHtml(compat)}">${escapeHtml(compatLabel)}</span>`
-          : "";
-        return `<label class="multi-model-item${checked ? " is-selected" : ""}">
+        listEl.innerHTML = ordered
+          .map((m) => {
+            const checked = state.predictSelectedModels.has(m.name);
+            const matchInfo = matchMap ? matchMap[m.name] : null;
+            const compat = matchInfo ? matchInfo.compatibility : "unranked";
+            const compatLabel = matchInfo ? formatModelCompatLabel(matchInfo) : null;
+            const metaParts = [m.task_type, engineLabel(m.engine)];
+            const score = formatModelPrimaryScore(m);
+            if (score) metaParts.push(score);
+            if (matchInfo && matchInfo.novel_scaffold_molecules > 0) {
+              metaParts.push(t("predict.compat_novel_meta", { n: matchInfo.novel_scaffold_molecules }));
+            }
+            if (matchInfo && matchInfo.mw_out_of_range_molecules > 0) {
+              metaParts.push(t("predict.compat_mw_meta", { n: matchInfo.mw_out_of_range_molecules }));
+            }
+            const badgeHtml = compatLabel
+              ? `<span class="compat-badge compat-${escapeHtml(compat)}">${escapeHtml(compatLabel)}</span>`
+              : "";
+            return `<label class="multi-model-item${checked ? " is-selected" : ""}">
           <span class="multi-model-item-main">
             <input type="checkbox" class="pred-multi-model-check" value="${escapeHtml(m.name)}"${checked ? " checked" : ""} />
             <span class="multi-model-item-name">${escapeHtml(m.name)}</span>
@@ -5624,8 +5635,26 @@
             ${badgeHtml}
           </span>
         </label>`;
-      })
-      .join("");
+          })
+          .join("");
+      },
+      {
+        triggerEl: focusWasInList ? activeEl : listEl,
+        container: listEl,
+        itemSelector: ".multi-model-item",
+        controlSelector: ".pred-multi-model-check",
+        fallbackEl: $("btn-pred-multi-select-top"),
+        resolveTarget: () => {
+          if (!focusedModelName) return null;
+          return (
+            Array.from(listEl.querySelectorAll(".pred-multi-model-check")).find(
+              (cb) => cb.value === focusedModelName
+            ) || null
+          );
+        },
+        focusOptions: { preventScroll: true },
+      }
+    );
     updatePredictRunButtonLabel();
   }
 
@@ -11341,7 +11370,12 @@
     const panel = $("pred-multi-model-panel");
     const btn = $("btn-toggle-multi-model");
     state.predictMultiPanelOpen = false;
-    if (panel) panel.classList.add("hidden");
+    if (panel) {
+      ZaoFocus.setElementHidden(panel, true, {
+        fallbacks: [btn, $("pred-model-select")],
+        focusOptions: { preventScroll: true },
+      });
+    }
     if (btn) btn.setAttribute("aria-expanded", "false");
     renderMultiModelPicker();
   });
@@ -12617,12 +12651,15 @@
         textEl.classList.remove("badge-warn");
         textEl.classList.add("badge-info");
       }
-      wrap.classList.remove("hidden");
+      ZaoFocus.setElementHidden(wrap, false);
     } else {
+      ZaoFocus.setElementHidden(wrap, true, {
+        fallbacks: [$("pred-smiles-input"), $("btn-run-predict")],
+        focusOptions: { preventScroll: true },
+      });
       textEl.textContent = "";
       textEl.classList.remove("badge-warn");
       textEl.classList.add("badge-info");
-      wrap.classList.add("hidden");
     }
   }
 
@@ -12727,6 +12764,7 @@
   const validationPanel = window.createHoldoutValidation?.({
     $, t, apiJson, escapeHtml, buildCsvContent, exportRowsToCsv, triggerBlobDownload,
     createPaginationController, handoffToPanel, getTraining: () => state.trainDataset,
+    setControlBusy,
   });
 
   function displayPrediction(value, regression) {
@@ -17489,11 +17527,29 @@
     );
   }
 
-  function deleteCustomRecipe(recipeId) {
+  function deleteCustomRecipe(recipeId, { triggerEl = null } = {}) {
     const idx = (state.customRecipes || []).findIndex((r) => r.id === recipeId);
     if (idx < 0) return false;
-    const [removed] = state.customRecipes.splice(idx, 1);
-    persistCustomRecipes();
+    const container = $("custom-recipes-list");
+    let removed = null;
+    const applyDelete = () => {
+      [removed] = state.customRecipes.splice(idx, 1);
+      persistCustomRecipes();
+    };
+    const activeEl = document.activeElement;
+    const resolvedTrigger = triggerEl || (container && activeEl && container.contains(activeEl) ? activeEl : null);
+    if (container && resolvedTrigger) {
+      ZaoFocus.preserveFocusAcrossUpdate(applyDelete, {
+        triggerEl: resolvedTrigger,
+        container,
+        itemSelector: ".custom-recipe-row",
+        controlSelectors: ["[data-del-custom-recipe]", "[data-run-custom-recipe]"],
+        fallbackEl: $("btn-recipe-save-profile"),
+        focusOptions: { preventScroll: true },
+      });
+    } else {
+      applyDelete();
+    }
     showToast(t("recipe.toast_deleted", { name: removed.name }), "info");
     return true;
   }
@@ -17561,14 +17617,30 @@
     const container = $("custom-recipes-list");
     if (!container) return;
     const list = state.customRecipes || [];
-    if (!list.length) {
-      container.innerHTML = `<div class="empty-state">${escapeHtml(t("recipe.empty"))}</div>`;
-      return;
-    }
-    container.innerHTML = list
-      .map((rec) => {
-        const flow = rec.steps.map((s) => chainStepLabel(s.target)).join(" → ");
-        return `
+    const activeEl = document.activeElement;
+    const focusWasInList = Boolean(activeEl && container.contains(activeEl));
+    const activeRow = focusWasInList ? activeEl.closest(".custom-recipe-row") : null;
+    const activeRowId = activeRow?.dataset?.customRecipeId || null;
+    const activeActionAttr = focusWasInList
+      ? activeEl.hasAttribute("data-del-custom-recipe")
+        ? "data-del-custom-recipe"
+        : activeEl.hasAttribute("data-run-custom-recipe")
+          ? "data-run-custom-recipe"
+          : null
+      : null;
+    const rowsBefore = focusWasInList ? Array.from(container.querySelectorAll(".custom-recipe-row")) : [];
+    const activeRowIndex = activeRow ? rowsBefore.indexOf(activeRow) : -1;
+
+    ZaoFocus.preserveFocusAcrossUpdate(
+      () => {
+        if (!list.length) {
+          container.innerHTML = `<div class="empty-state">${escapeHtml(t("recipe.empty"))}</div>`;
+          return;
+        }
+        container.innerHTML = list
+          .map((rec) => {
+            const flow = rec.steps.map((s) => chainStepLabel(s.target)).join(" → ");
+            return `
           <div class="custom-recipe-row" data-custom-recipe-id="${escapeHtml(rec.id)}">
             <div class="custom-recipe-info">
               <div class="custom-recipe-name">
@@ -17582,17 +17654,46 @@
               <button type="button" class="btn btn-danger-outline btn-sm" data-del-custom-recipe="${escapeHtml(rec.id)}">${escapeHtml(t("recipe.delete_btn"))}</button>
             </div>
           </div>`;
-      })
-      .join("");
-    container.querySelectorAll("[data-run-custom-recipe]").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        void runWorkflowRecipe(btn.dataset.runCustomRecipe, { skipReview: true, triggerEl: btn });
-      })
-    );
-    container.querySelectorAll("[data-del-custom-recipe]").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        deleteCustomRecipe(btn.dataset.delCustomRecipe);
-      })
+          })
+          .join("");
+        container.querySelectorAll("[data-run-custom-recipe]").forEach((btn) =>
+          btn.addEventListener("click", () => {
+            void runWorkflowRecipe(btn.dataset.runCustomRecipe, { skipReview: true, triggerEl: btn });
+          })
+        );
+        container.querySelectorAll("[data-del-custom-recipe]").forEach((btn) =>
+          btn.addEventListener("click", () => {
+            deleteCustomRecipe(btn.dataset.delCustomRecipe, { triggerEl: btn });
+          })
+        );
+      },
+      {
+        triggerEl: focusWasInList ? activeEl : container,
+        container,
+        itemSelector: ".custom-recipe-row",
+        controlSelectors: ["[data-del-custom-recipe]", "[data-run-custom-recipe]"],
+        fallbackEl: $("btn-recipe-save-profile"),
+        resolveTarget: () => {
+          const rows = Array.from(container.querySelectorAll(".custom-recipe-row"));
+          if (!rows.length) return null;
+          const matchingRow = activeRowId
+            ? rows.find((row) => row.dataset.customRecipeId === activeRowId) || null
+            : null;
+          const targetRow =
+            matchingRow || rows[Math.min(Math.max(activeRowIndex, 0), rows.length - 1)];
+          if (!targetRow) return null;
+          if (activeActionAttr) {
+            const preferred = targetRow.querySelector(`[${activeActionAttr}]`);
+            if (preferred) return preferred;
+          }
+          return (
+            targetRow.querySelector("[data-del-custom-recipe]") ||
+            targetRow.querySelector("[data-run-custom-recipe]") ||
+            null
+          );
+        },
+        focusOptions: { preventScroll: true },
+      }
     );
   }
 
@@ -25017,7 +25118,7 @@
     return chainId;
   }
 
-  function historyChainCard(chainId, records, batchCounts) {
+  function historyChainCard(chainId, records, batchCounts, renderIdx = 0) {
     const ordered = sortChainHistoryRecords(records);
     const title = resolveChainDisplayTitle(chainId, ordered);
     const sessionName = ordered.find((r) => r?.session_name)?.session_name || "";
@@ -25053,28 +25154,33 @@
     const sessionBadge = sessionName
       ? `<span class="badge badge-neutral">${escapeHtml(sessionName)}</span>`
       : "";
+    const safeChainId = String(chainId || "chain").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const stepsId = `history-chain-steps-${safeChainId}-${renderIdx}`;
     return `
-      <details class="history-chain-card" data-chain-id="${escapeHtml(chainId)}">
-        <summary class="history-chain-summary">
-          <div class="history-chain-summary-left">
-            <span class="badge badge-info">${escapeHtml(t("history.chain_badge"))}</span>
-            <span class="history-chain-title">${escapeHtml(title)}</span>
-            <span class="badge ${statusCls}">${escapeHtml(statusText)}</span>
-            <span class="badge badge-neutral">${escapeHtml(t("history.chain_steps_count", { n: ordered.length }))}</span>
-            ${sessionBadge}
-            <span class="history-chain-flow">${flowHtml}</span>
-          </div>
+      <div class="history-chain-card" data-chain-id="${escapeHtml(chainId)}">
+        <div class="history-chain-summary">
+          <button type="button" class="history-chain-toggle" aria-expanded="false" aria-controls="${escapeHtml(stepsId)}">
+            <span class="history-chain-chevron" aria-hidden="true">▸</span>
+            <span class="history-chain-summary-left">
+              <span class="badge badge-info">${escapeHtml(t("history.chain_badge"))}</span>
+              <span class="history-chain-title">${escapeHtml(title)}</span>
+              <span class="badge ${statusCls}">${escapeHtml(statusText)}</span>
+              <span class="badge badge-neutral">${escapeHtml(t("history.chain_steps_count", { n: ordered.length }))}</span>
+              ${sessionBadge}
+              <span class="history-chain-flow">${flowHtml}</span>
+            </span>
+          </button>
           <div class="history-chain-summary-right">
             <span class="h-time">${escapeHtml(latestTime)}</span>
             <span class="h-dur">${fmtDuration(totalDur)}</span>
             <button type="button" class="btn btn-primary btn-sm" data-replay-chain="${escapeHtml(chainId)}">${escapeHtml(t("history.chain_replay_btn"))}</button>
             <button type="button" class="btn btn-secondary btn-sm" data-save-chain-recipe="${escapeHtml(chainId)}">${escapeHtml(t("history.chain_save_recipe_btn"))}</button>
           </div>
-        </summary>
-        <div class="history-chain-steps">
+        </div>
+        <div class="history-chain-steps" id="${escapeHtml(stepsId)}" hidden>
           ${stepsHtml}
         </div>
-      </details>`;
+      </div>`;
   }
 
   async function replayHistoryChain(chainId) {
@@ -25227,18 +25333,28 @@
 
     $("history-list").innerHTML = renderedOrder.length
       ? renderedOrder
-          .map((entry) =>
+          .map((entry, idx) =>
             entry.type === "chain"
-              ? historyChainCard(entry.chainId, chainGroups.get(entry.chainId), batchCounts)
+              ? historyChainCard(entry.chainId, chainGroups.get(entry.chainId), batchCounts, idx)
               : historyItem(entry.rec, batchCounts)
           )
           .join("")
       : `<div class="empty-state">${escapeHtml(t("history.empty_list"))}</div>`;
 
+    $("history-list").querySelectorAll(".history-chain-toggle").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const nextExpanded = btn.getAttribute("aria-expanded") !== "true";
+        btn.setAttribute("aria-expanded", String(nextExpanded));
+        const panelId = btn.getAttribute("aria-controls");
+        const panel = panelId ? document.getElementById(panelId) : null;
+        if (panel) {
+          panel.hidden = !nextExpanded;
+        }
+      })
+    );
+
     $("history-list").querySelectorAll("[data-replay-chain]").forEach((b) =>
-      b.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
+      b.addEventListener("click", () => {
         const cid = b.dataset.replayChain;
         if (!cid) return;
         return runPendingAction(
@@ -25250,9 +25366,7 @@
     );
 
     $("history-list").querySelectorAll("[data-save-chain-recipe]").forEach((b) =>
-      b.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
+      b.addEventListener("click", () => {
         const cid = b.dataset.saveChainRecipe;
         if (!cid) return;
         void saveHistoryChainAsRecipe(cid);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import unittest
@@ -54,12 +55,43 @@ class _FileLabelParser(HTMLParser):
             self._current = None
 
 
+class _AllFileInputLabelParser(HTMLParser):
+    """Collect all <label> elements, <input type='file'> elements, and element IDs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.all_labels: list[dict] = []
+        self.file_inputs: dict[str, dict] = {}
+        self.elements_by_id: dict[str, list[dict]] = {}
+        self._label_stack: list[dict] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        elem_id = attr_map.get("id")
+        if elem_id:
+            self.elements_by_id.setdefault(elem_id, []).append({"tag": tag, "attrs": attr_map})
+        if tag == "label":
+            entry = {"attrs": attr_map, "wrapped_file_ids": []}
+            self.all_labels.append(entry)
+            self._label_stack.append(entry)
+        elif tag == "input" and attr_map.get("type") == "file" and elem_id:
+            self.file_inputs[elem_id] = attr_map
+            for open_label in self._label_stack:
+                open_label["wrapped_file_ids"].append(elem_id)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "label" and self._label_stack:
+            self._label_stack.pop()
+
+
 class NestedFileLabelMarkupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.html = INDEX_HTML.read_text(encoding="utf-8")
         parser = _FileLabelParser()
         parser.feed(self.html)
         self.file_labels = parser.labels
+        self.doc_parser = _AllFileInputLabelParser()
+        self.doc_parser.feed(self.html)
 
     def test_all_file_inputs_are_nested_in_file_labels(self) -> None:
         expected = {
@@ -93,6 +125,60 @@ class NestedFileLabelMarkupTests(unittest.TestCase):
             seen[inp["id"]] = i18n_spans[0]["data-i18n"]
 
         self.assertEqual(seen, expected)
+
+    def test_every_file_input_has_exactly_one_label_association(self) -> None:
+        self.assertGreaterEqual(len(self.doc_parser.file_inputs), 9)
+        for input_id, attrs in self.doc_parser.file_inputs.items():
+            associated_labels = [
+                lbl
+                for lbl in self.doc_parser.all_labels
+                if lbl["attrs"].get("for") == input_id or input_id in lbl["wrapped_file_ids"]
+            ]
+            classes = (attrs.get("class") or "").split()
+            if "hidden" in classes:
+                self.assertLessEqual(
+                    len(associated_labels),
+                    1,
+                    f"hidden file input #{input_id} must not have duplicate <label> elements",
+                )
+            else:
+                self.assertEqual(
+                    len(associated_labels),
+                    1,
+                    f"file input #{input_id} must be associated with exactly 1 <label>, found {len(associated_labels)}",
+                )
+
+    def test_holdout_validation_file_inputs_use_aria_labelledby(self) -> None:
+        expected_sources = (
+            ("va-current", "va-current-title", "va-current-choose", "va-current-name", "val.current"),
+            ("va-reference", "va-reference-title", "va-reference-choose", "va-reference-name", "val.reference"),
+            ("va-training", "va-training-title", "va-training-choose", "va-training-name", "val.training"),
+        )
+        for input_id, title_id, choose_id, name_id, title_i18n in expected_sources:
+            inp = self.doc_parser.file_inputs[input_id]
+            labelledby_ids = (inp.get("aria-labelledby") or "").split()
+            self.assertEqual(
+                labelledby_ids,
+                [title_id, choose_id],
+                f"#{input_id} must reference [{title_id}, {choose_id}] via aria-labelledby",
+            )
+            self.assertEqual(inp.get("aria-describedby"), name_id)
+
+            for ref_id in labelledby_ids:
+                matches = self.doc_parser.elements_by_id.get(ref_id, [])
+                self.assertEqual(len(matches), 1, f"referenced id #{ref_id} must exist uniquely in index.html")
+                self.assertEqual(matches[0]["tag"], "span", f"referenced id #{ref_id} should be a <span>")
+
+            title_el = self.doc_parser.elements_by_id[title_id][0]
+            self.assertIn("va-source-title", (title_el["attrs"].get("class") or "").split())
+            self.assertEqual(title_el["attrs"].get("data-i18n"), title_i18n)
+
+            choose_el = self.doc_parser.elements_by_id[choose_id][0]
+            self.assertEqual(choose_el["attrs"].get("data-i18n"), "val.choose")
+
+        glass_css = GLASS_CSS.read_text(encoding="utf-8")
+        self.assertIn(".va-source-title", glass_css)
+        self.assertNotIn(".va-source > label", glass_css)
 
 
 class FocusTokenAndRuleTests(unittest.TestCase):
@@ -296,6 +382,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             "isElementVisibleForFocus",
             "getVisibleFocusables",
             "focusProgrammatic",
+            "focusFirstFocusable",
             "restoreFocusAfterRemoval",
             "guardPanelHide",
             "setControlDisabled",
@@ -307,6 +394,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             "createRovingListbox",
         ):
             self.assertIn(f"function {fn}(", focus_js)
+        self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bfocusFirstFocusable\b", "ZaoFocus must export focusFirstFocusable")
         self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bsetElementHidden\b", "ZaoFocus must export setElementHidden")
         self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bsyncPaginationControls\b", "ZaoFocus must export syncPaginationControls")
         self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bpreserveFocusAcrossUpdate\b", "ZaoFocus must export preserveFocusAcrossUpdate")
@@ -702,6 +790,175 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         restore_draw_match = re.search(r"function restoreDrawFocus\(.*?\n  \}", studio_js, flags=re.S)
         self.assertIsNotNone(restore_draw_match, "missing restoreDrawFocus() in studio.js")
         self.assertIn("window.ZaoFocus.restoreFocusFromIntent", restore_draw_match.group(0))
+
+    def test_decimer_reconciles_rows_in_place_and_guards_progress_hiding(self) -> None:
+        decimer_js = (STATIC / "decimer.js").read_text(encoding="utf-8")
+
+        apply_sort_match = re.search(r"function applySortOrder\(\)\s*\{.*?\n    \}", decimer_js, flags=re.S)
+        self.assertIsNotNone(apply_sort_match, "missing applySortOrder() in decimer.js")
+        apply_sort_body = apply_sort_match.group(0)
+        self.assertIn("container.children[i]", apply_sort_body)
+        self.assertIn("container.insertBefore(targetEl, currentEl)", apply_sort_body)
+        self.assertNotIn("container.append(", apply_sort_body)
+
+        progress_helper_match = re.search(
+            r"function setProgressElementHidden\(el, hidden\)\s*\{.*?\n    \}",
+            decimer_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(progress_helper_match, "missing setProgressElementHidden() in decimer.js")
+        progress_helper_body = progress_helper_match.group(0)
+        self.assertIn("window.ZaoFocus.setElementHidden", progress_helper_body)
+        self.assertIn('[$("apply"), $("close"), toolbar, dialog]', progress_helper_body)
+        self.assertIn("container: dialog", progress_helper_body)
+
+        compact_match = re.search(r"function setProgressCompact\(compact\)\s*\{.*?\n    \}", decimer_js, flags=re.S)
+        self.assertIsNotNone(compact_match, "missing setProgressCompact() in decimer.js")
+        self.assertIn("setProgressElementHidden(stopRemainingBtn, !compact)", compact_match.group(0))
+
+        stop_match = re.search(r"function stopProgress\(\)\s*\{.*?\n    \}", decimer_js, flags=re.S)
+        self.assertIsNotNone(stop_match, "missing stopProgress() in decimer.js")
+        stop_body = stop_match.group(0)
+        self.assertIn("setProgressElementHidden(stopRemainingBtn, true)", stop_body)
+        self.assertIn("setProgressElementHidden(progressBox, true)", stop_body)
+        self.assertNotIn('progressBox.classList.add("hidden")', stop_body)
+        self.assertNotIn('stopRemainingBtn.classList.add("hidden")', stop_body)
+
+    def test_five_workbench_controls_use_zao_focus_and_busy_button_helpers(self) -> None:
+        validation_js = (STATIC / "validation.js").read_text(encoding="utf-8")
+
+        # 1. #btn-pred-multi-clear hides #pred-multi-model-panel through ZaoFocus.setElementHidden.
+        multi_clear_match = re.search(
+            r'\$\("btn-pred-multi-clear"\)\?\.addEventListener\("click",.*?\n  \}\);',
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(multi_clear_match, "missing #btn-pred-multi-clear click handler")
+        multi_clear_body = multi_clear_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(panel, true", multi_clear_body)
+        self.assertIn("fallbacks: [btn, $(\"pred-model-select\")]", multi_clear_body)
+        self.assertNotIn('panel.classList.add("hidden")', multi_clear_body)
+
+        # 2. renderMultiModelPicker wraps list re-renders in ZaoFocus.preserveFocusAcrossUpdate.
+        picker_match = re.search(
+            r"function renderMultiModelPicker\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(picker_match, "missing renderMultiModelPicker() in app.js")
+        picker_body = picker_match.group(0)
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(", picker_body)
+        self.assertIn('itemSelector: ".multi-model-item"', picker_body)
+        self.assertIn('controlSelector: ".pred-multi-model-check"', picker_body)
+        self.assertIn('fallbackEl: $("btn-pred-multi-select-top")', picker_body)
+
+        # 3. renderSessionSelector disables #btn-session-delete via ZaoFocus.setControlDisabled.
+        session_match = re.search(
+            r"function renderSessionSelector\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(session_match, "missing renderSessionSelector() in app.js")
+        session_body = session_match.group(0)
+        self.assertIn("ZaoFocus.setControlDisabled(deleteBtn", session_body)
+        self.assertIn('fallbacks: [select, $("btn-session-new")]', session_body)
+        self.assertNotIn("deleteBtn.disabled =", session_body)
+
+        # 4. deleteCustomRecipe and renderCustomRecipesList preserve focus across row removal/re-render.
+        del_recipe_match = re.search(
+            r"function deleteCustomRecipe\(.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(del_recipe_match, "missing deleteCustomRecipe() in app.js")
+        del_recipe_body = del_recipe_match.group(0)
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(", del_recipe_body)
+        self.assertIn('itemSelector: ".custom-recipe-row"', del_recipe_body)
+        self.assertIn('fallbackEl: $("btn-recipe-save-profile")', del_recipe_body)
+
+        render_recipes_match = re.search(
+            r"function renderCustomRecipesList\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(render_recipes_match, "missing renderCustomRecipesList() in app.js")
+        render_recipes_body = render_recipes_match.group(0)
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(", render_recipes_body)
+        self.assertIn('itemSelector: ".custom-recipe-row"', render_recipes_body)
+        self.assertIn('fallbackEl: $("btn-recipe-save-profile")', render_recipes_body)
+
+        # 5. renderPredictHoldoutBadge hides #pred-holdout-badge via ZaoFocus.setElementHidden.
+        holdout_badge_match = re.search(
+            r"function renderPredictHoldoutBadge\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(holdout_badge_match, "missing renderPredictHoldoutBadge() in app.js")
+        holdout_badge_body = holdout_badge_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(wrap, true", holdout_badge_body)
+        self.assertIn('fallbacks: [$("pred-smiles-input"), $("btn-run-predict")]', holdout_badge_body)
+        self.assertNotIn('wrap.classList.add("hidden")', holdout_badge_body)
+
+        # 6. createHoldoutValidation receives setControlBusy and keeps #va-run focusable while pending.
+        val_call_match = re.search(
+            r"const validationPanel = window\.createHoldoutValidation\?\.\(\{.*?\}\);",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(val_call_match, "missing createHoldoutValidation() call in app.js")
+        self.assertIn("setControlBusy", val_call_match.group(0))
+
+        self.assertIn("setControlBusy", validation_js)
+        self.assertIn("window.ZaoFocus.setControlDisabled", validation_js)
+        self.assertIn("window.ZaoFocus.setElementHidden", validation_js)
+        self.assertIn("setControlBusy(runBtn, true", validation_js)
+        self.assertIn("setControlBusy(runBtn, false)", validation_js)
+        self.assertNotIn('el("run").disabled =', validation_js)
+        self.assertNotIn('el("cancel").classList.toggle("hidden", !pending)', validation_js)
+        run_match = re.search(r"async function run\(\)\s*\{.*?\n  \}", validation_js, flags=re.S)
+        self.assertIsNotNone(run_match, "missing run() in validation.js")
+        self.assertIn("if (pending || !sources.current", run_match.group(0))
+
+    def test_source_dialog_transitions_use_zao_focus_and_live_regions(self) -> None:
+        studio_js = (STATIC / "studio.js").read_text(encoding="utf-8")
+
+        self.assertIn("window.ZaoFocus.focusFirstFocusable", studio_js)
+        self.assertIn('focusFirstFocusable([$("load-input"), $("file"), $("lines"), $("dismiss")])', studio_js)
+        self.assertNotIn('focusElement($("load-input") || $("file"))', studio_js)
+
+        for fn_name in (
+            "cancelSource",
+            "updateCatalogToolbar",
+            "setCatalogBatchBar",
+            "clearImportFile",
+            "updateImportPreview",
+            "populateCsvMapping",
+            "handleSelectedImportFile",
+        ):
+            match = re.search(rf"(?:async\s+)?function {fn_name}\([^)]*\)\s*\{{.*?\n  \}}", studio_js, flags=re.S)
+            self.assertIsNotNone(match, f"missing {fn_name}() in studio.js")
+            body = match.group(0)
+            self.assertIn("setHidden(", body, f"{fn_name} must route container visibility through setHidden")
+            self.assertNotRegex(body, r"\.hidden\s*=", f"{fn_name} must not assign .hidden directly")
+
+        enqueue_match = re.search(r"function enqueueCatalogPreview\(.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(enqueue_match, "missing enqueueCatalogPreview() in studio.js")
+        enqueue_body = enqueue_match.group(0)
+        self.assertIn('statusEl.setAttribute("role", "status")', enqueue_body)
+        self.assertIn('statusEl.setAttribute("aria-live", "polite")', enqueue_body)
+        self.assertIn("window.ZaoFocus.focusProgrammatic", enqueue_body)
+
+        error_match = re.search(r"function renderCatalogPreviewError\(.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(error_match, "missing renderCatalogPreviewError() in studio.js")
+        error_body = error_match.group(0)
+        self.assertIn('wrap.setAttribute("role", "alert")', error_body)
+        self.assertIn("window.ZaoFocus.captureFocusIntent", error_body)
+        self.assertIn("Retry 2D preview for ${targetName}", error_body)
+        self.assertIn("restoreCatalogPreviewFocus(focusIntent, container, { preferredEl: retryBtn })", error_body)
+
+        restore_match = re.search(r"function restoreCatalogPreviewFocus\(.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(restore_match, "missing restoreCatalogPreviewFocus() in studio.js")
+        self.assertIn("window.ZaoFocus.restoreFocusFromIntent", restore_match.group(0))
 
 
 def _synthetic_conformer(distance: float, energy: float) -> dict:
@@ -1340,6 +1597,931 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
         expect(page.locator("#picture img")).to_be_visible()
         held_draws.pop().fulfill(status=500, json={"detail": "Late stale error"})
         expect(row0_btn).to_be_focused()
+
+    def _open_decimer_page(self, *, recognize_handler, inspect_handler=None):
+        page = self.browser.new_page(viewport={"width": 1280, "height": 900})
+        self.addCleanup(page.close)
+        errors: list[str] = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        self.addCleanup(lambda: self.assertEqual(errors, []))
+
+        index_html = INDEX_HTML.read_text(encoding="utf-8")
+        dialog_match = re.search(r'<dialog\s+id="decimer-dialog"[^>]*>.*?</dialog>', index_html, flags=re.S)
+        self.assertIsNotNone(dialog_match, "missing #decimer-dialog in index.html")
+        template_match = re.search(r'<template\s+id="decimer-row-template"[^>]*>.*?</template>', index_html, flags=re.S)
+        self.assertIsNotNone(template_match, "missing #decimer-row-template in index.html")
+        decimer_dialog_html = dialog_match.group(0) + "\n" + template_match.group(0)
+
+        harness_html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="/static/theme.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/glass.css" />
+</head>
+<body>
+  <button type="button" id="btn-decimer-encode">Open DECIMER</button>
+  <button type="button" id="btn-decimer-pred">Pred</button>
+  <button type="button" id="btn-decimer-scaffold">Scaffold</button>
+  <button type="button" id="btn-decimer-search">Search</button>
+  {decimer_dialog_html}
+  <script src="/static/i18n.js"></script>
+  <script src="/static/focus.js"></script>
+  <script src="/static/decimer.js"></script>
+  <script>
+    if (window.ZAO_I18N && typeof window.ZAO_I18N.setLang === "function") {{
+      window.ZAO_I18N.setLang("en");
+    }}
+    window.ZAO_DECIMER.init({{
+      apiJson: async (url, opts = {{}}) => {{
+        const res = await fetch(url, opts);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "HTTP " + res.status);
+        return data;
+      }},
+      createLatestRunner: () => ({{
+        run: async (fn) => ({{ stale: false, result: await fn({{ signal: new AbortController().signal }}) }}),
+        abort: () => {{}},
+      }}),
+      t: (key, vars) => (window.ZAO_I18N && typeof window.ZAO_I18N.t === "function" ? window.ZAO_I18N.t(key, vars) : key),
+      tx: (s) => s,
+      append: () => {{}},
+      openStudio: () => {{}},
+    }});
+  </script>
+</body>
+</html>"""
+
+        def default_inspect(route):
+            req = route.request.post_data_json
+            items = []
+            for smi in req.get("smiles", []):
+                valid = smi != "INVALID_SMILES"
+                items.append({
+                    "valid": valid,
+                    "eligible": valid,
+                    "canonical_smiles": smi if valid else "",
+                    "formula": "C2H6O" if valid else "",
+                    "mw": 46.07 if valid else None,
+                    "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"/>' if valid else "",
+                    "error": "" if valid else "Invalid SMILES",
+                })
+            return route.fulfill(json={"items": items})
+
+        def serve(route):
+            path = urlsplit(route.request.url).path
+            if path == "/":
+                return route.fulfill(body=harness_html, content_type="text/html; charset=utf-8")
+            if path.startswith("/static/"):
+                return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+            if path == "/api/decimer/status":
+                return route.fulfill(json={
+                    "available": True,
+                    "endpoint": "https://decimer.example.invalid",
+                    "max_bytes": 10 * 1024 * 1024,
+                })
+            if path == "/api/decimer/recognize":
+                return recognize_handler(route)
+            if path == "/api/inspect":
+                return (inspect_handler or default_inspect)(route)
+            errors.append(route.request.url)
+            return route.abort()
+
+        page.route("**/*", serve)
+        page.goto("http://decimer.test/")
+        page.locator("#btn-decimer-encode").click()
+        expect(page.locator("#decimer-dialog")).to_be_visible()
+        expect(page.locator("#decimer-upload")).to_be_visible()
+        return page
+
+    def test_decimer_background_append_preserves_input_focus_and_caret_in_both_sort_modes(self) -> None:
+        def ndjson_done(results):
+            payload = {"type": "done", "pages": 1, "pages_processed": 1, "results": results}
+            return json.dumps(payload) + "\n"
+
+        for sort_mode, second_conf, expected_order in (
+            ("order", 0.45, ["CCO", "c1ccccc1"]),
+            ("confidence-asc", 0.45, ["c1ccccc1", "CCO"]),
+        ):
+            with self.subTest(sort_mode=sort_mode):
+                held = []
+                call_count = {"n": 0}
+
+                def handle_recognize(route):
+                    call_count["n"] += 1
+                    if call_count["n"] == 1:
+                        return route.fulfill(
+                            body=ndjson_done([{
+                                "smiles": "CCO",
+                                "confidence": 0.92,
+                                "valid": True,
+                                "is_structure": True,
+                                "page": 1,
+                                "index": 0,
+                            }]),
+                            content_type="application/x-ndjson",
+                        )
+                    held.append(route)
+                    return None
+
+                page = self._open_decimer_page(recognize_handler=handle_recognize)
+                page.locator("#decimer-file").set_input_files([
+                    {"name": "page1.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n1"},
+                    {"name": "page2.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n2"},
+                ])
+                page.locator("#decimer-consent").check()
+                page.locator("#decimer-start").click()
+
+                expect(page.locator("#decimer-results .decimer-row")).to_have_count(1)
+                expect(page.locator("#decimer-stop-remaining")).to_be_visible()
+                for _ in range(100):
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
+                self.assertEqual(len(held), 1)
+
+                if sort_mode != "order":
+                    page.locator("#decimer-sort").select_option(sort_mode)
+
+                # Focus the first row's SMILES input, set a caret selection, and tag the DOM node identity.
+                page.evaluate("""() => {
+                    const row = document.querySelector("#decimer-results .decimer-row");
+                    const smilesInput = row.querySelector(".decimer-smiles-input");
+                    window.__trackedRow = row;
+                    window.__trackedInput = smilesInput;
+                    smilesInput.focus();
+                    smilesInput.setSelectionRange(1, 3);
+                }""")
+
+                # Background file completes while user is editing.
+                held.pop().fulfill(
+                    body=ndjson_done([{
+                        "smiles": "c1ccccc1",
+                        "confidence": second_conf,
+                        "valid": True,
+                        "is_structure": True,
+                        "page": 1,
+                        "index": 0,
+                    }]),
+                    content_type="application/x-ndjson",
+                )
+
+                expect(page.locator("#decimer-results .decimer-row")).to_have_count(2)
+                expect(page.locator("#decimer-progress")).to_be_hidden()
+
+                state = page.evaluate("""() => {
+                    const rows = Array.from(document.querySelectorAll("#decimer-results .decimer-row"));
+                    const smilesOrder = rows.map((r) => r.querySelector(".decimer-smiles-input").value);
+                    return {
+                        smilesOrder,
+                        sameRowNode: rows.includes(window.__trackedRow),
+                        stillFocused: document.activeElement === window.__trackedInput,
+                        selectionStart: window.__trackedInput.selectionStart,
+                        selectionEnd: window.__trackedInput.selectionEnd,
+                    };
+                }""")
+                self.assertEqual(state["smilesOrder"], expected_order)
+                self.assertTrue(state["sameRowNode"], state)
+                self.assertTrue(state["stillFocused"], state)
+                self.assertEqual(state["selectionStart"], 1, state)
+                self.assertEqual(state["selectionEnd"], 3, state)
+
+    def test_decimer_auto_completion_moves_focus_from_stop_remaining_button(self) -> None:
+        def ndjson_done(results):
+            payload = {"type": "done", "pages": 1, "pages_processed": 1, "results": results}
+            return json.dumps(payload) + "\n"
+
+        for first_smiles, expected_focus_id in (
+            ("CCO", "decimer-apply"),
+            ("INVALID_SMILES", "decimer-close"),
+        ):
+            with self.subTest(expected_focus_id=expected_focus_id):
+                held = []
+                call_count = {"n": 0}
+
+                def handle_recognize(route):
+                    call_count["n"] += 1
+                    if call_count["n"] == 1:
+                        return route.fulfill(
+                            body=ndjson_done([{
+                                "smiles": first_smiles,
+                                "confidence": 0.95 if first_smiles != "INVALID_SMILES" else 0.3,
+                                "valid": first_smiles != "INVALID_SMILES",
+                                "is_structure": True,
+                                "page": 1,
+                                "index": 0,
+                            }]),
+                            content_type="application/x-ndjson",
+                        )
+                    held.append(route)
+                    return None
+
+                page = self._open_decimer_page(recognize_handler=handle_recognize)
+                page.locator("#decimer-file").set_input_files([
+                    {"name": "page1.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n1"},
+                    {"name": "page2.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n2"},
+                ])
+                page.locator("#decimer-consent").check()
+                page.locator("#decimer-start").click()
+
+                expect(page.locator("#decimer-results .decimer-row")).to_have_count(1)
+                stop_btn = page.locator("#decimer-stop-remaining")
+                expect(stop_btn).to_be_visible()
+                if expected_focus_id == "decimer-apply":
+                    expect(page.locator("#decimer-apply")).to_be_enabled()
+                else:
+                    expect(page.locator("#decimer-apply")).to_be_disabled()
+
+                for _ in range(100):
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
+                self.assertEqual(len(held), 1)
+
+                stop_btn.focus()
+                expect(stop_btn).to_be_focused()
+
+                held.pop().fulfill(
+                    body=ndjson_done([{
+                        "smiles": "INVALID_SMILES" if expected_focus_id == "decimer-close" else "CCN",
+                        "confidence": 0.3 if expected_focus_id == "decimer-close" else 0.9,
+                        "valid": expected_focus_id != "decimer-close",
+                        "is_structure": True,
+                        "page": 1,
+                        "index": 0,
+                    }]),
+                    content_type="application/x-ndjson",
+                )
+
+                expect(page.locator("#decimer-progress")).to_be_hidden()
+                expect(stop_btn).to_be_hidden()
+                expect(page.locator(f"#{expected_focus_id}")).to_be_focused()
+                self.assertNotEqual(page.evaluate("document.activeElement?.tagName"), "BODY")
+
+
+@unittest.skipUnless(sync_playwright, "optional Playwright browser checks")
+class WorkbenchFocusStandardizationBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        executable = shutil.which("chromium") or shutil.which("chromium-browser")
+        try:
+            cls.browser = pw.chromium.launch(
+                executable_path=executable,
+                headless=True,
+                args=["--no-sandbox", "--enable-unsafe-swiftshader"],
+            )
+        except PlaywrightError as exc:
+            raise unittest.SkipTest(f"Playwright Chromium unavailable: {exc}") from exc
+        cls.addClassCleanup(cls.browser.close)
+
+    def _open_workbench_page(
+        self,
+        *,
+        init_storage: dict[str, str] | None = None,
+        models: list[dict] | None = None,
+        validate_handler=None,
+    ):
+        context = self.browser.new_context(viewport={"width": 1280, "height": 900})
+        self.addCleanup(context.close)
+        storage_items = {"zao-lang": "en", **(init_storage or {})}
+        init_lines = [
+            f"localStorage.setItem({json.dumps(k)}, {json.dumps(v)});"
+            for k, v in storage_items.items()
+        ]
+        context.add_init_script("\n".join(init_lines))
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        errors: list[str] = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        self.addCleanup(lambda: self.assertEqual(errors, []))
+
+        models_state = {"items": list(models) if models is not None else []}
+
+        def serve(route):
+            path = urlsplit(route.request.url).path
+            if path == "/":
+                return route.fulfill(path=STATIC / "index.html")
+            if path.startswith("/static/"):
+                return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+            if path == "/api/system":
+                return route.fulfill(json={
+                    "workbench_version": "0.7.0",
+                    "windows": {"zao": "0.1.0"},
+                    "models": models_state["items"],
+                })
+            if path == "/api/system/telemetry":
+                return route.fulfill(json={"windows": {"zao": "0.1.0"}})
+            if path == "/api/queue":
+                return route.fulfill(json={
+                    "running": None, "queued": [], "background": [], "total": 0, "active_total": 0,
+                })
+            if path == "/api/history":
+                return route.fulfill(json={
+                    "stats": {"total": 0, "by_status": {}, "by_kind": {}, "total_runtime_sec": 0},
+                    "records": [],
+                })
+            if path in ("/api/presets", "/api/egmof/status", "/api/libraries"):
+                return route.fulfill(json={"libraries": []})
+            if path == "/api/parse-csv":
+                return route.fulfill(json={
+                    "columns": ["name", "smiles", "logS"],
+                    "smiles_col": "smiles",
+                    "rows": [
+                        {"name": "Ethanol", "smiles": "CCO", "logS": "-0.77"},
+                        {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "logS": "-1.60"},
+                    ],
+                })
+            if path == "/api/holdout/validate" and validate_handler is not None:
+                return validate_handler(route)
+            return route.fulfill(json={})
+
+        page.route("http://workbench.test/**", serve)
+        page.goto("http://workbench.test/")
+        page.wait_for_selector("#tab-btn-train")
+        return page, models_state
+
+    def test_predict_multi_model_clear_and_rerender_preserve_focus(self) -> None:
+        models = [
+            {"name": "model_alpha", "task_type": "regression", "engine": "windows", "metrics": {"r2": 0.91}},
+            {"name": "model_beta", "task_type": "regression", "engine": "windows", "metrics": {"r2": 0.88}},
+            {"name": "model_gamma", "task_type": "regression", "engine": "windows", "metrics": {"r2": 0.84}},
+        ]
+        page, _ = self._open_workbench_page(models=models)
+        page.locator("#tab-btn-train").click()
+        toggle_btn = page.locator("#btn-toggle-multi-model")
+        toggle_btn.click()
+        expect(page.locator("#pred-multi-model-panel")).to_be_visible()
+        expect(page.locator("#pred-multi-model-list .pred-multi-model-check")).to_have_count(3)
+
+        # Focus model_beta checkbox, toggle via Space, and trigger a full re-render via lang change.
+        beta_cb = page.locator('#pred-multi-model-list .pred-multi-model-check[value="model_beta"]')
+        beta_cb.focus()
+        expect(beta_cb).to_be_focused()
+        beta_cb.press("Space")
+        expect(beta_cb).to_be_checked()
+        page.evaluate('window.dispatchEvent(new CustomEvent("zao-lang-change"))')
+        expect(beta_cb).to_be_focused()
+        expect(beta_cb).to_be_checked()
+
+        # Activate #btn-pred-multi-clear via Enter: panel hides and focus moves to #btn-toggle-multi-model.
+        clear_btn = page.locator("#btn-pred-multi-clear")
+        clear_btn.focus()
+        expect(clear_btn).to_be_focused()
+        clear_btn.press("Enter")
+        expect(page.locator("#pred-multi-model-panel")).to_be_hidden()
+        expect(toggle_btn).to_have_attribute("aria-expanded", "false")
+        expect(toggle_btn).to_be_focused()
+
+    def test_session_delete_second_to_last_moves_focus_to_session_select(self) -> None:
+        sessions_payload = json.dumps({
+            "activeSessionId": "sess_two",
+            "sessions": [
+                {"id": "default", "name": "Default Session", "createdAt": 1, "updatedAt": 1},
+                {"id": "sess_two", "name": "Second Session", "createdAt": 2, "updatedAt": 2},
+            ],
+        })
+        page, _ = self._open_workbench_page(
+            init_storage={"zao-workbench-sessions-v1": sessions_payload},
+        )
+        page.on("dialog", lambda dialog: dialog.accept())
+        delete_btn = page.locator("#btn-session-delete")
+        expect(delete_btn).to_be_enabled()
+        delete_btn.focus()
+        expect(delete_btn).to_be_focused()
+        delete_btn.press("Enter")
+
+        expect(delete_btn).to_be_disabled()
+        expect(page.locator("#session-select")).to_be_focused()
+        self.assertEqual(page.evaluate("document.activeElement?.id"), "session-select")
+
+    def test_custom_recipe_delete_moves_focus_to_adjacent_then_save_profile(self) -> None:
+        recipes_payload = json.dumps([
+            {"id": "rec_1", "name": "Recipe One", "steps": [{"target": "encode", "autoRun": True, "params": {}}]},
+            {"id": "rec_2", "name": "Recipe Two", "steps": [{"target": "encode", "autoRun": True, "params": {}}]},
+            {"id": "rec_3", "name": "Recipe Three", "steps": [{"target": "encode", "autoRun": True, "params": {}}]},
+        ])
+        page, _ = self._open_workbench_page(
+            init_storage={"zao-workbench-custom-recipes-v1": recipes_payload},
+        )
+        page.locator("#tab-btn-history").click()
+        expect(page.locator("#custom-recipes-list .custom-recipe-row")).to_have_count(3)
+
+        # Delete first recipe: focus moves to the adjacent second recipe's delete button.
+        del1 = page.locator('[data-del-custom-recipe="rec_1"]')
+        del1.focus()
+        expect(del1).to_be_focused()
+        del1.press("Enter")
+        expect(page.locator("#custom-recipes-list .custom-recipe-row")).to_have_count(2)
+        expect(page.locator('[data-del-custom-recipe="rec_2"]')).to_be_focused()
+
+        # Delete second recipe: focus moves to the remaining third recipe's delete button.
+        page.keyboard.press("Enter")
+        expect(page.locator("#custom-recipes-list .custom-recipe-row")).to_have_count(1)
+        expect(page.locator('[data-del-custom-recipe="rec_3"]')).to_be_focused()
+
+        # Delete last recipe: focus falls back to #btn-recipe-save-profile (never BODY).
+        page.keyboard.press("Enter")
+        expect(page.locator("#custom-recipes-list .custom-recipe-row")).to_have_count(0)
+        expect(page.locator("#btn-recipe-save-profile")).to_be_focused()
+
+    def test_predict_clear_holdout_badge_moves_focus_to_smiles_input(self) -> None:
+        page, _ = self._open_workbench_page()
+        page.locator("#tab-btn-train").click()
+        page.locator("#pred-file-input").set_input_files({
+            "name": "holdout.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,logS\nEthanol,CCO,-0.77\nAspirin,CC(=O)Oc1ccccc1C(=O)O,-1.60\n",
+        })
+        badge = page.locator("#pred-holdout-badge")
+        expect(badge).to_be_visible()
+        clear_btn = page.locator("#btn-pred-clear-holdout")
+        clear_btn.focus()
+        expect(clear_btn).to_be_focused()
+        clear_btn.press("Enter")
+
+        expect(badge).to_be_hidden()
+        expect(page.locator("#pred-smiles-input")).to_be_focused()
+
+    def test_holdout_validation_busy_run_blocks_duplicates_and_preserves_focus(self) -> None:
+        held_routes = []
+        request_count = {"n": 0}
+
+        def handle_validate(route):
+            request_count["n"] += 1
+            held_routes.append(route)
+
+        report_payload = {
+            "task_type": "regression",
+            "sha256": {"current": "abc123"},
+            "python_version": "3.12",
+            "workbench_version": "0.7.0",
+            "method": {"min_units": 5},
+            "audit": {
+                "paired": False,
+                "grouping": "murcko",
+                "n_input": 2,
+                "n_evaluated": 2,
+                "n_excluded": 0,
+                "n_duplicates": 0,
+                "n_acyclic": 0,
+                "has_group_column": False,
+            },
+            "statistics": {
+                "seed": 42,
+                "resamples": 1000,
+                "n_groups": 2,
+                "metrics": {
+                    "mae": {"estimate": 0.12, "lower": 0.05, "upper": 0.20},
+                },
+            },
+            "training": None,
+            "rows": [
+                {
+                    "row": 1, "name": "Ethanol", "smiles": "CCO", "canonical": "CCO",
+                    "scaffold": "", "group": "g1", "actual": "-0.77", "prediction": "-0.65",
+                    "residual_a": 0.12, "loss_a": 0.12, "included": True,
+                    "overlap": "new_scaffold", "excluded_reason": "",
+                },
+            ],
+        }
+
+        page, _ = self._open_workbench_page(validate_handler=handle_validate)
+        page.locator("#tab-btn-train").click()
+        page.locator("#holdout-validation > summary").click()
+        page.locator("#va-current").set_input_files({
+            "name": "current.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,prediction,actual\nEthanol,CCO,-0.65,-0.77\nAspirin,CC(=O)Oc1ccccc1C(=O)O,-1.50,-1.60\n",
+        })
+        run_btn = page.locator("#va-run")
+        cancel_btn = page.locator("#va-cancel")
+        status_el = page.locator("#va-status")
+        expect(run_btn).to_be_enabled()
+
+        # 1. Start validation via Enter: #va-run stays focused with aria-disabled="true" and aria-busy="true".
+        run_btn.focus()
+        expect(run_btn).to_be_focused()
+        run_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(request_count["n"], 1)
+        expect(run_btn).to_be_focused()
+        expect(run_btn).to_have_attribute("aria-disabled", "true")
+        expect(run_btn).to_have_attribute("aria-busy", "true")
+        self.assertFalse(run_btn.evaluate("el => el.disabled"))
+        expect(cancel_btn).to_be_visible()
+        self.assertTrue((status_el.text_content() or "").strip())
+
+        # Duplicate submissions via Enter or form submit must be blocked while pending.
+        run_btn.press("Enter")
+        page.evaluate('document.getElementById("va-settings").requestSubmit()')
+        page.wait_for_timeout(50)
+        self.assertEqual(request_count["n"], 1)
+        expect(run_btn).to_be_focused()
+
+        # Completion restores idle state and preserves focus on #va-run.
+        held_routes.pop().fulfill(json=report_payload)
+        expect(page.locator("#va-results")).to_be_visible()
+        expect(cancel_btn).to_be_hidden()
+        expect(run_btn).not_to_have_attribute("aria-disabled", "true")
+        expect(run_btn).not_to_have_attribute("aria-busy", "true")
+        expect(run_btn).to_be_focused()
+
+        # 2. Error path clears busy state and never drops focus to BODY.
+        run_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(request_count["n"], 2)
+        held_routes.pop().fulfill(status=500, json={"detail": "Validation failed"})
+        expect(cancel_btn).to_be_hidden()
+        expect(status_el).to_have_class(re.compile(r"\bva-error\b"))
+        expect(run_btn).not_to_have_attribute("aria-busy", "true")
+        expect(run_btn).to_be_focused()
+
+        # 3. Cancel path via #va-cancel hides cancel button and moves focus to #va-run (never BODY).
+        run_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(request_count["n"], 3)
+        expect(cancel_btn).to_be_visible()
+        cancel_btn.focus()
+        expect(cancel_btn).to_be_focused()
+        cancel_btn.press("Enter")
+        held_routes.clear()
+        expect(cancel_btn).to_be_hidden()
+        expect(run_btn).not_to_have_attribute("aria-busy", "true")
+        expect(run_btn).to_be_focused()
+
+    def test_focus_first_focusable_skips_disabled_and_hidden_candidates(self) -> None:
+        page = self._open_studio_page()
+        result = page.evaluate("""() => {
+            const host = document.createElement("div");
+            host.innerHTML = `
+                <button id="ff-disabled" disabled>Disabled</button>
+                <button id="ff-hidden" hidden>Hidden</button>
+                <button id="ff-valid">Valid</button>
+                <button id="ff-second">Second</button>
+            `;
+            document.body.appendChild(host);
+            const ok = window.ZaoFocus.focusFirstFocusable([
+                null,
+                document.getElementById("ff-disabled"),
+                document.getElementById("ff-hidden"),
+                document.getElementById("ff-valid"),
+                document.getElementById("ff-second"),
+            ]);
+            const focusedId = document.activeElement?.id || "";
+            const noneOk = window.ZaoFocus.focusFirstFocusable([
+                document.getElementById("ff-disabled"),
+                document.getElementById("ff-hidden"),
+            ]);
+            host.remove();
+            return { ok, focusedId, noneOk };
+        }""")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["focusedId"], "ff-valid", result)
+        self.assertFalse(result["noneOk"], result)
+
+    def test_source_catalog_preview_retry_focus_and_live_regions(self) -> None:
+        held_draws = []
+        draw_mode = {"mode": "ok"}
+
+        def handle_draw(route):
+            if draw_mode["mode"] == "hold":
+                held_draws.append(route)
+                return None
+            if draw_mode["mode"] == "fail":
+                return route.fulfill(status=500, json={"detail": "Draw backend unavailable"})
+            return route.fulfill(json={
+                "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+                "match": None,
+                "matched_atoms": [],
+            })
+
+        page = self._open_studio_page(draw_handler=handle_draw)
+        expect(page.locator("#picture img")).to_be_visible()
+        draw_mode["mode"] = "hold"
+
+        page.route(
+            "**/api/studio/lookup",
+            lambda route: route.fulfill(json={
+                "molecules": [
+                    {
+                        "source": "pubchem",
+                        "id": "2244",
+                        "name": "Aspirin",
+                        "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                        "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244",
+                    },
+                    {
+                        "source": "pubchem",
+                        "id": "702",
+                        "name": "",
+                        "smiles": "CCCCO",
+                        "url": "https://pubchem.ncbi.nlm.nih.gov/compound/702",
+                    },
+                ],
+            }),
+        )
+
+        page.locator("#catalog").click()
+        expect(page.locator("#source")).to_be_visible()
+        page.locator("#keyword").fill("aspirin")
+        page.locator("#lookup-form button").click()
+        expect(page.locator("#hits .hit")).to_have_count(2)
+
+        first_hit = page.locator("#hits .hit").nth(0)
+        first_summary = first_hit.locator(".hit-preview > summary")
+        first_box = first_hit.locator(".hit-preview-box")
+        first_retry = first_hit.locator(".hit-preview-retry")
+
+        # 1. Open preview: loading status uses role="status" + aria-live="polite" and aria-busy="true".
+        first_summary.click()
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        expect(first_box).to_have_attribute("aria-busy", "true")
+        loading_status = first_box.locator('.hit-preview-loading[role="status"][aria-live="polite"]')
+        expect(loading_status).to_be_visible()
+
+        # 2. First draw fails: error box has role="alert" and retry has compound aria-label.
+        held_draws.pop().fulfill(status=500, json={"detail": "Render failed"})
+        expect(first_box).to_have_attribute("aria-busy", "false")
+        expect(first_hit.locator('.hit-preview-error[role="alert"]')).to_be_visible()
+        expect(first_retry).to_have_attribute("aria-label", "Retry 2D preview for Aspirin")
+
+        # 3. Activate Retry via Enter: focus stays anchored on .hit-preview-box inside .hit while loading.
+        first_retry.focus()
+        expect(first_retry).to_be_focused()
+        first_retry.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        expect(first_box).to_have_attribute("aria-busy", "true")
+        expect(loading_status).to_be_visible()
+        active_loading = page.evaluate("""() => {
+            const hit = document.querySelectorAll("#hits .hit")[0];
+            return {
+                tag: document.activeElement?.tagName || "",
+                cls: document.activeElement?.className || "",
+                inHit: Boolean(hit?.contains(document.activeElement)),
+            };
+        }""")
+        self.assertTrue(active_loading["inHit"], active_loading)
+        self.assertIn("hit-preview-box", active_loading["cls"])
+        self.assertNotEqual(active_loading["tag"], "BODY")
+
+        # 4. Repeated failure: focus returns to the rebuilt .hit-preview-retry button.
+        held_draws.pop().fulfill(status=500, json={"detail": "Still failing"})
+        expect(first_retry).to_be_visible()
+        expect(first_retry).to_be_focused()
+
+        # 5. Retry succeeds: focus moves to the card's summary element.
+        first_retry.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        held_draws.pop().fulfill(json={
+            "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+            "match": None,
+            "matched_atoms": [],
+        })
+        expect(first_box.locator("img")).to_be_visible()
+        expect(first_summary).to_be_focused()
+
+        # 6. Second card has empty name -> SMILES fallback in aria-label, and tabbing away during retry is respected.
+        second_hit = page.locator("#hits .hit").nth(1)
+        second_summary = second_hit.locator(".hit-preview > summary")
+        second_retry = second_hit.locator(".hit-preview-retry")
+        second_summary.click()
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        held_draws.pop().fulfill(status=500, json={"detail": "Failed"})
+        expect(second_retry).to_have_attribute("aria-label", "Retry 2D preview for CCCCO")
+
+        second_retry.focus()
+        second_retry.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        page.locator("#keyword").focus()
+        expect(page.locator("#keyword")).to_be_focused()
+        held_draws.pop().fulfill(json={
+            "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+            "match": None,
+            "matched_atoms": [],
+        })
+        expect(second_hit.locator(".hit-preview-box img")).to_be_visible()
+        expect(page.locator("#keyword")).to_be_focused()
+
+    def test_source_conflict_clear_lines_and_import_panels_preserve_focus(self) -> None:
+        page = self._open_studio_page()
+        page.route(
+            "**/api/parse-csv",
+            lambda route: route.fulfill(json={
+                "columns": ["smiles", "name"],
+                "smiles_col": "smiles",
+                "name_col": "name",
+                "rows": [{"smiles": "CCO", "name": "Ethanol"}],
+            }),
+        )
+
+        page.locator("#input").click()
+        expect(page.locator("#source")).to_be_visible()
+
+        # 1. Conflict with an invalid file so #load-input is disabled after clearing pasted text.
+        page.locator("#file").set_input_files({
+            "name": "bad.txt",
+            "mimeType": "text/plain",
+            "buffer": b"not a structure file",
+        })
+        page.locator("#lines").fill("Ethanol,CCO")
+        expect(page.locator("#input-conflict")).to_be_visible()
+
+        clear_lines_btn = page.locator("#conflict-clear-lines")
+        clear_lines_btn.focus()
+        expect(clear_lines_btn).to_be_focused()
+        clear_lines_btn.press("Enter")
+
+        expect(page.locator("#input-conflict")).to_be_hidden()
+        expect(page.locator("#load-input")).to_be_disabled()
+        active_after_conflict = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSource: Boolean(document.getElementById("source")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_conflict["inSource"], active_after_conflict)
+        self.assertNotEqual(active_after_conflict["tag"], "BODY")
+        self.assertEqual(active_after_conflict["id"], "file")
+
+        # 2. Select a valid CSV file so #file-selected-bar, #csv-mapping, and #import-preview are shown.
+        page.locator("#file").set_input_files({
+            "name": "sample.csv",
+            "mimeType": "text/csv",
+            "buffer": b"smiles,name\nCCO,Ethanol\n",
+        })
+        expect(page.locator("#file-selected-bar")).to_be_visible()
+        expect(page.locator("#csv-mapping")).to_be_visible()
+        expect(page.locator("#import-preview")).to_be_visible()
+
+        # Focus inside #csv-mapping and clear file via #clear-file: focus stays inside #source-input.
+        page.locator("#csv-smiles-col").focus()
+        expect(page.locator("#csv-smiles-col")).to_be_focused()
+        page.evaluate("""() => {
+            document.getElementById("clear-file").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        }""")
+        expect(page.locator("#file-selected-bar")).to_be_hidden()
+        expect(page.locator("#csv-mapping")).to_be_hidden()
+        expect(page.locator("#import-preview")).to_be_hidden()
+        expect(page.locator("#file")).to_be_focused()
+
+        # 3. Focus inside #import-preview (#import-dedupe) then clear pasted text: focus moves inside #source-input.
+        page.locator("#lines").fill("Ethanol,CCO")
+        expect(page.locator("#import-preview")).to_be_visible()
+        page.locator("#import-dedupe").focus()
+        expect(page.locator("#import-dedupe")).to_be_focused()
+        page.evaluate("""() => {
+            const ta = document.getElementById("lines");
+            ta.value = "";
+            ta.dispatchEvent(new Event("input", { bubbles: true }));
+        }""")
+        expect(page.locator("#import-preview")).to_be_hidden()
+        active_after_preview = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSourceInput: Boolean(document.getElementById("source-input")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_preview["inSourceInput"], active_after_preview)
+        self.assertNotEqual(active_after_preview["tag"], "BODY")
+
+    def test_source_catalog_batch_bar_and_toolbar_hide_preserve_focus(self) -> None:
+        page = self._open_studio_page()
+        held_lookups = []
+
+        def handle_lookup(route):
+            held_lookups.append(route)
+
+        page.route("**/api/studio/lookup", handle_lookup)
+        page.locator("#catalog").click()
+        expect(page.locator("#source")).to_be_visible()
+
+        # 1. Cancel a running multi-query batch while focused on #catalog-batch-cancel.
+        page.locator("#keyword").fill("aspirin,caffeine")
+        page.locator("#keyword").focus()
+        page.locator("#lookup-form").evaluate("form => form.requestSubmit()")
+        expect(page.locator("#catalog-batch-bar")).to_be_visible()
+        for _ in range(100):
+            if held_lookups:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_lookups), 1)
+
+        cancel_btn = page.locator("#catalog-batch-cancel")
+        cancel_btn.focus()
+        expect(cancel_btn).to_be_focused()
+        cancel_btn.press("Enter")
+        # Release the aborted request cleanly
+        if held_lookups:
+            held_lookups.pop().abort()
+
+        expect(page.locator("#catalog-batch-bar")).to_be_hidden()
+        active_after_cancel = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSource: Boolean(document.getElementById("source")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_cancel["inSource"], active_after_cancel)
+        self.assertNotEqual(active_after_cancel["tag"], "BODY")
+        self.assertIn(active_after_cancel["id"], ("keyword", "dismiss"))
+
+        # 2. Complete a multi-query batch while focused on #catalog-batch-cancel.
+        page.locator("#keyword").fill("ibuprofen,naproxen")
+        page.locator("#keyword").focus()
+        page.locator("#lookup-form").evaluate("form => form.requestSubmit()")
+        expect(page.locator("#catalog-batch-bar")).to_be_visible()
+        for _ in range(100):
+            if held_lookups:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_lookups), 1)
+        cancel_btn.focus()
+        expect(cancel_btn).to_be_focused()
+
+        held_lookups.pop().fulfill(json={
+            "molecules": [{
+                "source": "pubchem",
+                "id": "3672",
+                "name": "Ibuprofen",
+                "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/3672",
+            }],
+        })
+        for _ in range(200):
+            if held_lookups:
+                break
+            page.wait_for_timeout(20)
+        self.assertEqual(len(held_lookups), 1)
+        held_lookups.pop().fulfill(json={
+            "molecules": [{
+                "source": "pubchem",
+                "id": "156391",
+                "name": "Naproxen",
+                "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/156391",
+            }],
+        })
+
+        expect(page.locator("#catalog-batch-bar")).to_be_hidden()
+        expect(page.locator("#catalog-toolbar")).to_be_visible()
+        active_after_complete = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSource: Boolean(document.getElementById("source")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_complete["inSource"], active_after_complete)
+        self.assertNotEqual(active_after_complete["tag"], "BODY")
+        self.assertIn(active_after_complete["id"], ("keyword", "dismiss"))
+
+        # 3. Hiding #catalog-toolbar when a subsequent search returns zero hits moves focus off #catalog-preview-all.
+        page.locator("#keyword").fill("nonexistent_compound_xyz")
+        page.locator("#catalog-preview-all").focus()
+        expect(page.locator("#catalog-preview-all")).to_be_focused()
+        page.locator("#lookup-form").evaluate("form => form.requestSubmit()")
+        for _ in range(200):
+            if held_lookups:
+                break
+            page.wait_for_timeout(20)
+        self.assertEqual(len(held_lookups), 1)
+        held_lookups.pop().fulfill(json={"molecules": []})
+
+        expect(page.locator("#catalog-toolbar")).to_be_hidden()
+        active_after_toolbar = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSource: Boolean(document.getElementById("source")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_toolbar["inSource"], active_after_toolbar)
+        self.assertNotEqual(active_after_toolbar["tag"], "BODY")
 
 
 if __name__ == "__main__":

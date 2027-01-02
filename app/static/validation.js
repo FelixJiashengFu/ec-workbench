@@ -1,17 +1,44 @@
 // Inputs and results stay in this tab. Only explicit validation sends CSV text to the local API.
 window.createHoldoutValidation = function ({
   $, t, apiJson, escapeHtml: esc, buildCsvContent, exportRowsToCsv, triggerBlobDownload,
-  createPaginationController, handoffToPanel, getTraining,
+  createPaginationController, handoffToPanel, getTraining, setControlBusy,
 }) {
   const panel = $("holdout-validation");
   const el = id => $(`va-${id}`);
   const tr = (id, args) => t(`val.${id}`, args);
+  const composeAccessibleLabel = (visibleLabel, context = "") => {
+    if (window.ZAO_I18N?.composeAccessibleLabel) {
+      return window.ZAO_I18N.composeAccessibleLabel(visibleLabel, context);
+    }
+    const label = visibleLabel == null ? "" : String(visibleLabel).trim();
+    const extra = context == null ? "" : String(context).trim();
+    if (label && extra) return `${label} · ${extra}`;
+    return label || extra;
+  };
   const keys = ["current", "reference", "training"];
   const strata = ["seen_structure", "same_parent", "shared_scaffold", "new_scaffold"];
   const sources = {};
   let demo, latest, report, pending, slice;
   let visible = [];
   const format = v => Number.isFinite(v) ? String(Number(v.toPrecision(5))) : "—";
+
+  function setDisabled(node, disabled, opts) {
+    if (!node) return;
+    if (window.ZaoFocus?.setControlDisabled) {
+      window.ZaoFocus.setControlDisabled(node, disabled, opts);
+    } else {
+      node.disabled = Boolean(disabled);
+    }
+  }
+
+  function setHidden(node, hidden, opts) {
+    if (!node) return;
+    if (window.ZaoFocus?.setElementHidden) {
+      window.ZaoFocus.setElementHidden(node, hidden, opts);
+    } else {
+      node.classList.toggle("hidden", Boolean(hidden));
+    }
+  }
 
   function syncTraining() {
     el("training-copy").classList.toggle("hidden", Boolean(demo) || !getTraining?.()?.smiles?.length);
@@ -27,14 +54,41 @@ window.createHoldoutValidation = function ({
       el(`${key}-name`).textContent = file?.name ?? tr("empty");
       const save = el(key + "-save");
       save.classList.toggle("hidden", file?.textCSV === undefined);
-      save.setAttribute("aria-label", tr("saveInputLabel", { source: tr(key) }));
+      save.setAttribute("aria-label", composeAccessibleLabel(tr("saveInput"), tr(key)));
       const clear = el(key + "-clear");
       clear.classList.toggle("hidden", !file);
       clear.setAttribute("aria-label", tr("remove", { source: tr(key) }));
     }
     el("demo").classList.toggle("hidden", !demo);
-    el("run").disabled = !sources.current || Boolean(pending);
-    el("cancel").classList.toggle("hidden", !pending);
+    const runBtn = el("run");
+    const isBusy = Boolean(pending);
+    if (isBusy && sources.current) {
+      setDisabled(runBtn, false);
+      if (typeof setControlBusy === "function") {
+        setControlBusy(runBtn, true, { busyKey: "pending.running", idleKey: "val.run", announce: false });
+      } else {
+        runBtn.setAttribute("aria-disabled", "true");
+        runBtn.setAttribute("aria-busy", "true");
+        runBtn.classList.add("is-busy");
+      }
+    } else {
+      if (typeof setControlBusy === "function") {
+        setControlBusy(runBtn, false);
+      } else {
+        runBtn.removeAttribute("aria-disabled");
+        runBtn.removeAttribute("aria-busy");
+        runBtn.classList.remove("is-busy");
+      }
+      setDisabled(runBtn, !sources.current, {
+        fallbacks: [el("current"), el("reset")],
+        container: el("settings"),
+        focusOptions: { preventScroll: true },
+      });
+    }
+    setHidden(el("cancel"), !pending, {
+      fallbacks: [sources.current ? runBtn : null, el("current"), el("reset")].filter(Boolean),
+      focusOptions: { preventScroll: true },
+    });
     const noGroupColumn = Boolean(demo || sources.current?.snapshot || sources.reference?.snapshot);
     el("task").disabled = noGroupColumn;
     el("target").readOnly = Boolean(demo);
@@ -98,7 +152,7 @@ window.createHoldoutValidation = function ({
   }
 
   async function run() {
-    if (!sources.current || !el("settings").reportValidity()) return;
+    if (pending || !sources.current || !el("settings").reportValidity()) return;
     const signal = begin();
     try {
       const [current_csv, reference_csv, training_csv] = await Promise.all(keys.map(key => read(sources[key])));

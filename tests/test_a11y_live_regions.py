@@ -12,6 +12,7 @@ STATIC = ROOT / "app" / "static"
 INDEX_HTML = STATIC / "index.html"
 APP_JS = STATIC / "app.js"
 THEORY_JS = STATIC / "theory.js"
+VALIDATION_INSIGHTS_JS = STATIC / "validation-insights.js"
 I18N_JS = STATIC / "i18n.js"
 STYLES_CSS = STATIC / "styles.css"
 
@@ -332,6 +333,28 @@ class LiveRegionWiringTests(unittest.TestCase):
         ):
             self.assertIn(f'"{key}"', app_js, f"app.js missing {key}")
             self.assertEqual(i18n_js.count(f'"{key}"'), 2, f"i18n.js must define zh and en for {key}")
+
+    def test_holdout_pagination_uses_shared_status_announcer_without_ephemeral_role_status(self) -> None:
+        vi_js = VALIDATION_INSIGHTS_JS.read_text(encoding="utf-8")
+        self.assertNotIn('role="status"', vi_js, "validation-insights.js must not embed ephemeral role='status'")
+        self.assertIn('announce = msg => window.ZAO_ANNOUNCE?.status(msg)', vi_js)
+
+        paged_match = re.search(r"function pagedTable\([^)]*\)\s*\{([\s\S]*?)\n  \}", vi_js)
+        self.assertIsNotNone(paged_match, "pagedTable() missing in validation-insights.js")
+        paged_body = paged_match.group(1)
+        self.assertIn('<span class="va-page-info">', paged_body)
+        self.assertNotIn('role="status"', paged_body)
+        self.assertNotIn("aria-live", paged_body)
+
+        click_match = re.search(
+            r'el\("insights"\)\.addEventListener\("click",\s*event\s*=>\s*\{([\s\S]*?)\n  \}\);',
+            vi_js,
+        )
+        self.assertIsNotNone(click_match, "pagination click handler missing in validation-insights.js")
+        click_body = click_match.group(1)
+        self.assertIn(".va-page-info", click_body)
+        self.assertIn('getAttribute("aria-label")', click_body)
+        self.assertIn("announce?.", click_body)
 
 
 if __name__ == "__main__":

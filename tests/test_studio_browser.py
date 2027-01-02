@@ -3580,6 +3580,62 @@ class StudioBrowserTests(unittest.TestCase):
         self.assertEqual(len(self.draws), draws_before + 1)
         self.assertEqual(self.draws[-1]["smiles"], "CCN")
 
+    def test_hover_card_hoverable_escape_dismissible_and_aria_linked(self):
+        st = self.studio
+        card = st.locator("#plot-hover-card")
+        seed_marker = st.locator('#plot .plot-point[data-index="0"]')
+        near_marker = st.locator('#plot .plot-point[data-index="2"]')
+
+        # 1. Pointer hover opens card with pointer-events: auto, empty thumbnail alt, and aria-describedby on active marker.
+        st.locator("#draw").focus()
+        seed_marker.hover()
+        expect(card).to_be_visible()
+        expect(card).to_have_attribute("role", "tooltip")
+        self.assertEqual(card.evaluate("el => getComputedStyle(el).pointerEvents"), "auto")
+        expect(card.locator(".hover-thumb img")).to_have_attribute("alt", "")
+        expect(seed_marker).to_have_attribute("aria-describedby", "plot-hover-card")
+
+        # Moving pointer from marker onto the card keeps it open past the 150ms bridge timer.
+        card.hover()
+        self.page.wait_for_timeout(240)
+        expect(card).to_be_visible()
+        expect(seed_marker).to_have_attribute("aria-describedby", "plot-hover-card")
+
+        # 2. Pressing Escape while focus is outside #plot dismisses the pointer-triggered card without closing embedded Studio.
+        self.page.keyboard.press("Escape")
+        expect(card).to_be_hidden()
+        expect(seed_marker).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+        expect(self.page.locator("#studio-shell")).to_be_visible()
+
+        # 3. Hovering another marker moves aria-describedby; leaving the card hides it when no marker is focused.
+        near_marker.hover()
+        expect(card).to_be_visible()
+        expect(near_marker).to_have_attribute("aria-describedby", "plot-hover-card")
+        expect(seed_marker).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+        card.hover()
+        st.locator("#draw").hover()
+        expect(card).to_be_hidden()
+        expect(near_marker).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+
+        # 4. Focused marker + hover onto card + leave card keeps the card open while marker stays focused.
+        near_marker.focus()
+        expect(card).to_be_visible()
+        expect(near_marker).to_have_attribute("aria-describedby", "plot-hover-card")
+        card.hover()
+        st.locator("#draw").hover()
+        self.page.wait_for_timeout(240)
+        expect(card).to_be_visible()
+
+        # 5. Marker shape swap in syncPlotState preserves aria-describedby="plot-hover-card" until dismissed.
+        self.page.keyboard.press("Space")
+        chosen_near = st.locator('#plot rect.plot-point.chosen[data-index="2"][data-shape="square"]')
+        expect(chosen_near).to_have_count(1)
+        expect(chosen_near).to_have_attribute("aria-describedby", "plot-hover-card")
+        expect(card).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(card).to_be_hidden()
+        expect(chosen_near).not_to_have_attribute("aria-describedby", re.compile(r".+"))
+
     def test_multi_property_range_filters_undo_redo_and_reset(self):
         self._load_triage_batch()
         st = self.studio
@@ -4906,7 +4962,8 @@ class StudioBrowserTests(unittest.TestCase):
     def test_inverted_range_bounds_flag_aria_invalid_and_warn_without_mutating(self):
         self._load_triage_batch()
         st = self.studio
-        st.locator("#toggle-ranges").click()
+        toggle = st.locator("#toggle-ranges")
+        toggle.click()
         expect(st.locator("#range-filters")).to_be_visible()
 
         # Enter min > max for MW without mutating values or silently emptying table
@@ -4916,7 +4973,16 @@ class StudioBrowserTests(unittest.TestCase):
         expect(st.locator("#range-mw-max")).to_have_value("200")
         expect(st.locator("#range-mw-min")).to_have_attribute("aria-invalid", "true")
         expect(st.locator("#range-mw-max")).to_have_attribute("aria-invalid", "true")
-        expect(st.locator('.range-group[data-range-field="mw"]')).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-mw-min")).to_have_attribute("aria-describedby", "range-warning")
+        expect(st.locator("#range-mw-max")).to_have_attribute("aria-describedby", "range-warning")
+        mw_group = st.locator('.range-group[data-range-field="mw"]')
+        expect(mw_group).to_have_class(re.compile(r"\bis-invalid\b"))
+        self.assertIsNone(mw_group.get_attribute("aria-invalid"))
+        expect(toggle).to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(toggle).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
+        expect(toggle).to_have_text("Ranges (1) · Invalid")
         expect(st.locator("#range-warning")).to_be_visible()
         expect(st.locator("#range-warning")).to_contain_text("Invalid range: MW")
         expect(st.locator("#caption")).to_contain_text("Invalid range (MW: min > max)")
@@ -4927,23 +4993,69 @@ class StudioBrowserTests(unittest.TestCase):
         st.locator("#qed").fill("0.8")
         st.locator("#range-qed-max").fill("0.4")
         expect(st.locator("#qed")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#qed")).to_have_attribute("aria-describedby", "range-warning")
         expect(st.locator("#range-qed-min")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-qed-min")).to_have_attribute("aria-describedby", "range-warning")
         expect(st.locator("#range-qed-max")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-qed-max")).to_have_attribute("aria-describedby", "range-warning")
+        qed_group = st.locator('.range-group[data-range-field="qed"]')
+        expect(qed_group).to_have_class(re.compile(r"\bis-invalid\b"))
+        self.assertIsNone(qed_group.get_attribute("aria-invalid"))
+        expect(toggle).to_have_text("Ranges (2) · Invalid")
         expect(st.locator("#range-warning")).to_contain_text("QED")
 
         # Fixing MW upper bound clears MW invalid state while QED remains flagged
         st.locator("#range-mw-max").fill("500")
-        expect(st.locator("#range-mw-min")).not_to_have_attribute("aria-invalid", "true")
-        expect(st.locator("#range-mw-max")).not_to_have_attribute("aria-invalid", "true")
+        self.assertIsNone(st.locator("#range-mw-min").get_attribute("aria-invalid"))
+        self.assertIsNone(st.locator("#range-mw-max").get_attribute("aria-invalid"))
+        self.assertIsNone(st.locator("#range-mw-min").get_attribute("aria-describedby"))
+        self.assertIsNone(st.locator("#range-mw-max").get_attribute("aria-describedby"))
+        expect(mw_group).not_to_have_class(re.compile(r"\bis-invalid\b"))
         expect(st.locator("#range-warning")).to_be_visible()
         expect(st.locator("#range-warning")).not_to_contain_text("MW")
+        expect(st.locator("#range-warning")).to_contain_text("QED")
+        expect(toggle).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_text("Ranges (2) · Invalid")
 
-        # Reset removes all range validation warnings and aria-invalid attributes
+        # Collapsing #range-filters keeps #range-warning visible and surfaces text/ARIA cue on #toggle-ranges
+        toggle.click()
+        expect(st.locator("#range-filters")).to_be_hidden()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
+        expect(toggle).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_text("Ranges (2) · Invalid")
+        expect(st.locator("#range-warning")).to_be_visible()
+        expect(st.locator("#range-warning")).to_contain_text("Invalid range: QED")
+
+        # Resolving and re-triggering #qed conflict while collapsed updates alert visibility and toggle text
+        st.locator("#qed").fill("0.2")
+        expect(st.locator("#range-warning")).to_be_hidden()
+        self.assertIsNone(st.locator("#qed").get_attribute("aria-invalid"))
+        self.assertIsNone(st.locator("#qed").get_attribute("aria-describedby"))
+        expect(toggle).not_to_have_class(re.compile(r"\bis-invalid\b"))
+        self.assertIsNone(toggle.get_attribute("aria-describedby"))
+        expect(toggle).to_have_text("Ranges (2)")
+
+        st.locator("#qed").fill("0.8")
+        expect(st.locator("#range-filters")).to_be_hidden()
+        expect(st.locator("#range-warning")).to_be_visible()
+        expect(st.locator("#range-warning")).to_contain_text("Invalid range: QED")
+        expect(st.locator("#qed")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#qed")).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(toggle).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_text("Ranges (2) · Invalid")
+
+        # Reset removes all range validation warnings, aria-invalid, aria-describedby, and invalid toggle cue
         st.locator("#clear").click()
         expect(st.locator("#range-warning")).to_be_hidden()
-        expect(st.locator("#qed")).not_to_have_attribute("aria-invalid", "true")
-        expect(st.locator("#range-qed-min")).not_to_have_attribute("aria-invalid", "true")
-        expect(st.locator("#range-qed-max")).not_to_have_attribute("aria-invalid", "true")
+        for sel in ("#qed", "#range-qed-min", "#range-qed-max", "#range-mw-min", "#range-mw-max"):
+            self.assertIsNone(st.locator(sel).get_attribute("aria-invalid"))
+            self.assertIsNone(st.locator(sel).get_attribute("aria-describedby"))
+        expect(toggle).not_to_have_class(re.compile(r"\bis-invalid\b"))
+        self.assertIsNone(toggle.get_attribute("aria-describedby"))
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
+        expect(toggle).to_have_text("Ranges")
         expect(self.rows).to_have_count(4)
 
     def test_categorical_legend_toggles_reversible_filters_and_preserves_picked(self):
@@ -5274,11 +5386,21 @@ class StudioBrowserTests(unittest.TestCase):
         }""")
         expect(self.rows).to_have_count(16)
 
-        # 1. MPO column shows 0-100 score with breakdown tooltip and sorts descending on click.
+        # 1. MPO column shows 0-100 score with accessible breakdown disclosure and sorts descending on click.
         top_cell = self.rows.filter(has_text="TopLead_1").locator("td.mpo-score")
+        top_btn = top_cell.locator("button.mpo-score-btn")
         expect(top_cell).to_have_text("97")
-        expect(top_cell).to_have_attribute("title", re.compile(r"MPO 97/100.*QED 37/40.*Ro5 20/20.*WaveLens 20/20"))
+        self.assertIsNone(top_cell.get_attribute("title"))
+        expect(top_btn).to_have_attribute("aria-expanded", "false")
+        expect(top_btn).to_have_attribute("aria-controls", "mpo-breakdown-popover")
+        top_btn.click()
+        popover = self.studio.locator("#mpo-breakdown-popover")
+        expect(popover).to_be_visible()
+        expect(popover).to_have_text(re.compile(r"MPO 97/100.*QED 37/40.*Ro5 20/20.*WaveLens 20/20"))
+        expect(top_btn).to_have_attribute("aria-expanded", "true")
+        expect(top_btn).to_have_attribute("aria-describedby", "mpo-breakdown-popover")
         self.studio.locator('button[data-sort="mpo_score"]').click()
+        expect(popover).to_be_hidden()
         expect(self.rows.nth(0)).to_contain_text("TopLead_1")
 
         # Reset sort to original table order, select all 16, and click Trim to 12.
@@ -5314,3 +5436,84 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#k").fill("2")
         self.studio.locator("#pick").click()
         expect(self.studio.locator("#selected")).to_have_text("Selected 2 / 4")
+
+    def test_mpo_breakdown_disclosure_accessible_table_and_detail(self):
+        expect(self.rows).to_have_count(5)
+        popover = self.studio.locator("#mpo-breakdown-popover")
+
+        # 1. Valid row in molecule table uses a native button disclosure without hover-only title attributes.
+        seed_row = self.rows.filter(has_text="Seed")
+        seed_cell = seed_row.locator("td.mpo-score")
+        seed_btn = seed_cell.locator("button.mpo-score-btn")
+        expect(seed_btn).to_have_text("80")
+        expect(seed_btn).to_have_attribute("type", "button")
+        expect(seed_btn).to_have_attribute("aria-expanded", "false")
+        expect(seed_btn).to_have_attribute("aria-controls", "mpo-breakdown-popover")
+        expect(seed_btn).to_have_attribute("aria-label", re.compile(r"MPO 80/100.*Seed"))
+        self.assertIsNone(seed_cell.get_attribute("title"))
+        self.assertIsNone(seed_btn.get_attribute("title"))
+        self.assertIsNone(seed_btn.get_attribute("aria-describedby"))
+
+        # 2. Invalid row renders plain dash with no button and no title attribute.
+        broken_cell = self.rows.filter(has_text="Broken").locator("td.mpo-score")
+        expect(broken_cell).to_have_text("—")
+        expect(broken_cell.locator("button")).to_have_count(0)
+        self.assertIsNone(broken_cell.get_attribute("title"))
+
+        # 3. Keyboard Enter opens the popover; Escape closes it without moving focus or closing Studio.
+        seed_btn.focus()
+        expect(seed_btn).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(popover).to_be_visible()
+        expect(popover).to_have_text(re.compile(r"MPO 80/100.*QED 20/40.*Ro5 20/20.*No alerts 20/20.*WaveLens 20/20"))
+        expect(seed_btn).to_have_attribute("aria-expanded", "true")
+        expect(seed_btn).to_have_attribute("aria-describedby", "mpo-breakdown-popover")
+
+        # Verify popover is clamped inside the iframe viewport and not clipped by .grid-scroll.
+        box = popover.bounding_box()
+        self.assertIsNotNone(box)
+        self.assertGreater(box["width"], 0)
+        self.assertGreater(box["height"], 0)
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertGreaterEqual(box["y"], 0)
+
+        self.page.keyboard.press("Escape")
+        expect(popover).to_be_hidden()
+        expect(seed_btn).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(seed_btn.get_attribute("aria-describedby"))
+        expect(seed_btn).to_be_focused()
+        expect(self.page.locator("#studio-frame")).to_be_visible()
+
+        # 4. Keyboard Space on table MPO button toggles disclosure without toggling row selection.
+        expect(self.studio.locator("#selected")).to_have_text("Selected 0 / 4")
+        self.page.keyboard.press("Space")
+        expect(popover).to_be_visible()
+        expect(seed_btn).to_have_attribute("aria-expanded", "true")
+        expect(seed_row.get_by_role("checkbox")).not_to_be_checked()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 0 / 4")
+        self.page.keyboard.press("Space")
+        expect(popover).to_be_hidden()
+        expect(seed_btn).to_have_attribute("aria-expanded", "false")
+        expect(seed_row.get_by_role("checkbox")).not_to_be_checked()
+
+        # 5. Detail panel #stats MPO item uses the shared disclosure button without div.title.
+        stat_pair = self.studio.locator("#stats > div", has=self.studio.locator("dt", has_text="MPO"))
+        self.assertIsNone(stat_pair.get_attribute("title"))
+        stat_btn = stat_pair.locator("dd button.mpo-score-btn")
+        expect(stat_btn).to_have_text("80 / 100")
+        expect(stat_btn).to_have_attribute("aria-expanded", "false")
+        expect(stat_btn).to_have_attribute("aria-controls", "mpo-breakdown-popover")
+        self.assertIsNone(stat_btn.get_attribute("title"))
+
+        stat_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(popover).to_be_visible()
+        expect(popover).to_have_text(re.compile(r"MPO 80/100.*QED 20/40.*Ro5 20/20.*No alerts 20/20.*WaveLens 20/20"))
+        expect(stat_btn).to_have_attribute("aria-expanded", "true")
+        expect(stat_btn).to_have_attribute("aria-describedby", "mpo-breakdown-popover")
+
+        # Clicking outside dismisses the popover and resets aria-expanded.
+        self.studio.locator("#name").click()
+        expect(popover).to_be_hidden()
+        expect(stat_btn).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(stat_btn.get_attribute("aria-describedby"))

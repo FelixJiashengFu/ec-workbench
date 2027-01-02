@@ -82,35 +82,39 @@
     for (const field of RANGE_FIELDS) {
       const minEl = $("range-" + field + "-min");
       const maxEl = $("range-" + field + "-max");
+      const qedEl = field === "qed" ? $("qed") : null;
       const group = minEl?.closest(".range-group");
       const lo = field === "qed" ? effectiveQedMin() : parseBound(minEl);
       const hi = parseBound(maxEl);
       const invalid = lo != null && hi != null && lo > hi;
       if (invalid) {
         invalidFields.push({ field, label: RANGE_LABELS[field] || field, lo, hi });
-        minEl?.setAttribute("aria-invalid", "true");
-        maxEl?.setAttribute("aria-invalid", "true");
-        if (field === "qed") $("qed")?.setAttribute("aria-invalid", "true");
-        group?.setAttribute("aria-invalid", "true");
-        group?.classList.add("is-invalid");
+        for (const el of [minEl, maxEl, qedEl]) {
+          el?.setAttribute("aria-invalid", "true");
+          el?.setAttribute("aria-describedby", "range-warning");
+        }
       } else {
-        minEl?.removeAttribute("aria-invalid");
-        maxEl?.removeAttribute("aria-invalid");
-        if (field === "qed") $("qed")?.removeAttribute("aria-invalid");
-        group?.removeAttribute("aria-invalid");
-        group?.classList.remove("is-invalid");
+        for (const el of [minEl, maxEl, qedEl]) {
+          el?.removeAttribute("aria-invalid");
+          el?.removeAttribute("aria-describedby");
+        }
       }
+      group?.classList.toggle("is-invalid", invalid);
     }
     const warningEl = $("range-warning");
     if (warningEl) {
       if (invalidFields.length) {
         const labels = invalidFields.map(item => item.label).join("、");
         const labelsEn = invalidFields.map(item => item.label).join(", ");
-        warningEl.textContent = t(
+        const message = t(
           `范围边界无效：${labels} 的最小值大于最大值，已暂缓应用该项范围筛选，请调整下限或上限。`,
           `Invalid range: ${labelsEn} min exceeds max — adjust bounds to apply.`
         );
         warningEl.hidden = false;
+        if (warningEl.textContent !== message) {
+          warningEl.textContent = "";
+          warningEl.textContent = message;
+        }
       } else {
         warningEl.textContent = "";
         warningEl.hidden = true;
@@ -134,11 +138,20 @@
     const btn = $("toggle-ranges");
     if (!btn) return;
     const activeCount = countActiveRanges();
+    const hasInvalid = btn.classList.contains("is-invalid");
     btn.classList.toggle("is-active", activeCount > 0);
     btn.removeAttribute("aria-pressed");
-    btn.textContent = activeCount > 0
+    if (hasInvalid) {
+      btn.setAttribute("aria-describedby", "range-warning");
+    } else {
+      btn.removeAttribute("aria-describedby");
+    }
+    const baseLabel = activeCount > 0
       ? t(`范围筛选 (${activeCount})`, `Ranges (${activeCount})`)
       : t("范围筛选", "Ranges");
+    btn.textContent = hasInvalid
+      ? `${baseLabel} · ${t("无效", "Invalid")}`
+      : baseLabel;
   }
   const UNDO_LIMIT = 20;
   const undoStack = [];
@@ -437,6 +450,106 @@
       `MPO ${b.total}/100 (QED ${b.qed}/40 · Ro5 ${b.lipinski}/20 · No alerts ${b.alerts}/20 · WaveLens ${b.wavelens}/20)`
     );
   }
+  let mpoBreakdownPopover = null;
+  let mpoBreakdownTrigger = null;
+  function ensureMpoBreakdownPopover() {
+    if (mpoBreakdownPopover && mpoBreakdownPopover.isConnected) return mpoBreakdownPopover;
+    const el = node("div", "", "mpo-breakdown-popover");
+    el.id = "mpo-breakdown-popover";
+    el.setAttribute("role", "region");
+    el.setAttribute("aria-label", t("综合分明细", "MPO score breakdown"));
+    el.hidden = true;
+    document.body.append(el);
+    mpoBreakdownPopover = el;
+    return el;
+  }
+  function closeMpoBreakdownPopover() {
+    if (mpoBreakdownTrigger) {
+      mpoBreakdownTrigger.setAttribute("aria-expanded", "false");
+      mpoBreakdownTrigger.removeAttribute("aria-describedby");
+      mpoBreakdownTrigger = null;
+    }
+    if (mpoBreakdownPopover) {
+      mpoBreakdownPopover.hidden = true;
+      mpoBreakdownPopover.textContent = "";
+    }
+  }
+  function positionMpoBreakdownPopover(trigger, popover) {
+    const margin = 8;
+    const gap = 6;
+    const rect = trigger.getBoundingClientRect();
+    popover.style.left = "0px";
+    popover.style.top = "0px";
+    const popRect = popover.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 800;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 600;
+    let left = rect.right - popRect.width;
+    if (left < margin) left = rect.left;
+    left = Math.max(margin, Math.min(left, vw - popRect.width - margin));
+    let top = rect.bottom + gap;
+    if (top + popRect.height + margin > vh) {
+      const above = rect.top - popRect.height - gap;
+      top = above >= margin ? above : Math.max(margin, vh - popRect.height - margin);
+    }
+    popover.style.left = Math.round(left) + "px";
+    popover.style.top = Math.round(top) + "px";
+  }
+  function toggleMpoBreakdownPopover(trigger, text) {
+    if (!trigger || !text) return;
+    if (mpoBreakdownTrigger === trigger && mpoBreakdownPopover && !mpoBreakdownPopover.hidden) {
+      closeMpoBreakdownPopover();
+      return;
+    }
+    closeMpoBreakdownPopover();
+    const popover = ensureMpoBreakdownPopover();
+    popover.textContent = text;
+    popover.hidden = false;
+    mpoBreakdownTrigger = trigger;
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-describedby", popover.id);
+    positionMpoBreakdownPopover(trigger, popover);
+  }
+  function createMpoScoreButton(r, labelText) {
+    const breakdown = formatCompositeBreakdown(r);
+    if (!r?.valid || !Number.isFinite(r.mpo_score) || !breakdown) return null;
+    const btn = node("button", labelText, "mpo-score-btn");
+    btn.type = "button";
+    btn.setAttribute("aria-expanded", "false");
+    btn.setAttribute("aria-controls", "mpo-breakdown-popover");
+    const namePart = r.name ? ` · ${r.name}` : "";
+    btn.setAttribute(
+      "aria-label",
+      t(
+        `综合分 ${r.mpo_score}/100${namePart}，查看分项明细`,
+        `MPO ${r.mpo_score}/100${namePart}, toggle score breakdown`
+      )
+    );
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      toggleMpoBreakdownPopover(btn, breakdown);
+    });
+    return btn;
+  }
+  document.addEventListener("keydown", e => {
+    if (e.key !== "Escape") return;
+    if (!mpoBreakdownPopover || mpoBreakdownPopover.hidden) return;
+    e.preventDefault();
+    closeMpoBreakdownPopover();
+  });
+  document.addEventListener("click", e => {
+    if (!mpoBreakdownPopover || mpoBreakdownPopover.hidden) return;
+    if (mpoBreakdownPopover.contains(e.target) || mpoBreakdownTrigger?.contains(e.target)) return;
+    closeMpoBreakdownPopover();
+  });
+  document.querySelector(".grid-scroll")?.addEventListener("scroll", () => {
+    if (mpoBreakdownTrigger) closeMpoBreakdownPopover();
+  }, { passive: true });
+  window.addEventListener("scroll", () => {
+    if (mpoBreakdownTrigger) closeMpoBreakdownPopover();
+  }, { passive: true });
+  window.addEventListener("resize", () => {
+    if (mpoBreakdownTrigger) closeMpoBreakdownPopover();
+  }, { passive: true });
   function refreshCompositeScores(rows) {
     for (const r of rows) {
       r.mpo_score = r?.valid ? compositeScore(r) : null;
@@ -569,6 +682,10 @@
   let hoverDrawTimer = null;
   let hoverDrawSeq = 0;
   let hoverActiveIndex = null;
+  let hoverHideTimer = null;
+  let hoverCardHovered = false;
+  let hoverEscapeController = null;
+  let hoverDescribedMarker = null;
   let currentColorScale = null;
   let prefetchTimer = null;
   let prefetchController = null;
@@ -878,6 +995,16 @@
     if (!el.disabled && !el.hidden) {
       el.focus();
       return document.activeElement === el;
+    }
+    return false;
+  }
+  function focusFirstFocusable(candidates, opts) {
+    if (window.ZaoFocus && typeof window.ZaoFocus.focusFirstFocusable === "function") {
+      return window.ZaoFocus.focusFirstFocusable(candidates, opts);
+    }
+    const list = Array.isArray(candidates) ? candidates : candidates ? [candidates] : [];
+    for (const el of list) {
+      if (focusElement(el)) return true;
     }
     return false;
   }
@@ -1336,8 +1463,14 @@
       const desiredShape = isRef ? "diamond" : isChosen ? "square" : "circle";
       if (entry.el.getAttribute("data-shape") !== desiredShape) {
         const wasFocused = document.activeElement === entry.el;
+        const wasDescribed = entry.el.getAttribute("aria-describedby") === "plot-hover-card"
+          || (hoverActiveIndex === i && !$("plot-hover-card")?.hidden);
         const nextEl = createPlotMarker(svgNode, entry.cx, entry.cy, { active: isActive, isRef, isChosen });
         configurePlotMarker(nextEl, i, { x, y, isChosen, isRef, isActive, isTabTarget });
+        if (wasDescribed) {
+          nextEl.setAttribute("aria-describedby", "plot-hover-card");
+          hoverDescribedMarker = nextEl;
+        }
         entry.el.replaceWith(nextEl);
         entry.el = nextEl;
         if (wasFocused) nextEl.focus({ preventScroll: true });
@@ -1547,6 +1680,7 @@
     syncPlotState();
   }
   function render() {
+    closeMpoBreakdownPopover();
     cancelFilterRender();
     const invalidRanges = validateRanges();
     syncRangeToggle();
@@ -1610,8 +1744,12 @@
       for (const value of [num(r.mw,1),num(r.logp),num(r.tpsa,1),num(r.qed,3)]) tr.insertCell().textContent = value;
       const mpoTd = tr.insertCell();
       mpoTd.className = "mpo-score";
-      mpoTd.textContent = r.valid && Number.isFinite(r.mpo_score) ? String(r.mpo_score) : "—";
-      if (r.valid) mpoTd.title = formatCompositeBreakdown(r);
+      const mpoBtn = createMpoScoreButton(r, String(r.mpo_score));
+      if (mpoBtn) {
+        mpoTd.append(mpoBtn);
+      } else {
+        mpoTd.textContent = "—";
+      }
       for (const key of ["qm_gap","qm_homo","qm_lumo"]) {
         const td = tr.insertCell();
         td.className = key === "qm_gap" ? "qcol qm-gap" : "qcol";
@@ -1648,8 +1786,9 @@
     if (pos < 0) return;
     const index = Number(tr.dataset.index);
     const isCheckbox = e.target.matches?.('input[type="checkbox"]');
+    const isMpoBtn = Boolean(e.target.closest?.(".mpo-score-btn"));
     if (e.key === " " || e.key === "Spacebar") {
-      if (isCheckbox) return;
+      if (isCheckbox || isMpoBtn) return;
       e.preventDefault();
       if (state.rows[index]?.valid) {
         if (state.picked.has(index)) state.picked.delete(index);
@@ -2474,6 +2613,7 @@
   }
 
   function renderDetail() {
+    closeMpoBreakdownPopover();
     closeRenameForm();
     const stringsEl = $("strings");
     const activeStringBtn = document.activeElement?.closest?.("#strings [data-string-action]");
@@ -2567,10 +2707,10 @@
       }
     }
     const refRow = state.ref != null && state.ref !== r.index && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
-    function appendStat(label, text, val = null, refVal = null, digits = 2, title = "") {
+    function appendStat(label, text, val = null, refVal = null, digits = 2, contentNode = null) {
       const pair = node("div");
-      const dd = node("dd", text);
-      if (title) pair.title = title;
+      const dd = contentNode ? node("dd") : node("dd", text);
+      if (contentNode) dd.append(contentNode);
       if (refRow && Number.isFinite(val) && Number.isFinite(refVal)) {
         const deltaEl = makeDeltaSpan(val, refVal, digits, "stat-delta");
         if (deltaEl) dd.append(deltaEl);
@@ -2578,14 +2718,14 @@
       pair.append(node("dt", label), dd);
       $("stats").append(pair);
     }
-    for (const [label, text, val, refVal, digits, title] of [
+    for (const [label, text, val, refVal, digits, contentNode] of [
       [t("分子式","Formula"), r.formula],
       ["MW", num(r.mw), r.mw, refRow?.mw, 2],
       ["cLogP", num(r.logp), r.logp, refRow?.logp, 2],
       ["TPSA / Å²", num(r.tpsa), r.tpsa, refRow?.tpsa, 2],
       ["HBD / HBA", r.hbd + " / " + r.hba],
       ["QED", num(r.qed, 3), r.qed, refRow?.qed, 3],
-      [t("综合分","MPO"), Number.isFinite(r.mpo_score) ? r.mpo_score + " / 100" : "—", null, null, 0, formatCompositeBreakdown(r)],
+      [t("综合分","MPO"), Number.isFinite(r.mpo_score) ? r.mpo_score + " / 100" : "—", null, null, 0, createMpoScoreButton(r, r.mpo_score + " / 100")],
       ["Fsp³", num(r.fsp3, 3), r.fsp3, refRow?.fsp3, 3],
       [axes.rotors, r.rotors, r.rotors, refRow?.rotors, 0],
       [t("形式电荷","Formal charge"), r.charge, r.charge, refRow?.charge, 0],
@@ -2593,7 +2733,7 @@
       [axes.heavy_atoms, r.heavy_atoms, r.heavy_atoms, refRow?.heavy_atoms, 0],
       ["Tanimoto", num(r.similarity, 3)],
     ]) {
-      appendStat(label, text, val, refVal, digits, title);
+      appendStat(label, text, val, refVal, digits, contentNode);
     }
     identifier("SMILES", r.canonical, [], "smiles");
     if (Number.isFinite(r.qm_gap)) {
@@ -3077,6 +3217,35 @@
     hoverDrawController = null;
     hoverDrawSeq += 1;
   }
+  function cancelHoverHide() {
+    if (hoverHideTimer != null) {
+      clearTimeout(hoverHideTimer);
+      hoverHideTimer = null;
+    }
+  }
+  function removeHoverEscapeListener() {
+    if (hoverEscapeController) {
+      hoverEscapeController.abort();
+      hoverEscapeController = null;
+    }
+  }
+  function clearHoverDescribedBy() {
+    if (hoverDescribedMarker) {
+      hoverDescribedMarker.removeAttribute("aria-describedby");
+      hoverDescribedMarker = null;
+    }
+  }
+  function hasFocusedPlotMarker() {
+    const active = document.activeElement;
+    return Boolean(active && $("plot")?.contains(active) && active.closest?.(".plot-point[data-index]"));
+  }
+  function scheduleHoverHide() {
+    cancelHoverHide();
+    hoverHideTimer = setTimeout(() => {
+      hoverHideTimer = null;
+      if (!hoverCardHovered && !hasFocusedPlotMarker()) hideHoverCard();
+    }, 150);
+  }
   function ensureHoverCard() {
     let card = $("plot-hover-card");
     if (!card) {
@@ -3084,11 +3253,23 @@
       card.id = "plot-hover-card";
       card.setAttribute("role", "tooltip");
       card.hidden = true;
+      card.addEventListener("pointerenter", () => {
+        hoverCardHovered = true;
+        cancelHoverHide();
+      });
+      card.addEventListener("pointerleave", () => {
+        hoverCardHovered = false;
+        if (!hasFocusedPlotMarker()) scheduleHoverHide();
+      });
     }
     return card;
   }
   function hideHoverCard() {
+    cancelHoverHide();
+    removeHoverEscapeListener();
+    hoverCardHovered = false;
     abortHoverDraw();
+    clearHoverDescribedBy();
     hoverActiveIndex = null;
     const card = $("plot-hover-card");
     if (card) card.hidden = true;
@@ -3101,8 +3282,17 @@
       hideHoverCard();
       return;
     }
-    if (hoverActiveIndex === index && !$("plot-hover-card")?.hidden) return;
+    cancelHoverHide();
+    if (hoverActiveIndex === index && !$("plot-hover-card")?.hidden) {
+      if (hoverDescribedMarker !== entry.el) {
+        clearHoverDescribedBy();
+        entry.el.setAttribute("aria-describedby", "plot-hover-card");
+        hoverDescribedMarker = entry.el;
+      }
+      return;
+    }
     abortHoverDraw();
+    clearHoverDescribedBy();
     hoverActiveIndex = index;
     const card = ensureHoverCard();
     if (card.parentElement !== host) host.append(card);
@@ -3115,7 +3305,7 @@
     if (cachedSvg) {
       const img = node("img");
       img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(cachedSvg);
-      img.alt = r.name;
+      img.alt = "";
       thumb.append(img);
     } else if (state.busy) {
       thumb.textContent = t("任务进行中…", "Busy…");
@@ -3144,7 +3334,7 @@
             setCachedSvg(cacheKey, svg);
             const img = node("img");
             img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
-            img.alt = r.name;
+            img.alt = "";
             thumb.replaceChildren(img);
           } else {
             thumb.textContent = t("无结构图", "No preview");
@@ -3181,6 +3371,19 @@
     }
     card.replaceChildren(thumb, meta);
     card.hidden = false;
+    entry.el.setAttribute("aria-describedby", "plot-hover-card");
+    hoverDescribedMarker = entry.el;
+    if (!hoverEscapeController) {
+      hoverEscapeController = new AbortController();
+      document.addEventListener("keydown", e => {
+        if (e.defaultPrevented || e.key !== "Escape") return;
+        if (document.querySelector("dialog[open]")) return;
+        if ($("plot-hover-card")?.hidden) return;
+        e.preventDefault();
+        e.stopPropagation();
+        hideHoverCard();
+      }, { signal: hoverEscapeController.signal });
+    }
     const w = host.clientWidth;
     const h = host.clientHeight;
     const cardW = card.offsetWidth;
@@ -3358,16 +3561,16 @@
       const from = e.target.closest?.(".plot-point[data-index]");
       if (!from) return;
       const to = e.relatedTarget?.closest?.(".plot-point[data-index]");
-      if (!to) hideHoverCard();
+      if (!to) scheduleHoverHide();
     });
-    svg.addEventListener("pointerleave", hideHoverCard);
+    svg.addEventListener("pointerleave", scheduleHoverHide);
     svg.addEventListener("focusin", e => {
       const m = e.target.closest?.(".plot-point[data-index]");
       if (m) showHoverCard(Number(m.dataset.index));
     });
     svg.addEventListener("focusout", e => {
       const to = e.relatedTarget?.closest?.(".plot-point[data-index]");
-      if (!to) hideHoverCard();
+      if (!to && !hoverCardHovered) hideHoverCard();
     });
     svg.addEventListener("keydown", e => {
       const current = e.target.closest?.("[data-index]");
@@ -3741,7 +3944,13 @@
       catalogBatchController.abort();
       catalogBatchController = null;
     }
-    if ($("catalog-batch-bar")) $("catalog-batch-bar").hidden = true;
+    if ($("catalog-batch-bar")) {
+      setHidden($("catalog-batch-bar"), true, {
+        useAttribute: true,
+        fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+        container: $("source-catalog"),
+      });
+    }
     abortImportParse();
     sourceTask?.abort();
     pendingSourceClose = false;
@@ -3891,38 +4100,108 @@
     catalogPreviewControllers.clear();
     catalogPreviewInFlight = 0;
   }
-  function renderCatalogPreviewSvg(container, svg, name, smiles) {
+  function catalogPreviewFallback(container) {
+    const hit = container?.closest(".hit") || null;
+    const candidates = [
+      hit?.querySelector(".hit-preview > summary"),
+      hit?.querySelector(":scope > button"),
+      hit?.querySelector("a[href]"),
+      $("keyword"),
+      $("dismiss"),
+    ].filter(Boolean);
+    return candidates.find(el => !window.ZaoFocus || window.ZaoFocus.isElementVisibleForFocus(el)) || hit || $("dismiss");
+  }
+  function restoreCatalogPreviewFocus(focusIntent, container, { preferredEl = null } = {}) {
+    if (!focusIntent || !focusIntent.hadFocus || focusIntent.consumed) return false;
+    const active = document.activeElement;
+    const stillOnHandoff = Boolean(focusIntent.handoffEl && active === focusIntent.handoffEl);
+    const resolvedFallback = catalogPreviewFallback(container);
+    const targetEl = preferredEl || resolvedFallback;
+    if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
+      return window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
+        preferredEl: targetEl,
+        container: focusIntent.container || container?.closest(".hit") || null,
+        fallbackEl: resolvedFallback,
+        force: stillOnHandoff,
+      });
+    }
+    if (stillOnHandoff || !active || active === document.body || active === document.documentElement) {
+      focusIntent.consumed = true;
+      return focusFirstFocusable([targetEl, resolvedFallback]);
+    }
+    focusIntent.consumed = true;
+    return false;
+  }
+  function renderCatalogPreviewSvg(container, svg, name, smiles, focusIntent = null) {
     delete container.dataset.loading;
+    container.setAttribute("aria-busy", "false");
     const img = node("img");
     img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     img.alt = name ? `${name} · ${smiles}` : smiles;
     container.replaceChildren(img);
     container.dataset.loaded = "1";
+    restoreCatalogPreviewFocus(focusIntent, container);
   }
-  function renderCatalogPreviewError(container, smiles, name) {
+  function renderCatalogPreviewError(container, smiles, name, { focusIntent = null, batch = false } = {}) {
     delete container.dataset.loading;
     delete container.dataset.loaded;
+    container.setAttribute("aria-busy", "false");
     const wrap = node("div", null, "hit-preview-error");
+    if (batch && catalogHits.length > 1 && !(focusIntent && focusIntent.hadFocus)) {
+      wrap.setAttribute("role", "status");
+      wrap.setAttribute("aria-live", "polite");
+    } else {
+      wrap.setAttribute("role", "alert");
+    }
     const msg = node("span", t("无法渲染结构图。", "Could not render structure."));
+    const targetName = String(name || smiles || "").trim();
     const retryBtn = action(t("重试", "Retry"), () => {
-      enqueueCatalogPreview(smiles, container, name);
+      const hitCard = container.closest(".hit") || container.parentElement || null;
+      const retryIntent =
+        window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
+          ? window.ZaoFocus.captureFocusIntent(retryBtn, hitCard)
+          : null;
+      enqueueCatalogPreview(smiles, container, name, { focusIntent: retryIntent });
     });
     retryBtn.className = "hit-preview-retry";
+    retryBtn.setAttribute(
+      "aria-label",
+      targetName
+        ? t(`重试渲染 ${targetName} 的 2D 预览`, `Retry 2D preview for ${targetName}`)
+        : t("重试渲染 2D 预览", "Retry 2D preview")
+    );
     wrap.append(msg, retryBtn);
     container.replaceChildren(wrap);
+    restoreCatalogPreviewFocus(focusIntent, container, { preferredEl: retryBtn });
   }
-  function enqueueCatalogPreview(smiles, container, name) {
+  function enqueueCatalogPreview(smiles, container, name, { focusIntent = null, batch = false } = {}) {
     if (!smiles || !container || container.dataset.loaded === "1" || container.dataset.loading === "1") return;
     const key = smiles + "\0";
     const cached = getCachedSvg(key);
     if (cached) {
-      renderCatalogPreviewSvg(container, cached, name, smiles);
+      renderCatalogPreviewSvg(container, cached, name, smiles, focusIntent);
       return;
     }
+    const hadFocusInside = Boolean(
+      container && document.activeElement && (document.activeElement === container || container.contains(document.activeElement))
+    );
     container.dataset.loading = "1";
-    container.textContent = t("正在渲染 2D 结构…", "Rendering 2D…");
+    container.setAttribute("aria-busy", "true");
+    const statusEl = node("span", t("正在渲染 2D 结构…", "Rendering 2D…"), "hit-preview-loading");
+    statusEl.setAttribute("role", "status");
+    statusEl.setAttribute("aria-live", "polite");
+    container.replaceChildren(statusEl);
+    if (hadFocusInside) {
+      const anchored =
+        window.ZaoFocus && typeof window.ZaoFocus.focusProgrammatic === "function"
+          ? window.ZaoFocus.focusProgrammatic(container, { preventScroll: true })
+          : focusElement(container);
+      if (anchored && focusIntent) {
+        focusIntent.handoffEl = container;
+      }
+    }
     if (catalogPreviewQueue.some(job => job.container === container)) return;
-    catalogPreviewQueue.push({ smiles, key, container, name, gen: catalogPreviewGen });
+    catalogPreviewQueue.push({ smiles, key, container, name, gen: catalogPreviewGen, focusIntent, batch });
     drainCatalogPreviewQueue();
   }
   function drainCatalogPreviewQueue() {
@@ -3931,7 +4210,7 @@
       if (!job || job.gen !== catalogPreviewGen || !job.container.isConnected) continue;
       const cached = getCachedSvg(job.key);
       if (cached) {
-        renderCatalogPreviewSvg(job.container, cached, job.name, job.smiles);
+        renderCatalogPreviewSvg(job.container, cached, job.name, job.smiles, job.focusIntent);
         continue;
       }
       catalogPreviewInFlight += 1;
@@ -3946,13 +4225,13 @@
       if (job.gen !== catalogPreviewGen || !job.container.isConnected) return;
       if (svg) {
         setCachedSvg(job.key, svg);
-        renderCatalogPreviewSvg(job.container, svg, job.name, job.smiles);
+        renderCatalogPreviewSvg(job.container, svg, job.name, job.smiles, job.focusIntent);
       } else {
-        renderCatalogPreviewError(job.container, job.smiles, job.name);
+        renderCatalogPreviewError(job.container, job.smiles, job.name, { focusIntent: job.focusIntent, batch: job.batch });
       }
     } catch (err) {
       if (err?.name === "AbortError" || job.gen !== catalogPreviewGen || !job.container.isConnected) return;
-      renderCatalogPreviewError(job.container, job.smiles, job.name);
+      renderCatalogPreviewError(job.container, job.smiles, job.name, { focusIntent: job.focusIntent, batch: job.batch });
     } finally {
       catalogPreviewControllers.delete(controller);
       if (job.gen === catalogPreviewGen) {
@@ -3968,7 +4247,11 @@
     const addSelected = $("catalog-add-selected");
     if (!toolbar || !selectAll || !addSelected) return;
     const hasHits = catalogHits.length > 0;
-    toolbar.hidden = !hasHits;
+    setHidden(toolbar, !hasHits, {
+      useAttribute: true,
+      fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+      container: $("source-catalog"),
+    });
     if (!hasHits) return;
     const bulkEligible = catalogHits.filter(entry => !entry.added && !isCatalogHitDuplicate(entry));
     const chosenBulk = bulkEligible.filter(entry => entry.checkbox.checked);
@@ -4049,7 +4332,9 @@
       const previewBox = node("div", "", "hit-preview-box");
       details.append(summary, previewBox);
       details.addEventListener("toggle", () => {
-        if (details.open) enqueueCatalogPreview(item.smiles, previewBox, item.name);
+        const isBatch = details.dataset.batchPreview === "1";
+        delete details.dataset.batchPreview;
+        if (details.open) enqueueCatalogPreview(item.smiles, previewBox, item.name, { batch: isBatch });
       });
       entry.details = details;
       entry.previewBox = previewBox;
@@ -4069,8 +4354,12 @@
   });
   $("catalog-preview-all")?.addEventListener("click", () => {
     for (const entry of catalogHits) {
-      if (!entry.details.open) entry.details.open = true;
-      else enqueueCatalogPreview(entry.item.smiles, entry.previewBox, entry.item.name);
+      if (!entry.details.open) {
+        entry.details.dataset.batchPreview = "1";
+        entry.details.open = true;
+      } else {
+        enqueueCatalogPreview(entry.item.smiles, entry.previewBox, entry.item.name, { batch: true });
+      }
     }
   });
   $("catalog-add-selected")?.addEventListener("click", async () => {
@@ -4110,7 +4399,13 @@
     const bar = $("catalog-batch-bar");
     const prog = $("catalog-batch-progress");
     if (prog) prog.textContent = text;
-    if (bar) bar.hidden = !visible;
+    if (bar) {
+      setHidden(bar, !visible, {
+        useAttribute: true,
+        fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+        container: $("source-catalog"),
+      });
+    }
   }
   $("catalog-batch-cancel")?.addEventListener("click", () => {
     catalogBatchController?.abort("user-cancel");
@@ -4404,9 +4699,23 @@
     importDraft.parsedChem = null;
     importDraft.parseError = "";
     if ($("file")) $("file").value = "";
-    if ($("file-selected-bar")) $("file-selected-bar").hidden = true;
+    const sourceInput = $("source-input");
+    const fileFallbacks = [focusTarget, $("file"), $("lines"), $("dismiss")].filter(Boolean);
+    if ($("file-selected-bar")) {
+      setHidden($("file-selected-bar"), true, {
+        useAttribute: true,
+        fallbacks: fileFallbacks,
+        container: sourceInput,
+      });
+    }
     if ($("file-selected-name")) $("file-selected-name").textContent = "";
-    if ($("csv-mapping")) $("csv-mapping").hidden = true;
+    if ($("csv-mapping")) {
+      setHidden($("csv-mapping"), true, {
+        useAttribute: true,
+        fallbacks: fileFallbacks,
+        container: sourceInput,
+      });
+    }
     updateImportPreview();
     if (focusTarget) focusElement(focusTarget);
   }
@@ -4471,12 +4780,15 @@
     const text = ($("lines")?.value || "").trim();
     const hasConflict = Boolean(file && text);
     const conflictEl = $("input-conflict");
-    if (conflictEl) conflictEl.hidden = !hasConflict;
+    const sourceInput = $("source-input");
+    const previewFallbacks = [$("load-input"), $("lines"), $("file"), $("dismiss")].filter(Boolean);
+    const previewHideOpts = { useAttribute: true, fallbacks: previewFallbacks, container: sourceInput };
+    if (conflictEl) setHidden(conflictEl, !hasConflict, previewHideOpts);
     const previewEl = $("import-preview");
     const summaryEl = $("import-summary");
     if (!previewEl || !summaryEl) return;
     if (hasConflict || (!file && !text)) {
-      previewEl.hidden = true;
+      setHidden(previewEl, true, previewHideOpts);
       previewEl.classList.remove("is-over");
       importDraft.submitBlocked = true;
       syncLoadInputDisabled();
@@ -4484,27 +4796,27 @@
     }
     if (file) {
       if (importDraft.parsing) {
-        previewEl.hidden = false;
+        setHidden(previewEl, false, { useAttribute: true });
         previewEl.classList.remove("is-over");
         summaryEl.textContent = t("正在解析文件…", "Parsing file…");
-        if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = true;
-        if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = true;
+        if ($("import-dedupe-wrap")) setHidden($("import-dedupe-wrap"), true, previewHideOpts);
+        if ($("import-truncate-wrap")) setHidden($("import-truncate-wrap"), true, previewHideOpts);
         importDraft.submitBlocked = true;
         syncLoadInputDisabled();
         return;
       }
       if (importDraft.parseError) {
-        previewEl.hidden = false;
+        setHidden(previewEl, false, { useAttribute: true });
         previewEl.classList.add("is-over");
         summaryEl.textContent = importDraft.parseError;
-        if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = true;
-        if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = true;
+        if ($("import-dedupe-wrap")) setHidden($("import-dedupe-wrap"), true, previewHideOpts);
+        if ($("import-truncate-wrap")) setHidden($("import-truncate-wrap"), true, previewHideOpts);
         importDraft.submitBlocked = true;
         syncLoadInputDisabled();
         return;
       }
       if (!importDraft.parsedCsv && !importDraft.parsedJson && !importDraft.parsedChem) {
-        previewEl.hidden = true;
+        setHidden(previewEl, true, previewHideOpts);
         previewEl.classList.remove("is-over");
         importDraft.submitBlocked = true;
         syncLoadInputDisabled();
@@ -4529,10 +4841,10 @@
       rawMolecules = parseLines(text);
     }
     const stats = analyzeImportCandidates(rawMolecules, candidateOpts);
-    previewEl.hidden = false;
+    setHidden(previewEl, false, { useAttribute: true });
     previewEl.classList.toggle("is-over", stats.exceeds);
-    if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = false;
-    if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = false;
+    if ($("import-dedupe-wrap")) setHidden($("import-dedupe-wrap"), false, { useAttribute: true });
+    if ($("import-truncate-wrap")) setHidden($("import-truncate-wrap"), false, { useAttribute: true });
     const baseText = t(
       `已解析 ${stats.total} 条 · 重复 ${stats.duplicateCount} 条 · 剩余容量 ${stats.remaining} / 200`,
       `${stats.total} parsed · ${stats.duplicateCount} duplicate · ${stats.remaining} / 200 remaining capacity`
@@ -4569,7 +4881,11 @@
         ? t("已识别 CSV 列，可按需调整 SMILES 与名称列：", "CSV columns detected; adjust SMILES or name column if needed:")
         : t("未检测到标准 SMILES 表头，请手动选择 SMILES 与名称列：", "Non-standard CSV headers detected; choose SMILES and name columns:");
     }
-    mappingEl.hidden = columns.length === 0;
+    setHidden(mappingEl, columns.length === 0, {
+      useAttribute: true,
+      fallbacks: [$("file"), $("lines"), $("dismiss")].filter(Boolean),
+      container: $("source-input"),
+    });
   }
   async function handleSelectedImportFile(file) {
     abortImportParse();
@@ -4578,14 +4894,17 @@
     importDraft.parsedJson = null;
     importDraft.parsedChem = null;
     importDraft.parseError = "";
-    if ($("csv-mapping")) $("csv-mapping").hidden = true;
+    const sourceInput = $("source-input");
+    const fileFallbacks = [$("file"), $("lines"), $("dismiss")].filter(Boolean);
+    const fileHideOpts = { useAttribute: true, fallbacks: fileFallbacks, container: sourceInput };
+    if ($("csv-mapping")) setHidden($("csv-mapping"), true, fileHideOpts);
     if (!file) {
-      if ($("file-selected-bar")) $("file-selected-bar").hidden = true;
+      if ($("file-selected-bar")) setHidden($("file-selected-bar"), true, fileHideOpts);
       if ($("file-selected-name")) $("file-selected-name").textContent = "";
       updateImportPreview();
       return;
     }
-    if ($("file-selected-bar")) $("file-selected-bar").hidden = false;
+    if ($("file-selected-bar")) setHidden($("file-selected-bar"), false, { useAttribute: true });
     if ($("file-selected-name")) $("file-selected-name").textContent = file.name;
     const ext = file.name.split(".").pop().toLowerCase();
     importDraft.ext = ext;
@@ -4731,7 +5050,7 @@
   $("conflict-clear-lines")?.addEventListener("click", () => {
     $("lines").value = "";
     updateImportPreview();
-    focusElement($("load-input") || $("file"));
+    focusFirstFocusable([$("load-input"), $("file"), $("lines"), $("dismiss")]);
   });
   const fileDropzone = $("file-dropzone");
   if (fileDropzone) {
@@ -5773,7 +6092,7 @@
   });
   if (embedded) {
     window.addEventListener("keydown", e => {
-      if (e.key !== "Escape") return;
+      if (e.defaultPrevented || e.key !== "Escape") return;
       if (document.querySelector("dialog[open]")) return;
       const renameForm = $("rename-form");
       if (renameForm && !renameForm.hidden) return;

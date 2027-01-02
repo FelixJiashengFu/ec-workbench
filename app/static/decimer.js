@@ -348,9 +348,32 @@ window.ZAO_DECIMER = {
         li.classList.toggle("is-active", active);
         if (active) li.setAttribute("aria-current", "step");
         else li.removeAttribute("aria-current");
+        const stateEl = li.querySelector(".decimer-stage-state");
+        if (stateEl) {
+          if (done) {
+            stateEl.textContent = t("decimer.stage_done");
+            stateEl.setAttribute("data-i18n", "decimer.stage_done");
+          } else {
+            stateEl.textContent = "";
+            stateEl.removeAttribute("data-i18n");
+          }
+        }
       }
       if (progressCount) {
         progressCount.textContent = count > 0 ? t("decimer.count", { n: count }) : "";
+      }
+    }
+
+    function setProgressElementHidden(el, hidden) {
+      if (!el) return;
+      const shouldHide = Boolean(hidden);
+      if (window.ZaoFocus && typeof window.ZaoFocus.setElementHidden === "function") {
+        window.ZaoFocus.setElementHidden(el, shouldHide, {
+          fallbacks: [$("apply"), $("close"), toolbar, dialog],
+          container: dialog,
+        });
+      } else {
+        el.classList.toggle("hidden", shouldHide);
       }
     }
 
@@ -360,7 +383,7 @@ window.ZAO_DECIMER = {
       progressStartedAt = Date.now();
       if (progressElapsed) progressElapsed.textContent = "0:00";
       progressBox.classList.toggle("is-compact", compact);
-      if (stopRemainingBtn) stopRemainingBtn.classList.toggle("hidden", !compact);
+      if (stopRemainingBtn) setProgressElementHidden(stopRemainingBtn, !compact);
       progressBox.classList.remove("hidden");
       elapsedInterval = window.setInterval(() => {
         if (progressElapsed) {
@@ -372,7 +395,7 @@ window.ZAO_DECIMER = {
     function setProgressCompact(compact) {
       if (!progressBox) return;
       progressBox.classList.toggle("is-compact", compact);
-      if (stopRemainingBtn) stopRemainingBtn.classList.toggle("hidden", !compact);
+      if (stopRemainingBtn) setProgressElementHidden(stopRemainingBtn, !compact);
     }
 
     function setProgressFile(index, total, name) {
@@ -391,17 +414,22 @@ window.ZAO_DECIMER = {
         clearInterval(elapsedInterval);
         elapsedInterval = null;
       }
+      if (stopRemainingBtn) setProgressElementHidden(stopRemainingBtn, true);
       if (progressBox) {
-        progressBox.classList.add("hidden");
+        setProgressElementHidden(progressBox, true);
         progressBox.classList.remove("is-compact");
       }
-      if (stopRemainingBtn) stopRemainingBtn.classList.add("hidden");
       if (progressQueue) progressQueue.textContent = "";
       if (progressCount) progressCount.textContent = "";
       if (progressElapsed) progressElapsed.textContent = "0:00";
       for (const li of stageItems) {
         li.classList.remove("is-done", "is-active");
         li.removeAttribute("aria-current");
+        const stateEl = li.querySelector(".decimer-stage-state");
+        if (stateEl) {
+          stateEl.textContent = "";
+          stateEl.removeAttribute("data-i18n");
+        }
       }
     }
 
@@ -903,19 +931,49 @@ window.ZAO_DECIMER = {
       const container = $("results");
       if (!container) return;
       const ordered = orderedRows();
-      // Avoid moving existing DOM nodes when already in order to preserve scroll & focus.
-      let alreadyOrdered = container.children.length === ordered.length;
-      if (alreadyOrdered) {
-        for (let i = 0; i < ordered.length; i++) {
-          if (container.children[i] !== ordered[i].el) {
-            alreadyOrdered = false;
-            break;
-          }
+      const activeEl = document.activeElement;
+      const focusInContainer = Boolean(activeEl && container.contains(activeEl));
+      let selectionStart = null;
+      let selectionEnd = null;
+      let selectionDirection = null;
+      if (
+        focusInContainer &&
+        typeof activeEl.selectionStart === "number" &&
+        typeof activeEl.selectionEnd === "number"
+      ) {
+        try {
+          selectionStart = activeEl.selectionStart;
+          selectionEnd = activeEl.selectionEnd;
+          selectionDirection = activeEl.selectionDirection || "none";
+        } catch {
+          selectionStart = null;
+          selectionEnd = null;
         }
       }
-      if (alreadyOrdered) return;
-      for (const row of ordered) {
-        container.append(row.el);
+      // Reconcile children in place so existing rows stay attached and keep input focus/caret.
+      for (let i = 0; i < ordered.length; i++) {
+        const targetEl = ordered[i].el;
+        const currentEl = container.children[i] || null;
+        if (currentEl === targetEl) continue;
+        container.insertBefore(targetEl, currentEl);
+      }
+      if (focusInContainer && activeEl.isConnected && document.activeElement !== activeEl) {
+        if (window.ZaoFocus && typeof window.ZaoFocus.focusProgrammatic === "function") {
+          window.ZaoFocus.focusProgrammatic(activeEl, { preventScroll: true });
+        } else if (typeof activeEl.focus === "function") {
+          try {
+            activeEl.focus({ preventScroll: true });
+          } catch {
+            activeEl.focus();
+          }
+        }
+        if (selectionStart !== null && selectionEnd !== null && typeof activeEl.setSelectionRange === "function") {
+          try {
+            activeEl.setSelectionRange(selectionStart, selectionEnd, selectionDirection || undefined);
+          } catch {
+            // Some input types do not support selection ranges.
+          }
+        }
       }
     }
 

@@ -14,7 +14,7 @@
     zh: {
       "app.title": "ZAO 分子工作台",
       "val.saveInput": "保存输入 CSV",
-      "val.saveInputLabel": "保存{source}的输入 CSV",
+      "val.saveInputLabel": "保存输入 CSV · {source}",
       "import.mappingOnly": "此记录未保留原始行。已保留训练数据，如需改列请重新导入原表。",
       "train.seed": "训练随机种子（可选）",
       "train.seedHint": "固定估计器的随机性。留空使用算法默认值，跨设备或软件版本的结果仍可能不同。",
@@ -375,6 +375,7 @@
       "decimer.stage_recognise": "识别",
       "decimer.stage_check": "校验",
       "decimer.stage_crops": "原图",
+      "decimer.stage_done": "（已完成）",
       "decimer.summary_multi": "已处理 {files} 个文件（{processed} / {pages} 页），共 {count} 个候选结构",
       "decimer.back_to_review": "返回复核列表",
       "decimer.add_files": "添加更多文件",
@@ -2170,6 +2171,7 @@
       "decimer.stage_recognise": "Recognise",
       "decimer.stage_check": "Check",
       "decimer.stage_crops": "Crops",
+      "decimer.stage_done": " (Completed)",
       "decimer.summary_multi": "Processed {files} file(s) ({processed} of {pages} pages) · {count} candidate structure(s)",
       "decimer.back_to_review": "Back to review",
       "decimer.add_files": "Add more files",
@@ -3825,7 +3827,14 @@
     });
   }
 
-  const api = { DICTS, getLang, setLang, t, translateBackendText, applyDom };
+  function composeAccessibleLabel(visibleLabel, context = "") {
+    const label = visibleLabel == null ? "" : String(visibleLabel).trim();
+    const extra = context == null ? "" : String(context).trim();
+    if (label && extra) return `${label} · ${extra}`;
+    return label || extra;
+  }
+
+  const api = { DICTS, getLang, setLang, t, translateBackendText, applyDom, composeAccessibleLabel };
   if (typeof window !== "undefined") {
     window.ZAO_I18N = api;
   }
