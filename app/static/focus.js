@@ -38,6 +38,16 @@
     return document.activeElement === el;
   }
 
+  function focusFirstFocusable(candidates, opts = {}) {
+    const list = Array.isArray(candidates) ? candidates : candidates ? [candidates] : [];
+    const focusOpts = opts && typeof opts === "object" && "focusOptions" in opts ? opts.focusOptions : opts;
+    for (const candidate of list) {
+      if (!candidate || !isElementVisibleForFocus(candidate)) continue;
+      if (focusProgrammatic(candidate, focusOpts)) return true;
+    }
+    return false;
+  }
+
   function restoreFocusAfterRemoval(container, index, fallbackEl, opts = {}) {
     const safeIndex = typeof index === "number" && Number.isFinite(index) && index >= 0 ? index : 0;
     if (container && opts.itemSelector) {
@@ -594,6 +604,7 @@
     isElementVisibleForFocus,
     getVisibleFocusables,
     focusProgrammatic,
+    focusFirstFocusable,
     restoreFocusAfterRemoval,
     guardPanelHide,
     setControlDisabled,

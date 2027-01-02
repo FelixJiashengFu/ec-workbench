@@ -998,6 +998,16 @@
     }
     return false;
   }
+  function focusFirstFocusable(candidates, opts) {
+    if (window.ZaoFocus && typeof window.ZaoFocus.focusFirstFocusable === "function") {
+      return window.ZaoFocus.focusFirstFocusable(candidates, opts);
+    }
+    const list = Array.isArray(candidates) ? candidates : candidates ? [candidates] : [];
+    for (const el of list) {
+      if (focusElement(el)) return true;
+    }
+    return false;
+  }
   function requestSourceClose() {
     if (!$("source").open) return;
     cancelSourceAnnouncement();
@@ -3934,7 +3944,13 @@
       catalogBatchController.abort();
       catalogBatchController = null;
     }
-    if ($("catalog-batch-bar")) $("catalog-batch-bar").hidden = true;
+    if ($("catalog-batch-bar")) {
+      setHidden($("catalog-batch-bar"), true, {
+        useAttribute: true,
+        fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+        container: $("source-catalog"),
+      });
+    }
     abortImportParse();
     sourceTask?.abort();
     pendingSourceClose = false;
@@ -4084,38 +4100,108 @@
     catalogPreviewControllers.clear();
     catalogPreviewInFlight = 0;
   }
-  function renderCatalogPreviewSvg(container, svg, name, smiles) {
+  function catalogPreviewFallback(container) {
+    const hit = container?.closest(".hit") || null;
+    const candidates = [
+      hit?.querySelector(".hit-preview > summary"),
+      hit?.querySelector(":scope > button"),
+      hit?.querySelector("a[href]"),
+      $("keyword"),
+      $("dismiss"),
+    ].filter(Boolean);
+    return candidates.find(el => !window.ZaoFocus || window.ZaoFocus.isElementVisibleForFocus(el)) || hit || $("dismiss");
+  }
+  function restoreCatalogPreviewFocus(focusIntent, container, { preferredEl = null } = {}) {
+    if (!focusIntent || !focusIntent.hadFocus || focusIntent.consumed) return false;
+    const active = document.activeElement;
+    const stillOnHandoff = Boolean(focusIntent.handoffEl && active === focusIntent.handoffEl);
+    const resolvedFallback = catalogPreviewFallback(container);
+    const targetEl = preferredEl || resolvedFallback;
+    if (window.ZaoFocus && typeof window.ZaoFocus.restoreFocusFromIntent === "function") {
+      return window.ZaoFocus.restoreFocusFromIntent(focusIntent, {
+        preferredEl: targetEl,
+        container: focusIntent.container || container?.closest(".hit") || null,
+        fallbackEl: resolvedFallback,
+        force: stillOnHandoff,
+      });
+    }
+    if (stillOnHandoff || !active || active === document.body || active === document.documentElement) {
+      focusIntent.consumed = true;
+      return focusFirstFocusable([targetEl, resolvedFallback]);
+    }
+    focusIntent.consumed = true;
+    return false;
+  }
+  function renderCatalogPreviewSvg(container, svg, name, smiles, focusIntent = null) {
     delete container.dataset.loading;
+    container.setAttribute("aria-busy", "false");
     const img = node("img");
     img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     img.alt = name ? `${name} · ${smiles}` : smiles;
     container.replaceChildren(img);
     container.dataset.loaded = "1";
+    restoreCatalogPreviewFocus(focusIntent, container);
   }
-  function renderCatalogPreviewError(container, smiles, name) {
+  function renderCatalogPreviewError(container, smiles, name, { focusIntent = null, batch = false } = {}) {
     delete container.dataset.loading;
     delete container.dataset.loaded;
+    container.setAttribute("aria-busy", "false");
     const wrap = node("div", null, "hit-preview-error");
+    if (batch && catalogHits.length > 1 && !(focusIntent && focusIntent.hadFocus)) {
+      wrap.setAttribute("role", "status");
+      wrap.setAttribute("aria-live", "polite");
+    } else {
+      wrap.setAttribute("role", "alert");
+    }
     const msg = node("span", t("无法渲染结构图。", "Could not render structure."));
+    const targetName = String(name || smiles || "").trim();
     const retryBtn = action(t("重试", "Retry"), () => {
-      enqueueCatalogPreview(smiles, container, name);
+      const hitCard = container.closest(".hit") || container.parentElement || null;
+      const retryIntent =
+        window.ZaoFocus && typeof window.ZaoFocus.captureFocusIntent === "function"
+          ? window.ZaoFocus.captureFocusIntent(retryBtn, hitCard)
+          : null;
+      enqueueCatalogPreview(smiles, container, name, { focusIntent: retryIntent });
     });
     retryBtn.className = "hit-preview-retry";
+    retryBtn.setAttribute(
+      "aria-label",
+      targetName
+        ? t(`重试渲染 ${targetName} 的 2D 预览`, `Retry 2D preview for ${targetName}`)
+        : t("重试渲染 2D 预览", "Retry 2D preview")
+    );
     wrap.append(msg, retryBtn);
     container.replaceChildren(wrap);
+    restoreCatalogPreviewFocus(focusIntent, container, { preferredEl: retryBtn });
   }
-  function enqueueCatalogPreview(smiles, container, name) {
+  function enqueueCatalogPreview(smiles, container, name, { focusIntent = null, batch = false } = {}) {
     if (!smiles || !container || container.dataset.loaded === "1" || container.dataset.loading === "1") return;
     const key = smiles + "\0";
     const cached = getCachedSvg(key);
     if (cached) {
-      renderCatalogPreviewSvg(container, cached, name, smiles);
+      renderCatalogPreviewSvg(container, cached, name, smiles, focusIntent);
       return;
     }
+    const hadFocusInside = Boolean(
+      container && document.activeElement && (document.activeElement === container || container.contains(document.activeElement))
+    );
     container.dataset.loading = "1";
-    container.textContent = t("正在渲染 2D 结构…", "Rendering 2D…");
+    container.setAttribute("aria-busy", "true");
+    const statusEl = node("span", t("正在渲染 2D 结构…", "Rendering 2D…"), "hit-preview-loading");
+    statusEl.setAttribute("role", "status");
+    statusEl.setAttribute("aria-live", "polite");
+    container.replaceChildren(statusEl);
+    if (hadFocusInside) {
+      const anchored =
+        window.ZaoFocus && typeof window.ZaoFocus.focusProgrammatic === "function"
+          ? window.ZaoFocus.focusProgrammatic(container, { preventScroll: true })
+          : focusElement(container);
+      if (anchored && focusIntent) {
+        focusIntent.handoffEl = container;
+      }
+    }
     if (catalogPreviewQueue.some(job => job.container === container)) return;
-    catalogPreviewQueue.push({ smiles, key, container, name, gen: catalogPreviewGen });
+    catalogPreviewQueue.push({ smiles, key, container, name, gen: catalogPreviewGen, focusIntent, batch });
     drainCatalogPreviewQueue();
   }
   function drainCatalogPreviewQueue() {
@@ -4124,7 +4210,7 @@
       if (!job || job.gen !== catalogPreviewGen || !job.container.isConnected) continue;
       const cached = getCachedSvg(job.key);
       if (cached) {
-        renderCatalogPreviewSvg(job.container, cached, job.name, job.smiles);
+        renderCatalogPreviewSvg(job.container, cached, job.name, job.smiles, job.focusIntent);
         continue;
       }
       catalogPreviewInFlight += 1;
@@ -4139,13 +4225,13 @@
       if (job.gen !== catalogPreviewGen || !job.container.isConnected) return;
       if (svg) {
         setCachedSvg(job.key, svg);
-        renderCatalogPreviewSvg(job.container, svg, job.name, job.smiles);
+        renderCatalogPreviewSvg(job.container, svg, job.name, job.smiles, job.focusIntent);
       } else {
-        renderCatalogPreviewError(job.container, job.smiles, job.name);
+        renderCatalogPreviewError(job.container, job.smiles, job.name, { focusIntent: job.focusIntent, batch: job.batch });
       }
     } catch (err) {
       if (err?.name === "AbortError" || job.gen !== catalogPreviewGen || !job.container.isConnected) return;
-      renderCatalogPreviewError(job.container, job.smiles, job.name);
+      renderCatalogPreviewError(job.container, job.smiles, job.name, { focusIntent: job.focusIntent, batch: job.batch });
     } finally {
       catalogPreviewControllers.delete(controller);
       if (job.gen === catalogPreviewGen) {
@@ -4161,7 +4247,11 @@
     const addSelected = $("catalog-add-selected");
     if (!toolbar || !selectAll || !addSelected) return;
     const hasHits = catalogHits.length > 0;
-    toolbar.hidden = !hasHits;
+    setHidden(toolbar, !hasHits, {
+      useAttribute: true,
+      fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+      container: $("source-catalog"),
+    });
     if (!hasHits) return;
     const bulkEligible = catalogHits.filter(entry => !entry.added && !isCatalogHitDuplicate(entry));
     const chosenBulk = bulkEligible.filter(entry => entry.checkbox.checked);
@@ -4242,7 +4332,9 @@
       const previewBox = node("div", "", "hit-preview-box");
       details.append(summary, previewBox);
       details.addEventListener("toggle", () => {
-        if (details.open) enqueueCatalogPreview(item.smiles, previewBox, item.name);
+        const isBatch = details.dataset.batchPreview === "1";
+        delete details.dataset.batchPreview;
+        if (details.open) enqueueCatalogPreview(item.smiles, previewBox, item.name, { batch: isBatch });
       });
       entry.details = details;
       entry.previewBox = previewBox;
@@ -4262,8 +4354,12 @@
   });
   $("catalog-preview-all")?.addEventListener("click", () => {
     for (const entry of catalogHits) {
-      if (!entry.details.open) entry.details.open = true;
-      else enqueueCatalogPreview(entry.item.smiles, entry.previewBox, entry.item.name);
+      if (!entry.details.open) {
+        entry.details.dataset.batchPreview = "1";
+        entry.details.open = true;
+      } else {
+        enqueueCatalogPreview(entry.item.smiles, entry.previewBox, entry.item.name, { batch: true });
+      }
     }
   });
   $("catalog-add-selected")?.addEventListener("click", async () => {
@@ -4303,7 +4399,13 @@
     const bar = $("catalog-batch-bar");
     const prog = $("catalog-batch-progress");
     if (prog) prog.textContent = text;
-    if (bar) bar.hidden = !visible;
+    if (bar) {
+      setHidden(bar, !visible, {
+        useAttribute: true,
+        fallbacks: [$("keyword"), $("dismiss")].filter(Boolean),
+        container: $("source-catalog"),
+      });
+    }
   }
   $("catalog-batch-cancel")?.addEventListener("click", () => {
     catalogBatchController?.abort("user-cancel");
@@ -4597,9 +4699,23 @@
     importDraft.parsedChem = null;
     importDraft.parseError = "";
     if ($("file")) $("file").value = "";
-    if ($("file-selected-bar")) $("file-selected-bar").hidden = true;
+    const sourceInput = $("source-input");
+    const fileFallbacks = [focusTarget, $("file"), $("lines"), $("dismiss")].filter(Boolean);
+    if ($("file-selected-bar")) {
+      setHidden($("file-selected-bar"), true, {
+        useAttribute: true,
+        fallbacks: fileFallbacks,
+        container: sourceInput,
+      });
+    }
     if ($("file-selected-name")) $("file-selected-name").textContent = "";
-    if ($("csv-mapping")) $("csv-mapping").hidden = true;
+    if ($("csv-mapping")) {
+      setHidden($("csv-mapping"), true, {
+        useAttribute: true,
+        fallbacks: fileFallbacks,
+        container: sourceInput,
+      });
+    }
     updateImportPreview();
     if (focusTarget) focusElement(focusTarget);
   }
@@ -4664,12 +4780,15 @@
     const text = ($("lines")?.value || "").trim();
     const hasConflict = Boolean(file && text);
     const conflictEl = $("input-conflict");
-    if (conflictEl) conflictEl.hidden = !hasConflict;
+    const sourceInput = $("source-input");
+    const previewFallbacks = [$("load-input"), $("lines"), $("file"), $("dismiss")].filter(Boolean);
+    const previewHideOpts = { useAttribute: true, fallbacks: previewFallbacks, container: sourceInput };
+    if (conflictEl) setHidden(conflictEl, !hasConflict, previewHideOpts);
     const previewEl = $("import-preview");
     const summaryEl = $("import-summary");
     if (!previewEl || !summaryEl) return;
     if (hasConflict || (!file && !text)) {
-      previewEl.hidden = true;
+      setHidden(previewEl, true, previewHideOpts);
       previewEl.classList.remove("is-over");
       importDraft.submitBlocked = true;
       syncLoadInputDisabled();
@@ -4677,27 +4796,27 @@
     }
     if (file) {
       if (importDraft.parsing) {
-        previewEl.hidden = false;
+        setHidden(previewEl, false, { useAttribute: true });
         previewEl.classList.remove("is-over");
         summaryEl.textContent = t("正在解析文件…", "Parsing file…");
-        if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = true;
-        if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = true;
+        if ($("import-dedupe-wrap")) setHidden($("import-dedupe-wrap"), true, previewHideOpts);
+        if ($("import-truncate-wrap")) setHidden($("import-truncate-wrap"), true, previewHideOpts);
         importDraft.submitBlocked = true;
         syncLoadInputDisabled();
         return;
       }
       if (importDraft.parseError) {
-        previewEl.hidden = false;
+        setHidden(previewEl, false, { useAttribute: true });
         previewEl.classList.add("is-over");
         summaryEl.textContent = importDraft.parseError;
-        if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = true;
-        if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = true;
+        if ($("import-dedupe-wrap")) setHidden($("import-dedupe-wrap"), true, previewHideOpts);
+        if ($("import-truncate-wrap")) setHidden($("import-truncate-wrap"), true, previewHideOpts);
         importDraft.submitBlocked = true;
         syncLoadInputDisabled();
         return;
       }
       if (!importDraft.parsedCsv && !importDraft.parsedJson && !importDraft.parsedChem) {
-        previewEl.hidden = true;
+        setHidden(previewEl, true, previewHideOpts);
         previewEl.classList.remove("is-over");
         importDraft.submitBlocked = true;
         syncLoadInputDisabled();
@@ -4722,10 +4841,10 @@
       rawMolecules = parseLines(text);
     }
     const stats = analyzeImportCandidates(rawMolecules, candidateOpts);
-    previewEl.hidden = false;
+    setHidden(previewEl, false, { useAttribute: true });
     previewEl.classList.toggle("is-over", stats.exceeds);
-    if ($("import-dedupe-wrap")) $("import-dedupe-wrap").hidden = false;
-    if ($("import-truncate-wrap")) $("import-truncate-wrap").hidden = false;
+    if ($("import-dedupe-wrap")) setHidden($("import-dedupe-wrap"), false, { useAttribute: true });
+    if ($("import-truncate-wrap")) setHidden($("import-truncate-wrap"), false, { useAttribute: true });
     const baseText = t(
       `已解析 ${stats.total} 条 · 重复 ${stats.duplicateCount} 条 · 剩余容量 ${stats.remaining} / 200`,
       `${stats.total} parsed · ${stats.duplicateCount} duplicate · ${stats.remaining} / 200 remaining capacity`
@@ -4762,7 +4881,11 @@
         ? t("已识别 CSV 列，可按需调整 SMILES 与名称列：", "CSV columns detected; adjust SMILES or name column if needed:")
         : t("未检测到标准 SMILES 表头，请手动选择 SMILES 与名称列：", "Non-standard CSV headers detected; choose SMILES and name columns:");
     }
-    mappingEl.hidden = columns.length === 0;
+    setHidden(mappingEl, columns.length === 0, {
+      useAttribute: true,
+      fallbacks: [$("file"), $("lines"), $("dismiss")].filter(Boolean),
+      container: $("source-input"),
+    });
   }
   async function handleSelectedImportFile(file) {
     abortImportParse();
@@ -4771,14 +4894,17 @@
     importDraft.parsedJson = null;
     importDraft.parsedChem = null;
     importDraft.parseError = "";
-    if ($("csv-mapping")) $("csv-mapping").hidden = true;
+    const sourceInput = $("source-input");
+    const fileFallbacks = [$("file"), $("lines"), $("dismiss")].filter(Boolean);
+    const fileHideOpts = { useAttribute: true, fallbacks: fileFallbacks, container: sourceInput };
+    if ($("csv-mapping")) setHidden($("csv-mapping"), true, fileHideOpts);
     if (!file) {
-      if ($("file-selected-bar")) $("file-selected-bar").hidden = true;
+      if ($("file-selected-bar")) setHidden($("file-selected-bar"), true, fileHideOpts);
       if ($("file-selected-name")) $("file-selected-name").textContent = "";
       updateImportPreview();
       return;
     }
-    if ($("file-selected-bar")) $("file-selected-bar").hidden = false;
+    if ($("file-selected-bar")) setHidden($("file-selected-bar"), false, { useAttribute: true });
     if ($("file-selected-name")) $("file-selected-name").textContent = file.name;
     const ext = file.name.split(".").pop().toLowerCase();
     importDraft.ext = ext;
@@ -4924,7 +5050,7 @@
   $("conflict-clear-lines")?.addEventListener("click", () => {
     $("lines").value = "";
     updateImportPreview();
-    focusElement($("load-input") || $("file"));
+    focusFirstFocusable([$("load-input"), $("file"), $("lines"), $("dismiss")]);
   });
   const fileDropzone = $("file-dropzone");
   if (fileDropzone) {

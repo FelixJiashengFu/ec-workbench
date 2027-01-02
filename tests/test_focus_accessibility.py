@@ -382,6 +382,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             "isElementVisibleForFocus",
             "getVisibleFocusables",
             "focusProgrammatic",
+            "focusFirstFocusable",
             "restoreFocusAfterRemoval",
             "guardPanelHide",
             "setControlDisabled",
@@ -393,6 +394,7 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
             "createRovingListbox",
         ):
             self.assertIn(f"function {fn}(", focus_js)
+        self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bfocusFirstFocusable\b", "ZaoFocus must export focusFirstFocusable")
         self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bsetElementHidden\b", "ZaoFocus must export setElementHidden")
         self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bsyncPaginationControls\b", "ZaoFocus must export syncPaginationControls")
         self.assertRegex(focus_js, r"const ZaoFocus\s*=\s*\{[^}]*\bpreserveFocusAcrossUpdate\b", "ZaoFocus must export preserveFocusAcrossUpdate")
@@ -916,6 +918,47 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         run_match = re.search(r"async function run\(\)\s*\{.*?\n  \}", validation_js, flags=re.S)
         self.assertIsNotNone(run_match, "missing run() in validation.js")
         self.assertIn("if (pending || !sources.current", run_match.group(0))
+
+    def test_source_dialog_transitions_use_zao_focus_and_live_regions(self) -> None:
+        studio_js = (STATIC / "studio.js").read_text(encoding="utf-8")
+
+        self.assertIn("window.ZaoFocus.focusFirstFocusable", studio_js)
+        self.assertIn('focusFirstFocusable([$("load-input"), $("file"), $("lines"), $("dismiss")])', studio_js)
+        self.assertNotIn('focusElement($("load-input") || $("file"))', studio_js)
+
+        for fn_name in (
+            "cancelSource",
+            "updateCatalogToolbar",
+            "setCatalogBatchBar",
+            "clearImportFile",
+            "updateImportPreview",
+            "populateCsvMapping",
+            "handleSelectedImportFile",
+        ):
+            match = re.search(rf"(?:async\s+)?function {fn_name}\([^)]*\)\s*\{{.*?\n  \}}", studio_js, flags=re.S)
+            self.assertIsNotNone(match, f"missing {fn_name}() in studio.js")
+            body = match.group(0)
+            self.assertIn("setHidden(", body, f"{fn_name} must route container visibility through setHidden")
+            self.assertNotRegex(body, r"\.hidden\s*=", f"{fn_name} must not assign .hidden directly")
+
+        enqueue_match = re.search(r"function enqueueCatalogPreview\(.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(enqueue_match, "missing enqueueCatalogPreview() in studio.js")
+        enqueue_body = enqueue_match.group(0)
+        self.assertIn('statusEl.setAttribute("role", "status")', enqueue_body)
+        self.assertIn('statusEl.setAttribute("aria-live", "polite")', enqueue_body)
+        self.assertIn("window.ZaoFocus.focusProgrammatic", enqueue_body)
+
+        error_match = re.search(r"function renderCatalogPreviewError\(.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(error_match, "missing renderCatalogPreviewError() in studio.js")
+        error_body = error_match.group(0)
+        self.assertIn('wrap.setAttribute("role", "alert")', error_body)
+        self.assertIn("window.ZaoFocus.captureFocusIntent", error_body)
+        self.assertIn("Retry 2D preview for ${targetName}", error_body)
+        self.assertIn("restoreCatalogPreviewFocus(focusIntent, container, { preferredEl: retryBtn })", error_body)
+
+        restore_match = re.search(r"function restoreCatalogPreviewFocus\(.*?\n  \}", studio_js, flags=re.S)
+        self.assertIsNotNone(restore_match, "missing restoreCatalogPreviewFocus() in studio.js")
+        self.assertIn("window.ZaoFocus.restoreFocusFromIntent", restore_match.group(0))
 
 
 def _synthetic_conformer(distance: float, energy: float) -> dict:
@@ -2117,6 +2160,368 @@ class WorkbenchFocusStandardizationBrowserTests(unittest.TestCase):
         expect(cancel_btn).to_be_hidden()
         expect(run_btn).not_to_have_attribute("aria-busy", "true")
         expect(run_btn).to_be_focused()
+
+    def test_focus_first_focusable_skips_disabled_and_hidden_candidates(self) -> None:
+        page = self._open_studio_page()
+        result = page.evaluate("""() => {
+            const host = document.createElement("div");
+            host.innerHTML = `
+                <button id="ff-disabled" disabled>Disabled</button>
+                <button id="ff-hidden" hidden>Hidden</button>
+                <button id="ff-valid">Valid</button>
+                <button id="ff-second">Second</button>
+            `;
+            document.body.appendChild(host);
+            const ok = window.ZaoFocus.focusFirstFocusable([
+                null,
+                document.getElementById("ff-disabled"),
+                document.getElementById("ff-hidden"),
+                document.getElementById("ff-valid"),
+                document.getElementById("ff-second"),
+            ]);
+            const focusedId = document.activeElement?.id || "";
+            const noneOk = window.ZaoFocus.focusFirstFocusable([
+                document.getElementById("ff-disabled"),
+                document.getElementById("ff-hidden"),
+            ]);
+            host.remove();
+            return { ok, focusedId, noneOk };
+        }""")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["focusedId"], "ff-valid", result)
+        self.assertFalse(result["noneOk"], result)
+
+    def test_source_catalog_preview_retry_focus_and_live_regions(self) -> None:
+        held_draws = []
+        draw_mode = {"mode": "ok"}
+
+        def handle_draw(route):
+            if draw_mode["mode"] == "hold":
+                held_draws.append(route)
+                return None
+            if draw_mode["mode"] == "fail":
+                return route.fulfill(status=500, json={"detail": "Draw backend unavailable"})
+            return route.fulfill(json={
+                "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+                "match": None,
+                "matched_atoms": [],
+            })
+
+        page = self._open_studio_page(draw_handler=handle_draw)
+        expect(page.locator("#picture img")).to_be_visible()
+        draw_mode["mode"] = "hold"
+
+        page.route(
+            "**/api/studio/lookup",
+            lambda route: route.fulfill(json={
+                "molecules": [
+                    {
+                        "source": "pubchem",
+                        "id": "2244",
+                        "name": "Aspirin",
+                        "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+                        "url": "https://pubchem.ncbi.nlm.nih.gov/compound/2244",
+                    },
+                    {
+                        "source": "pubchem",
+                        "id": "702",
+                        "name": "",
+                        "smiles": "CCCCO",
+                        "url": "https://pubchem.ncbi.nlm.nih.gov/compound/702",
+                    },
+                ],
+            }),
+        )
+
+        page.locator("#catalog").click()
+        expect(page.locator("#source")).to_be_visible()
+        page.locator("#keyword").fill("aspirin")
+        page.locator("#lookup-form button").click()
+        expect(page.locator("#hits .hit")).to_have_count(2)
+
+        first_hit = page.locator("#hits .hit").nth(0)
+        first_summary = first_hit.locator(".hit-preview > summary")
+        first_box = first_hit.locator(".hit-preview-box")
+        first_retry = first_hit.locator(".hit-preview-retry")
+
+        # 1. Open preview: loading status uses role="status" + aria-live="polite" and aria-busy="true".
+        first_summary.click()
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        expect(first_box).to_have_attribute("aria-busy", "true")
+        loading_status = first_box.locator('.hit-preview-loading[role="status"][aria-live="polite"]')
+        expect(loading_status).to_be_visible()
+
+        # 2. First draw fails: error box has role="alert" and retry has compound aria-label.
+        held_draws.pop().fulfill(status=500, json={"detail": "Render failed"})
+        expect(first_box).to_have_attribute("aria-busy", "false")
+        expect(first_hit.locator('.hit-preview-error[role="alert"]')).to_be_visible()
+        expect(first_retry).to_have_attribute("aria-label", "Retry 2D preview for Aspirin")
+
+        # 3. Activate Retry via Enter: focus stays anchored on .hit-preview-box inside .hit while loading.
+        first_retry.focus()
+        expect(first_retry).to_be_focused()
+        first_retry.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        expect(first_box).to_have_attribute("aria-busy", "true")
+        expect(loading_status).to_be_visible()
+        active_loading = page.evaluate("""() => {
+            const hit = document.querySelectorAll("#hits .hit")[0];
+            return {
+                tag: document.activeElement?.tagName || "",
+                cls: document.activeElement?.className || "",
+                inHit: Boolean(hit?.contains(document.activeElement)),
+            };
+        }""")
+        self.assertTrue(active_loading["inHit"], active_loading)
+        self.assertIn("hit-preview-box", active_loading["cls"])
+        self.assertNotEqual(active_loading["tag"], "BODY")
+
+        # 4. Repeated failure: focus returns to the rebuilt .hit-preview-retry button.
+        held_draws.pop().fulfill(status=500, json={"detail": "Still failing"})
+        expect(first_retry).to_be_visible()
+        expect(first_retry).to_be_focused()
+
+        # 5. Retry succeeds: focus moves to the card's summary element.
+        first_retry.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        held_draws.pop().fulfill(json={
+            "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+            "match": None,
+            "matched_atoms": [],
+        })
+        expect(first_box.locator("img")).to_be_visible()
+        expect(first_summary).to_be_focused()
+
+        # 6. Second card has empty name -> SMILES fallback in aria-label, and tabbing away during retry is respected.
+        second_hit = page.locator("#hits .hit").nth(1)
+        second_summary = second_hit.locator(".hit-preview > summary")
+        second_retry = second_hit.locator(".hit-preview-retry")
+        second_summary.click()
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        held_draws.pop().fulfill(status=500, json={"detail": "Failed"})
+        expect(second_retry).to_have_attribute("aria-label", "Retry 2D preview for CCCCO")
+
+        second_retry.focus()
+        second_retry.press("Enter")
+        for _ in range(100):
+            if held_draws:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_draws), 1)
+        page.locator("#keyword").focus()
+        expect(page.locator("#keyword")).to_be_focused()
+        held_draws.pop().fulfill(json={
+            "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"/>',
+            "match": None,
+            "matched_atoms": [],
+        })
+        expect(second_hit.locator(".hit-preview-box img")).to_be_visible()
+        expect(page.locator("#keyword")).to_be_focused()
+
+    def test_source_conflict_clear_lines_and_import_panels_preserve_focus(self) -> None:
+        page = self._open_studio_page()
+        page.route(
+            "**/api/parse-csv",
+            lambda route: route.fulfill(json={
+                "columns": ["smiles", "name"],
+                "smiles_col": "smiles",
+                "name_col": "name",
+                "rows": [{"smiles": "CCO", "name": "Ethanol"}],
+            }),
+        )
+
+        page.locator("#input").click()
+        expect(page.locator("#source")).to_be_visible()
+
+        # 1. Conflict with an invalid file so #load-input is disabled after clearing pasted text.
+        page.locator("#file").set_input_files({
+            "name": "bad.txt",
+            "mimeType": "text/plain",
+            "buffer": b"not a structure file",
+        })
+        page.locator("#lines").fill("Ethanol,CCO")
+        expect(page.locator("#input-conflict")).to_be_visible()
+
+        clear_lines_btn = page.locator("#conflict-clear-lines")
+        clear_lines_btn.focus()
+        expect(clear_lines_btn).to_be_focused()
+        clear_lines_btn.press("Enter")
+
+        expect(page.locator("#input-conflict")).to_be_hidden()
+        expect(page.locator("#load-input")).to_be_disabled()
+        active_after_conflict = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSource: Boolean(document.getElementById("source")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_conflict["inSource"], active_after_conflict)
+        self.assertNotEqual(active_after_conflict["tag"], "BODY")
+        self.assertEqual(active_after_conflict["id"], "file")
+
+        # 2. Select a valid CSV file so #file-selected-bar, #csv-mapping, and #import-preview are shown.
+        page.locator("#file").set_input_files({
+            "name": "sample.csv",
+            "mimeType": "text/csv",
+            "buffer": b"smiles,name\nCCO,Ethanol\n",
+        })
+        expect(page.locator("#file-selected-bar")).to_be_visible()
+        expect(page.locator("#csv-mapping")).to_be_visible()
+        expect(page.locator("#import-preview")).to_be_visible()
+
+        # Focus inside #csv-mapping and clear file via #clear-file: focus stays inside #source-input.
+        page.locator("#csv-smiles-col").focus()
+        expect(page.locator("#csv-smiles-col")).to_be_focused()
+        page.evaluate("""() => {
+            document.getElementById("clear-file").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        }""")
+        expect(page.locator("#file-selected-bar")).to_be_hidden()
+        expect(page.locator("#csv-mapping")).to_be_hidden()
+        expect(page.locator("#import-preview")).to_be_hidden()
+        expect(page.locator("#file")).to_be_focused()
+
+        # 3. Focus inside #import-preview (#import-dedupe) then clear pasted text: focus moves inside #source-input.
+        page.locator("#lines").fill("Ethanol,CCO")
+        expect(page.locator("#import-preview")).to_be_visible()
+        page.locator("#import-dedupe").focus()
+        expect(page.locator("#import-dedupe")).to_be_focused()
+        page.evaluate("""() => {
+            const ta = document.getElementById("lines");
+            ta.value = "";
+            ta.dispatchEvent(new Event("input", { bubbles: true }));
+        }""")
+        expect(page.locator("#import-preview")).to_be_hidden()
+        active_after_preview = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSourceInput: Boolean(document.getElementById("source-input")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_preview["inSourceInput"], active_after_preview)
+        self.assertNotEqual(active_after_preview["tag"], "BODY")
+
+    def test_source_catalog_batch_bar_and_toolbar_hide_preserve_focus(self) -> None:
+        page = self._open_studio_page()
+        held_lookups = []
+
+        def handle_lookup(route):
+            held_lookups.append(route)
+
+        page.route("**/api/studio/lookup", handle_lookup)
+        page.locator("#catalog").click()
+        expect(page.locator("#source")).to_be_visible()
+
+        # 1. Cancel a running multi-query batch while focused on #catalog-batch-cancel.
+        page.locator("#keyword").fill("aspirin,caffeine")
+        page.locator("#keyword").focus()
+        page.locator("#lookup-form").evaluate("form => form.requestSubmit()")
+        expect(page.locator("#catalog-batch-bar")).to_be_visible()
+        for _ in range(100):
+            if held_lookups:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_lookups), 1)
+
+        cancel_btn = page.locator("#catalog-batch-cancel")
+        cancel_btn.focus()
+        expect(cancel_btn).to_be_focused()
+        cancel_btn.press("Enter")
+        # Release the aborted request cleanly
+        if held_lookups:
+            held_lookups.pop().abort()
+
+        expect(page.locator("#catalog-batch-bar")).to_be_hidden()
+        active_after_cancel = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSource: Boolean(document.getElementById("source")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_cancel["inSource"], active_after_cancel)
+        self.assertNotEqual(active_after_cancel["tag"], "BODY")
+        self.assertIn(active_after_cancel["id"], ("keyword", "dismiss"))
+
+        # 2. Complete a multi-query batch while focused on #catalog-batch-cancel.
+        page.locator("#keyword").fill("ibuprofen,naproxen")
+        page.locator("#keyword").focus()
+        page.locator("#lookup-form").evaluate("form => form.requestSubmit()")
+        expect(page.locator("#catalog-batch-bar")).to_be_visible()
+        for _ in range(100):
+            if held_lookups:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(len(held_lookups), 1)
+        cancel_btn.focus()
+        expect(cancel_btn).to_be_focused()
+
+        held_lookups.pop().fulfill(json={
+            "molecules": [{
+                "source": "pubchem",
+                "id": "3672",
+                "name": "Ibuprofen",
+                "smiles": "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/3672",
+            }],
+        })
+        for _ in range(200):
+            if held_lookups:
+                break
+            page.wait_for_timeout(20)
+        self.assertEqual(len(held_lookups), 1)
+        held_lookups.pop().fulfill(json={
+            "molecules": [{
+                "source": "pubchem",
+                "id": "156391",
+                "name": "Naproxen",
+                "smiles": "COc1ccc2cc(C(C)C(=O)O)ccc2c1",
+                "url": "https://pubchem.ncbi.nlm.nih.gov/compound/156391",
+            }],
+        })
+
+        expect(page.locator("#catalog-batch-bar")).to_be_hidden()
+        expect(page.locator("#catalog-toolbar")).to_be_visible()
+        active_after_complete = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSource: Boolean(document.getElementById("source")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_complete["inSource"], active_after_complete)
+        self.assertNotEqual(active_after_complete["tag"], "BODY")
+        self.assertIn(active_after_complete["id"], ("keyword", "dismiss"))
+
+        # 3. Hiding #catalog-toolbar when a subsequent search returns zero hits moves focus off #catalog-preview-all.
+        page.locator("#keyword").fill("nonexistent_compound_xyz")
+        page.locator("#catalog-preview-all").focus()
+        expect(page.locator("#catalog-preview-all")).to_be_focused()
+        page.locator("#lookup-form").evaluate("form => form.requestSubmit()")
+        for _ in range(200):
+            if held_lookups:
+                break
+            page.wait_for_timeout(20)
+        self.assertEqual(len(held_lookups), 1)
+        held_lookups.pop().fulfill(json={"molecules": []})
+
+        expect(page.locator("#catalog-toolbar")).to_be_hidden()
+        active_after_toolbar = page.evaluate("""() => ({
+            id: document.activeElement?.id || "",
+            tag: document.activeElement?.tagName || "",
+            inSource: Boolean(document.getElementById("source")?.contains(document.activeElement)),
+        })""")
+        self.assertTrue(active_after_toolbar["inSource"], active_after_toolbar)
+        self.assertNotEqual(active_after_toolbar["tag"], "BODY")
 
 
 if __name__ == "__main__":
