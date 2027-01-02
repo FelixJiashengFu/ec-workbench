@@ -6,6 +6,15 @@ window.createHoldoutValidation = function ({
   const panel = $("holdout-validation");
   const el = id => $(`va-${id}`);
   const tr = (id, args) => t(`val.${id}`, args);
+  const composeAccessibleLabel = (visibleLabel, context = "") => {
+    if (window.ZAO_I18N?.composeAccessibleLabel) {
+      return window.ZAO_I18N.composeAccessibleLabel(visibleLabel, context);
+    }
+    const label = visibleLabel == null ? "" : String(visibleLabel).trim();
+    const extra = context == null ? "" : String(context).trim();
+    if (label && extra) return `${label} · ${extra}`;
+    return label || extra;
+  };
   const keys = ["current", "reference", "training"];
   const strata = ["seen_structure", "same_parent", "shared_scaffold", "new_scaffold"];
   const sources = {};
@@ -27,7 +36,7 @@ window.createHoldoutValidation = function ({
       el(`${key}-name`).textContent = file?.name ?? tr("empty");
       const save = el(key + "-save");
       save.classList.toggle("hidden", file?.textCSV === undefined);
-      save.setAttribute("aria-label", tr("saveInputLabel", { source: tr(key) }));
+      save.setAttribute("aria-label", composeAccessibleLabel(tr("saveInput"), tr(key)));
       const clear = el(key + "-clear");
       clear.classList.toggle("hidden", !file);
       clear.setAttribute("aria-label", tr("remove", { source: tr(key) }));

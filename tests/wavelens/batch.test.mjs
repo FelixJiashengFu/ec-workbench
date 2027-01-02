@@ -26,6 +26,9 @@ import {
     extractBatchReviewOptions,
     buildCalcHandoff,
     createOpenInCalcButton,
+    createInspectRowButton,
+    createRetryRowButton,
+    createStabilizedRetryButton,
     getCachedRowGeometry,
     normalizeBatchTriage,
     queuePendingHandoff,
@@ -628,6 +631,72 @@ test("createOpenInCalcButton prefixes aria-label with exact visible label in Eng
             assert.equal(received.length, 2);
             assert.equal(received[1].charge, -1);
             assert.equal(received[1].multiplicity, 1);
+        });
+    }
+});
+
+test("stabilized retry buttons prefix aria-label with exact visible label in English and Chinese", () => {
+    const row = { name: "Benzene", smiles: "c1ccccc1" };
+    const cases = [
+        ["en", "damped", "Retry damped SCF"],
+        ["en", "second_order", "Retry SOSCF"],
+        ["zh-CN", "damped", "阻尼 SCF 重试"],
+        ["zh-CN", "second_order", "二阶 SOSCF 重试"],
+    ];
+
+    for (const [lang, preset, expectedLabel] of cases) {
+        withMockDocument(lang, () => {
+            let calls = 0;
+            const btn = createStabilizedRetryButton(row, preset, () => {
+                calls += 1;
+            });
+            assert.equal(btn.className, "batch-retry-stabilized");
+            assert.equal(btn.textContent, expectedLabel);
+            assert.equal(btn.getAttribute("aria-label"), `${expectedLabel} · Benzene`);
+            assert.ok(btn.getAttribute("aria-label").startsWith(btn.textContent));
+            btn.onclick();
+            assert.equal(calls, 1);
+
+            const unnamed = createStabilizedRetryButton({ name: "" }, preset, () => {});
+            assert.equal(unnamed.textContent, expectedLabel);
+            assert.equal(unnamed.getAttribute("aria-label"), null);
+        });
+    }
+});
+
+test("batch row inspect and retry buttons prefix aria-label with exact visible label in English and Chinese", () => {
+    const row = { name: "Benzene", smiles: "c1ccccc1" };
+    const cases = [
+        ["en", "Inspect", "Retry"],
+        ["zh-CN", "查看", "重试"],
+    ];
+
+    for (const [lang, expectedInspect, expectedRetry] of cases) {
+        withMockDocument(lang, () => {
+            let inspected = 0;
+            let retried = 0;
+            const inspectBtn = createInspectRowButton(row, () => {
+                inspected += 1;
+            });
+            assert.equal(inspectBtn.className, "batch-inspect");
+            assert.equal(inspectBtn.textContent, expectedInspect);
+            assert.equal(inspectBtn.getAttribute("aria-label"), `${expectedInspect} · Benzene`);
+            assert.ok(inspectBtn.getAttribute("aria-label").startsWith(inspectBtn.textContent));
+            inspectBtn.onclick();
+            assert.equal(inspected, 1);
+
+            const retryBtn = createRetryRowButton(row, () => {
+                retried += 1;
+            });
+            assert.equal(retryBtn.className, "batch-retry");
+            assert.equal(retryBtn.textContent, expectedRetry);
+            assert.equal(retryBtn.getAttribute("aria-label"), `${expectedRetry} · Benzene`);
+            assert.ok(retryBtn.getAttribute("aria-label").startsWith(retryBtn.textContent));
+            retryBtn.onclick();
+            assert.equal(retried, 1);
+
+            assert.equal(createInspectRowButton({ name: "   " }, () => {}).getAttribute("aria-label"), null);
+            assert.equal(createRetryRowButton({}, () => {}).getAttribute("aria-label"), null);
         });
     }
 });
