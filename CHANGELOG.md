@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [0.11.0] — 2027-01-02
+
 ### Added
 
 - 训练导入支持 TSV、分号分隔表、带 BOM 的 UTF-16 和按行排列的分子清单。增加名称列、原始记录预览、跳过原因和导出功能。
@@ -15,22 +17,29 @@
 - 留出集新增残差与预测对照图、分类混淆矩阵、逐类指标、分组等权损失、未见母体与新骨架子集。支持按条件跨页导出、离线 HTML 和 [命令行复算](scripts/holdout_audit.py)。
 - 新增[留出集验证与模型比较](docs/HOLDOUT_VALIDATION.md)。可按结构配对两份预测，核查训练结构、母体与骨架重叠，按骨架、指定分组或独立行计算配对 Bootstrap 区间，导出逐行 CSV 与 JSON 记录。
 - 增加离线 ESOL / BBB 双模型示例及 `POST /api/holdout/validate`。消融脚本支持 `--ablation --audit-dir`，保留外层划分组和实际选用的特征块。
+- 新增多模型批量筛选（`POST /api/predict/batch`）、任务血缘追踪（`chain_id`、`batch_id`、`session_id`）、命名会话与可编辑配方串联。
 - 分子工作室接入 Molmass 和 Dimorphite-DL，可按 pH 范围检查候选质子化状态、查看天然同位素峰、复制结构并导出 JSON。[接口与边界](docs/API_REFERENCE.md#同位素与质子化)
 - 工作室支持批量清理、撤销与重做、分批回写和筛选状态保留。DECIMER 支持原图对照、筛选、改名和二维编辑。
-- 工作流显示步骤、前置检查与结果操作，聚类支持按筛选条件批量导出成员。WaveLens 增加批量进度与重试、等值面偏好和能级交互。
+- 工作流显示步骤、前置检查与结果操作，聚类支持按筛选条件批量导出成员。WaveLens 增加批量进度与重试、稳定化收敛预设、视图快照持久化、多模式返回跟踪、等值面偏好和能级交互。
+- 统一双语 label-first ARIA 辅助函数与 WCAG 2.5.3 守卫、共享状态播报器，并将工作台、工作室、DECIMER 与 Source 弹窗迁移到 `ZaoFocus` 焦点管理。
 
 ### Changed
 
 - 验证时按请求复用结构与母体计算，可主动停止。最近预测可作为 A 或 B，训练结构可从当前训练表复制。
 - 批量余弦检索按块计算并复用重复查询。优化库发现、聚类索引、结构解析、历史缓存和前端请求取消。
-- WaveLens 优化双电子积分筛选、密度矩阵求值、等值面生成和线程间数据传递。
+- WaveLens 优化双电子积分筛选、密度矩阵求值、等值面生成和线程间数据传递；通知与状态横幅叠加 `--glass` 背景满足 WCAG AA 对比度。
+- 历史记录接口同时支持 `batch_id`、`chain_id` 与 `session_id` 联合筛选并返回全局 `batch_counts`；多模型批量预测接入统一血缘字段。
+- 分子工作室改进散点图悬停卡（可悬停、`Escape` 关闭、ARIA 关联）、MPO 细项无障碍披露、范围筛选折叠态告警与浅色纸面令牌，并将图例筛选态与 `.is-active` 样式解耦。
+- DECIMER 步骤条提升对比度与完成状态辨识度，行更新改为原地协调；留出集文件输入统一为单一 `aria-labelledby` 并接入共享状态播报器；历史链卡片以同级披露按钮替代嵌套 `summary` 按钮。
 
 ### Fixed
 
 - 预测面板在窄屏上自动换行展示长特征组合，避免模型摘要撑宽整个页面。
 - 避免把名称、编号或分组列默认选为目标。导入时保留原记录序号，拒绝错误编码与列数不一致的行。训练与预测串联时保留当前表的映射、清理结果和用户确认的模型名。
 - 带标签的预测在导出时保留回归数值精度与数值类别标签。留出集真实值恒定时以 `null` 表示未定义的 R²。
-- 修复历史回放与来源跳转、分批回写丢行、对话框焦点、键盘导航及语言切换问题。隔离测试替身，防止污染后续 HTTP 与化学测试。
+- 修复 WaveLens 对话框在桌面视口下被裁切导致操作按钮超出可视区域的问题（`#wavelens-frame` 限高并在窄屏恢复自适应）。
+- 修复多 PR 整合中的配方弹窗同步、当前表映射复用、会话切换重置与 QED 双框联动问题。
+- 修复历史回放与来源跳转、分批回写丢行、对话框焦点、键盘导航及语言切换问题。隔离测试替身与 Playwright 资源清理，防止污染后续 HTTP 与化学测试。
 
 ## [0.10.0] — 2026-12-15
 
@@ -246,7 +255,8 @@
 
 > `v0.3.0` 是本仓库首个发布的 [GitHub Release](https://github.com/FelixJiashengFu/zao-workbench/releases/tag/v0.3.0)；`0.1.0` / `0.2.0` 只是本日志中的历史里程碑，当时未打 tag，其内容已并入 0.3.0 的发布说明。此后按 `vX.Y.Z` 打 tag。
 
-[Unreleased]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/FelixJiashengFu/ec-workbench/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/FelixJiashengFu/ec-workbench/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/FelixJiashengFu/zao-workbench/compare/v0.7.0...v0.8.0
