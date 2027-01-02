@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import unittest
@@ -703,6 +704,39 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIsNotNone(restore_draw_match, "missing restoreDrawFocus() in studio.js")
         self.assertIn("window.ZaoFocus.restoreFocusFromIntent", restore_draw_match.group(0))
 
+    def test_decimer_reconciles_rows_in_place_and_guards_progress_hiding(self) -> None:
+        decimer_js = (STATIC / "decimer.js").read_text(encoding="utf-8")
+
+        apply_sort_match = re.search(r"function applySortOrder\(\)\s*\{.*?\n    \}", decimer_js, flags=re.S)
+        self.assertIsNotNone(apply_sort_match, "missing applySortOrder() in decimer.js")
+        apply_sort_body = apply_sort_match.group(0)
+        self.assertIn("container.children[i]", apply_sort_body)
+        self.assertIn("container.insertBefore(targetEl, currentEl)", apply_sort_body)
+        self.assertNotIn("container.append(", apply_sort_body)
+
+        progress_helper_match = re.search(
+            r"function setProgressElementHidden\(el, hidden\)\s*\{.*?\n    \}",
+            decimer_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(progress_helper_match, "missing setProgressElementHidden() in decimer.js")
+        progress_helper_body = progress_helper_match.group(0)
+        self.assertIn("window.ZaoFocus.setElementHidden", progress_helper_body)
+        self.assertIn('[$("apply"), $("close"), toolbar, dialog]', progress_helper_body)
+        self.assertIn("container: dialog", progress_helper_body)
+
+        compact_match = re.search(r"function setProgressCompact\(compact\)\s*\{.*?\n    \}", decimer_js, flags=re.S)
+        self.assertIsNotNone(compact_match, "missing setProgressCompact() in decimer.js")
+        self.assertIn("setProgressElementHidden(stopRemainingBtn, !compact)", compact_match.group(0))
+
+        stop_match = re.search(r"function stopProgress\(\)\s*\{.*?\n    \}", decimer_js, flags=re.S)
+        self.assertIsNotNone(stop_match, "missing stopProgress() in decimer.js")
+        stop_body = stop_match.group(0)
+        self.assertIn("setProgressElementHidden(stopRemainingBtn, true)", stop_body)
+        self.assertIn("setProgressElementHidden(progressBox, true)", stop_body)
+        self.assertNotIn('progressBox.classList.add("hidden")', stop_body)
+        self.assertNotIn('stopRemainingBtn.classList.add("hidden")', stop_body)
+
 
 def _synthetic_conformer(distance: float, energy: float) -> dict:
     block = (
@@ -1340,6 +1374,267 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
         expect(page.locator("#picture img")).to_be_visible()
         held_draws.pop().fulfill(status=500, json={"detail": "Late stale error"})
         expect(row0_btn).to_be_focused()
+
+    def _open_decimer_page(self, *, recognize_handler, inspect_handler=None):
+        page = self.browser.new_page(viewport={"width": 1280, "height": 900})
+        self.addCleanup(page.close)
+        errors: list[str] = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        self.addCleanup(lambda: self.assertEqual(errors, []))
+
+        index_html = INDEX_HTML.read_text(encoding="utf-8")
+        dialog_match = re.search(r'<dialog\s+id="decimer-dialog"[^>]*>.*?</dialog>', index_html, flags=re.S)
+        self.assertIsNotNone(dialog_match, "missing #decimer-dialog in index.html")
+        template_match = re.search(r'<template\s+id="decimer-row-template"[^>]*>.*?</template>', index_html, flags=re.S)
+        self.assertIsNotNone(template_match, "missing #decimer-row-template in index.html")
+        decimer_dialog_html = dialog_match.group(0) + "\n" + template_match.group(0)
+
+        harness_html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="/static/theme.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/glass.css" />
+</head>
+<body>
+  <button type="button" id="btn-decimer-encode">Open DECIMER</button>
+  <button type="button" id="btn-decimer-pred">Pred</button>
+  <button type="button" id="btn-decimer-scaffold">Scaffold</button>
+  <button type="button" id="btn-decimer-search">Search</button>
+  {decimer_dialog_html}
+  <script src="/static/i18n.js"></script>
+  <script src="/static/focus.js"></script>
+  <script src="/static/decimer.js"></script>
+  <script>
+    if (window.ZAO_I18N && typeof window.ZAO_I18N.setLang === "function") {{
+      window.ZAO_I18N.setLang("en");
+    }}
+    window.ZAO_DECIMER.init({{
+      apiJson: async (url, opts = {{}}) => {{
+        const res = await fetch(url, opts);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "HTTP " + res.status);
+        return data;
+      }},
+      createLatestRunner: () => ({{
+        run: async (fn) => ({{ stale: false, result: await fn({{ signal: new AbortController().signal }}) }}),
+        abort: () => {{}},
+      }}),
+      t: (key, vars) => (window.ZAO_I18N && typeof window.ZAO_I18N.t === "function" ? window.ZAO_I18N.t(key, vars) : key),
+      tx: (s) => s,
+      append: () => {{}},
+      openStudio: () => {{}},
+    }});
+  </script>
+</body>
+</html>"""
+
+        def default_inspect(route):
+            req = route.request.post_data_json
+            items = []
+            for smi in req.get("smiles", []):
+                valid = smi != "INVALID_SMILES"
+                items.append({
+                    "valid": valid,
+                    "eligible": valid,
+                    "canonical_smiles": smi if valid else "",
+                    "formula": "C2H6O" if valid else "",
+                    "mw": 46.07 if valid else None,
+                    "svg": '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"/>' if valid else "",
+                    "error": "" if valid else "Invalid SMILES",
+                })
+            return route.fulfill(json={"items": items})
+
+        def serve(route):
+            path = urlsplit(route.request.url).path
+            if path == "/":
+                return route.fulfill(body=harness_html, content_type="text/html; charset=utf-8")
+            if path.startswith("/static/"):
+                return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+            if path == "/api/decimer/status":
+                return route.fulfill(json={
+                    "available": True,
+                    "endpoint": "https://decimer.example.invalid",
+                    "max_bytes": 10 * 1024 * 1024,
+                })
+            if path == "/api/decimer/recognize":
+                return recognize_handler(route)
+            if path == "/api/inspect":
+                return (inspect_handler or default_inspect)(route)
+            errors.append(route.request.url)
+            return route.abort()
+
+        page.route("**/*", serve)
+        page.goto("http://decimer.test/")
+        page.locator("#btn-decimer-encode").click()
+        expect(page.locator("#decimer-dialog")).to_be_visible()
+        expect(page.locator("#decimer-upload")).to_be_visible()
+        return page
+
+    def test_decimer_background_append_preserves_input_focus_and_caret_in_both_sort_modes(self) -> None:
+        def ndjson_done(results):
+            payload = {"type": "done", "pages": 1, "pages_processed": 1, "results": results}
+            return json.dumps(payload) + "\n"
+
+        for sort_mode, second_conf, expected_order in (
+            ("order", 0.45, ["CCO", "c1ccccc1"]),
+            ("confidence-asc", 0.45, ["c1ccccc1", "CCO"]),
+        ):
+            with self.subTest(sort_mode=sort_mode):
+                held = []
+                call_count = {"n": 0}
+
+                def handle_recognize(route):
+                    call_count["n"] += 1
+                    if call_count["n"] == 1:
+                        return route.fulfill(
+                            body=ndjson_done([{
+                                "smiles": "CCO",
+                                "confidence": 0.92,
+                                "valid": True,
+                                "is_structure": True,
+                                "page": 1,
+                                "index": 0,
+                            }]),
+                            content_type="application/x-ndjson",
+                        )
+                    held.append(route)
+                    return None
+
+                page = self._open_decimer_page(recognize_handler=handle_recognize)
+                page.locator("#decimer-file").set_input_files([
+                    {"name": "page1.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n1"},
+                    {"name": "page2.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n2"},
+                ])
+                page.locator("#decimer-consent").check()
+                page.locator("#decimer-start").click()
+
+                expect(page.locator("#decimer-results .decimer-row")).to_have_count(1)
+                expect(page.locator("#decimer-stop-remaining")).to_be_visible()
+                for _ in range(100):
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
+                self.assertEqual(len(held), 1)
+
+                if sort_mode != "order":
+                    page.locator("#decimer-sort").select_option(sort_mode)
+
+                # Focus the first row's SMILES input, set a caret selection, and tag the DOM node identity.
+                page.evaluate("""() => {
+                    const row = document.querySelector("#decimer-results .decimer-row");
+                    const smilesInput = row.querySelector(".decimer-smiles-input");
+                    window.__trackedRow = row;
+                    window.__trackedInput = smilesInput;
+                    smilesInput.focus();
+                    smilesInput.setSelectionRange(1, 3);
+                }""")
+
+                # Background file completes while user is editing.
+                held.pop().fulfill(
+                    body=ndjson_done([{
+                        "smiles": "c1ccccc1",
+                        "confidence": second_conf,
+                        "valid": True,
+                        "is_structure": True,
+                        "page": 1,
+                        "index": 0,
+                    }]),
+                    content_type="application/x-ndjson",
+                )
+
+                expect(page.locator("#decimer-results .decimer-row")).to_have_count(2)
+                expect(page.locator("#decimer-progress")).to_be_hidden()
+
+                state = page.evaluate("""() => {
+                    const rows = Array.from(document.querySelectorAll("#decimer-results .decimer-row"));
+                    const smilesOrder = rows.map((r) => r.querySelector(".decimer-smiles-input").value);
+                    return {
+                        smilesOrder,
+                        sameRowNode: rows.includes(window.__trackedRow),
+                        stillFocused: document.activeElement === window.__trackedInput,
+                        selectionStart: window.__trackedInput.selectionStart,
+                        selectionEnd: window.__trackedInput.selectionEnd,
+                    };
+                }""")
+                self.assertEqual(state["smilesOrder"], expected_order)
+                self.assertTrue(state["sameRowNode"], state)
+                self.assertTrue(state["stillFocused"], state)
+                self.assertEqual(state["selectionStart"], 1, state)
+                self.assertEqual(state["selectionEnd"], 3, state)
+
+    def test_decimer_auto_completion_moves_focus_from_stop_remaining_button(self) -> None:
+        def ndjson_done(results):
+            payload = {"type": "done", "pages": 1, "pages_processed": 1, "results": results}
+            return json.dumps(payload) + "\n"
+
+        for first_smiles, expected_focus_id in (
+            ("CCO", "decimer-apply"),
+            ("INVALID_SMILES", "decimer-close"),
+        ):
+            with self.subTest(expected_focus_id=expected_focus_id):
+                held = []
+                call_count = {"n": 0}
+
+                def handle_recognize(route):
+                    call_count["n"] += 1
+                    if call_count["n"] == 1:
+                        return route.fulfill(
+                            body=ndjson_done([{
+                                "smiles": first_smiles,
+                                "confidence": 0.95 if first_smiles != "INVALID_SMILES" else 0.3,
+                                "valid": first_smiles != "INVALID_SMILES",
+                                "is_structure": True,
+                                "page": 1,
+                                "index": 0,
+                            }]),
+                            content_type="application/x-ndjson",
+                        )
+                    held.append(route)
+                    return None
+
+                page = self._open_decimer_page(recognize_handler=handle_recognize)
+                page.locator("#decimer-file").set_input_files([
+                    {"name": "page1.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n1"},
+                    {"name": "page2.png", "mimeType": "image/png", "buffer": b"\x89PNG\r\n\x1a\n2"},
+                ])
+                page.locator("#decimer-consent").check()
+                page.locator("#decimer-start").click()
+
+                expect(page.locator("#decimer-results .decimer-row")).to_have_count(1)
+                stop_btn = page.locator("#decimer-stop-remaining")
+                expect(stop_btn).to_be_visible()
+                if expected_focus_id == "decimer-apply":
+                    expect(page.locator("#decimer-apply")).to_be_enabled()
+                else:
+                    expect(page.locator("#decimer-apply")).to_be_disabled()
+
+                for _ in range(100):
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
+                self.assertEqual(len(held), 1)
+
+                stop_btn.focus()
+                expect(stop_btn).to_be_focused()
+
+                held.pop().fulfill(
+                    body=ndjson_done([{
+                        "smiles": "INVALID_SMILES" if expected_focus_id == "decimer-close" else "CCN",
+                        "confidence": 0.3 if expected_focus_id == "decimer-close" else 0.9,
+                        "valid": expected_focus_id != "decimer-close",
+                        "is_structure": True,
+                        "page": 1,
+                        "index": 0,
+                    }]),
+                    content_type="application/x-ndjson",
+                )
+
+                expect(page.locator("#decimer-progress")).to_be_hidden()
+                expect(stop_btn).to_be_hidden()
+                expect(page.locator(f"#{expected_focus_id}")).to_be_focused()
+                self.assertNotEqual(page.evaluate("document.activeElement?.tagName"), "BODY")
 
 
 if __name__ == "__main__":
