@@ -3651,7 +3651,7 @@ input[type="range"].slider::-moz-range-thumb {
 .va-sources, .va-tables, .va-counts { display: grid; gap: 12px; margin: 14px 0; }
 .va-sources { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .va-source { background: var(--bg-subtle); border-radius: var(--radius-md); padding: 12px; }
-.va-source > label { font-size: var(--text-md); font-weight: 600; }
+.va-source-title { font-size: var(--text-md); font-weight: 600; }
 .va-file { margin-top: 8px; flex-wrap: nowrap; }
 .va-file span.muted-text { flex: 1; overflow-wrap: anywhere; }
 .va-file label { flex-shrink: 0; }
