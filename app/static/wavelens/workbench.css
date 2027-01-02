@@ -166,7 +166,7 @@ button.icon {
   border: 1px solid var(--border-strong);
   border-radius: 9px;
   color: var(--amber);
-  background: var(--amber-soft);
+  background: linear-gradient(var(--amber-soft), var(--amber-soft)), var(--glass);
   overflow-wrap: anywhere;
   font-size: 13px;
 }
@@ -271,7 +271,7 @@ button.icon {
   align-items: center;
 }
 #job {
-  background: var(--success-soft);
+  background: linear-gradient(var(--success-soft), var(--success-soft)), var(--glass);
   color: var(--success);
 }
 progress {
@@ -1201,7 +1201,7 @@ dialog h2 {
 }
 #batch-status {
   margin: 0 0 10px;
-  background: var(--success-soft);
+  background: linear-gradient(var(--success-soft), var(--success-soft)), var(--glass);
   color: var(--success);
   border-color: color-mix(in srgb, var(--success) 30%, var(--border-strong));
 }
