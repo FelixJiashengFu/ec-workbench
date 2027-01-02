@@ -313,3 +313,30 @@ class ThemeTests(unittest.TestCase):
                         self.assertGreaterEqual(contrast_ratio(amber_fg, amber_bg), 4.5)
                         self.assertGreaterEqual(contrast_ratio(success_fg, success_bg), 4.5)
 
+    def test_decimer_active_stage_keeps_wcag_contrast_across_themes(self):
+        common = (STATIC / "theme.css").read_text(encoding="utf-8")
+        styles = (STATIC / "styles.css").read_text(encoding="utf-8")
+
+        active_body = styles.split(".decimer-stages li.is-active {", 1)[1].split("}", 1)[0]
+        self.assertIn("color: var(--accent-hover);", active_body)
+        self.assertIn("background: var(--accent-soft);", active_body)
+
+        base_root = rule_vars(common, ":root")
+        dark_root = rule_vars(common, ':root[data-theme="dark"]')
+        more_contrast = common.split("@media (prefers-contrast: more) {", 1)[1]
+        more_root = rule_vars(more_contrast, ":root")
+        more_dark = rule_vars(more_contrast, ':root[data-theme="dark"]')
+
+        for label, resolved_tokens in [
+            ("default-light", base_root),
+            ("default-dark", {**base_root, **dark_root}),
+            ("more-contrast-light", {**base_root, **more_root}),
+            ("more-contrast-dark", {**base_root, **dark_root, **more_root, **more_dark}),
+        ]:
+            with self.subTest(mode=label):
+                sky = parse_color(resolve_token(resolved_tokens, "--sky-0"))[:3]
+                dialog_bg = composite_over(parse_color(resolve_token(resolved_tokens, "--glass-strong")), sky)
+                progress_bg = composite_over(parse_color(resolve_token(resolved_tokens, "--bg-subtle")), dialog_bg)
+                active_bg = composite_over(parse_color(resolve_token(resolved_tokens, "--accent-soft")), progress_bg)
+                active_fg = parse_color(resolve_token(resolved_tokens, "--accent-hover"))[:3]
+                self.assertGreaterEqual(contrast_ratio(active_fg, active_bg), 4.5)

@@ -2906,6 +2906,10 @@ math {
 
 .decimer-stages li {
   flex: 1 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   padding: 5px 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
@@ -2917,16 +2921,30 @@ math {
   white-space: nowrap;
 }
 
+.decimer-stage-marker {
+  display: none;
+  line-height: 1;
+}
+
 .decimer-stages li.is-done {
   border-color: var(--success);
   background: var(--success-soft);
   color: var(--success);
 }
 
+.decimer-stages li.is-done .decimer-stage-marker {
+  display: inline-flex;
+  align-items: center;
+}
+
+.decimer-stages li.is-done .decimer-stage-marker::before {
+  content: "✓";
+}
+
 .decimer-stages li.is-active {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-hover);
 }
 
 .decimer-dropzone {
