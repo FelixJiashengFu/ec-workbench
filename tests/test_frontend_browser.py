@@ -1361,8 +1361,29 @@ class FrontendBrowserTests(unittest.TestCase):
 
     def test_decimer_progress_7_stages_count_queue_and_elapsed_timer(self):
         self._mock_decimer()
-        held = []
-        self.page.route("**/api/decimer/recognize", lambda route: held.append(route))
+        self.page.evaluate("""() => {
+            const origFetch = window.fetch.bind(window);
+            const enc = new TextEncoder();
+            window.__decimerStream = null;
+            window.fetch = (input, init) => {
+                const url = typeof input === "string" ? input : input.url;
+                if (url && url.includes("/api/decimer/recognize")) {
+                    let controllerRef = null;
+                    const stream = new ReadableStream({
+                        start(controller) { controllerRef = controller; },
+                    });
+                    window.__decimerStream = {
+                        push(text) { controllerRef.enqueue(enc.encode(text)); },
+                        close() { controllerRef.close(); },
+                    };
+                    return Promise.resolve(new Response(stream, {
+                        status: 200,
+                        headers: { "Content-Type": "application/x-ndjson" },
+                    }));
+                }
+                return origFetch(input, init);
+            };
+        }""")
 
         self.page.locator("#btn-decimer-encode").click()
         expect(self.page.locator("#decimer-endpoint")).to_have_text(self.endpoint)
@@ -1375,25 +1396,88 @@ class FrontendBrowserTests(unittest.TestCase):
         progress = self.page.locator("#decimer-progress")
         expect(progress).to_be_visible()
         expect(self.page.locator("#decimer-stages li")).to_have_count(7)
-        expect(self.page.locator('#decimer-stages li[data-stage="upload"]')).to_have_attribute("aria-current", "step")
+        upload_li = self.page.locator('#decimer-stages li[data-stage="upload"]')
+        expect(upload_li).to_have_attribute("aria-current", "step")
+        expect(upload_li.locator(".decimer-stage-state")).to_have_text("")
         expect(self.page.locator("#decimer-progress-queue")).to_contain_text("File 1 / 1 · large.pdf")
 
         # Elapsed timer ticks past 0:00 while waiting.
         expect(self.page.locator("#decimer-progress-elapsed")).not_to_have_text("0:00", timeout=3000)
 
-        # Fulfill with multi-stage NDJSON including structure count and done event.
-        body = "\n".join([
+        # Advance to segment so upload/queued/render become .is-done with ✓ marker and localized sr-only text.
+        mid_chunk = "\n".join([
             '{"type":"progress","stage":"queued","count":0}',
             '{"type":"progress","stage":"render","count":0}',
             '{"type":"progress","stage":"segment","count":2}',
+        ]) + "\n"
+        self.page.evaluate("chunk => window.__decimerStream.push(chunk)", mid_chunk)
+
+        segment_li = self.page.locator('#decimer-stages li[data-stage="segment"]')
+        expect(segment_li).to_have_attribute("aria-current", "step")
+        expect(segment_li).to_have_class(re.compile(r"\bis-active\b"))
+        expect(segment_li.locator(".decimer-stage-state")).to_have_text("")
+        self.assertIsNone(segment_li.locator(".decimer-stage-state").get_attribute("data-i18n"))
+
+        for done_stage in ("upload", "queued", "render"):
+            li = self.page.locator(f'#decimer-stages li[data-stage="{done_stage}"]')
+            expect(li).to_have_class(re.compile(r"\bis-done\b"))
+            self.assertIsNone(li.get_attribute("aria-current"))
+            marker_info = li.locator(".decimer-stage-marker").evaluate("""el => ({
+                ariaHidden: el.getAttribute("aria-hidden"),
+                display: getComputedStyle(el).display,
+                beforeContent: getComputedStyle(el, "::before").content,
+            })""")
+            self.assertEqual(marker_info["ariaHidden"], "true")
+            self.assertNotEqual(marker_info["display"], "none")
+            self.assertIn("✓", marker_info["beforeContent"])
+            state_el = li.locator(".decimer-stage-state")
+            expect(state_el).to_have_attribute("data-i18n", "decimer.stage_done")
+            expect(state_el).to_have_text(" (Completed)")
+
+        # Mid-run language switch preserves child spans and re-translates labels + active completion text.
+        self.page.evaluate('() => window.ZAO_I18N.setLang("zh", false)')
+        expect(self.page.locator("#decimer-stages .decimer-stage-marker")).to_have_count(7)
+        expect(self.page.locator("#decimer-stages .decimer-stage-state")).to_have_count(7)
+        expect(upload_li.locator(".decimer-stage-label")).to_have_text("上传")
+        expect(upload_li.locator(".decimer-stage-state")).to_have_text("（已完成）")
+        expect(segment_li.locator(".decimer-stage-label")).to_have_text("分割")
+        expect(segment_li.locator(".decimer-stage-state")).to_have_text("")
+        self.assertIsNone(segment_li.locator(".decimer-stage-state").get_attribute("data-i18n"))
+
+        self.page.evaluate('() => window.ZAO_I18N.setLang("en", false)')
+        expect(upload_li.locator(".decimer-stage-label")).to_have_text("Upload")
+        expect(upload_li.locator(".decimer-stage-state")).to_have_text(" (Completed)")
+
+        # Finish remaining stages and emit done event; stopProgress() clears state classes and sr-only text.
+        end_chunk = "\n".join([
             '{"type":"progress","stage":"recognise","count":2}',
             '{"type":"progress","stage":"check","count":2}',
             '{"type":"progress","stage":"crops","count":2}',
             json.dumps(self.decimer_event),
         ]) + "\n"
-        held[0].fulfill(content_type="application/x-ndjson", body=body)
+        self.page.evaluate("""chunk => {
+            window.__decimerStream.push(chunk);
+            window.__decimerStream.close();
+        }""", end_chunk)
         expect(self.page.locator("#decimer-results .decimer-row")).to_have_count(2)
         expect(progress).to_be_hidden()
+
+        cleared = self.page.locator("#decimer-stages li").evaluate_all("""items => items.map(li => {
+            const st = li.querySelector(".decimer-stage-state");
+            return {
+                done: li.classList.contains("is-done"),
+                active: li.classList.contains("is-active"),
+                ariaCurrent: li.getAttribute("aria-current"),
+                stateText: st ? st.textContent : null,
+                stateI18n: st ? st.getAttribute("data-i18n") : null,
+            };
+        })""")
+        for item in cleared:
+            self.assertFalse(item["done"])
+            self.assertFalse(item["active"])
+            self.assertIsNone(item["ariaCurrent"])
+            self.assertEqual(item["stateText"], "")
+            self.assertIsNone(item["stateI18n"])
 
     def test_decimer_progressive_queue_append_remove_and_clear(self):
         self._mock_decimer()

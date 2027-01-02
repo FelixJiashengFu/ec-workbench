@@ -204,3 +204,70 @@ class ThemeTests(unittest.TestCase):
             self.assertNotIn("#525e6f", body, selector)
             self.assertNotIn("#4b5563", body, selector)
             self.assertNotIn("--accent-border", body, selector)
+
+    def test_decimer_active_stage_keeps_wcag_contrast_across_themes(self):
+        common = (STATIC / "theme.css").read_text(encoding="utf-8")
+        styles = (STATIC / "styles.css").read_text(encoding="utf-8")
+
+        active_body = styles.split(".decimer-stages li.is-active {", 1)[1].split("}", 1)[0]
+        self.assertIn("color: var(--accent-hover);", active_body)
+        self.assertIn("background: var(--accent-soft);", active_body)
+
+        def rule_vars(css: str, selector: str) -> dict[str, str]:
+            body = css.split(selector + " {", 1)[1].split("}", 1)[0]
+            return dict(re.findall(r"(--[\w-]+):\s*([^;]+);", body))
+
+        def parse_color(value: str) -> tuple[int, int, int, float]:
+            value = value.strip()
+            if value.startswith("#"):
+                return int(value[1:3], 16), int(value[3:5], 16), int(value[5:7], 16), 1.0
+            m = re.fullmatch(r"rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\s*\)", value)
+            if not m:
+                raise AssertionError(f"Unsupported color format: {value!r}")
+            return int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4))
+
+        def composite_over(fg: tuple[int, int, int, float], bg: tuple[int, int, int]) -> tuple[int, int, int]:
+            r, g, b, a = fg
+            br, bg_g, bb = bg
+            return (
+                round(r * a + br * (1.0 - a)),
+                round(g * a + bg_g * (1.0 - a)),
+                round(b * a + bb * (1.0 - a)),
+            )
+
+        def rel_luminance(rgb: tuple[int, int, int]) -> float:
+            def lin(c: int) -> float:
+                s = c / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+            return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+
+        def contrast_ratio(c1: tuple[int, int, int], c2: tuple[int, int, int]) -> float:
+            l1, l2 = rel_luminance(c1), rel_luminance(c2)
+            hi, lo = max(l1, l2), min(l1, l2)
+            return (hi + 0.05) / (lo + 0.05)
+
+        def resolve(token_map: dict[str, str], name: str) -> str:
+            val = token_map[name].strip()
+            while val.startswith("var(") and val.endswith(")"):
+                val = token_map[val[4:-1].strip()].strip()
+            return val
+
+        base_root = rule_vars(common, ":root")
+        dark_root = rule_vars(common, ':root[data-theme="dark"]')
+        more_contrast = common.split("@media (prefers-contrast: more) {", 1)[1]
+        more_root = rule_vars(more_contrast, ":root")
+        more_dark = rule_vars(more_contrast, ':root[data-theme="dark"]')
+
+        for label, resolved_tokens in [
+            ("default-light", base_root),
+            ("default-dark", {**base_root, **dark_root}),
+            ("more-contrast-light", {**base_root, **more_root}),
+            ("more-contrast-dark", {**base_root, **dark_root, **more_root, **more_dark}),
+        ]:
+            with self.subTest(mode=label):
+                sky = parse_color(resolve(resolved_tokens, "--sky-0"))[:3]
+                dialog_bg = composite_over(parse_color(resolve(resolved_tokens, "--glass-strong")), sky)
+                progress_bg = composite_over(parse_color(resolve(resolved_tokens, "--bg-subtle")), dialog_bg)
+                active_bg = composite_over(parse_color(resolve(resolved_tokens, "--accent-soft")), progress_bg)
+                active_fg = parse_color(resolve(resolved_tokens, "--accent-hover"))[:3]
+                self.assertGreaterEqual(contrast_ratio(active_fg, active_bg), 4.5)

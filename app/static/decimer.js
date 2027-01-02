@@ -348,6 +348,16 @@ window.ZAO_DECIMER = {
         li.classList.toggle("is-active", active);
         if (active) li.setAttribute("aria-current", "step");
         else li.removeAttribute("aria-current");
+        const stateEl = li.querySelector(".decimer-stage-state");
+        if (stateEl) {
+          if (done) {
+            stateEl.textContent = t("decimer.stage_done");
+            stateEl.setAttribute("data-i18n", "decimer.stage_done");
+          } else {
+            stateEl.textContent = "";
+            stateEl.removeAttribute("data-i18n");
+          }
+        }
       }
       if (progressCount) {
         progressCount.textContent = count > 0 ? t("decimer.count", { n: count }) : "";
@@ -402,6 +412,11 @@ window.ZAO_DECIMER = {
       for (const li of stageItems) {
         li.classList.remove("is-done", "is-active");
         li.removeAttribute("aria-current");
+        const stateEl = li.querySelector(".decimer-stage-state");
+        if (stateEl) {
+          stateEl.textContent = "";
+          stateEl.removeAttribute("data-i18n");
+        }
       }
     }
 
