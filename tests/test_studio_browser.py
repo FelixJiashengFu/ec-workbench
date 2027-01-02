@@ -4906,7 +4906,8 @@ class StudioBrowserTests(unittest.TestCase):
     def test_inverted_range_bounds_flag_aria_invalid_and_warn_without_mutating(self):
         self._load_triage_batch()
         st = self.studio
-        st.locator("#toggle-ranges").click()
+        toggle = st.locator("#toggle-ranges")
+        toggle.click()
         expect(st.locator("#range-filters")).to_be_visible()
 
         # Enter min > max for MW without mutating values or silently emptying table
@@ -4916,7 +4917,16 @@ class StudioBrowserTests(unittest.TestCase):
         expect(st.locator("#range-mw-max")).to_have_value("200")
         expect(st.locator("#range-mw-min")).to_have_attribute("aria-invalid", "true")
         expect(st.locator("#range-mw-max")).to_have_attribute("aria-invalid", "true")
-        expect(st.locator('.range-group[data-range-field="mw"]')).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-mw-min")).to_have_attribute("aria-describedby", "range-warning")
+        expect(st.locator("#range-mw-max")).to_have_attribute("aria-describedby", "range-warning")
+        mw_group = st.locator('.range-group[data-range-field="mw"]')
+        expect(mw_group).to_have_class(re.compile(r"\bis-invalid\b"))
+        self.assertIsNone(mw_group.get_attribute("aria-invalid"))
+        expect(toggle).to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(toggle).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
+        expect(toggle).to_have_text("Ranges (1) · Invalid")
         expect(st.locator("#range-warning")).to_be_visible()
         expect(st.locator("#range-warning")).to_contain_text("Invalid range: MW")
         expect(st.locator("#caption")).to_contain_text("Invalid range (MW: min > max)")
@@ -4927,23 +4937,69 @@ class StudioBrowserTests(unittest.TestCase):
         st.locator("#qed").fill("0.8")
         st.locator("#range-qed-max").fill("0.4")
         expect(st.locator("#qed")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#qed")).to_have_attribute("aria-describedby", "range-warning")
         expect(st.locator("#range-qed-min")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-qed-min")).to_have_attribute("aria-describedby", "range-warning")
         expect(st.locator("#range-qed-max")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#range-qed-max")).to_have_attribute("aria-describedby", "range-warning")
+        qed_group = st.locator('.range-group[data-range-field="qed"]')
+        expect(qed_group).to_have_class(re.compile(r"\bis-invalid\b"))
+        self.assertIsNone(qed_group.get_attribute("aria-invalid"))
+        expect(toggle).to_have_text("Ranges (2) · Invalid")
         expect(st.locator("#range-warning")).to_contain_text("QED")
 
         # Fixing MW upper bound clears MW invalid state while QED remains flagged
         st.locator("#range-mw-max").fill("500")
-        expect(st.locator("#range-mw-min")).not_to_have_attribute("aria-invalid", "true")
-        expect(st.locator("#range-mw-max")).not_to_have_attribute("aria-invalid", "true")
+        self.assertIsNone(st.locator("#range-mw-min").get_attribute("aria-invalid"))
+        self.assertIsNone(st.locator("#range-mw-max").get_attribute("aria-invalid"))
+        self.assertIsNone(st.locator("#range-mw-min").get_attribute("aria-describedby"))
+        self.assertIsNone(st.locator("#range-mw-max").get_attribute("aria-describedby"))
+        expect(mw_group).not_to_have_class(re.compile(r"\bis-invalid\b"))
         expect(st.locator("#range-warning")).to_be_visible()
         expect(st.locator("#range-warning")).not_to_contain_text("MW")
+        expect(st.locator("#range-warning")).to_contain_text("QED")
+        expect(toggle).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_text("Ranges (2) · Invalid")
 
-        # Reset removes all range validation warnings and aria-invalid attributes
+        # Collapsing #range-filters keeps #range-warning visible and surfaces text/ARIA cue on #toggle-ranges
+        toggle.click()
+        expect(st.locator("#range-filters")).to_be_hidden()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
+        expect(toggle).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_text("Ranges (2) · Invalid")
+        expect(st.locator("#range-warning")).to_be_visible()
+        expect(st.locator("#range-warning")).to_contain_text("Invalid range: QED")
+
+        # Resolving and re-triggering #qed conflict while collapsed updates alert visibility and toggle text
+        st.locator("#qed").fill("0.2")
+        expect(st.locator("#range-warning")).to_be_hidden()
+        self.assertIsNone(st.locator("#qed").get_attribute("aria-invalid"))
+        self.assertIsNone(st.locator("#qed").get_attribute("aria-describedby"))
+        expect(toggle).not_to_have_class(re.compile(r"\bis-invalid\b"))
+        self.assertIsNone(toggle.get_attribute("aria-describedby"))
+        expect(toggle).to_have_text("Ranges (2)")
+
+        st.locator("#qed").fill("0.8")
+        expect(st.locator("#range-filters")).to_be_hidden()
+        expect(st.locator("#range-warning")).to_be_visible()
+        expect(st.locator("#range-warning")).to_contain_text("Invalid range: QED")
+        expect(st.locator("#qed")).to_have_attribute("aria-invalid", "true")
+        expect(st.locator("#qed")).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_class(re.compile(r"\bis-invalid\b"))
+        expect(toggle).to_have_attribute("aria-describedby", "range-warning")
+        expect(toggle).to_have_text("Ranges (2) · Invalid")
+
+        # Reset removes all range validation warnings, aria-invalid, aria-describedby, and invalid toggle cue
         st.locator("#clear").click()
         expect(st.locator("#range-warning")).to_be_hidden()
-        expect(st.locator("#qed")).not_to_have_attribute("aria-invalid", "true")
-        expect(st.locator("#range-qed-min")).not_to_have_attribute("aria-invalid", "true")
-        expect(st.locator("#range-qed-max")).not_to_have_attribute("aria-invalid", "true")
+        for sel in ("#qed", "#range-qed-min", "#range-qed-max", "#range-mw-min", "#range-mw-max"):
+            self.assertIsNone(st.locator(sel).get_attribute("aria-invalid"))
+            self.assertIsNone(st.locator(sel).get_attribute("aria-describedby"))
+        expect(toggle).not_to_have_class(re.compile(r"\bis-invalid\b"))
+        self.assertIsNone(toggle.get_attribute("aria-describedby"))
+        self.assertIsNone(toggle.get_attribute("aria-pressed"))
+        expect(toggle).to_have_text("Ranges")
         expect(self.rows).to_have_count(4)
 
     def test_categorical_legend_toggles_reversible_filters_and_preserves_picked(self):

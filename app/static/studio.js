@@ -82,35 +82,39 @@
     for (const field of RANGE_FIELDS) {
       const minEl = $("range-" + field + "-min");
       const maxEl = $("range-" + field + "-max");
+      const qedEl = field === "qed" ? $("qed") : null;
       const group = minEl?.closest(".range-group");
       const lo = field === "qed" ? effectiveQedMin() : parseBound(minEl);
       const hi = parseBound(maxEl);
       const invalid = lo != null && hi != null && lo > hi;
       if (invalid) {
         invalidFields.push({ field, label: RANGE_LABELS[field] || field, lo, hi });
-        minEl?.setAttribute("aria-invalid", "true");
-        maxEl?.setAttribute("aria-invalid", "true");
-        if (field === "qed") $("qed")?.setAttribute("aria-invalid", "true");
-        group?.setAttribute("aria-invalid", "true");
-        group?.classList.add("is-invalid");
+        for (const el of [minEl, maxEl, qedEl]) {
+          el?.setAttribute("aria-invalid", "true");
+          el?.setAttribute("aria-describedby", "range-warning");
+        }
       } else {
-        minEl?.removeAttribute("aria-invalid");
-        maxEl?.removeAttribute("aria-invalid");
-        if (field === "qed") $("qed")?.removeAttribute("aria-invalid");
-        group?.removeAttribute("aria-invalid");
-        group?.classList.remove("is-invalid");
+        for (const el of [minEl, maxEl, qedEl]) {
+          el?.removeAttribute("aria-invalid");
+          el?.removeAttribute("aria-describedby");
+        }
       }
+      group?.classList.toggle("is-invalid", invalid);
     }
     const warningEl = $("range-warning");
     if (warningEl) {
       if (invalidFields.length) {
         const labels = invalidFields.map(item => item.label).join("、");
         const labelsEn = invalidFields.map(item => item.label).join(", ");
-        warningEl.textContent = t(
+        const message = t(
           `范围边界无效：${labels} 的最小值大于最大值，已暂缓应用该项范围筛选，请调整下限或上限。`,
           `Invalid range: ${labelsEn} min exceeds max — adjust bounds to apply.`
         );
         warningEl.hidden = false;
+        if (warningEl.textContent !== message) {
+          warningEl.textContent = "";
+          warningEl.textContent = message;
+        }
       } else {
         warningEl.textContent = "";
         warningEl.hidden = true;
@@ -134,11 +138,20 @@
     const btn = $("toggle-ranges");
     if (!btn) return;
     const activeCount = countActiveRanges();
+    const hasInvalid = btn.classList.contains("is-invalid");
     btn.classList.toggle("is-active", activeCount > 0);
     btn.removeAttribute("aria-pressed");
-    btn.textContent = activeCount > 0
+    if (hasInvalid) {
+      btn.setAttribute("aria-describedby", "range-warning");
+    } else {
+      btn.removeAttribute("aria-describedby");
+    }
+    const baseLabel = activeCount > 0
       ? t(`范围筛选 (${activeCount})`, `Ranges (${activeCount})`)
       : t("范围筛选", "Ranges");
+    btn.textContent = hasInvalid
+      ? `${baseLabel} · ${t("无效", "Invalid")}`
+      : baseLabel;
   }
   const UNDO_LIMIT = 20;
   const undoStack = [];
