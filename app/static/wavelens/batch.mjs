@@ -407,6 +407,22 @@ export function createOpenInCalcButton(row, handoffSource, openCalc, cls, focusK
     return btn;
 }
 
+export function createInspectRowButton(row, onInspect) {
+    return button(t("查看", "Inspect"), onInspect, "batch-inspect", { context: row?.name });
+}
+
+export function createRetryRowButton(row, onRetry) {
+    return button(t("重试", "Retry"), onRetry, "batch-retry", { context: row?.name });
+}
+
+export function createStabilizedRetryButton(row, stabilizedPreset, onRetry) {
+    const stabLabel =
+        stabilizedPreset === "damped"
+            ? t("阻尼 SCF 重试", "Retry damped SCF")
+            : t("二阶 SOSCF 重试", "Retry SOSCF");
+    return button(stabLabel, onRetry, "batch-retry-stabilized", { context: row?.name });
+}
+
 export function getCachedRowGeometry(row) {
     const cached = row?.cachedGeometry;
     if (!cached || typeof cached !== "object") return null;
@@ -856,18 +872,13 @@ export function batches({
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl(summaryEl) || focusControl($("system"));
                 }
-                const inspectBtn = button(
-                    t("查看", "Inspect"),
-                    () => {
-                        const current = entries().find((x) => x.id === r.datasetId);
-                        if (current) {
-                            markUserDatasetSwitch();
-                            activate(current);
-                        }
-                    },
-                    "batch-inspect",
-                );
-                inspectBtn.setAttribute("aria-label", t("查看 ", "Inspect ") + r.name);
+                const inspectBtn = createInspectRowButton(r, () => {
+                    const current = entries().find((x) => x.id === r.datasetId);
+                    if (current) {
+                        markUserDatasetSwitch();
+                        activate(current);
+                    }
+                });
                 cell.replaceChildren(inspectBtn);
             } else if (canRetry) {
                 const stabilizedPreset =
@@ -879,31 +890,15 @@ export function batches({
                 if (typeof document !== "undefined" && cell.contains(document.activeElement)) {
                     focusControl(summaryEl) || focusControl($("system"));
                 }
-                const retryBtn = button(
-                    t("重试", "Retry"),
-                    () => retry(run, [r]),
-                    "batch-retry",
-                );
-                retryBtn.setAttribute("aria-label", t("重试 ", "Retry ") + r.name);
+                const retryBtn = createRetryRowButton(r, () => retry(run, [r]));
                 const rowActions = node("div", null, "batch-row-actions");
                 rowActions.append(retryBtn);
                 if (stabilizedPreset) {
-                    const stabLabel =
-                        stabilizedPreset === "damped"
-                            ? t("阻尼 SCF 重试", "Retry damped SCF")
-                            : t("二阶 SOSCF 重试", "Retry SOSCF");
-                    const stabBtn = button(
-                        stabLabel,
-                        () => retry(run, [r], { convergence: stabilizedPreset }),
-                        "batch-retry-stabilized",
+                    rowActions.append(
+                        createStabilizedRetryButton(r, stabilizedPreset, () =>
+                            retry(run, [r], { convergence: stabilizedPreset }),
+                        ),
                     );
-                    stabBtn.setAttribute(
-                        "aria-label",
-                        stabilizedPreset === "damped"
-                            ? t("使用阻尼 SCF 重试 ", "Retry ") + r.name + t("", " with damped SCF")
-                            : t("使用二阶 SOSCF 重试 ", "Retry ") + r.name + t("", " with second-order SCF"),
-                    );
-                    rowActions.append(stabBtn);
                 }
                 if (openCalc) {
                     rowActions.append(createOpenInCalcButton(r, run, openCalc, "batch-open-calc"));

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
@@ -21,6 +22,8 @@ STATIC = ROOT / "app" / "static"
 INDEX_HTML = STATIC / "index.html"
 APP_JS = STATIC / "app.js"
 I18N_JS = STATIC / "i18n.js"
+VALIDATION_JS = STATIC / "validation.js"
+WAVELENS_UI_MJS = STATIC / "wavelens" / "ui.mjs"
 THEORY_JS = STATIC / "theory.js"
 THEORY_EN_JS = STATIC / "theory_en.js"
 
@@ -58,6 +61,8 @@ class StaticAriaHelpersAndMarkupTests(unittest.TestCase):
         cls.parsed = _parse_index()
         cls.index = INDEX_HTML.read_text(encoding="utf-8")
         cls.app = APP_JS.read_text(encoding="utf-8")
+        cls.i18n = I18N_JS.read_text(encoding="utf-8")
+        cls.validation = VALIDATION_JS.read_text(encoding="utf-8")
         cls.theory = THEORY_JS.read_text(encoding="utf-8")
         cls.theory_en = THEORY_EN_JS.read_text(encoding="utf-8")
 
@@ -162,6 +167,129 @@ class StaticAriaHelpersAndMarkupTests(unittest.TestCase):
 
     def brand_tags_clean(self) -> list[str]:
         return self.parsed.brand_text_tags
+
+    def test_compose_accessible_label_exported_and_aligned_with_wavelens(self) -> None:
+        self.assertIn("function composeAccessibleLabel(", self.i18n)
+        self.assertRegex(self.i18n, r"const api = \{[^}]*\bcomposeAccessibleLabel\b[^}]*\};")
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+
+        script = f"""
+        const {{ pathToFileURL }} = require("url");
+        const i18n = require({json.dumps(str(I18N_JS))});
+        (async () => {{
+          const ui = await import(pathToFileURL({json.dumps(str(WAVELENS_UI_MJS))}).href);
+          const samples = [
+            ["保存输入 CSV", "A · 预测结果"],
+            ["Save input CSV", "A · Predictions"],
+            ["  Retry SOSCF  ", "  Benzene  "],
+            ["Inspect", ""],
+            ["Inspect", "   "],
+            ["", "Benzene"],
+            ["", ""],
+            [null, "Benzene"],
+            ["Inspect", null],
+          ];
+          const results = samples.map(([label, ctx]) => ({{
+            i18n: i18n.composeAccessibleLabel(label, ctx),
+            ui: ui.composeAccessibleLabel(label, ctx),
+          }}));
+          console.log(JSON.stringify(results));
+        }})();
+        """
+        proc = subprocess.run(
+            [node, "-e", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = json.loads(proc.stdout)
+        expected = [
+            "保存输入 CSV · A · 预测结果",
+            "Save input CSV · A · Predictions",
+            "Retry SOSCF · Benzene",
+            "Inspect",
+            "Inspect",
+            "Benzene",
+            "",
+            "Benzene",
+            "Inspect",
+        ]
+        for pair, exp in zip(results, expected, strict=True):
+            self.assertEqual(pair["i18n"], exp)
+            self.assertEqual(pair["ui"], exp)
+
+    def test_holdout_validation_save_buttons_and_i18n_label_pairs_satisfy_wcag_253(self) -> None:
+        for btn_id in ("va-current-save", "va-reference-save", "va-training-save"):
+            self.assertIn(btn_id, self.parsed.by_id, f"Missing #{btn_id}")
+            attrs = self.parsed.by_id[btn_id]["attrs"]
+            self.assertEqual(attrs.get("data-i18n"), "val.saveInput")
+
+        self.assertIn("window.ZAO_I18N?.composeAccessibleLabel", self.validation)
+        self.assertIn('save.setAttribute("aria-label", composeAccessibleLabel(tr("saveInput"), tr(key)));', self.validation)
+        self.assertNotIn('tr("saveInputLabel"', self.validation)
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+
+        script = f"""
+        const i18n = require({json.dumps(str(I18N_JS))});
+        const out = {{}};
+        for (const lang of ["zh", "en"]) {{
+          const d = i18n.DICTS[lang];
+          out[lang] = {{
+            saveInput: d["val.saveInput"],
+            saveInputLabel: d["val.saveInputLabel"],
+            sources: {{
+              current: d["val.current"],
+              reference: d["val.reference"],
+              training: d["val.training"],
+            }},
+            composed: {{
+              current: i18n.composeAccessibleLabel(d["val.saveInput"], d["val.current"]),
+              reference: i18n.composeAccessibleLabel(d["val.saveInput"], d["val.reference"]),
+              training: i18n.composeAccessibleLabel(d["val.saveInput"], d["val.training"]),
+            }},
+          }};
+        }}
+        console.log(JSON.stringify(out));
+        """
+        proc = subprocess.run(
+            [node, "-e", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+
+        self.assertEqual(data["zh"]["saveInput"], "保存输入 CSV")
+        self.assertEqual(data["en"]["saveInput"], "Save input CSV")
+        self.assertEqual(data["zh"]["saveInputLabel"], "保存输入 CSV · {source}")
+
+        for lang in ("zh", "en"):
+            visible = data[lang]["saveInput"]
+            template = data[lang]["saveInputLabel"]
+            for key, source in data[lang]["sources"].items():
+                rendered_dict_label = template.replace("{source}", source)
+                self.assertTrue(
+                    rendered_dict_label.startswith(visible),
+                    f"{lang} val.saveInputLabel ({rendered_dict_label!r}) must start with {visible!r}",
+                )
+                composed = data[lang]["composed"][key]
+                self.assertEqual(composed, f"{visible} · {source}")
+                self.assertTrue(
+                    composed.startswith(visible),
+                    f"{lang} composed label ({composed!r}) must start with {visible!r}",
+                )
 
 
 @unittest.skipUnless(sync_playwright, "install Playwright to run browser ARIA behavior tests")
@@ -425,6 +553,46 @@ class BrowserAriaHelpersTests(unittest.TestCase):
         reps_btn.click()
         self.assertEqual(picked_btn.get_attribute("aria-pressed"), "false")
         self.assertEqual(reps_btn.get_attribute("aria-pressed"), "true")
+
+    def test_holdout_validation_save_buttons_label_in_name_bilingual(self) -> None:
+        expected_by_lang = {
+            "zh": (
+                "保存输入 CSV",
+                {
+                    "va-current-save": "A · 预测结果",
+                    "va-reference-save": "B · 对照模型（可选）",
+                    "va-training-save": "训练集（可选）",
+                },
+            ),
+            "en": (
+                "Save input CSV",
+                {
+                    "va-current-save": "A · Predictions",
+                    "va-reference-save": "B · Reference (optional)",
+                    "va-training-save": "Training set (optional)",
+                },
+            ),
+        }
+
+        page = self._open_page(lang="zh")
+        page.locator("#tab-btn-train").click()
+        page.wait_for_selector("#holdout-validation")
+
+        for lang in ("zh", "en"):
+            with self.subTest(lang=lang):
+                if lang == "en":
+                    page.evaluate('() => window.ZAO_I18N.setLang("en", false)')
+                expected_visible, expected_sources = expected_by_lang[lang]
+                for btn_id, expected_source in expected_sources.items():
+                    btn = page.locator(f"#{btn_id}")
+                    visible_text = (btn.text_content() or "").strip()
+                    aria_label = btn.get_attribute("aria-label") or ""
+                    self.assertEqual(visible_text, expected_visible)
+                    self.assertEqual(aria_label, f"{expected_visible} · {expected_source}")
+                    self.assertTrue(
+                        aria_label.startswith(visible_text),
+                        f"#{btn_id} ({lang}): aria-label {aria_label!r} must start with {visible_text!r}",
+                    )
 
 
 if __name__ == "__main__":
