@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import unittest
@@ -703,6 +704,101 @@ class ScrollFocusAndShortcutTests(unittest.TestCase):
         self.assertIsNotNone(restore_draw_match, "missing restoreDrawFocus() in studio.js")
         self.assertIn("window.ZaoFocus.restoreFocusFromIntent", restore_draw_match.group(0))
 
+    def test_five_workbench_controls_use_zao_focus_and_busy_button_helpers(self) -> None:
+        validation_js = (STATIC / "validation.js").read_text(encoding="utf-8")
+
+        # 1. #btn-pred-multi-clear hides #pred-multi-model-panel through ZaoFocus.setElementHidden.
+        multi_clear_match = re.search(
+            r'\$\("btn-pred-multi-clear"\)\?\.addEventListener\("click",.*?\n  \}\);',
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(multi_clear_match, "missing #btn-pred-multi-clear click handler")
+        multi_clear_body = multi_clear_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(panel, true", multi_clear_body)
+        self.assertIn("fallbacks: [btn, $(\"pred-model-select\")]", multi_clear_body)
+        self.assertNotIn('panel.classList.add("hidden")', multi_clear_body)
+
+        # 2. renderMultiModelPicker wraps list re-renders in ZaoFocus.preserveFocusAcrossUpdate.
+        picker_match = re.search(
+            r"function renderMultiModelPicker\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(picker_match, "missing renderMultiModelPicker() in app.js")
+        picker_body = picker_match.group(0)
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(", picker_body)
+        self.assertIn('itemSelector: ".multi-model-item"', picker_body)
+        self.assertIn('controlSelector: ".pred-multi-model-check"', picker_body)
+        self.assertIn('fallbackEl: $("btn-pred-multi-select-top")', picker_body)
+
+        # 3. renderSessionSelector disables #btn-session-delete via ZaoFocus.setControlDisabled.
+        session_match = re.search(
+            r"function renderSessionSelector\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(session_match, "missing renderSessionSelector() in app.js")
+        session_body = session_match.group(0)
+        self.assertIn("ZaoFocus.setControlDisabled(deleteBtn", session_body)
+        self.assertIn('fallbacks: [select, $("btn-session-new")]', session_body)
+        self.assertNotIn("deleteBtn.disabled =", session_body)
+
+        # 4. deleteCustomRecipe and renderCustomRecipesList preserve focus across row removal/re-render.
+        del_recipe_match = re.search(
+            r"function deleteCustomRecipe\(.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(del_recipe_match, "missing deleteCustomRecipe() in app.js")
+        del_recipe_body = del_recipe_match.group(0)
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(", del_recipe_body)
+        self.assertIn('itemSelector: ".custom-recipe-row"', del_recipe_body)
+        self.assertIn('fallbackEl: $("btn-recipe-save-profile")', del_recipe_body)
+
+        render_recipes_match = re.search(
+            r"function renderCustomRecipesList\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(render_recipes_match, "missing renderCustomRecipesList() in app.js")
+        render_recipes_body = render_recipes_match.group(0)
+        self.assertIn("ZaoFocus.preserveFocusAcrossUpdate(", render_recipes_body)
+        self.assertIn('itemSelector: ".custom-recipe-row"', render_recipes_body)
+        self.assertIn('fallbackEl: $("btn-recipe-save-profile")', render_recipes_body)
+
+        # 5. renderPredictHoldoutBadge hides #pred-holdout-badge via ZaoFocus.setElementHidden.
+        holdout_badge_match = re.search(
+            r"function renderPredictHoldoutBadge\(\)\s*\{.*?\n  \}",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(holdout_badge_match, "missing renderPredictHoldoutBadge() in app.js")
+        holdout_badge_body = holdout_badge_match.group(0)
+        self.assertIn("ZaoFocus.setElementHidden(wrap, true", holdout_badge_body)
+        self.assertIn('fallbacks: [$("pred-smiles-input"), $("btn-run-predict")]', holdout_badge_body)
+        self.assertNotIn('wrap.classList.add("hidden")', holdout_badge_body)
+
+        # 6. createHoldoutValidation receives setControlBusy and keeps #va-run focusable while pending.
+        val_call_match = re.search(
+            r"const validationPanel = window\.createHoldoutValidation\?\.\(\{.*?\}\);",
+            self.app_js,
+            flags=re.S,
+        )
+        self.assertIsNotNone(val_call_match, "missing createHoldoutValidation() call in app.js")
+        self.assertIn("setControlBusy", val_call_match.group(0))
+
+        self.assertIn("setControlBusy", validation_js)
+        self.assertIn("window.ZaoFocus.setControlDisabled", validation_js)
+        self.assertIn("window.ZaoFocus.setElementHidden", validation_js)
+        self.assertIn("setControlBusy(runBtn, true", validation_js)
+        self.assertIn("setControlBusy(runBtn, false)", validation_js)
+        self.assertNotIn('el("run").disabled =', validation_js)
+        self.assertNotIn('el("cancel").classList.toggle("hidden", !pending)', validation_js)
+        run_match = re.search(r"async function run\(\)\s*\{.*?\n  \}", validation_js, flags=re.S)
+        self.assertIsNotNone(run_match, "missing run() in validation.js")
+        self.assertIn("if (pending || !sources.current", run_match.group(0))
+
 
 def _synthetic_conformer(distance: float, energy: float) -> dict:
     block = (
@@ -1340,6 +1436,308 @@ class StudioAsyncFocusHandoffBrowserTests(unittest.TestCase):
         expect(page.locator("#picture img")).to_be_visible()
         held_draws.pop().fulfill(status=500, json={"detail": "Late stale error"})
         expect(row0_btn).to_be_focused()
+
+
+@unittest.skipUnless(sync_playwright, "optional Playwright browser checks")
+class WorkbenchFocusStandardizationBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        executable = shutil.which("chromium") or shutil.which("chromium-browser")
+        try:
+            cls.browser = pw.chromium.launch(
+                executable_path=executable,
+                headless=True,
+                args=["--no-sandbox", "--enable-unsafe-swiftshader"],
+            )
+        except PlaywrightError as exc:
+            raise unittest.SkipTest(f"Playwright Chromium unavailable: {exc}") from exc
+        cls.addClassCleanup(cls.browser.close)
+
+    def _open_workbench_page(
+        self,
+        *,
+        init_storage: dict[str, str] | None = None,
+        models: list[dict] | None = None,
+        validate_handler=None,
+    ):
+        context = self.browser.new_context(viewport={"width": 1280, "height": 900})
+        self.addCleanup(context.close)
+        storage_items = {"zao-lang": "en", **(init_storage or {})}
+        init_lines = [
+            f"localStorage.setItem({json.dumps(k)}, {json.dumps(v)});"
+            for k, v in storage_items.items()
+        ]
+        context.add_init_script("\n".join(init_lines))
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        errors: list[str] = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        self.addCleanup(lambda: self.assertEqual(errors, []))
+
+        models_state = {"items": list(models) if models is not None else []}
+
+        def serve(route):
+            path = urlsplit(route.request.url).path
+            if path == "/":
+                return route.fulfill(path=STATIC / "index.html")
+            if path.startswith("/static/"):
+                return route.fulfill(path=STATIC / path.removeprefix("/static/"))
+            if path == "/api/system":
+                return route.fulfill(json={
+                    "workbench_version": "0.7.0",
+                    "windows": {"zao": "0.1.0"},
+                    "models": models_state["items"],
+                })
+            if path == "/api/system/telemetry":
+                return route.fulfill(json={"windows": {"zao": "0.1.0"}})
+            if path == "/api/queue":
+                return route.fulfill(json={
+                    "running": None, "queued": [], "background": [], "total": 0, "active_total": 0,
+                })
+            if path == "/api/history":
+                return route.fulfill(json={
+                    "stats": {"total": 0, "by_status": {}, "by_kind": {}, "total_runtime_sec": 0},
+                    "records": [],
+                })
+            if path in ("/api/presets", "/api/egmof/status", "/api/libraries"):
+                return route.fulfill(json={"libraries": []})
+            if path == "/api/parse-csv":
+                return route.fulfill(json={
+                    "columns": ["name", "smiles", "logS"],
+                    "smiles_col": "smiles",
+                    "rows": [
+                        {"name": "Ethanol", "smiles": "CCO", "logS": "-0.77"},
+                        {"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O", "logS": "-1.60"},
+                    ],
+                })
+            if path == "/api/holdout/validate" and validate_handler is not None:
+                return validate_handler(route)
+            return route.fulfill(json={})
+
+        page.route("http://workbench.test/**", serve)
+        page.goto("http://workbench.test/")
+        page.wait_for_selector("#tab-btn-train")
+        return page, models_state
+
+    def test_predict_multi_model_clear_and_rerender_preserve_focus(self) -> None:
+        models = [
+            {"name": "model_alpha", "task_type": "regression", "engine": "windows", "metrics": {"r2": 0.91}},
+            {"name": "model_beta", "task_type": "regression", "engine": "windows", "metrics": {"r2": 0.88}},
+            {"name": "model_gamma", "task_type": "regression", "engine": "windows", "metrics": {"r2": 0.84}},
+        ]
+        page, _ = self._open_workbench_page(models=models)
+        page.locator("#tab-btn-train").click()
+        toggle_btn = page.locator("#btn-toggle-multi-model")
+        toggle_btn.click()
+        expect(page.locator("#pred-multi-model-panel")).to_be_visible()
+        expect(page.locator("#pred-multi-model-list .pred-multi-model-check")).to_have_count(3)
+
+        # Focus model_beta checkbox, toggle via Space, and trigger a full re-render via lang change.
+        beta_cb = page.locator('#pred-multi-model-list .pred-multi-model-check[value="model_beta"]')
+        beta_cb.focus()
+        expect(beta_cb).to_be_focused()
+        beta_cb.press("Space")
+        expect(beta_cb).to_be_checked()
+        page.evaluate('window.dispatchEvent(new CustomEvent("zao-lang-change"))')
+        expect(beta_cb).to_be_focused()
+        expect(beta_cb).to_be_checked()
+
+        # Activate #btn-pred-multi-clear via Enter: panel hides and focus moves to #btn-toggle-multi-model.
+        clear_btn = page.locator("#btn-pred-multi-clear")
+        clear_btn.focus()
+        expect(clear_btn).to_be_focused()
+        clear_btn.press("Enter")
+        expect(page.locator("#pred-multi-model-panel")).to_be_hidden()
+        expect(toggle_btn).to_have_attribute("aria-expanded", "false")
+        expect(toggle_btn).to_be_focused()
+
+    def test_session_delete_second_to_last_moves_focus_to_session_select(self) -> None:
+        sessions_payload = json.dumps({
+            "activeSessionId": "sess_two",
+            "sessions": [
+                {"id": "default", "name": "Default Session", "createdAt": 1, "updatedAt": 1},
+                {"id": "sess_two", "name": "Second Session", "createdAt": 2, "updatedAt": 2},
+            ],
+        })
+        page, _ = self._open_workbench_page(
+            init_storage={"zao-workbench-sessions-v1": sessions_payload},
+        )
+        page.on("dialog", lambda dialog: dialog.accept())
+        delete_btn = page.locator("#btn-session-delete")
+        expect(delete_btn).to_be_enabled()
+        delete_btn.focus()
+        expect(delete_btn).to_be_focused()
+        delete_btn.press("Enter")
+
+        expect(delete_btn).to_be_disabled()
+        expect(page.locator("#session-select")).to_be_focused()
+        self.assertEqual(page.evaluate("document.activeElement?.id"), "session-select")
+
+    def test_custom_recipe_delete_moves_focus_to_adjacent_then_save_profile(self) -> None:
+        recipes_payload = json.dumps([
+            {"id": "rec_1", "name": "Recipe One", "steps": [{"target": "encode", "autoRun": True, "params": {}}]},
+            {"id": "rec_2", "name": "Recipe Two", "steps": [{"target": "encode", "autoRun": True, "params": {}}]},
+            {"id": "rec_3", "name": "Recipe Three", "steps": [{"target": "encode", "autoRun": True, "params": {}}]},
+        ])
+        page, _ = self._open_workbench_page(
+            init_storage={"zao-workbench-custom-recipes-v1": recipes_payload},
+        )
+        page.locator("#tab-btn-history").click()
+        expect(page.locator("#custom-recipes-list .custom-recipe-row")).to_have_count(3)
+
+        # Delete first recipe: focus moves to the adjacent second recipe's delete button.
+        del1 = page.locator('[data-del-custom-recipe="rec_1"]')
+        del1.focus()
+        expect(del1).to_be_focused()
+        del1.press("Enter")
+        expect(page.locator("#custom-recipes-list .custom-recipe-row")).to_have_count(2)
+        expect(page.locator('[data-del-custom-recipe="rec_2"]')).to_be_focused()
+
+        # Delete second recipe: focus moves to the remaining third recipe's delete button.
+        page.keyboard.press("Enter")
+        expect(page.locator("#custom-recipes-list .custom-recipe-row")).to_have_count(1)
+        expect(page.locator('[data-del-custom-recipe="rec_3"]')).to_be_focused()
+
+        # Delete last recipe: focus falls back to #btn-recipe-save-profile (never BODY).
+        page.keyboard.press("Enter")
+        expect(page.locator("#custom-recipes-list .custom-recipe-row")).to_have_count(0)
+        expect(page.locator("#btn-recipe-save-profile")).to_be_focused()
+
+    def test_predict_clear_holdout_badge_moves_focus_to_smiles_input(self) -> None:
+        page, _ = self._open_workbench_page()
+        page.locator("#tab-btn-train").click()
+        page.locator("#pred-file-input").set_input_files({
+            "name": "holdout.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,logS\nEthanol,CCO,-0.77\nAspirin,CC(=O)Oc1ccccc1C(=O)O,-1.60\n",
+        })
+        badge = page.locator("#pred-holdout-badge")
+        expect(badge).to_be_visible()
+        clear_btn = page.locator("#btn-pred-clear-holdout")
+        clear_btn.focus()
+        expect(clear_btn).to_be_focused()
+        clear_btn.press("Enter")
+
+        expect(badge).to_be_hidden()
+        expect(page.locator("#pred-smiles-input")).to_be_focused()
+
+    def test_holdout_validation_busy_run_blocks_duplicates_and_preserves_focus(self) -> None:
+        held_routes = []
+        request_count = {"n": 0}
+
+        def handle_validate(route):
+            request_count["n"] += 1
+            held_routes.append(route)
+
+        report_payload = {
+            "task_type": "regression",
+            "sha256": {"current": "abc123"},
+            "python_version": "3.12",
+            "workbench_version": "0.7.0",
+            "method": {"min_units": 5},
+            "audit": {
+                "paired": False,
+                "grouping": "murcko",
+                "n_input": 2,
+                "n_evaluated": 2,
+                "n_excluded": 0,
+                "n_duplicates": 0,
+                "n_acyclic": 0,
+                "has_group_column": False,
+            },
+            "statistics": {
+                "seed": 42,
+                "resamples": 1000,
+                "n_groups": 2,
+                "metrics": {
+                    "mae": {"estimate": 0.12, "lower": 0.05, "upper": 0.20},
+                },
+            },
+            "training": None,
+            "rows": [
+                {
+                    "row": 1, "name": "Ethanol", "smiles": "CCO", "canonical": "CCO",
+                    "scaffold": "", "group": "g1", "actual": "-0.77", "prediction": "-0.65",
+                    "residual_a": 0.12, "loss_a": 0.12, "included": True,
+                    "overlap": "new_scaffold", "excluded_reason": "",
+                },
+            ],
+        }
+
+        page, _ = self._open_workbench_page(validate_handler=handle_validate)
+        page.locator("#tab-btn-train").click()
+        page.locator("#holdout-validation > summary").click()
+        page.locator("#va-current").set_input_files({
+            "name": "current.csv",
+            "mimeType": "text/csv",
+            "buffer": b"name,smiles,prediction,actual\nEthanol,CCO,-0.65,-0.77\nAspirin,CC(=O)Oc1ccccc1C(=O)O,-1.50,-1.60\n",
+        })
+        run_btn = page.locator("#va-run")
+        cancel_btn = page.locator("#va-cancel")
+        status_el = page.locator("#va-status")
+        expect(run_btn).to_be_enabled()
+
+        # 1. Start validation via Enter: #va-run stays focused with aria-disabled="true" and aria-busy="true".
+        run_btn.focus()
+        expect(run_btn).to_be_focused()
+        run_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(request_count["n"], 1)
+        expect(run_btn).to_be_focused()
+        expect(run_btn).to_have_attribute("aria-disabled", "true")
+        expect(run_btn).to_have_attribute("aria-busy", "true")
+        self.assertFalse(run_btn.evaluate("el => el.disabled"))
+        expect(cancel_btn).to_be_visible()
+        self.assertTrue((status_el.text_content() or "").strip())
+
+        # Duplicate submissions via Enter or form submit must be blocked while pending.
+        run_btn.press("Enter")
+        page.evaluate('document.getElementById("va-settings").requestSubmit()')
+        page.wait_for_timeout(50)
+        self.assertEqual(request_count["n"], 1)
+        expect(run_btn).to_be_focused()
+
+        # Completion restores idle state and preserves focus on #va-run.
+        held_routes.pop().fulfill(json=report_payload)
+        expect(page.locator("#va-results")).to_be_visible()
+        expect(cancel_btn).to_be_hidden()
+        expect(run_btn).not_to_have_attribute("aria-disabled", "true")
+        expect(run_btn).not_to_have_attribute("aria-busy", "true")
+        expect(run_btn).to_be_focused()
+
+        # 2. Error path clears busy state and never drops focus to BODY.
+        run_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(request_count["n"], 2)
+        held_routes.pop().fulfill(status=500, json={"detail": "Validation failed"})
+        expect(cancel_btn).to_be_hidden()
+        expect(status_el).to_have_class(re.compile(r"\bva-error\b"))
+        expect(run_btn).not_to_have_attribute("aria-busy", "true")
+        expect(run_btn).to_be_focused()
+
+        # 3. Cancel path via #va-cancel hides cancel button and moves focus to #va-run (never BODY).
+        run_btn.press("Enter")
+        for _ in range(100):
+            if held_routes:
+                break
+            page.wait_for_timeout(10)
+        self.assertEqual(request_count["n"], 3)
+        expect(cancel_btn).to_be_visible()
+        cancel_btn.focus()
+        expect(cancel_btn).to_be_focused()
+        cancel_btn.press("Enter")
+        held_routes.clear()
+        expect(cancel_btn).to_be_hidden()
+        expect(run_btn).not_to_have_attribute("aria-busy", "true")
+        expect(run_btn).to_be_focused()
 
 
 if __name__ == "__main__":
