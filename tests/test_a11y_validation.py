@@ -14,6 +14,7 @@ APP_JS = STATIC / "app.js"
 DECIMER_JS = STATIC / "decimer.js"
 STYLES_CSS = STATIC / "styles.css"
 GLASS_CSS = STATIC / "glass.css"
+STUDIO_HTML = STATIC / "studio.html"
 STUDIO_JS = STATIC / "studio.js"
 STUDIO_CSS = STATIC / "studio.css"
 
@@ -22,12 +23,21 @@ class _AttrCollector(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.by_id: dict[str, dict[str, str]] = {}
+        self.ancestors_by_id: dict[str, list[str]] = {}
+        self._stack: list[str | None] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k: (v or "") for k, v in attrs}
         el_id = attr_map.get("id")
         if el_id:
             self.by_id[el_id] = attr_map
+            self.ancestors_by_id[el_id] = [aid for aid in self._stack if aid]
+        if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}:
+            self._stack.append(el_id)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._stack:
+            self._stack.pop()
 
 
 class HintLinkingMarkupTests(unittest.TestCase):
@@ -70,6 +80,7 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
         cls.decimer = DECIMER_JS.read_text(encoding="utf-8")
         cls.styles = STYLES_CSS.read_text(encoding="utf-8")
         cls.glass = GLASS_CSS.read_text(encoding="utf-8")
+        cls.studio_html = STUDIO_HTML.read_text(encoding="utf-8")
         cls.studio_js = STUDIO_JS.read_text(encoding="utf-8")
         cls.studio_css = STUDIO_CSS.read_text(encoding="utf-8")
 
@@ -195,6 +206,44 @@ class InlineFieldValidationWiringTests(unittest.TestCase):
             block,
         )
         self.assertIn("showTrainOverwriteGuard(collision, { focus: false })", block)
+
+    def test_studio_range_validation_surfaces_alert_and_links_aria_describedby(self) -> None:
+        parser = _AttrCollector()
+        parser.feed(self.studio_html)
+        self.assertIn("range-warning", parser.by_id)
+        self.assertEqual(parser.by_id["range-warning"].get("role"), "alert")
+        self.assertNotIn(
+            "range-filters",
+            parser.ancestors_by_id.get("range-warning", []),
+            "#range-warning must sit outside collapsible #range-filters so collapsed conflicts stay visible",
+        )
+
+        self.assertRegex(
+            self.studio_css,
+            r"#studio \.range-warning\s*\{[^}]*margin-top:\s*8px",
+        )
+        self.assertNotRegex(
+            self.studio_css,
+            r"#studio \.range-warning\s*\{[^}]*grid-column:\s*1\s*/\s*-1",
+        )
+
+        val_start = self.studio_js.index("function validateRanges()")
+        val_end = self.studio_js.index("function countActiveRanges()", val_start)
+        val_block = self.studio_js[val_start:val_end]
+        self.assertNotIn('group?.setAttribute("aria-invalid"', val_block)
+        self.assertNotIn('group.setAttribute("aria-invalid"', val_block)
+        self.assertIn('setAttribute("aria-invalid", "true")', val_block)
+        self.assertIn('setAttribute("aria-describedby", "range-warning")', val_block)
+        self.assertIn('removeAttribute("aria-describedby")', val_block)
+        self.assertIn('group?.classList.toggle("is-invalid", invalid)', val_block)
+
+        sync_start = self.studio_js.index("function syncRangeToggle()")
+        sync_end = self.studio_js.index("const UNDO_LIMIT =", sync_start)
+        sync_block = self.studio_js[sync_start:sync_end]
+        self.assertIn('btn.setAttribute("aria-describedby", "range-warning")', sync_block)
+        self.assertIn('btn.removeAttribute("aria-describedby")', sync_block)
+        self.assertIn('btn.removeAttribute("aria-pressed")', sync_block)
+        self.assertIn('t("无效", "Invalid")', sync_block)
 
 
 if __name__ == "__main__":
