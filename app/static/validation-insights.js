@@ -1,6 +1,9 @@
 "use strict";
 // The charts always describe the full paired sample. A selection narrows only the row table.
-window.createValidationInsights = function ({ el, t, tr, esc, format, table, onSelect, exportRowsToCsv }) {
+window.createValidationInsights = function ({
+  el, t, tr, esc, format, table, onSelect, exportRowsToCsv,
+  announce = msg => window.ZAO_ANNOUNCE?.status(msg),
+}) {
   let report, rows, active = 0, selectSlice;
   const model = () => el("model").value;
   const paired = () => report.audit.paired;
@@ -114,14 +117,15 @@ window.createValidationInsights = function ({ el, t, tr, esc, format, table, onS
   function pagedTable(id, caption, headers, items, render, interactive, size = 25) {
     if (!interactive || items.length <= size) return table(caption, headers, items.map(render));
     const count = Math.ceil(items.length / size);
-    const page = Math.min(pages[id], count - 1);
+    const page = Math.max(0, Math.min(pages[id] || 0, count - 1));
+    pages[id] = page;
     const start = page * size;
     const body = items.slice(start, start + size).map((item, i) => render(item, start + i));
     const control = (step, key, disabled) => `<button type="button" class="btn btn-secondary btn-sm"
       data-page="${id}" data-step="${step}" ${disabled ? "disabled" : ""}>${esc(t(key))}</button>`;
     return table(caption, headers, body) + `<div class="va-page-tools" role="group" aria-label="${esc(caption)}">
       ${control(-1, "common.prev_page", !page)}
-      <span role="status">${page + 1} / ${count} · ${items.length}</span>
+      <span class="va-page-info">${page + 1} / ${count} · ${items.length}</span>
       ${control(1, "common.next_page", page + 1 === count)}</div>`;
   }
 
@@ -252,15 +256,27 @@ window.createValidationInsights = function ({ el, t, tr, esc, format, table, onS
 
   el("insights").addEventListener("click", event => {
     const button = event.target.closest("button[data-page]");
-    if (!button || !report) return;
+    if (!button || button.disabled || !report) return;
     const { page, step } = button.dataset;
-    pages[page] += Number(step);
+    const delta = Number(step);
+    if (!Object.prototype.hasOwnProperty.call(pages, page) || !Number.isFinite(delta) || !delta) return;
+    const prevPage = pages[page] || 0;
+    pages[page] = Math.max(0, prevPage + delta);
     if (page === "units") el("groups").innerHTML = groupsHtml(true);
     else draw();
     const selector = `button[data-page="${page}"]`;
     const root = el("insights");
-    (root.querySelector(selector + `[data-step="${step}"]:enabled`) ||
-      root.querySelector(selector + ":enabled"))?.focus();
+    const focusTarget = root.querySelector(selector + `[data-step="${step}"]:enabled`) ||
+      root.querySelector(selector + ":enabled");
+    focusTarget?.focus();
+    if (pages[page] !== prevPage) {
+      const tools = (focusTarget || root.querySelector(selector))?.closest(".va-page-tools");
+      const info = tools?.querySelector(".va-page-info")?.textContent?.trim();
+      if (info) {
+        const label = tools.getAttribute("aria-label")?.trim();
+        announce?.(label ? `${label}: ${info}` : info);
+      }
+    }
   });
   el("model").addEventListener("change", () => {
     pages.pairs = pages.classes = 0;

@@ -705,23 +705,88 @@ class DiagnosticsAutoMatchAndTriageBrowserTests(unittest.TestCase):
         loc("#va-group").select_option("provided")
         loc("#va-run").click()
         expect(loc("#va-chart .va-cell")).to_have_count(25)
+        expect(loc('#va-insights .va-page-tools [role="status"]')).to_have_count(0)
         loc('[data-page="pairs"][data-step="1"]').click()
         expect(loc("#va-chart .va-cell")).to_have_count(11)
         expect(loc('[data-page="pairs"][data-step="-1"]')).to_be_focused()
+        expect(loc("#a11y-status-announcer")).to_contain_text("2 / 2 · 36")
         loc("#va-chart .va-cell").first.click()
         expect(loc("#va-preview tbody tr")).to_have_count(1)
         expect(loc("#va-preview")).to_contain_text("molecule_25")
         loc('[data-page="classes"][data-step="1"]').click()
         expect(loc("#va-chart table").last.locator("tbody tr")).to_have_count(11)
+        expect(loc("#a11y-status-announcer")).to_contain_text("2 / 2 · 36")
         loc("#va-group-details > summary").click()
         expect(loc("#va-groups [data-unit]")).to_have_count(10)
         loc('[data-page="units"][data-step="1"]').click()
+        expect(loc("#a11y-status-announcer")).to_contain_text("2 / 4 · 36")
         loc("#va-groups [data-unit]").first.click()
         expect(loc("#va-preview")).to_contain_text("molecule_10")
         html = self._download("#va-html")
         self.assertIn("molecule_35", html)
         self.assertNotIn("data-page=", html)
         self.assertEqual(len(list(csv.DictReader(io.StringIO(self._download("[data-unit-save]"))))), 36)
+
+    def test_holdout_pagination_announces_via_shared_status_announcer_without_ephemeral_live_regions(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.validation import validate_holdout
+
+        text = "smiles,actual,prediction,group,name\n" + "".join(
+            f"C{i:02},L{i:02},L{i:02},g{i:02},molecule_{i:02}\n" for i in range(36)
+        )
+        fake_rdkit = SimpleNamespace(rdBase=SimpleNamespace(rdkitVersion="test"))
+        with (
+            patch.dict(sys.modules, {"rdkit": fake_rdkit}),
+            patch("app.validation.structure_keys", side_effect=lambda s: (s, s)),
+            patch("app.validation._parent_key", side_effect=lambda s: s),
+        ):
+            payload = validate_holdout(
+                text,
+                reference_csv=text,
+                task_type="classification",
+                grouping="provided",
+                resamples=0,
+            )
+
+        self.page.route("**/api/holdout/validate", lambda route: route.fulfill(json=payload))
+        loc = self.page.locator
+        loc("#holdout-validation > summary").click()
+        loc("#va-current").set_input_files({"name": "large.csv", "mimeType": "text/csv", "buffer": text.encode()})
+        loc("#va-task").select_option("classification")
+        loc("#va-group").select_option("provided")
+        loc("#va-run").click()
+
+        expect(loc("#va-chart .va-cell")).to_have_count(25)
+        expect(loc('#va-insights .va-page-tools [role="status"]')).to_have_count(0)
+        expect(loc("#va-insights .va-page-tools .va-page-info")).to_have_count(3)
+        expect(loc("#a11y-status-announcer")).not_to_contain_text("1 / 2 · 36")
+
+        pairs_label = loc('[data-page="pairs"]').first.locator("xpath=ancestor::div[contains(@class,'va-page-tools')]").get_attribute("aria-label")
+        loc('[data-page="pairs"][data-step="1"]').click()
+        expect(loc("#va-chart .va-cell")).to_have_count(11)
+        expect(loc('[data-page="pairs"][data-step="-1"]')).to_be_focused()
+        expect(loc("#a11y-status-announcer")).to_have_text(f"{pairs_label}: 2 / 2 · 36")
+
+        classes_label = loc('[data-page="classes"]').first.locator("xpath=ancestor::div[contains(@class,'va-page-tools')]").get_attribute("aria-label")
+        loc('[data-page="classes"][data-step="1"]').click()
+        expect(loc("#va-chart table").last.locator("tbody tr")).to_have_count(11)
+        expect(loc('[data-page="classes"][data-step="-1"]')).to_be_focused()
+        expect(loc("#a11y-status-announcer")).to_have_text(f"{classes_label}: 2 / 2 · 36")
+
+        loc("#va-group-details > summary").click()
+        expect(loc("#va-groups [data-unit]")).to_have_count(10)
+        units_label = loc('[data-page="units"]').first.locator("xpath=ancestor::div[contains(@class,'va-page-tools')]").get_attribute("aria-label")
+        loc('[data-page="units"][data-step="1"]').click()
+        expect(loc('[data-page="units"][data-step="1"]')).to_be_focused()
+        expect(loc("#a11y-status-announcer")).to_have_text(f"{units_label}: 2 / 4 · 36")
+
+        # Switching models resets pagination silently without unsolicited page announcements.
+        self.page.evaluate("window.ZAO_ANNOUNCE.clear()")
+        loc("#va-model").select_option("b")
+        expect(loc("#va-chart .va-cell")).to_have_count(25)
+        self.page.wait_for_timeout(150)
+        expect(loc("#a11y-status-announcer")).to_have_text("")
 
     def test_holdout_cancel_discards_late_response_and_keeps_inputs(self):
         pending = []
