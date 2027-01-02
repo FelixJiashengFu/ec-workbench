@@ -12,6 +12,7 @@ STATIC = ROOT / "app" / "static"
 INDEX_HTML = STATIC / "index.html"
 STUDIO_HTML = STATIC / "studio.html"
 STUDIO_JS = STATIC / "studio.js"
+STUDIO_CSS = STATIC / "studio.css"
 I18N_JS = STATIC / "i18n.js"
 APP_JS = STATIC / "app.js"
 STYLES_CSS = STATIC / "styles.css"
@@ -35,6 +36,7 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         cls.index = INDEX_HTML.read_text(encoding="utf-8")
         cls.studio_html = STUDIO_HTML.read_text(encoding="utf-8")
         cls.studio_js = STUDIO_JS.read_text(encoding="utf-8")
+        cls.studio_css = STUDIO_CSS.read_text(encoding="utf-8")
         cls.i18n = I18N_JS.read_text(encoding="utf-8")
         cls.app = APP_JS.read_text(encoding="utf-8")
         cls.styles = STYLES_CSS.read_text(encoding="utf-8")
@@ -293,6 +295,30 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         self.assertNotIn(".history-chain-summary::-webkit-details-marker", self.styles)
         self.assertIn(".history-chain-steps[hidden]", self.styles)
         self.assertIn('.history-chain-toggle[aria-expanded="true"] .history-chain-chevron', self.styles)
+
+    def test_studio_mpo_breakdown_uses_accessible_disclosure_without_title_tooltips(self):
+        self.assertIn("function createMpoScoreButton(", self.studio_js)
+        self.assertIn('btn.setAttribute("aria-expanded", "false")', self.studio_js)
+        self.assertIn('btn.setAttribute("aria-controls", "mpo-breakdown-popover")', self.studio_js)
+        self.assertIn('trigger.setAttribute("aria-describedby", popover.id)', self.studio_js)
+        self.assertIn('el.id = "mpo-breakdown-popover"', self.studio_js)
+        self.assertIn('e.target.closest?.(".mpo-score-btn")', self.studio_js)
+        self.assertNotIn("mpoTd.title", self.studio_js)
+        self.assertNotIn("pair.title", self.studio_js)
+        self.assertRegex(
+            self.studio_css,
+            r"#studio \.grid-scroll td\.mpo-score\s*\{[^}]*\}",
+        )
+        mpo_td_rule = re.search(
+            r"#studio \.grid-scroll td\.mpo-score\s*\{([^}]*)\}",
+            self.studio_css,
+        )
+        self.assertIsNotNone(mpo_td_rule)
+        self.assertNotIn("cursor:help", mpo_td_rule.group(1).replace(" ", ""))
+        self.assertIn("#studio button.mpo-score-btn", self.studio_css)
+        self.assertIn("#mpo-breakdown-popover", self.studio_css)
+        forced_colors = self.studio_css.split("@media (forced-colors: active)", 1)[1]
+        self.assertIn("#mpo-breakdown-popover", forced_colors)
 
 
 if __name__ == "__main__":
