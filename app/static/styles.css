@@ -4724,12 +4724,41 @@ math {
   flex-wrap: wrap;
   gap: 8px 12px;
   padding: 10px 14px;
-  cursor: pointer;
-  list-style: none;
   background: var(--bg-subtle);
 }
-.history-chain-summary::-webkit-details-marker {
-  display: none;
+.history-chain-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--radius-sm, 6px);
+}
+.history-chain-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 14px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-secondary);
+  transition: transform 0.16s ease;
+}
+.history-chain-toggle[aria-expanded="true"] .history-chain-chevron {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .history-chain-chevron {
+    transition: none;
+  }
 }
 .history-chain-summary-left {
   display: flex;
@@ -4772,6 +4801,9 @@ math {
   flex-direction: column;
   gap: 8px;
   border-top: 1px solid var(--border-default);
+}
+.history-chain-steps[hidden] {
+  display: none;
 }
 .history-chain-step-row {
   position: relative;

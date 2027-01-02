@@ -256,6 +256,44 @@ class AccessibleControlGuardsTests(unittest.TestCase):
         self.assertIn('"clean.preview_badges_aria": "原因分布"', self.i18n)
         self.assertIn('"clean.preview_badges_aria": "Reason breakdown"', self.i18n)
 
+    def test_history_chain_card_uses_sibling_disclosure_button_not_nested_summary_buttons(self):
+        fn_match = re.search(
+            r"function historyChainCard\([^)]*\)\s*\{(.*?)\n  \}\n\n  async function replayHistoryChain",
+            self.app,
+            flags=re.S,
+        )
+        self.assertIsNotNone(fn_match, "historyChainCard() not found in app.js")
+        body = fn_match.group(1)
+
+        self.assertNotIn("<details", body)
+        self.assertNotIn("<summary", body)
+        self.assertRegex(
+            body,
+            r'<button\s+type="button"\s+class="history-chain-toggle"\s+aria-expanded="false"\s+aria-controls="[^"]+"',
+        )
+        self.assertIn('<span class="history-chain-chevron" aria-hidden="true">', body)
+        self.assertRegex(
+            body,
+            r'<div\s+class="history-chain-steps"\s+id="[^"]+"\s+hidden>',
+        )
+
+        # Ensure replay and save-as-recipe buttons are siblings of .history-chain-toggle, not nested inside it.
+        toggle_match = re.search(
+            r'<button\s+type="button"\s+class="history-chain-toggle"[^>]*>(.*?)</button>',
+            body,
+            flags=re.S,
+        )
+        self.assertIsNotNone(toggle_match, ".history-chain-toggle button not found in historyChainCard()")
+        self.assertNotIn("data-replay-chain", toggle_match.group(1))
+        self.assertNotIn("data-save-chain-recipe", toggle_match.group(1))
+        self.assertIn("data-replay-chain=", body)
+        self.assertIn("data-save-chain-recipe=", body)
+
+        # Ensure styles.css removes the old details marker rule and hides [hidden] steps panels.
+        self.assertNotIn(".history-chain-summary::-webkit-details-marker", self.styles)
+        self.assertIn(".history-chain-steps[hidden]", self.styles)
+        self.assertIn('.history-chain-toggle[aria-expanded="true"] .history-chain-chevron', self.styles)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -615,8 +615,28 @@ class HistoryLineageSessionsRecipesBrowserTests(unittest.TestCase):
         expect(chain_card).to_contain_text("encode_to_search")
         expect(chain_card.locator(".history-item")).to_have_count(2)
 
+        # Accessibility: sibling disclosure button toggles via keyboard without nesting action buttons
+        toggle_btn = chain_card.locator("button.history-chain-toggle")
+        expect(toggle_btn).to_be_visible()
+        expect(toggle_btn).to_have_attribute("aria-expanded", "false")
+        controls_id = toggle_btn.get_attribute("aria-controls")
+        self.assertTrue(controls_id)
+        steps_panel = chain_card.locator(f"#{controls_id}")
+        expect(steps_panel).to_be_hidden()
+        self.assertEqual(toggle_btn.locator("button").count(), 0)
+
+        toggle_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(toggle_btn).to_have_attribute("aria-expanded", "true")
+        expect(steps_panel).to_be_visible()
+
+        self.page.keyboard.press("Space")
+        expect(toggle_btn).to_have_attribute("aria-expanded", "false")
+        expect(steps_panel).to_be_hidden()
+
         # AC2: One-click full-chain replay from History card restores the chain and runs all steps
         chain_card.locator("button[data-replay-chain]").click()
+        expect(toggle_btn).to_have_attribute("aria-expanded", "false")
         expect(self.page.locator("#workflow-chain-banner")).to_be_visible()
         expect(self.page.locator("#btn-continue-chain")).to_be_visible()
         self.page.locator("#btn-continue-chain").click()
@@ -659,6 +679,15 @@ class HistoryLineageSessionsRecipesBrowserTests(unittest.TestCase):
             "buffer": import_payload.encode("utf-8"),
         })
         expect(self.page.locator("#custom-recipes-list")).to_contain_text("Imported Pipeline")
+
+        # Accessibility: sibling Save as Recipe button activates without toggling disclosure state
+        history_chain_card = self.page.locator(".history-chain-card").first
+        history_toggle = history_chain_card.locator("button.history-chain-toggle")
+        expect(history_toggle).to_have_attribute("aria-expanded", "false")
+        self.page.once("dialog", lambda d: d.accept("Saved From History Card"))
+        history_chain_card.locator("button[data-save-chain-recipe]").click()
+        expect(self.page.locator("#custom-recipes-list")).to_contain_text("Saved From History Card")
+        expect(history_toggle).to_have_attribute("aria-expanded", "false")
 
     def test_named_sessions_isolation_reset_scoping_and_legacy_migration(self):
         """AC3, AC4, AC5: Legacy migration, Session A/B isolation across switches, and scoped resetSessionDrafts."""
