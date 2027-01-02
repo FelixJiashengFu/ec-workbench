@@ -25118,7 +25118,7 @@
     return chainId;
   }
 
-  function historyChainCard(chainId, records, batchCounts) {
+  function historyChainCard(chainId, records, batchCounts, renderIdx = 0) {
     const ordered = sortChainHistoryRecords(records);
     const title = resolveChainDisplayTitle(chainId, ordered);
     const sessionName = ordered.find((r) => r?.session_name)?.session_name || "";
@@ -25154,28 +25154,33 @@
     const sessionBadge = sessionName
       ? `<span class="badge badge-neutral">${escapeHtml(sessionName)}</span>`
       : "";
+    const safeChainId = String(chainId || "chain").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const stepsId = `history-chain-steps-${safeChainId}-${renderIdx}`;
     return `
-      <details class="history-chain-card" data-chain-id="${escapeHtml(chainId)}">
-        <summary class="history-chain-summary">
-          <div class="history-chain-summary-left">
-            <span class="badge badge-info">${escapeHtml(t("history.chain_badge"))}</span>
-            <span class="history-chain-title">${escapeHtml(title)}</span>
-            <span class="badge ${statusCls}">${escapeHtml(statusText)}</span>
-            <span class="badge badge-neutral">${escapeHtml(t("history.chain_steps_count", { n: ordered.length }))}</span>
-            ${sessionBadge}
-            <span class="history-chain-flow">${flowHtml}</span>
-          </div>
+      <div class="history-chain-card" data-chain-id="${escapeHtml(chainId)}">
+        <div class="history-chain-summary">
+          <button type="button" class="history-chain-toggle" aria-expanded="false" aria-controls="${escapeHtml(stepsId)}">
+            <span class="history-chain-chevron" aria-hidden="true">▸</span>
+            <span class="history-chain-summary-left">
+              <span class="badge badge-info">${escapeHtml(t("history.chain_badge"))}</span>
+              <span class="history-chain-title">${escapeHtml(title)}</span>
+              <span class="badge ${statusCls}">${escapeHtml(statusText)}</span>
+              <span class="badge badge-neutral">${escapeHtml(t("history.chain_steps_count", { n: ordered.length }))}</span>
+              ${sessionBadge}
+              <span class="history-chain-flow">${flowHtml}</span>
+            </span>
+          </button>
           <div class="history-chain-summary-right">
             <span class="h-time">${escapeHtml(latestTime)}</span>
             <span class="h-dur">${fmtDuration(totalDur)}</span>
             <button type="button" class="btn btn-primary btn-sm" data-replay-chain="${escapeHtml(chainId)}">${escapeHtml(t("history.chain_replay_btn"))}</button>
             <button type="button" class="btn btn-secondary btn-sm" data-save-chain-recipe="${escapeHtml(chainId)}">${escapeHtml(t("history.chain_save_recipe_btn"))}</button>
           </div>
-        </summary>
-        <div class="history-chain-steps">
+        </div>
+        <div class="history-chain-steps" id="${escapeHtml(stepsId)}" hidden>
           ${stepsHtml}
         </div>
-      </details>`;
+      </div>`;
   }
 
   async function replayHistoryChain(chainId) {
@@ -25328,18 +25333,28 @@
 
     $("history-list").innerHTML = renderedOrder.length
       ? renderedOrder
-          .map((entry) =>
+          .map((entry, idx) =>
             entry.type === "chain"
-              ? historyChainCard(entry.chainId, chainGroups.get(entry.chainId), batchCounts)
+              ? historyChainCard(entry.chainId, chainGroups.get(entry.chainId), batchCounts, idx)
               : historyItem(entry.rec, batchCounts)
           )
           .join("")
       : `<div class="empty-state">${escapeHtml(t("history.empty_list"))}</div>`;
 
+    $("history-list").querySelectorAll(".history-chain-toggle").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const nextExpanded = btn.getAttribute("aria-expanded") !== "true";
+        btn.setAttribute("aria-expanded", String(nextExpanded));
+        const panelId = btn.getAttribute("aria-controls");
+        const panel = panelId ? document.getElementById(panelId) : null;
+        if (panel) {
+          panel.hidden = !nextExpanded;
+        }
+      })
+    );
+
     $("history-list").querySelectorAll("[data-replay-chain]").forEach((b) =>
-      b.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
+      b.addEventListener("click", () => {
         const cid = b.dataset.replayChain;
         if (!cid) return;
         return runPendingAction(
@@ -25351,9 +25366,7 @@
     );
 
     $("history-list").querySelectorAll("[data-save-chain-recipe]").forEach((b) =>
-      b.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
+      b.addEventListener("click", () => {
         const cid = b.dataset.saveChainRecipe;
         if (!cid) return;
         void saveHistoryChainAsRecipe(cid);
