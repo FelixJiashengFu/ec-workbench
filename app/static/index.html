@@ -492,11 +492,11 @@
               </div>
               <div class="va-sources">
                 <div class="va-source">
-                  <label for="va-current" data-i18n="val.current">A · 预测结果</label>
+                  <span id="va-current-title" class="va-source-title" data-i18n="val.current">A · 预测结果</span>
                   <div class="va-file">
                     <label class="btn btn-secondary btn-sm file-label" for="va-current">
-                      <span data-i18n="val.choose">选择 CSV</span>
-                      <input id="va-current" type="file" accept=".csv,text/csv" class="sr-only" aria-describedby="va-current-name" />
+                      <span id="va-current-choose" data-i18n="val.choose">选择 CSV</span>
+                      <input id="va-current" type="file" accept=".csv,text/csv" class="sr-only" aria-labelledby="va-current-title va-current-choose" aria-describedby="va-current-name" />
                     </label>
                     <span id="va-current-name" class="muted-text"></span>
                     <button type="button" id="va-current-clear" class="btn btn-sm btn-secondary hidden">×</button>
@@ -504,11 +504,11 @@
                   <button type="button" class="bridge-link-btn va-source-save hidden" id="va-current-save" data-i18n="val.saveInput">保存输入 CSV</button>
                 </div>
                 <div class="va-source">
-                  <label for="va-reference" data-i18n="val.reference">B · 对照模型（可选）</label>
+                  <span id="va-reference-title" class="va-source-title" data-i18n="val.reference">B · 对照模型（可选）</span>
                   <div class="va-file">
                     <label class="btn btn-secondary btn-sm file-label" for="va-reference">
-                      <span data-i18n="val.choose">选择 CSV</span>
-                      <input id="va-reference" type="file" accept=".csv,text/csv" class="sr-only" aria-describedby="va-reference-name" />
+                      <span id="va-reference-choose" data-i18n="val.choose">选择 CSV</span>
+                      <input id="va-reference" type="file" accept=".csv,text/csv" class="sr-only" aria-labelledby="va-reference-title va-reference-choose" aria-describedby="va-reference-name" />
                     </label>
                     <span id="va-reference-name" class="muted-text"></span>
                     <button type="button" id="va-reference-clear" class="btn btn-sm btn-secondary hidden">×</button>
@@ -516,11 +516,11 @@
                   <button type="button" class="bridge-link-btn va-source-save hidden" id="va-reference-save" data-i18n="val.saveInput">保存输入 CSV</button>
                 </div>
                 <div class="va-source">
-                  <label for="va-training" data-i18n="val.training">训练集（可选）</label>
+                  <span id="va-training-title" class="va-source-title" data-i18n="val.training">训练集（可选）</span>
                   <div class="va-file">
                     <label class="btn btn-secondary btn-sm file-label" for="va-training">
-                      <span data-i18n="val.choose">选择 CSV</span>
-                      <input id="va-training" type="file" accept=".csv,text/csv" class="sr-only" aria-describedby="va-training-name" />
+                      <span id="va-training-choose" data-i18n="val.choose">选择 CSV</span>
+                      <input id="va-training" type="file" accept=".csv,text/csv" class="sr-only" aria-labelledby="va-training-title va-training-choose" aria-describedby="va-training-name" />
                     </label>
                     <span id="va-training-name" class="muted-text"></span>
                     <button type="button" id="va-training-clear" class="btn btn-sm btn-secondary hidden">×</button>

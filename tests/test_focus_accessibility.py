@@ -54,12 +54,43 @@ class _FileLabelParser(HTMLParser):
             self._current = None
 
 
+class _AllFileInputLabelParser(HTMLParser):
+    """Collect all <label> elements, <input type='file'> elements, and element IDs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.all_labels: list[dict] = []
+        self.file_inputs: dict[str, dict] = {}
+        self.elements_by_id: dict[str, list[dict]] = {}
+        self._label_stack: list[dict] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        elem_id = attr_map.get("id")
+        if elem_id:
+            self.elements_by_id.setdefault(elem_id, []).append({"tag": tag, "attrs": attr_map})
+        if tag == "label":
+            entry = {"attrs": attr_map, "wrapped_file_ids": []}
+            self.all_labels.append(entry)
+            self._label_stack.append(entry)
+        elif tag == "input" and attr_map.get("type") == "file" and elem_id:
+            self.file_inputs[elem_id] = attr_map
+            for open_label in self._label_stack:
+                open_label["wrapped_file_ids"].append(elem_id)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "label" and self._label_stack:
+            self._label_stack.pop()
+
+
 class NestedFileLabelMarkupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.html = INDEX_HTML.read_text(encoding="utf-8")
         parser = _FileLabelParser()
         parser.feed(self.html)
         self.file_labels = parser.labels
+        self.doc_parser = _AllFileInputLabelParser()
+        self.doc_parser.feed(self.html)
 
     def test_all_file_inputs_are_nested_in_file_labels(self) -> None:
         expected = {
@@ -93,6 +124,60 @@ class NestedFileLabelMarkupTests(unittest.TestCase):
             seen[inp["id"]] = i18n_spans[0]["data-i18n"]
 
         self.assertEqual(seen, expected)
+
+    def test_every_file_input_has_exactly_one_label_association(self) -> None:
+        self.assertGreaterEqual(len(self.doc_parser.file_inputs), 9)
+        for input_id, attrs in self.doc_parser.file_inputs.items():
+            associated_labels = [
+                lbl
+                for lbl in self.doc_parser.all_labels
+                if lbl["attrs"].get("for") == input_id or input_id in lbl["wrapped_file_ids"]
+            ]
+            classes = (attrs.get("class") or "").split()
+            if "hidden" in classes:
+                self.assertLessEqual(
+                    len(associated_labels),
+                    1,
+                    f"hidden file input #{input_id} must not have duplicate <label> elements",
+                )
+            else:
+                self.assertEqual(
+                    len(associated_labels),
+                    1,
+                    f"file input #{input_id} must be associated with exactly 1 <label>, found {len(associated_labels)}",
+                )
+
+    def test_holdout_validation_file_inputs_use_aria_labelledby(self) -> None:
+        expected_sources = (
+            ("va-current", "va-current-title", "va-current-choose", "va-current-name", "val.current"),
+            ("va-reference", "va-reference-title", "va-reference-choose", "va-reference-name", "val.reference"),
+            ("va-training", "va-training-title", "va-training-choose", "va-training-name", "val.training"),
+        )
+        for input_id, title_id, choose_id, name_id, title_i18n in expected_sources:
+            inp = self.doc_parser.file_inputs[input_id]
+            labelledby_ids = (inp.get("aria-labelledby") or "").split()
+            self.assertEqual(
+                labelledby_ids,
+                [title_id, choose_id],
+                f"#{input_id} must reference [{title_id}, {choose_id}] via aria-labelledby",
+            )
+            self.assertEqual(inp.get("aria-describedby"), name_id)
+
+            for ref_id in labelledby_ids:
+                matches = self.doc_parser.elements_by_id.get(ref_id, [])
+                self.assertEqual(len(matches), 1, f"referenced id #{ref_id} must exist uniquely in index.html")
+                self.assertEqual(matches[0]["tag"], "span", f"referenced id #{ref_id} should be a <span>")
+
+            title_el = self.doc_parser.elements_by_id[title_id][0]
+            self.assertIn("va-source-title", (title_el["attrs"].get("class") or "").split())
+            self.assertEqual(title_el["attrs"].get("data-i18n"), title_i18n)
+
+            choose_el = self.doc_parser.elements_by_id[choose_id][0]
+            self.assertEqual(choose_el["attrs"].get("data-i18n"), "val.choose")
+
+        glass_css = GLASS_CSS.read_text(encoding="utf-8")
+        self.assertIn(".va-source-title", glass_css)
+        self.assertNotIn(".va-source > label", glass_css)
 
 
 class FocusTokenAndRuleTests(unittest.TestCase):
