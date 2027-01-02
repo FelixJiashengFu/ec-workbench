@@ -437,6 +437,106 @@
       `MPO ${b.total}/100 (QED ${b.qed}/40 · Ro5 ${b.lipinski}/20 · No alerts ${b.alerts}/20 · WaveLens ${b.wavelens}/20)`
     );
   }
+  let mpoBreakdownPopover = null;
+  let mpoBreakdownTrigger = null;
+  function ensureMpoBreakdownPopover() {
+    if (mpoBreakdownPopover && mpoBreakdownPopover.isConnected) return mpoBreakdownPopover;
+    const el = node("div", "", "mpo-breakdown-popover");
+    el.id = "mpo-breakdown-popover";
+    el.setAttribute("role", "region");
+    el.setAttribute("aria-label", t("综合分明细", "MPO score breakdown"));
+    el.hidden = true;
+    document.body.append(el);
+    mpoBreakdownPopover = el;
+    return el;
+  }
+  function closeMpoBreakdownPopover() {
+    if (mpoBreakdownTrigger) {
+      mpoBreakdownTrigger.setAttribute("aria-expanded", "false");
+      mpoBreakdownTrigger.removeAttribute("aria-describedby");
+      mpoBreakdownTrigger = null;
+    }
+    if (mpoBreakdownPopover) {
+      mpoBreakdownPopover.hidden = true;
+      mpoBreakdownPopover.textContent = "";
+    }
+  }
+  function positionMpoBreakdownPopover(trigger, popover) {
+    const margin = 8;
+    const gap = 6;
+    const rect = trigger.getBoundingClientRect();
+    popover.style.left = "0px";
+    popover.style.top = "0px";
+    const popRect = popover.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 800;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 600;
+    let left = rect.right - popRect.width;
+    if (left < margin) left = rect.left;
+    left = Math.max(margin, Math.min(left, vw - popRect.width - margin));
+    let top = rect.bottom + gap;
+    if (top + popRect.height + margin > vh) {
+      const above = rect.top - popRect.height - gap;
+      top = above >= margin ? above : Math.max(margin, vh - popRect.height - margin);
+    }
+    popover.style.left = Math.round(left) + "px";
+    popover.style.top = Math.round(top) + "px";
+  }
+  function toggleMpoBreakdownPopover(trigger, text) {
+    if (!trigger || !text) return;
+    if (mpoBreakdownTrigger === trigger && mpoBreakdownPopover && !mpoBreakdownPopover.hidden) {
+      closeMpoBreakdownPopover();
+      return;
+    }
+    closeMpoBreakdownPopover();
+    const popover = ensureMpoBreakdownPopover();
+    popover.textContent = text;
+    popover.hidden = false;
+    mpoBreakdownTrigger = trigger;
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.setAttribute("aria-describedby", popover.id);
+    positionMpoBreakdownPopover(trigger, popover);
+  }
+  function createMpoScoreButton(r, labelText) {
+    const breakdown = formatCompositeBreakdown(r);
+    if (!r?.valid || !Number.isFinite(r.mpo_score) || !breakdown) return null;
+    const btn = node("button", labelText, "mpo-score-btn");
+    btn.type = "button";
+    btn.setAttribute("aria-expanded", "false");
+    btn.setAttribute("aria-controls", "mpo-breakdown-popover");
+    const namePart = r.name ? ` · ${r.name}` : "";
+    btn.setAttribute(
+      "aria-label",
+      t(
+        `综合分 ${r.mpo_score}/100${namePart}，查看分项明细`,
+        `MPO ${r.mpo_score}/100${namePart}, toggle score breakdown`
+      )
+    );
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      toggleMpoBreakdownPopover(btn, breakdown);
+    });
+    return btn;
+  }
+  document.addEventListener("keydown", e => {
+    if (e.key !== "Escape") return;
+    if (!mpoBreakdownPopover || mpoBreakdownPopover.hidden) return;
+    e.preventDefault();
+    closeMpoBreakdownPopover();
+  });
+  document.addEventListener("click", e => {
+    if (!mpoBreakdownPopover || mpoBreakdownPopover.hidden) return;
+    if (mpoBreakdownPopover.contains(e.target) || mpoBreakdownTrigger?.contains(e.target)) return;
+    closeMpoBreakdownPopover();
+  });
+  document.querySelector(".grid-scroll")?.addEventListener("scroll", () => {
+    if (mpoBreakdownTrigger) closeMpoBreakdownPopover();
+  }, { passive: true });
+  window.addEventListener("scroll", () => {
+    if (mpoBreakdownTrigger) closeMpoBreakdownPopover();
+  }, { passive: true });
+  window.addEventListener("resize", () => {
+    if (mpoBreakdownTrigger) closeMpoBreakdownPopover();
+  }, { passive: true });
   function refreshCompositeScores(rows) {
     for (const r of rows) {
       r.mpo_score = r?.valid ? compositeScore(r) : null;
@@ -1547,6 +1647,7 @@
     syncPlotState();
   }
   function render() {
+    closeMpoBreakdownPopover();
     cancelFilterRender();
     const invalidRanges = validateRanges();
     syncRangeToggle();
@@ -1610,8 +1711,12 @@
       for (const value of [num(r.mw,1),num(r.logp),num(r.tpsa,1),num(r.qed,3)]) tr.insertCell().textContent = value;
       const mpoTd = tr.insertCell();
       mpoTd.className = "mpo-score";
-      mpoTd.textContent = r.valid && Number.isFinite(r.mpo_score) ? String(r.mpo_score) : "—";
-      if (r.valid) mpoTd.title = formatCompositeBreakdown(r);
+      const mpoBtn = createMpoScoreButton(r, String(r.mpo_score));
+      if (mpoBtn) {
+        mpoTd.append(mpoBtn);
+      } else {
+        mpoTd.textContent = "—";
+      }
       for (const key of ["qm_gap","qm_homo","qm_lumo"]) {
         const td = tr.insertCell();
         td.className = key === "qm_gap" ? "qcol qm-gap" : "qcol";
@@ -1648,8 +1753,9 @@
     if (pos < 0) return;
     const index = Number(tr.dataset.index);
     const isCheckbox = e.target.matches?.('input[type="checkbox"]');
+    const isMpoBtn = Boolean(e.target.closest?.(".mpo-score-btn"));
     if (e.key === " " || e.key === "Spacebar") {
-      if (isCheckbox) return;
+      if (isCheckbox || isMpoBtn) return;
       e.preventDefault();
       if (state.rows[index]?.valid) {
         if (state.picked.has(index)) state.picked.delete(index);
@@ -2474,6 +2580,7 @@
   }
 
   function renderDetail() {
+    closeMpoBreakdownPopover();
     closeRenameForm();
     const stringsEl = $("strings");
     const activeStringBtn = document.activeElement?.closest?.("#strings [data-string-action]");
@@ -2567,10 +2674,10 @@
       }
     }
     const refRow = state.ref != null && state.ref !== r.index && state.rows[state.ref]?.valid ? state.rows[state.ref] : null;
-    function appendStat(label, text, val = null, refVal = null, digits = 2, title = "") {
+    function appendStat(label, text, val = null, refVal = null, digits = 2, contentNode = null) {
       const pair = node("div");
-      const dd = node("dd", text);
-      if (title) pair.title = title;
+      const dd = contentNode ? node("dd") : node("dd", text);
+      if (contentNode) dd.append(contentNode);
       if (refRow && Number.isFinite(val) && Number.isFinite(refVal)) {
         const deltaEl = makeDeltaSpan(val, refVal, digits, "stat-delta");
         if (deltaEl) dd.append(deltaEl);
@@ -2578,14 +2685,14 @@
       pair.append(node("dt", label), dd);
       $("stats").append(pair);
     }
-    for (const [label, text, val, refVal, digits, title] of [
+    for (const [label, text, val, refVal, digits, contentNode] of [
       [t("分子式","Formula"), r.formula],
       ["MW", num(r.mw), r.mw, refRow?.mw, 2],
       ["cLogP", num(r.logp), r.logp, refRow?.logp, 2],
       ["TPSA / Å²", num(r.tpsa), r.tpsa, refRow?.tpsa, 2],
       ["HBD / HBA", r.hbd + " / " + r.hba],
       ["QED", num(r.qed, 3), r.qed, refRow?.qed, 3],
-      [t("综合分","MPO"), Number.isFinite(r.mpo_score) ? r.mpo_score + " / 100" : "—", null, null, 0, formatCompositeBreakdown(r)],
+      [t("综合分","MPO"), Number.isFinite(r.mpo_score) ? r.mpo_score + " / 100" : "—", null, null, 0, createMpoScoreButton(r, r.mpo_score + " / 100")],
       ["Fsp³", num(r.fsp3, 3), r.fsp3, refRow?.fsp3, 3],
       [axes.rotors, r.rotors, r.rotors, refRow?.rotors, 0],
       [t("形式电荷","Formal charge"), r.charge, r.charge, refRow?.charge, 0],
@@ -2593,7 +2700,7 @@
       [axes.heavy_atoms, r.heavy_atoms, r.heavy_atoms, refRow?.heavy_atoms, 0],
       ["Tanimoto", num(r.similarity, 3)],
     ]) {
-      appendStat(label, text, val, refVal, digits, title);
+      appendStat(label, text, val, refVal, digits, contentNode);
     }
     identifier("SMILES", r.canonical, [], "smiles");
     if (Number.isFinite(r.qm_gap)) {
@@ -5773,7 +5880,7 @@
   });
   if (embedded) {
     window.addEventListener("keydown", e => {
-      if (e.key !== "Escape") return;
+      if (e.defaultPrevented || e.key !== "Escape") return;
       if (document.querySelector("dialog[open]")) return;
       const renameForm = $("rename-form");
       if (renameForm && !renameForm.hidden) return;

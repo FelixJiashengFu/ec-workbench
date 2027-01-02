@@ -268,7 +268,33 @@ body { background: var(--app-background); background-attachment: fixed; }
 #studio:not(.comparing) .zcol {display:none;}
 #studio:not(.has-qm) .qcol {display:none;}
 #studio .grid-scroll td.qm-gap { color:var(--accent); font-weight:600; }
-#studio .grid-scroll td.mpo-score { font-weight:600; color:var(--text-primary); cursor:help; }
+#studio .grid-scroll td.mpo-score { font-weight:600; color:var(--text-primary); }
+#studio button.mpo-score-btn {
+  display:inline-flex; align-items:center; justify-content:flex-end;
+  width:auto; max-width:none; padding:1px 3px; border:0; border-radius:4px;
+  background:none; color:inherit; font:inherit; font-weight:inherit;
+  font-variant-numeric:tabular-nums; text-align:right; cursor:pointer;
+  text-decoration:underline dotted; text-underline-offset:3px;
+}
+#studio .grid-scroll td.mpo-score button.mpo-score-btn {
+  display:inline-flex; width:auto; max-width:none; margin-left:auto; text-align:right;
+}
+#studio button.mpo-score-btn:enabled:hover,
+#studio button.mpo-score-btn[aria-expanded="true"] {
+  color:var(--accent);
+}
+#studio button.mpo-score-btn:focus-visible {
+  outline:2px solid var(--focus-ring); outline-offset:2px;
+}
+#mpo-breakdown-popover {
+  position:fixed; top:0; left:0; z-index:40;
+  max-width:min(360px, calc(100vw - 16px)); padding:8px 11px;
+  border-radius:var(--radius-control); border:1px solid var(--glass-border);
+  background:var(--dialog-background); box-shadow:var(--glass-shadow-lg);
+  color:var(--text-primary); font-size:var(--text-xs); line-height:1.45;
+  font-variant-numeric:tabular-nums;
+}
+#mpo-breakdown-popover[hidden] { display:none!important; }
 #studio .quantum-hint {
   display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; padding:3px 9px; border-radius:8px;
   font-size:var(--text-xs); font-weight:600; background:var(--amber-soft); color:var(--warn);
@@ -511,4 +537,6 @@ body { background: var(--app-background); background-attachment: fixed; }
   #library-molecules-status { border:1px solid CanvasText; }
   #chem-inspector .peak-bar { border:1px solid CanvasText; }
   #chem-inspector #inspect-results.is-stale { border:1px dashed CanvasText; }
+  #studio button.mpo-score-btn:focus-visible { outline:2px solid Highlight; outline-offset:2px; }
+  #mpo-breakdown-popover { border:1px solid CanvasText; }
 }

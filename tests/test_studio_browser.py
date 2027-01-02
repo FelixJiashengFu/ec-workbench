@@ -5274,11 +5274,21 @@ class StudioBrowserTests(unittest.TestCase):
         }""")
         expect(self.rows).to_have_count(16)
 
-        # 1. MPO column shows 0-100 score with breakdown tooltip and sorts descending on click.
+        # 1. MPO column shows 0-100 score with accessible breakdown disclosure and sorts descending on click.
         top_cell = self.rows.filter(has_text="TopLead_1").locator("td.mpo-score")
+        top_btn = top_cell.locator("button.mpo-score-btn")
         expect(top_cell).to_have_text("97")
-        expect(top_cell).to_have_attribute("title", re.compile(r"MPO 97/100.*QED 37/40.*Ro5 20/20.*WaveLens 20/20"))
+        self.assertIsNone(top_cell.get_attribute("title"))
+        expect(top_btn).to_have_attribute("aria-expanded", "false")
+        expect(top_btn).to_have_attribute("aria-controls", "mpo-breakdown-popover")
+        top_btn.click()
+        popover = self.studio.locator("#mpo-breakdown-popover")
+        expect(popover).to_be_visible()
+        expect(popover).to_have_text(re.compile(r"MPO 97/100.*QED 37/40.*Ro5 20/20.*WaveLens 20/20"))
+        expect(top_btn).to_have_attribute("aria-expanded", "true")
+        expect(top_btn).to_have_attribute("aria-describedby", "mpo-breakdown-popover")
         self.studio.locator('button[data-sort="mpo_score"]').click()
+        expect(popover).to_be_hidden()
         expect(self.rows.nth(0)).to_contain_text("TopLead_1")
 
         # Reset sort to original table order, select all 16, and click Trim to 12.
@@ -5314,3 +5324,84 @@ class StudioBrowserTests(unittest.TestCase):
         self.studio.locator("#k").fill("2")
         self.studio.locator("#pick").click()
         expect(self.studio.locator("#selected")).to_have_text("Selected 2 / 4")
+
+    def test_mpo_breakdown_disclosure_accessible_table_and_detail(self):
+        expect(self.rows).to_have_count(5)
+        popover = self.studio.locator("#mpo-breakdown-popover")
+
+        # 1. Valid row in molecule table uses a native button disclosure without hover-only title attributes.
+        seed_row = self.rows.filter(has_text="Seed")
+        seed_cell = seed_row.locator("td.mpo-score")
+        seed_btn = seed_cell.locator("button.mpo-score-btn")
+        expect(seed_btn).to_have_text("80")
+        expect(seed_btn).to_have_attribute("type", "button")
+        expect(seed_btn).to_have_attribute("aria-expanded", "false")
+        expect(seed_btn).to_have_attribute("aria-controls", "mpo-breakdown-popover")
+        expect(seed_btn).to_have_attribute("aria-label", re.compile(r"MPO 80/100.*Seed"))
+        self.assertIsNone(seed_cell.get_attribute("title"))
+        self.assertIsNone(seed_btn.get_attribute("title"))
+        self.assertIsNone(seed_btn.get_attribute("aria-describedby"))
+
+        # 2. Invalid row renders plain dash with no button and no title attribute.
+        broken_cell = self.rows.filter(has_text="Broken").locator("td.mpo-score")
+        expect(broken_cell).to_have_text("—")
+        expect(broken_cell.locator("button")).to_have_count(0)
+        self.assertIsNone(broken_cell.get_attribute("title"))
+
+        # 3. Keyboard Enter opens the popover; Escape closes it without moving focus or closing Studio.
+        seed_btn.focus()
+        expect(seed_btn).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(popover).to_be_visible()
+        expect(popover).to_have_text(re.compile(r"MPO 80/100.*QED 20/40.*Ro5 20/20.*No alerts 20/20.*WaveLens 20/20"))
+        expect(seed_btn).to_have_attribute("aria-expanded", "true")
+        expect(seed_btn).to_have_attribute("aria-describedby", "mpo-breakdown-popover")
+
+        # Verify popover is clamped inside the iframe viewport and not clipped by .grid-scroll.
+        box = popover.bounding_box()
+        self.assertIsNotNone(box)
+        self.assertGreater(box["width"], 0)
+        self.assertGreater(box["height"], 0)
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertGreaterEqual(box["y"], 0)
+
+        self.page.keyboard.press("Escape")
+        expect(popover).to_be_hidden()
+        expect(seed_btn).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(seed_btn.get_attribute("aria-describedby"))
+        expect(seed_btn).to_be_focused()
+        expect(self.page.locator("#studio-frame")).to_be_visible()
+
+        # 4. Keyboard Space on table MPO button toggles disclosure without toggling row selection.
+        expect(self.studio.locator("#selected")).to_have_text("Selected 0 / 4")
+        self.page.keyboard.press("Space")
+        expect(popover).to_be_visible()
+        expect(seed_btn).to_have_attribute("aria-expanded", "true")
+        expect(seed_row.get_by_role("checkbox")).not_to_be_checked()
+        expect(self.studio.locator("#selected")).to_have_text("Selected 0 / 4")
+        self.page.keyboard.press("Space")
+        expect(popover).to_be_hidden()
+        expect(seed_btn).to_have_attribute("aria-expanded", "false")
+        expect(seed_row.get_by_role("checkbox")).not_to_be_checked()
+
+        # 5. Detail panel #stats MPO item uses the shared disclosure button without div.title.
+        stat_pair = self.studio.locator("#stats > div", has=self.studio.locator("dt", has_text="MPO"))
+        self.assertIsNone(stat_pair.get_attribute("title"))
+        stat_btn = stat_pair.locator("dd button.mpo-score-btn")
+        expect(stat_btn).to_have_text("80 / 100")
+        expect(stat_btn).to_have_attribute("aria-expanded", "false")
+        expect(stat_btn).to_have_attribute("aria-controls", "mpo-breakdown-popover")
+        self.assertIsNone(stat_btn.get_attribute("title"))
+
+        stat_btn.focus()
+        self.page.keyboard.press("Enter")
+        expect(popover).to_be_visible()
+        expect(popover).to_have_text(re.compile(r"MPO 80/100.*QED 20/40.*Ro5 20/20.*No alerts 20/20.*WaveLens 20/20"))
+        expect(stat_btn).to_have_attribute("aria-expanded", "true")
+        expect(stat_btn).to_have_attribute("aria-describedby", "mpo-breakdown-popover")
+
+        # Clicking outside dismisses the popover and resets aria-expanded.
+        self.studio.locator("#name").click()
+        expect(popover).to_be_hidden()
+        expect(stat_btn).to_have_attribute("aria-expanded", "false")
+        self.assertIsNone(stat_btn.get_attribute("aria-describedby"))
